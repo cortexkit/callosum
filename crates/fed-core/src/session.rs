@@ -1,0 +1,833 @@
+//! The peer-session engine (fed-wire §6, §9, §12): everything between an
+//! established Noise session and the call/catalog semantics above.
+//!
+//! One driver task per session owns the stream and the Noise state, and
+//! selects across: inbound records, an outbound frame queue, the keepalive
+//! timer, the staleness deadline, and the frame-assembly budget. Typed
+//! inbound frames surface as [`SessionEvent`]s; the composition layer
+//! (fed-module) supplies call/catalog behavior on top. The engine is generic
+//! over the stream (I6): tests drive it on duplex pipes.
+//!
+//! Fail-loud rule: every §12 protocol violation sends a best-effort
+//! `bye {code:"fed_protocol_violation"}` and closes; the close reason
+//! surfaces in [`SessionEvent::Closed`].
+
+use std::time::Duration;
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+    time::{sleep_until, Instant},
+};
+
+use crate::{
+    frame::{encode_frame, parse_header, FedFrame, FedHeader, FrameAssembler, FrameError},
+    transport::{read_outer_record, write_outer_record, NoiseSession, TransportError},
+};
+
+/// Inner protocol versions this build speaks (fed-wire §6).
+pub const SUPPORTED_VERSIONS: &[u64] = &[1];
+
+/// Frame-assembly wall-clock budget (fed-wire §9).
+pub const ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What we advertise and what we accepted from the peer, post-negotiation.
+#[derive(Debug, Clone)]
+pub struct NegotiatedSession {
+    pub version: u64,
+    /// The peer's advertised cap: OUR send limit (fed-wire §6).
+    pub peer_max_body_bytes: u64,
+    /// The peer's advertised in-flight cap: our send-side admission bound.
+    pub peer_max_in_flight: u64,
+    /// The peer's keepalive cadence promise: drives OUR staleness window.
+    pub peer_keepalive_interval_ms: u64,
+    pub peer_incarnation: String,
+    pub peer_features: Vec<String>,
+}
+
+/// Our side's hello parameters (profile + store facts).
+#[derive(Debug, Clone)]
+pub struct HelloParams {
+    pub max_body_bytes: u64,
+    pub max_in_flight: u64,
+    pub keepalive_interval_ms: u64,
+    pub incarnation: String,
+    pub device_name: String,
+}
+
+impl HelloParams {
+    fn encode(&self) -> Vec<u8> {
+        // serde_json object construction preserves single-key semantics; the
+        // strict parser is for INBOUND documents.
+        serde_json::to_vec(&serde_json::json!({
+            "type": "hello",
+            "versions": SUPPORTED_VERSIONS,
+            "features": [],
+            "max_body_bytes": self.max_body_bytes,
+            "max_in_flight": self.max_in_flight,
+            "keepalive_interval_ms": self.keepalive_interval_ms,
+            "incarnation": self.incarnation,
+            "device_name": self.device_name,
+        }))
+        .expect("hello serialization cannot fail")
+    }
+}
+
+/// A typed frame the composition layer sends through [`SessionHandle`].
+#[derive(Debug)]
+pub struct OutboundFrame {
+    /// Complete header JSON bytes (the caller builds them with serde_json).
+    pub header_json: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+/// Inbound events surfaced to the composition layer.
+#[derive(Debug)]
+pub enum SessionEvent {
+    /// A complete, schema-valid inbound fed-frame (never `hello`, never
+    /// `keepalive` — the engine consumes those).
+    Frame(FedFrame),
+    /// The session closed. Terminal: no further events follow.
+    Closed(CloseReason),
+}
+
+/// Why a session ended (fed-wire §9/§12 vocabulary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    /// Peer sent `bye` with this code.
+    PeerBye { code: String },
+    /// We detected staleness (no authenticated traffic within the window).
+    Stale,
+    /// Peer committed a protocol violation; we sent bye and closed.
+    Violation { what: String },
+    /// Transport failed (TCP loss, decrypt failure, nonce exhaustion).
+    Transport { what: String },
+    /// The composition layer asked us to close (we sent `bye` with the code).
+    LocalBye { code: String },
+    /// Our own send counter crossed the rekey threshold (responder side asks
+    /// the dialer to rekey via `fed_rekey_needed`; dialer side re-dials).
+    RekeyNeeded,
+}
+
+/// Commands the composition layer sends into the driver.
+#[derive(Debug)]
+pub enum SessionCommand {
+    Send(OutboundFrame),
+    /// Graceful close: send `bye {code}` then shut down.
+    Bye {
+        code: String,
+    },
+}
+
+/// Sender half handed to the composition layer.
+#[derive(Clone)]
+pub struct SessionHandle {
+    tx: mpsc::Sender<SessionCommand>,
+}
+
+impl SessionHandle {
+    /// Queue a frame. Fails only when the session is already closed.
+    pub async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
+        self.tx
+            .send(SessionCommand::Send(frame))
+            .await
+            .map_err(|_| SessionClosed)
+    }
+
+    /// Request a graceful bye + close.
+    pub async fn bye(&self, code: &str) -> Result<(), SessionClosed> {
+        self.tx
+            .send(SessionCommand::Bye {
+                code: code.to_string(),
+            })
+            .await
+            .map_err(|_| SessionClosed)
+    }
+}
+
+/// Error: the session driver is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionClosed;
+
+impl std::fmt::Display for SessionClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session closed")
+    }
+}
+
+impl std::error::Error for SessionClosed {}
+
+/// Hello exchange (fed-wire §6): send ours, read exactly one inbound frame
+/// which MUST be a range-valid hello, negotiate.
+///
+/// Returns the negotiated parameters; on any failure the caller drops the
+/// session (pre-negotiation failures are close-worthy by definition).
+pub async fn exchange_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+) -> Result<NegotiatedSession, HelloError> {
+    // Send our hello as one fed-frame.
+    let hello_frame = encode_frame(&ours.encode(), &[]);
+    send_plaintext(stream, noise, &hello_frame).await?;
+
+    // Read frames until one full frame assembles. Pre-negotiation cap: the
+    // peer's first frame must be a bodyless hello, so cap body at zero-ish
+    // (we use our own advertised cap; a huge declared body fails fast below
+    // via the must-be-hello rule anyway).
+    let mut assembler = FrameAssembler::new(ours.max_body_bytes as usize);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut plaintext = Vec::new();
+        let n = tokio::select! {
+            r = noise_recv(stream, noise, &mut plaintext) => r?,
+            () = sleep_until(deadline) => return Err(HelloError::Timeout),
+        };
+        if n == 0 {
+            continue;
+        }
+        let mut frames = assembler
+            .feed(&plaintext)
+            .map_err(|e| HelloError::Protocol(e.to_string()))?;
+        if frames.is_empty() {
+            continue;
+        }
+        if frames.len() > 1 {
+            // More frames behind the hello: peer violated "only hello until
+            // negotiation completes". Fail closed.
+            return Err(HelloError::Protocol(
+                "frames sent before hello negotiation completed".to_string(),
+            ));
+        }
+        let frame = frames.remove(0);
+        let FedHeader::Hello(theirs) = frame.header else {
+            return Err(HelloError::Protocol(
+                "first frame was not hello".to_string(),
+            ));
+        };
+        theirs
+            .validate_ranges()
+            .map_err(|e| HelloError::LimitsUnsupported(e.to_string()))?;
+        let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
+            return Err(HelloError::VersionUnsupported);
+        };
+        return Ok(NegotiatedSession {
+            version,
+            peer_max_body_bytes: theirs.max_body_bytes,
+            peer_max_in_flight: theirs.max_in_flight,
+            peer_keepalive_interval_ms: theirs.keepalive_interval_ms,
+            peer_incarnation: theirs.incarnation,
+            peer_features: theirs.features,
+        });
+    }
+}
+
+/// Hello-phase failure. The caller closes the session; `LimitsUnsupported`
+/// and `VersionUnsupported` warrant a typed bye first (post-auth, no oracle).
+#[derive(Debug)]
+pub enum HelloError {
+    Transport(TransportError),
+    Timeout,
+    Protocol(String),
+    LimitsUnsupported(String),
+    VersionUnsupported,
+}
+
+impl From<TransportError> for HelloError {
+    fn from(e: TransportError) -> Self {
+        Self::Transport(e)
+    }
+}
+
+impl std::fmt::Display for HelloError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "transport during hello: {e}"),
+            Self::Timeout => f.write_str("hello negotiation timed out"),
+            Self::Protocol(what) => write!(f, "hello protocol violation: {what}"),
+            Self::LimitsUnsupported(what) => write!(f, "peer limits unsupported: {what}"),
+            Self::VersionUnsupported => f.write_str("no common inner protocol version"),
+        }
+    }
+}
+
+impl std::error::Error for HelloError {}
+
+/// Run the post-hello session loop until close. Owns the stream and Noise
+/// state; communicates through the returned channels.
+///
+/// The composition layer receives [`SessionEvent`]s and sends
+/// [`SessionCommand`]s. `Closed` is always the last event.
+pub struct SessionDriver<S> {
+    stream: S,
+    noise: NoiseSession,
+    negotiated: NegotiatedSession,
+    ours: HelloParams,
+    events: mpsc::Sender<SessionEvent>,
+    commands: mpsc::Receiver<SessionCommand>,
+}
+
+/// Channel capacities: outbound commands and inbound events. Bounded so a
+/// stalled composition layer applies backpressure instead of growing queues.
+const CHANNEL_DEPTH: usize = 256;
+
+impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
+    /// Wire up a driver plus its handle/event pair.
+    pub fn new(
+        stream: S,
+        noise: NoiseSession,
+        negotiated: NegotiatedSession,
+        ours: HelloParams,
+    ) -> (Self, SessionHandle, mpsc::Receiver<SessionEvent>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (evt_tx, evt_rx) = mpsc::channel(CHANNEL_DEPTH);
+        (
+            Self {
+                stream,
+                noise,
+                negotiated,
+                ours,
+                events: evt_tx,
+                commands: cmd_rx,
+            },
+            SessionHandle { tx: cmd_tx },
+            evt_rx,
+        )
+    }
+
+    /// The session loop. Consumes the driver; resolves when the session ends.
+    pub async fn run(mut self) {
+        let reason = self.pump().await;
+        let _ = self.events.send(SessionEvent::Closed(reason)).await;
+    }
+
+    async fn pump(&mut self) -> CloseReason {
+        let mut assembler = FrameAssembler::new(self.ours.max_body_bytes as usize);
+        let staleness_window =
+            Duration::from_millis(self.negotiated.peer_keepalive_interval_ms.saturating_mul(3));
+        let keepalive_every = Duration::from_millis(self.ours.keepalive_interval_ms);
+
+        let mut stale_at = Instant::now() + staleness_window;
+        let mut next_keepalive = Instant::now() + keepalive_every;
+        // Assembly budget arms when a frame is partially buffered (§9).
+        let mut assembly_deadline: Option<Instant> = None;
+
+        loop {
+            let assembly_at = assembly_deadline.unwrap_or_else(far_future);
+
+            tokio::select! {
+                // Inbound: one outer record at a time.
+                record = read_outer_record(&mut self.stream) => {
+                    let ciphertext = match record {
+                        Ok(c) => c,
+                        Err(e) => return CloseReason::Transport { what: e.to_string() },
+                    };
+                    let plaintext = match self.noise.decrypt_message(&ciphertext) {
+                        Ok(p) => p,
+                        Err(e) => return CloseReason::Transport { what: e.to_string() },
+                    };
+                    // Any authenticated inbound traffic resets staleness (§9).
+                    stale_at = Instant::now() + staleness_window;
+
+                    let frames = match assembler.feed(&plaintext) {
+                        Ok(frames) => frames,
+                        Err(e) => return self.violation(frame_error_label(&e)).await,
+                    };
+                    assembly_deadline = if assembler.in_progress() {
+                        Some(assembly_deadline.unwrap_or_else(|| Instant::now() + ASSEMBLY_TIMEOUT))
+                    } else {
+                        None
+                    };
+                    for frame in frames {
+                        match self.dispatch(frame).await {
+                            Dispatch::Continue => {}
+                            Dispatch::Close(reason) => return reason,
+                        }
+                    }
+                }
+
+                // Outbound commands from the composition layer.
+                cmd = self.commands.recv() => {
+                    match cmd {
+                        Some(SessionCommand::Send(frame)) => {
+                            if frame.body.len() as u64 > self.negotiated.peer_max_body_bytes {
+                                // Sender-side cap enforcement (§6): never transmit
+                                // over the peer's cap. The composition layer
+                                // checks first; this is the backstop.
+                                continue;
+                            }
+                            let bytes = encode_frame(&frame.header_json, &frame.body);
+                            if let Err(e) = self.send_bytes(&bytes).await {
+                                return CloseReason::Transport { what: e.to_string() };
+                            }
+                            next_keepalive = Instant::now() + keepalive_every;
+                            if self.noise.needs_rekey() {
+                                return CloseReason::RekeyNeeded;
+                            }
+                        }
+                        Some(SessionCommand::Bye { code }) => {
+                            let _ = self.send_bye(&code).await;
+                            return CloseReason::LocalBye { code };
+                        }
+                        None => {
+                            // Composition layer dropped the handle: treat as
+                            // shutdown without a bye code decision of ours.
+                            let _ = self.send_bye("fed_shutdown").await;
+                            return CloseReason::LocalBye { code: "fed_shutdown".to_string() };
+                        }
+                    }
+                }
+
+                // Keepalive cadence (only when we sent nothing else).
+                () = sleep_until(next_keepalive) => {
+                    let bytes = encode_frame(br#"{"type":"keepalive"}"#, &[]);
+                    if let Err(e) = self.send_bytes(&bytes).await {
+                        return CloseReason::Transport { what: e.to_string() };
+                    }
+                    next_keepalive = Instant::now() + keepalive_every;
+                    if self.noise.needs_rekey() {
+                        return CloseReason::RekeyNeeded;
+                    }
+                }
+
+                // Staleness reaper (§9).
+                () = sleep_until(stale_at) => {
+                    return CloseReason::Stale;
+                }
+
+                // Frame-assembly budget (§9).
+                () = sleep_until(assembly_at) => {
+                    return self.violation("frame assembly exceeded 60s budget").await;
+                }
+            }
+        }
+    }
+
+    async fn dispatch(&mut self, frame: FedFrame) -> Dispatch {
+        match &frame.header {
+            FedHeader::Hello(_) => {
+                // Post-negotiation hello is a violation (§6).
+                Dispatch::Close(self.violation("hello after negotiation").await)
+            }
+            FedHeader::Keepalive => Dispatch::Continue,
+            FedHeader::Bye { code, .. } => {
+                Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
+            }
+            FedHeader::Unknown { .. } => {
+                // Unknown types are ignored entirely (§5) — capability gating
+                // means we never receive one that needed an answer.
+                Dispatch::Continue
+            }
+            _ => {
+                // catalog / call / call_frame / call_cancel: composition layer's.
+                if self.events.send(SessionEvent::Frame(frame)).await.is_err() {
+                    return Dispatch::Close(CloseReason::LocalBye {
+                        code: "fed_shutdown".to_string(),
+                    });
+                }
+                Dispatch::Continue
+            }
+        }
+    }
+
+    async fn violation(&mut self, what: &str) -> CloseReason {
+        let _ = self
+            .send_bye_with_message("fed_protocol_violation", what)
+            .await;
+        CloseReason::Violation {
+            what: what.to_string(),
+        }
+    }
+
+    async fn send_bye(&mut self, code: &str) -> Result<(), TransportError> {
+        self.send_bye_with_message(code, "").await
+    }
+
+    async fn send_bye_with_message(
+        &mut self,
+        code: &str,
+        message: &str,
+    ) -> Result<(), TransportError> {
+        let header = serde_json::to_vec(&serde_json::json!({
+            "type": "bye",
+            "code": code,
+            "message": message,
+        }))
+        .expect("bye serialization cannot fail");
+        let bytes = encode_frame(&header, &[]);
+        self.send_bytes(&bytes).await
+    }
+
+    async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        for chunk in bytes.chunks(crate::transport::MAX_PLAINTEXT) {
+            let ciphertext = self.noise.encrypt_message(chunk)?;
+            write_outer_record(&mut self.stream, &ciphertext).await?;
+        }
+        Ok(())
+    }
+}
+
+enum Dispatch {
+    Continue,
+    Close(CloseReason),
+}
+
+fn far_future() -> Instant {
+    Instant::now() + Duration::from_secs(86_400 * 365)
+}
+
+fn frame_error_label(e: &FrameError) -> &'static str {
+    match e {
+        FrameError::HeaderTooLarge { .. } => "declared header_len over cap",
+        FrameError::EmptyHeader => "zero-length header",
+        FrameError::BodyTooLarge { .. } => "declared body_len over negotiated cap",
+        FrameError::UnexpectedBody { .. } => "nonzero body on a bodyless type",
+        FrameError::Header(_) => "header schema violation",
+    }
+}
+
+async fn send_plaintext<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    bytes: &[u8],
+) -> Result<(), TransportError> {
+    for chunk in bytes.chunks(crate::transport::MAX_PLAINTEXT) {
+        let ciphertext = noise.encrypt_message(chunk)?;
+        write_outer_record(stream, &ciphertext).await?;
+    }
+    Ok(())
+}
+
+async fn noise_recv<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    out: &mut Vec<u8>,
+) -> Result<usize, TransportError> {
+    let ciphertext = read_outer_record(stream).await?;
+    let plaintext = noise.decrypt_message(&ciphertext)?;
+    out.extend_from_slice(&plaintext);
+    Ok(plaintext.len())
+}
+
+/// Build a catalog frame header (used by the composition layer; kept here so
+/// the header vocabulary lives in one crate).
+pub fn catalog_header(generation: u64) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "catalog",
+        "generation": generation,
+    }))
+    .expect("catalog header serialization cannot fail")
+}
+
+/// Build a call frame header.
+pub fn call_header(incarnation: &str, seq: u64, module: &str, deadline_ms: u64) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "call",
+        "effect": { "incarnation": incarnation, "seq": seq },
+        "module": module,
+        "deadline_ms": deadline_ms,
+    }))
+    .expect("call header serialization cannot fail")
+}
+
+/// Build a call_frame header.
+pub fn call_frame_header(
+    incarnation: &str,
+    seq: u64,
+    k: &str,
+    binary: bool,
+    last: bool,
+) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "call_frame",
+        "effect": { "incarnation": incarnation, "seq": seq },
+        "k": k,
+        "binary": binary,
+        "last": last,
+    }))
+    .expect("call_frame header serialization cannot fail")
+}
+
+/// Build a call_cancel header.
+pub fn call_cancel_header(incarnation: &str, seq: u64) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "call_cancel",
+        "effect": { "incarnation": incarnation, "seq": seq },
+    }))
+    .expect("call_cancel header serialization cannot fail")
+}
+
+/// Sanity-parse an outbound header in debug builds (headers we build must
+/// satisfy our own inbound schema — the two-implementations-interop property
+/// checked continuously).
+#[cfg(debug_assertions)]
+pub fn debug_assert_header_valid(header_json: &[u8]) {
+    parse_header(header_json).expect("outbound header must satisfy the inbound schema");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::DeviceKeypair;
+    use crate::transport::{initiate, respond};
+
+    fn params(name: &str, incarnation: &str) -> HelloParams {
+        HelloParams {
+            max_body_bytes: 16 * 1024 * 1024,
+            max_in_flight: 64,
+            keepalive_interval_ms: 1000,
+            incarnation: incarnation.to_string(),
+            device_name: name.to_string(),
+        }
+    }
+
+    const INC_A: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+    const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    /// Establish two Noise-connected peers over a duplex pipe and run hello.
+    async fn establish_pair() -> (
+        (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
+        (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
+    ) {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let bob_pub = bob.public();
+        let pinned = [alice.public()];
+        let (na, nb) = tokio::join!(
+            initiate(&mut a, &alice, bob_pub),
+            respond(&mut b, &bob, &pinned),
+        );
+        let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
+
+        let pa = params("alice", INC_A);
+        let pb = params("bob", INC_B);
+        let (ra, rb) = tokio::join!(
+            exchange_hello(&mut a, &mut na, &pa),
+            exchange_hello(&mut b, &mut nb, &pb),
+        );
+        ((a, na, ra.unwrap()), (b, nb, rb.unwrap()))
+    }
+
+    #[tokio::test]
+    async fn hello_negotiates_symmetrically() {
+        let ((_, _, ra), (_, _, rb)) = establish_pair().await;
+        assert_eq!(ra.version, 1);
+        assert_eq!(rb.version, 1);
+        assert_eq!(ra.peer_incarnation, INC_B);
+        assert_eq!(rb.peer_incarnation, INC_A);
+        assert_eq!(ra.peer_max_body_bytes, 16 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn frames_flow_between_two_drivers() {
+        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
+        let (da, ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let (db, hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+        tokio::spawn(da.run());
+        tokio::spawn(db.run());
+
+        // Alice sends a call; Bob receives it typed.
+        ha.send(OutboundFrame {
+            header_json: call_header(INC_A, 1, "stub", 300_000),
+            body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
+        })
+        .await
+        .unwrap();
+
+        let evt = eb.recv().await.unwrap();
+        match evt {
+            SessionEvent::Frame(frame) => {
+                let FedHeader::Call {
+                    effect,
+                    module,
+                    deadline_ms,
+                } = frame.header
+                else {
+                    panic!("expected call, got {frame:?}");
+                };
+                assert_eq!(effect.incarnation, INC_A);
+                assert_eq!(effect.seq, 1);
+                assert_eq!(module, "stub");
+                assert_eq!(deadline_ms, 300_000);
+                assert_eq!(frame.body, br#"{"name":"stub_echo","arguments":{}}"#);
+            }
+            other => panic!("expected frame, got {other:?}"),
+        }
+
+        // Bob replies with a call_frame; Alice receives it.
+        hb.send(OutboundFrame {
+            header_json: call_frame_header(INC_A, 1, "response", false, true),
+            body: b"result".to_vec(),
+        })
+        .await
+        .unwrap();
+        match ea.recv().await.unwrap() {
+            SessionEvent::Frame(frame) => {
+                assert!(matches!(frame.header, FedHeader::CallFrame { .. }));
+                assert_eq!(frame.body, b"result");
+            }
+            other => panic!("expected frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn keepalives_maintain_the_session_and_are_consumed() {
+        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
+        // 1s keepalive cadence, 3s staleness window: run 4s idle — the
+        // session must survive on keepalives alone and surface no events.
+        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+        tokio::spawn(da.run());
+        tokio::spawn(db.run());
+
+        tokio::select! {
+            evt = ea.recv() => panic!("alice saw unexpected event: {evt:?}"),
+            evt = eb.recv() => panic!("bob saw unexpected event: {evt:?}"),
+            () = tokio::time::sleep(Duration::from_secs(4)) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_peer_goes_stale_within_the_window() {
+        let ((sa, na, ra), (sb, _nb, _rb)) = establish_pair().await;
+        // Bob's driver never runs: no keepalives from him. Alice negotiated
+        // bob's 1s cadence → 3s window.
+        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        tokio::spawn(da.run());
+        drop(sb); // keep the pipe open? no — dropping closes it; hold instead
+
+        let start = std::time::Instant::now();
+        match ea.recv().await.unwrap() {
+            SessionEvent::Closed(reason) => {
+                // Dropping sb closes the duplex: alice sees transport EOF, not
+                // staleness. Either way the session must end promptly.
+                assert!(
+                    matches!(reason, CloseReason::Transport { .. } | CloseReason::Stale),
+                    "unexpected close reason: {reason:?}"
+                );
+            }
+            other => panic!("expected close, got {other:?}"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn stale_close_fires_when_peer_holds_pipe_open_silently() {
+        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
+        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        tokio::spawn(da.run());
+        // Hold bob's endpoint open without running a driver: alice must reap
+        // on staleness (3 × bob's advertised 1000ms) rather than hang.
+        let _held = (sb, nb, rb);
+
+        let start = std::time::Instant::now();
+        match ea.recv().await.unwrap() {
+            SessionEvent::Closed(CloseReason::Stale) => {}
+            other => panic!("expected stale close, got {other:?}"),
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_secs(6),
+            "stale close at {elapsed:?}, expected ~3s"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_bye_surfaces_with_code() {
+        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
+        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let (db, hb, _eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+        tokio::spawn(da.run());
+        tokio::spawn(db.run());
+
+        hb.bye("fed_shutdown").await.unwrap();
+        match ea.recv().await.unwrap() {
+            SessionEvent::Closed(CloseReason::PeerBye { code }) => {
+                assert_eq!(code, "fed_shutdown");
+            }
+            other => panic!("expected peer bye, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_outbound_body_is_dropped_not_sent() {
+        let ((sa, na, mut ra), (sb, nb, rb)) = establish_pair().await;
+        // Pretend the peer advertised a tiny cap: our engine must refuse to
+        // transmit an over-cap body (the §6 sender-side rule).
+        ra.peer_max_body_bytes = 8;
+        let (da, ha, _ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+        tokio::spawn(da.run());
+        tokio::spawn(db.run());
+
+        ha.send(OutboundFrame {
+            header_json: call_header(INC_A, 1, "stub", 300_000),
+            body: vec![0u8; 64],
+        })
+        .await
+        .unwrap();
+        // Then a small one that fits.
+        ha.send(OutboundFrame {
+            header_json: call_header(INC_A, 2, "stub", 300_000),
+            body: b"tiny".to_vec(),
+        })
+        .await
+        .unwrap();
+
+        // Bob sees ONLY seq 2 — the oversize frame never hit the wire.
+        match eb.recv().await.unwrap() {
+            SessionEvent::Frame(frame) => match frame.header {
+                FedHeader::Call { effect, .. } => assert_eq!(effect.seq, 2),
+                other => panic!("expected call, got {other:?}"),
+            },
+            other => panic!("expected frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn violation_close_sends_bye_and_reports() {
+        let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair().await;
+        let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+        tokio::spawn(db.run());
+
+        // Alice bypasses the engine and sends a hello post-negotiation (§6
+        // violation) — bob must bye + close with Violation.
+        let hello_again = encode_frame(&params("alice", INC_A).encode(), &[]);
+        send_plaintext(&mut sa, &mut na, &hello_again)
+            .await
+            .unwrap();
+
+        match eb.recv().await.unwrap() {
+            SessionEvent::Closed(CloseReason::Violation { what }) => {
+                assert!(what.contains("hello"), "unexpected violation label: {what}");
+            }
+            other => panic!("expected violation close, got {other:?}"),
+        }
+
+        // And alice can read the bye off the wire.
+        let mut plaintext = Vec::new();
+        noise_recv(&mut sa, &mut na, &mut plaintext).await.unwrap();
+        let mut asm = FrameAssembler::new(1024);
+        let frames = asm.feed(&plaintext).unwrap();
+        assert!(frames.iter().any(|f| matches!(
+            &f.header,
+            FedHeader::Bye { code, .. } if code == "fed_protocol_violation"
+        )));
+    }
+
+    #[tokio::test]
+    async fn outbound_headers_satisfy_inbound_schema() {
+        // The interop self-check: every header constructor produces bytes our
+        // own inbound parser accepts.
+        for header in [
+            catalog_header(7),
+            call_header(INC_A, 42, "aft", 300_000),
+            call_frame_header(INC_A, 42, "response", false, true),
+            call_frame_header(INC_A, 42, "stream_data", true, false),
+            call_cancel_header(INC_A, 42),
+        ] {
+            parse_header(&header).unwrap();
+        }
+    }
+}

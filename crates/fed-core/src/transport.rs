@@ -90,13 +90,12 @@ impl NoiseSession {
         self.messages_sent >= REKEY_AFTER_MESSAGES
     }
 
-    /// Encrypt and write one plaintext chunk (≤ MAX_PLAINTEXT) as one outer
-    /// record. Callers split larger buffers; `send_all` does it for them.
-    pub async fn send_chunk<W: AsyncWrite + Unpin>(
-        &mut self,
-        writer: &mut W,
-        plaintext: &[u8],
-    ) -> Result<(), TransportError> {
+    /// Encrypt one plaintext chunk (≤ MAX_PLAINTEXT) into one outer-record
+    /// payload. Synchronous by design: the session engine runs one task that
+    /// selects across inbound I/O, outbound sends, and timers — crypto must
+    /// not hold `&mut self` across an await, so I/O happens on the raw halves
+    /// and this method only transforms bytes.
+    pub fn encrypt_message(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
         debug_assert!(plaintext.len() <= MAX_PLAINTEXT);
         if self.messages_sent >= NONCE_HARD_LIMIT {
             return Err(TransportError::NonceExhausted);
@@ -107,9 +106,31 @@ impl NoiseSession {
             .write_message(plaintext, &mut ciphertext)
             .map_err(TransportError::noise)?;
         ciphertext.truncate(n);
-        write_outer_record(writer, &ciphertext).await?;
         self.messages_sent += 1;
-        Ok(())
+        Ok(ciphertext)
+    }
+
+    /// Decrypt one outer-record payload. A failure is terminal for the
+    /// session (nonce desync is unrecoverable by design).
+    pub fn decrypt_message(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let mut plaintext = vec![0u8; ciphertext.len()];
+        let n = self
+            .transport
+            .read_message(ciphertext, &mut plaintext)
+            .map_err(TransportError::noise)?;
+        plaintext.truncate(n);
+        Ok(plaintext)
+    }
+
+    /// Encrypt and write one plaintext chunk (≤ MAX_PLAINTEXT) as one outer
+    /// record. Callers split larger buffers; `send_all` does it for them.
+    pub async fn send_chunk<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        plaintext: &[u8],
+    ) -> Result<(), TransportError> {
+        let ciphertext = self.encrypt_message(plaintext)?;
+        write_outer_record(writer, &ciphertext).await
     }
 
     /// Split an arbitrary buffer across as many transport messages as needed.
@@ -132,22 +153,16 @@ impl NoiseSession {
     }
 
     /// Read and decrypt the next transport message, appending plaintext to
-    /// `out`. Returns the plaintext length. A decrypt failure is terminal for
-    /// the session (nonce desync is unrecoverable by design).
+    /// `out`. Returns the plaintext length.
     pub async fn recv_chunk<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
         out: &mut Vec<u8>,
     ) -> Result<usize, TransportError> {
         let ciphertext = read_outer_record(reader).await?;
-        let start = out.len();
-        out.resize(start + ciphertext.len(), 0);
-        let n = self
-            .transport
-            .read_message(&ciphertext, &mut out[start..])
-            .map_err(TransportError::noise)?;
-        out.truncate(start + n);
-        Ok(n)
+        let plaintext = self.decrypt_message(&ciphertext)?;
+        out.extend_from_slice(&plaintext);
+        Ok(plaintext.len())
     }
 }
 
@@ -280,7 +295,7 @@ fn finish(
 }
 
 /// Write one outer record: u32 LE length || payload (§2).
-async fn write_outer_record<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_outer_record<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), TransportError> {
@@ -299,7 +314,7 @@ async fn write_outer_record<W: AsyncWrite + Unpin>(
 }
 
 /// Read one outer record, rejecting oversize declarations before allocating.
-async fn read_outer_record<R: AsyncRead + Unpin>(
+pub(crate) async fn read_outer_record<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Vec<u8>, TransportError> {
     let mut len_bytes = [0u8; 4];
