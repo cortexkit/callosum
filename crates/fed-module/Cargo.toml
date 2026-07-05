@@ -27,6 +27,8 @@ tokio-util = { workspace = true }
 sha2 = { workspace = true }
 uuid = { workspace = true }
 hex = { workspace = true }
+async-trait = "0.1"
+log = "0.4"
 # Same rusqlite (bundled) cortexkit-store uses, so the Connection types match.
 rusqlite = { version = "0.32", features = ["bundled"] }
 

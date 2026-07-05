@@ -247,10 +247,12 @@ dependencies = [
 name = "fed-module"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "cortexkit-store",
  "cortexkit-store-types",
  "fed-core",
  "hex",
+ "log",
  "rusqlite",
  "serde",
  "serde_json",
