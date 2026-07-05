@@ -18,6 +18,8 @@ fed-core = { path = "../fed-core" }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
+subc-control = { workspace = true }
+rand = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 serde = { workspace = true }

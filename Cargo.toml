@@ -17,6 +17,7 @@ members = ["crates/fed-core", "crates/fed-module"]
 [workspace.dependencies]
 subc-protocol = { path = "../subconscious/crates/subc-protocol" }
 subc-transport = { path = "../subconscious/crates/subc-transport" }
+subc-control = { path = "../subconscious/crates/subc-control" }
 subc-client-rs = { path = "../subconscious/crates/subc-client-rs" }
 subc-core = { path = "../subconscious/crates/subc-core" }
 cortexkit-store = { path = "../commons/crates/cortexkit-store" }

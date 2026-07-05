@@ -1,0 +1,319 @@
+//! Local-subc plumbing: the catalog client and the consumer-backed dispatch.
+//!
+//! Two independent connections to the local daemon live here:
+//! - [`CatalogClient`]: a dedicated authenticated control connection used for
+//!   `catalog.list` (the origin of every exposed-surface snapshot, fed-wire
+//!   §7.1). Kept separate from the module registration connection so control
+//!   polling never competes with data-plane frames.
+//! - [`ConsumerDispatch`]: the production [`LocalDispatch`] — forwards an
+//!   admitted, canonicalized call onto the local tool provider through
+//!   `SubcConsumer` with the profile-authored BindIdentity (§8.4).
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use fed_core::catalog::{LocalModule, LocalTool, WireConcurrency, WireExecutionMode};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
+use subc_control::{ClientControlRequest, ClientControlResponse};
+use subc_protocol::{
+    manifest::{Concurrency, ExecutionMode, ProviderRole},
+    BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget,
+};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use tokio::{net::TcpStream, sync::Mutex, time::timeout};
+
+use crate::forwarder::{DispatchOutcome, LocalDispatch};
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Dedicated control connection for `catalog.list`.
+///
+/// Reconnects lazily: a failed RPC drops the cached stream and the next call
+/// re-dials from the connection file (the daemon may have restarted — its
+/// port and key can change, so re-reading the file is the reconnect).
+pub struct CatalogClient {
+    connection_file_path: std::path::PathBuf,
+    stream: Mutex<Option<TcpStream>>,
+    next_corr: std::sync::atomic::AtomicU64,
+}
+
+/// One `catalog.list` result: the daemon's own generation counter plus the
+/// ToolProvider surface mapped into fed-core's wire vocabulary.
+#[derive(Debug, Clone)]
+pub struct LocalCatalog {
+    pub generation: u64,
+    pub modules: Vec<LocalModule>,
+}
+
+impl CatalogClient {
+    pub fn new(connection_file_path: &Path) -> Self {
+        Self {
+            connection_file_path: connection_file_path.to_path_buf(),
+            stream: Mutex::new(None),
+            next_corr: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// `catalog.list` → generation + ToolProvider modules.
+    ///
+    /// Modules whose ids violate fed identifier rules (e.g. contain `:` —
+    /// which includes every `fed:*` re-export we ourselves registered) are
+    /// dropped here: re-exporting a re-export would loop catalogs between
+    /// peers, and §7.1 forbids `:` in snapshot module ids anyway.
+    pub async fn list(&self) -> Result<LocalCatalog, CatalogClientError> {
+        let mut guard = self.stream.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.connect().await?);
+        }
+        let stream = guard.as_mut().expect("just installed");
+
+        let corr = self
+            .next_corr
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
+            .expect("catalog.list serialization cannot fail");
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            corr,
+            body,
+        )
+        .expect("control frame build cannot fail");
+
+        let result = timeout(CONTROL_TIMEOUT, async {
+            write_frame(stream, &frame).await.map_err(io_err)?;
+            loop {
+                let frame = read_frame(stream)
+                    .await
+                    .map_err(io_err)?
+                    .ok_or(CatalogClientError::ConnectionClosed)?;
+                if frame.header.channel == 0
+                    && frame.header.corr == corr
+                    && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+                {
+                    return Ok(frame);
+                }
+            }
+        })
+        .await;
+
+        let frame = match result {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(e)) => {
+                *guard = None; // force reconnect next time
+                return Err(e);
+            }
+            Err(_) => {
+                *guard = None;
+                return Err(CatalogClientError::Timeout);
+            }
+        };
+
+        if frame.header.ty == FrameType::Error {
+            return Err(CatalogClientError::Rejected(
+                String::from_utf8_lossy(&frame.body).into_owned(),
+            ));
+        }
+        let response: ClientControlResponse = serde_json::from_slice(&frame.body).map_err(|e| {
+            CatalogClientError::Rejected(format!("undecodable catalog.list response: {e}"))
+        })?;
+        let ClientControlResponse::CatalogList {
+            generation,
+            modules,
+            ..
+        } = response
+        else {
+            return Err(CatalogClientError::Rejected(
+                "catalog.list answered with a different op".to_string(),
+            ));
+        };
+
+        let mut local = Vec::new();
+        for entry in modules {
+            if !fed_core::profile::valid_identifier(&entry.module_id) {
+                continue;
+            }
+            for role in entry.roles {
+                let ProviderRole::ToolProvider {
+                    tools, concurrency, ..
+                } = role
+                else {
+                    continue; // v1 federates ToolProvider surfaces only (§7.2)
+                };
+                local.push(LocalModule {
+                    module_id: entry.module_id.clone(),
+                    module_version: "unversioned".to_string(),
+                    concurrency: map_concurrency(&concurrency),
+                    tools: tools
+                        .into_iter()
+                        .map(|t| LocalTool {
+                            name: t.name,
+                            description: t.description,
+                            execution_mode: map_execution_mode(t.execution_mode),
+                            schema: t.schema,
+                        })
+                        .collect(),
+                });
+            }
+        }
+        Ok(LocalCatalog {
+            generation,
+            modules: local,
+        })
+    }
+
+    async fn connect(&self) -> Result<TcpStream, CatalogClientError> {
+        let conn = connection_file::read(&self.connection_file_path)
+            .map_err(|e| CatalogClientError::Connect(e.to_string()))?;
+        let endpoint = conn
+            .endpoints
+            .first()
+            .ok_or_else(|| CatalogClientError::Connect("no endpoints".to_string()))?;
+        let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map_err(|e| CatalogClientError::Connect(e.to_string()))?;
+        authenticate_client(&mut stream, &conn, Duration::from_secs(2))
+            .await
+            .map_err(|e| CatalogClientError::Connect(e.to_string()))?;
+        Ok(stream)
+    }
+}
+
+fn io_err(e: impl std::fmt::Display) -> CatalogClientError {
+    CatalogClientError::Io(e.to_string())
+}
+
+#[derive(Debug)]
+pub enum CatalogClientError {
+    Connect(String),
+    Io(String),
+    Timeout,
+    ConnectionClosed,
+    Rejected(String),
+}
+
+impl std::fmt::Display for CatalogClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(e) => write!(f, "catalog connect: {e}"),
+            Self::Io(e) => write!(f, "catalog io: {e}"),
+            Self::Timeout => f.write_str("catalog.list timed out"),
+            Self::ConnectionClosed => f.write_str("catalog connection closed"),
+            Self::Rejected(e) => write!(f, "catalog.list rejected: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CatalogClientError {}
+
+fn map_concurrency(c: &Concurrency) -> WireConcurrency {
+    match c {
+        Concurrency::Serial => WireConcurrency::Serial,
+        Concurrency::ModuleManaged => WireConcurrency::ModuleManaged,
+        Concurrency::StatelessParallel => WireConcurrency::StatelessParallel,
+    }
+}
+
+fn map_execution_mode(m: ExecutionMode) -> WireExecutionMode {
+    match m {
+        ExecutionMode::Pure => WireExecutionMode::Pure,
+        ExecutionMode::Mutating => WireExecutionMode::Mutating,
+        ExecutionMode::Unfenceable => WireExecutionMode::Unfenceable,
+    }
+}
+
+/// Reverse mappings for building re-export manifests.
+pub fn to_subc_concurrency(c: WireConcurrency) -> Concurrency {
+    match c {
+        WireConcurrency::Serial => Concurrency::Serial,
+        WireConcurrency::ModuleManaged => Concurrency::ModuleManaged,
+        WireConcurrency::StatelessParallel => Concurrency::StatelessParallel,
+    }
+}
+
+pub fn to_subc_execution_mode(m: WireExecutionMode) -> ExecutionMode {
+    match m {
+        WireExecutionMode::Pure => ExecutionMode::Pure,
+        WireExecutionMode::Mutating => ExecutionMode::Mutating,
+        WireExecutionMode::Unfenceable => ExecutionMode::Unfenceable,
+    }
+}
+
+/// The production [`LocalDispatch`]: the per-peer face over one shared
+/// `SubcConsumer`. The consumer connection is shared across peers; identity
+/// is per-peer (profile-authored, §8.4).
+pub struct PeerDispatch {
+    inner: Arc<ConsumerDispatchShared>,
+    identity: BindIdentity,
+}
+
+/// The shared consumer connection behind every [`PeerDispatch`].
+pub struct ConsumerDispatchShared {
+    consumer: SubcConsumer,
+}
+
+impl ConsumerDispatchShared {
+    pub async fn connect(
+        connection_file_path: &Path,
+    ) -> Result<Arc<Self>, subc_client_rs::ConsumerError> {
+        let consumer =
+            SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
+        Ok(Arc::new(Self { consumer }))
+    }
+}
+
+impl PeerDispatch {
+    pub fn new(inner: Arc<ConsumerDispatchShared>, identity: BindIdentity) -> Self {
+        Self { inner, identity }
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalDispatch for PeerDispatch {
+    async fn call(&self, module: &str, body: Vec<u8>) -> DispatchOutcome {
+        let target = RouteTarget::ToolProvider {
+            module_id: module.to_string(),
+        };
+        // The forwarder owns the fed deadline and drops this future when it
+        // expires; this local timeout is only the backstop for a forwarder
+        // bug, so it uses the protocol's maximum deadline.
+        let opts = CallOptions {
+            timeout: Duration::from_millis(fed_core::profile::MAX_DEADLINE_MS),
+            ..CallOptions::default()
+        };
+        match self
+            .inner
+            .consumer
+            .call(target, self.identity.clone(), body, opts)
+            .await
+        {
+            Ok(bytes) => DispatchOutcome::Response(bytes),
+            Err(CallError::Module(body)) => {
+                // The module's own typed error: relays verbatim (§8.5). The
+                // consumer already decoded the ErrorBody, so re-serialize the
+                // same two fields; ErrorBody is a closed struct, so this is
+                // value-identical to the module's bytes.
+                DispatchOutcome::ModuleError(
+                    serde_json::to_vec(&body).expect("ErrorBody serialization cannot fail"),
+                )
+            }
+            // Proof of non-execution: module down/unroutable class.
+            Err(CallError::NotSent(e)) => DispatchOutcome::Unavailable(e.to_string()),
+            Err(CallError::OutcomeUnknown(e)) => {
+                DispatchOutcome::Internal(format!("outcome unknown after send: {e}"))
+            }
+            Err(CallError::SubscriptionBackpressure(e)) => {
+                DispatchOutcome::Internal(format!("unexpected subscription error: {e}"))
+            }
+        }
+    }
+
+    async fn cancel(&self, _module: &str) {
+        // SubcConsumer has no per-call cancel for unary calls today: dropping
+        // the call future abandons the wait but sends no CANCEL frame, so the
+        // local module runs the request to completion and the response is
+        // discarded by the consumer's pending-map cleanup. Fed-layer
+        // semantics stay correct (the terminal-winner already emitted);
+        // flagged to the subc owner as an SDK gap.
+    }
+}
