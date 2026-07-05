@@ -1,0 +1,7 @@
+//! fed-module library surface: everything the binary composes, exported so
+//! integration tests (in-process daemons, e2e rigs) drive the same code paths
+//! the production binary runs.
+
+#![forbid(unsafe_code)]
+
+pub mod store;

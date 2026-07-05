@@ -250,14 +250,18 @@ dependencies = [
  "cortexkit-store",
  "cortexkit-store-types",
  "fed-core",
+ "hex",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "subc-client-rs",
  "subc-core",
  "subc-protocol",
  "subc-transport",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
