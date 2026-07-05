@@ -1,6 +1,6 @@
 # fed-wire — the InterSUBC peer protocol (v1 draft)
 
-**Status:** DRAFT r2 — adversarial Oracle pass complete (13 findings, all folded: session-precedence unification, persisted catalog generation, cross-session duplicate-effect refusal, sanitized pre-dispatch errors, draining-session frame ownership, numeric ranges, strict JSON, header schemas, assembly budgets, responder rekey signal, identifier/profile validation, revocation teardown, terminal-winner rule). Pending broker gate. Nothing implements this yet.
+**Status:** r3 — GATED (adversarial Oracle pass: 13 findings folded in r2; broker gate PASS with 3 pins folded here: subscription-class calls refused at origin in phase 1, origin-minted deadline from `default_deadline_ms`, header wording). This is the implementation contract for phase 1.
 **Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), `docs/charter.md` (phase-1 scope).
 **Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding, keepalive/partition. Phase-1 surface only; phase-3 ledger ops get reserved type space and a negotiation mechanism, not definitions.
 
@@ -98,7 +98,7 @@ fed-frame:
   body             body_len bytes, opaque
 ```
 
-- The header is a flat JSON object with a required string field `"type"`. Unknown **fields** in a known type are ignored (additive evolution). Unknown **types** are ignored entirely (§11 makes "unknown type that needed an answer" unreachable).
+- The header is a JSON object with a required string field `"type"` (§5.0's depth cap is the nesting bound; `effect` is a nested object). Unknown **fields** in a known type are ignored (additive evolution). Unknown **types** are ignored entirely (§11 makes "unknown type that needed an answer" unreachable).
 - JSON over a binary sub-layer is deliberate: headers stay human-debuggable and weak-agent-parseable; bodies stay raw bytes (no base64 tax on tool payloads).
 - `header_len > 65536` or `body_len > negotiated cap` from an authenticated peer is a **protocol violation** (§12): both caps are known to the sender, so an oversize declaration is never legitimate. The receiver MUST NOT buffer past either cap.
 - Body content depends on type: JSON for `catalog`, opaque relay bytes for `call`/`call_frame`, empty otherwise (a nonzero `body_len` on a bodyless type is a protocol violation).
@@ -205,6 +205,9 @@ Header:
 ```
 
 Body: the tool-call request body from the origin's loopback provider route, forwarded per §8.3.
+
+- `deadline_ms` is always **minted by the origin** from the per-peer profile knob `default_deadline_ms` (default 300 000; §13) — the local loopback wire carries no deadline from the consumer, so the origin is the only place the number can come from. The serving side enforces it per §8.4.
+- **Subscription-class calls are out of scope in phase 1.** The origin fed-module forwards only unary route usage; a local consumer's subscribe-style request (held-open stream) on a `fed:*` route is refused at the origin with `fed_bad_call` (`message: "subscriptions are not federated in v1"`), never forwarded. Rationale: a held-open call would occupy a serving-side in-flight slot until terminal, so N subscriptions would silently exhaust `max_in_flight` and starve every subsequent call with `fed_busy`; refusing at the origin makes the limitation a typed, immediate behavior instead of a remote capacity surprise. A later phase that federates subscriptions will introduce it as a `features` entry with its own flow control.
 
 ### 8.2 effect — end-to-end correlation (full v4 §6.1 shape, day one)
 
@@ -327,7 +330,8 @@ A violation from an **authenticated** peer (oversize declared lengths, non-hello
       },
       "max_body_bytes": 16777216,                        // optional overrides
       "max_in_flight": 64,
-      "keepalive_interval_ms": 15000
+      "keepalive_interval_ms": 15000,
+      "default_deadline_ms": 300000                      // minted on every outbound call (§8.1); range [1, 3600000]
     }
   ]
 }

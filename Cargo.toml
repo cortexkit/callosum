@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = ["crates/fed-core", "crates/fed-module"]
+
+# subc-federation — the InterSUBC federation module (cross-machine subc-to-subc:
+# Noise IK data plane, catalog re-export, exposure-gated cross-machine tool calls).
+# Wire contract: docs/fed-wire.md (r3, gated). Parent design:
+# subconscious/docs/subc-federation-design.md v4.1.
+#
+# The subc wire-contract crates are PATH dependencies on the sibling subconscious
+# monorepo (same arrangement AFT and ai-provider-quota use): subc-protocol /
+# subc-transport are the module-facing wire, subc-client-rs the module SDK
+# (this module is both a consumer and N loopback providers), subc-core a dev-only
+# dep for in-process daemons in end-to-end tests. cortexkit-store provides the
+# managed sqlite (incarnation uuid, seq/generation block reservation, audit log)
+# delivered via the HELLO_ACK storage descriptor.
+[workspace.dependencies]
+subc-protocol = { path = "../subconscious/crates/subc-protocol" }
+subc-transport = { path = "../subconscious/crates/subc-transport" }
+subc-client-rs = { path = "../subconscious/crates/subc-client-rs" }
+subc-core = { path = "../subconscious/crates/subc-core" }
+cortexkit-store = { path = "../commons/crates/cortexkit-store" }
+cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-util = { version = "0.7", default-features = false }
+
+# Noise IK data plane (fed-wire §3): Noise_IK_25519_ChaChaPoly_BLAKE2s.
+# Exactly the crypto the pattern needs — no AES/SHA2/ring surplus in the WAN binary.
+snow = { version = "0.10", default-features = false, features = [
+    "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "std",
+] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+hex = "0.4"
+rand = "0.9"
+
+[workspace.package]
+edition = "2021"
+license = "UNLICENSED"
+publish = false

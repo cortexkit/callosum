@@ -1,0 +1,19 @@
+[package]
+name = "fed-core"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "InterSUBC federation core: profile/identity, Noise IK session layer, fed-frame codec, catalog filter/translate, effect-id minting. Pure protocol logic per docs/fed-wire.md; no subc wiring."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+snow = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
