@@ -1,0 +1,294 @@
+//! Strict JSON parsing (fed-wire §5.0).
+//!
+//! Everything the fed layer parses — frame headers, catalog bodies, the §8.3
+//! call-body parse — goes through [`parse`], which rejects what stock
+//! serde_json silently tolerates: **duplicate member names at any object
+//! level** (serde_json is last-wins by default, the exact parser-divergence
+//! smuggling vector §5.0 exists to kill). Depth is capped at 128 (enforced by
+//! our own counter, not just serde_json's recursion limit) and the top level
+//! must be an object. Non-finite numbers cannot appear in valid JSON text, so
+//! rejecting them requires no extra work here.
+
+use std::{error::Error, fmt};
+
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
+
+/// fed-wire §5.0 nesting bound.
+pub const MAX_DEPTH: usize = 128;
+
+/// Largest integer a fed field may carry (safe-integer range, §5.0).
+pub const MAX_SAFE_INT: u64 = (1 << 53) - 1;
+
+/// Parse a strict-JSON document: top-level object, no duplicate keys at any
+/// level, depth ≤ [`MAX_DEPTH`].
+pub fn parse(bytes: &[u8]) -> Result<Value, StrictJsonError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value = StrictValue { depth: 0 }
+        .deserialize(&mut deserializer)
+        .map_err(|e| classify(&e))?;
+    deserializer.end().map_err(|e| classify(&e))?;
+    if !value.is_object() {
+        return Err(StrictJsonError::TopLevelNotObject);
+    }
+    Ok(value)
+}
+
+/// Map serde_json errors back to our typed reasons. The duplicate-key and
+/// depth errors originate from our own visitor (custom messages); everything
+/// else is a plain syntax/structure failure.
+fn classify(e: &serde_json::Error) -> StrictJsonError {
+    let msg = e.to_string();
+    if msg.contains(DUPLICATE_KEY_MARKER) {
+        // The marker line embeds the offending key name after the marker.
+        let key = msg
+            .split(DUPLICATE_KEY_MARKER)
+            .nth(1)
+            .unwrap_or("")
+            .split(" at line")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        StrictJsonError::DuplicateKey { key }
+    } else if msg.contains(DEPTH_MARKER) || msg.contains("recursion limit exceeded") {
+        StrictJsonError::TooDeep
+    } else {
+        StrictJsonError::Syntax(msg)
+    }
+}
+
+const DUPLICATE_KEY_MARKER: &str = "strict-json duplicate key:";
+const DEPTH_MARKER: &str = "strict-json depth cap exceeded";
+
+/// Recursive `Value` builder that fails on duplicate keys and depth overrun.
+struct StrictValue {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictValue {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(StrictVisitor { depth: self.depth })
+    }
+}
+
+struct StrictVisitor {
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a strict JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E>
+    where
+        E: de::Error,
+    {
+        // Valid JSON text cannot encode NaN/Infinity; this is a backstop
+        // against a deserializer feature ever changing underneath us.
+        if !v.is_finite() {
+            return Err(de::Error::custom("non-finite number"));
+        }
+        Ok(Value::from(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        if self.depth >= MAX_DEPTH {
+            return Err(de::Error::custom(DEPTH_MARKER));
+        }
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(StrictValue {
+            depth: self.depth + 1,
+        })? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        if self.depth >= MAX_DEPTH {
+            return Err(de::Error::custom(DEPTH_MARKER));
+        }
+        let mut map = serde_json::Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if map.contains_key(&key) {
+                return Err(de::Error::custom(format!("{DUPLICATE_KEY_MARKER} {key}")));
+            }
+            let value = access.next_value_seed(StrictValue {
+                depth: self.depth + 1,
+            })?;
+            map.insert(key, value);
+        }
+        Ok(Value::Object(map))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictJsonError {
+    Syntax(String),
+    DuplicateKey { key: String },
+    TooDeep,
+    TopLevelNotObject,
+}
+
+impl fmt::Display for StrictJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(e) => write!(f, "json syntax: {e}"),
+            Self::DuplicateKey { key } => write!(f, "duplicate object key '{key}'"),
+            Self::TooDeep => write!(f, "nesting exceeds depth cap {MAX_DEPTH}"),
+            Self::TopLevelNotObject => write!(f, "top level is not an object"),
+        }
+    }
+}
+
+impl Error for StrictJsonError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_well_formed_objects() {
+        let v = parse(br#"{"type":"call","effect":{"incarnation":"u","seq":1},"n":1.5}"#)
+            .expect("valid strict json");
+        assert_eq!(v["type"], "call");
+        assert_eq!(v["effect"]["seq"], 1);
+    }
+
+    /// NON-VACUITY (broker-demanded): stock serde_json ACCEPTS this payload
+    /// (last-wins), so a test that only checked our parser's rejection could
+    /// pass even if we delegated to the stock behavior. Prove the divergence.
+    #[test]
+    fn rejects_duplicate_keys_that_stock_serde_json_accepts() {
+        let payload = br#"{"name":"read","name":"bash","arguments":{}}"#;
+
+        // Stock parser: last-wins, silently.
+        let stock: Value = serde_json::from_slice(payload).expect("stock serde_json accepts");
+        assert_eq!(stock["name"], "bash", "stock behavior is last-wins");
+
+        // Ours: rejected with the key named.
+        assert_eq!(
+            parse(payload),
+            Err(StrictJsonError::DuplicateKey {
+                key: "name".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_nested_duplicate_keys() {
+        let payload = br#"{"arguments":{"a":{"x":1,"x":2}}}"#;
+        // Stock accepts nested duplicates too.
+        assert!(serde_json::from_slice::<Value>(payload).is_ok());
+        assert_eq!(
+            parse(payload),
+            Err(StrictJsonError::DuplicateKey {
+                key: "x".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_inside_arrays_of_objects() {
+        let payload = br#"{"modules":[{"module_id":"a","module_id":"b"}]}"#;
+        assert!(matches!(
+            parse(payload),
+            Err(StrictJsonError::DuplicateKey { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_non_object_top_level() {
+        for payload in [&b"[1,2,3]"[..], b"42", b"\"str\"", b"null", b"true"] {
+            assert_eq!(parse(payload), Err(StrictJsonError::TopLevelNotObject));
+        }
+    }
+
+    #[test]
+    fn rejects_deep_nesting() {
+        // 200 levels of {"a": {"a": ... }} — past the 128 cap.
+        let mut payload = String::new();
+        for _ in 0..200 {
+            payload.push_str(r#"{"a":"#);
+        }
+        payload.push('1');
+        for _ in 0..200 {
+            payload.push('}');
+        }
+        assert_eq!(parse(payload.as_bytes()), Err(StrictJsonError::TooDeep));
+    }
+
+    #[test]
+    fn accepts_nesting_at_the_cap_boundary() {
+        // 127 nested objects stays under the cap.
+        let mut payload = String::new();
+        for _ in 0..127 {
+            payload.push_str(r#"{"a":"#);
+        }
+        payload.push('1');
+        for _ in 0..127 {
+            payload.push('}');
+        }
+        parse(payload.as_bytes()).expect("127-deep is within the cap");
+    }
+
+    #[test]
+    fn rejects_trailing_garbage_and_syntax_errors() {
+        assert!(matches!(
+            parse(br#"{"a":1} extra"#),
+            Err(StrictJsonError::Syntax(_))
+        ));
+        assert!(matches!(
+            parse(br#"{"a":"#),
+            Err(StrictJsonError::Syntax(_))
+        ));
+        assert!(matches!(
+            parse(b"\xff\xfe"),
+            Err(StrictJsonError::Syntax(_))
+        ));
+        // NaN/Infinity are not valid JSON text.
+        assert!(matches!(
+            parse(br#"{"a":NaN}"#),
+            Err(StrictJsonError::Syntax(_))
+        ));
+    }
+}

@@ -8,6 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod catalog;
+pub mod frame;
 pub mod identity;
 pub mod profile;
+pub mod strict_json;
 pub mod transport;
