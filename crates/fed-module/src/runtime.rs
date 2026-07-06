@@ -30,10 +30,6 @@ use fed_core::{
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
 use subc_client_rs::{serve_with_handle, ModuleHandle};
-use subc_protocol::manifest::{
-    Bindings, IdentityBinding, ModuleManifest, ProviderRole, StorageBinding, StorageKind,
-    StorageScope, Tool, TrustTier,
-};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot, Mutex},
@@ -42,12 +38,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    forwarder::{Forwarder, InboundCall, OutboundCallFrame},
+    forwarder::{Forwarder, InboundCall, OutboundCallFrame, RingAdmission},
+    reexport::{reexport_manifest, reexportable},
     store::FedStore,
-    subc::{
-        to_subc_concurrency, to_subc_execution_mode, CatalogClient, ConsumerDispatchShared,
-        PeerDispatch,
-    },
+    subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
 };
 
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
@@ -349,6 +343,7 @@ impl PeerSession {
         ));
         let forwarder = Arc::new(Forwarder::new(
             dispatch,
+            Arc::new(RingAdmission::new()),
             Arc::clone(&self.shared.store),
             fingerprint.clone(),
             peer.max_in_flight as usize,
@@ -488,15 +483,24 @@ impl PeerSession {
             FedHeader::Call {
                 effect,
                 module,
+                surface,
+                mutating,
+                confirmed_watermark,
                 deadline_ms,
-                ..
             } => {
+                // The forwarder does not consume the confirmed settlement
+                // watermark. The serving ledger path reads it directly from the
+                // session header handling when durable admission lands.
+                let _ = confirmed_watermark;
                 forwarder
                     .on_call(
                         self.peer(),
                         InboundCall {
                             effect,
                             module,
+                            surface,
+                            mutating,
+                            peer_mgmt_v1: self.negotiated.peer_supports_mgmt(),
                             deadline_ms,
                             body: frame.body,
                         },
@@ -603,7 +607,7 @@ impl ProviderSet {
 
         let incoming: HashMap<String, &RemoteModule> = modules
             .iter()
-            .filter(|module| !module.tools.is_empty())
+            .filter(|module| reexportable(module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
 
@@ -630,7 +634,7 @@ impl ProviderSet {
                 Some(entry) if entry.modules_hash == hash => continue, // unchanged
                 Some(entry) if module.concurrency == Some(entry.concurrency) => {
                     // provides changed, concurrency same → P1 catalog.update
-                    let provides = vec![reexport_role(module)];
+                    let provides = reexport_manifest(&self.fingerprint, module).provides;
                     match entry.handle.catalog_update(provides).await {
                         Ok(()) => {
                             self.providers.get_mut(&id).unwrap().modules_hash = hash;
@@ -671,29 +675,7 @@ impl ProviderSet {
         remote_id: &str,
         module: &RemoteModule,
     ) -> Result<ProviderEntry, subc_client_rs::SubcModuleError> {
-        let module_id = format!("fed:{}:{remote_id}", self.fingerprint);
-        let manifest = ModuleManifest {
-            module_id: module_id.clone(),
-            module_version: module.module_version.clone(),
-            protocol_ver: 1,
-            // The remote's trust claims are never copied: v0 stamps untrusted.
-            trust_tier: TrustTier::Untrusted,
-            provides: vec![reexport_role(module)],
-            consumes: vec![],
-            scheduled_tasks: vec![],
-            bindings: Bindings {
-                storage: StorageBinding {
-                    kind: StorageKind::Sqlite,
-                    scope: StorageScope::Project,
-                    owns_schema: false,
-                },
-                vault_grants: vec![],
-                identity: IdentityBinding {
-                    requires: vec![],
-                    optional: vec![],
-                },
-            },
-        };
+        let manifest = reexport_manifest(&self.fingerprint, module);
 
         let handler = ReexportHandler {
             session: self.session.clone(),
@@ -730,30 +712,6 @@ impl ProviderSet {
                 self.fingerprint
             );
         }
-    }
-}
-
-/// Build the ToolProvider role for a re-exported remote module.
-fn reexport_role(module: &RemoteModule) -> ProviderRole {
-    ProviderRole::ToolProvider {
-        tools: module
-            .tools
-            .iter()
-            .map(|t| Tool {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                execution_mode: to_subc_execution_mode(t.execution_mode),
-                schema: t.schema.clone(),
-            })
-            .collect(),
-        identity_scope: vec![],
-        concurrency: to_subc_concurrency(
-            module
-                .concurrency
-                .expect("tool re-export requires remote concurrency"),
-        ),
-        emits_push: false,
-        sub_supervises: false,
     }
 }
 

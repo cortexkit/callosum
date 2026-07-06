@@ -21,7 +21,7 @@ use subc_protocol::{
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{net::TcpStream, sync::Mutex, time::timeout};
 
-use crate::forwarder::{DispatchOutcome, LocalDispatch};
+use crate::forwarder::{CallSurfaceKind, DispatchOutcome, LocalDispatch};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -271,9 +271,16 @@ impl PeerDispatch {
 
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
-    async fn call(&self, module: &str, body: Vec<u8>) -> DispatchOutcome {
-        let target = RouteTarget::ToolProvider {
-            module_id: module.to_string(),
+    async fn call(&self, module: &str, surface: CallSurfaceKind, body: Vec<u8>) -> DispatchOutcome {
+        let target = match surface {
+            CallSurfaceKind::Tool => RouteTarget::ToolProvider {
+                module_id: module.to_string(),
+            },
+            CallSurfaceKind::Management => {
+                return DispatchOutcome::Unavailable(
+                    "management dispatch lands in slice C".to_string(),
+                )
+            }
         };
         // The forwarder owns the fed deadline and drops this future when it
         // expires; this local timeout is only the backstop for a forwarder

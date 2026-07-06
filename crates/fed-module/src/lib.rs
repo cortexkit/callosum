@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod forwarder;
+pub mod reexport;
 pub mod runtime;
 pub mod store;
 pub mod subc;

@@ -1,9 +1,9 @@
 //! Serving-side call forwarder (fed-wire §8): the exposure boundary.
 //!
 //! Owns everything between an inbound `call` fed-frame and the single
-//! terminal `call_frame` it produces: strict body parse + re-serialize
-//! (§8.3), per-call exposure enforcement against the live profile,
-//! duplicate-effect refusal (§8.2), `max_in_flight` admission (§8.7),
+//! terminal `call_frame` it produces: surface-specific strict body parse +
+//! re-serialize (§8.1/§8.3), per-call exposure enforcement against the live
+//! profile, duplicate-effect refusal (§8.2), `max_in_flight` admission (§8.7),
 //! deadline/cancel with the terminal-winner rule (§8.4), audit rows, and the
 //! two-layer error taxonomy (§8.5).
 //!
@@ -13,12 +13,14 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
-use fed_core::frame::EffectRef;
-use fed_core::profile::Peer;
+use fed_core::{
+    frame::{CallSurface, EffectRef},
+    profile::{valid_operation_name, Peer},
+};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +28,57 @@ use crate::store::{AuditEvent, FedStore};
 
 /// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
 const SETTLED_RING: usize = 4096;
+
+/// The loopback route surface the forwarder dispatches to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSurfaceKind {
+    Tool,
+    Management,
+}
+
+impl CallSurfaceKind {
+    fn exposure_axis(self) -> &'static str {
+        match self {
+            Self::Tool => "tool",
+            Self::Management => "operation",
+        }
+    }
+}
+
+/// One call surface's parse+authorize+route behavior (fed-wire §8.3).
+pub trait SurfaceDispatch: Send + Sync + 'static {
+    /// Strict-parse the body, extract the exposure-check name, re-serialize.
+    fn canonicalize(&self, body: &[u8]) -> Result<CanonicalCall, String>;
+
+    /// Check whether this peer may call the given module/name pair on this surface.
+    fn exposed(&self, peer: &Peer, module: &str, name: &str) -> bool;
+}
+
+/// The v1 tool-call surface.
+pub struct ToolSurface;
+
+impl SurfaceDispatch for ToolSurface {
+    fn canonicalize(&self, body: &[u8]) -> Result<CanonicalCall, String> {
+        canonicalize_call_body(body)
+    }
+
+    fn exposed(&self, peer: &Peer, module: &str, name: &str) -> bool {
+        peer.exposes_tool(module, name)
+    }
+}
+
+/// The management-call surface (`{method, params}` in fed-wire §8.3).
+pub struct ManagementSurface;
+
+impl SurfaceDispatch for ManagementSurface {
+    fn canonicalize(&self, body: &[u8]) -> Result<CanonicalCall, String> {
+        canonicalize_management_body(body)
+    }
+
+    fn exposed(&self, peer: &Peer, module: &str, name: &str) -> bool {
+        peer.exposes_operation(module, name)
+    }
+}
 
 /// Outcome of a local loopback dispatch, classified by the production
 /// wrapper (fed-wire §8.5 taxonomy).
@@ -52,10 +105,82 @@ pub trait LocalDispatch: Send + Sync + 'static {
     /// the local module. Cancellation of the returned future MUST be safe:
     /// the forwarder drops it on deadline/cancel/shutdown and relays a
     /// loopback CANCEL through [`LocalDispatch::cancel`].
-    async fn call(&self, module: &str, body: Vec<u8>) -> DispatchOutcome;
+    async fn call(&self, module: &str, surface: CallSurfaceKind, body: Vec<u8>) -> DispatchOutcome;
 
     /// Best-effort loopback CANCEL for an abandoned dispatch (§8.4).
     async fn cancel(&self, module: &str);
+}
+
+/// Ledger admission decision for one inbound call (fed-wire §8.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionDecision {
+    Admit,
+    Refuse { code: &'static str, message: String },
+    ReplayRecorded { kind: &'static str, body: Vec<u8> },
+}
+
+/// Ledger admission seam for inbound calls.
+///
+/// Implementations are called while the forwarder holds its admission lock, so
+/// they must stay non-blocking and avoid async work.
+pub trait EffectAdmission: Send + Sync + 'static {
+    /// Called before dispatch. Returns Admit, or a typed refusal, or a
+    /// recorded terminal to replay for a dedup hit.
+    fn admit(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision;
+
+    /// Called when an admitted effect reaches a terminal the forwarder will
+    /// emit on the wire.
+    fn settle(&self, peer_fp: &str, effect: &EffectRef, outcome_kind: &str, body: &[u8]);
+}
+
+/// Admission backed by the existing per-peer settled ring, unchanged from the current behavior.
+pub struct RingAdmission {
+    settled: StdMutex<EffectState>,
+}
+
+struct EffectState {
+    settled: VecDeque<EffectRef>,
+}
+
+impl RingAdmission {
+    pub fn new() -> Self {
+        Self {
+            settled: StdMutex::new(EffectState {
+                settled: VecDeque::with_capacity(SETTLED_RING),
+            }),
+        }
+    }
+}
+
+impl Default for RingAdmission {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EffectAdmission for RingAdmission {
+    fn admit(&self, _peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+        let state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
+        if state.settled.contains(&call.effect) {
+            AdmissionDecision::Refuse {
+                code: "fed_duplicate_effect",
+                message: "effect id already used".to_string(),
+            }
+        } else {
+            AdmissionDecision::Admit
+        }
+    }
+
+    fn settle(&self, _peer_fp: &str, effect: &EffectRef, _outcome_kind: &str, _body: &[u8]) {
+        let mut state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
+        if state.settled.contains(effect) {
+            return;
+        }
+        if state.settled.len() == SETTLED_RING {
+            state.settled.pop_front();
+        }
+        state.settled.push_back(effect.clone());
+    }
 }
 
 /// One terminal (or, later, interim) frame the forwarder asks the session
@@ -84,36 +209,21 @@ impl OutboundCallFrame {
 /// Per-peer forwarder: one exists per authenticated peer, shared across that
 /// peer's concurrent sessions (§8.2 duplicate scope is the PEER, not the
 /// session).
-pub struct Forwarder<D> {
+pub struct Forwarder<D, A = RingAdmission> {
     dispatch: Arc<D>,
+    admission: Arc<A>,
     store: Arc<FedStore>,
     peer_fingerprint: String,
     max_in_flight: usize,
-    /// Serialized effect-state: in-flight set + settled ring. One lock keeps
-    /// admission decisions (duplicate, busy) atomic with respect to settles.
-    effects: Arc<Mutex<EffectState>>,
+    /// One lock keeps duplicate checks, settled-ring updates, and in-flight
+    /// registration atomic with respect to one another.
+    state: Arc<Mutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
     shutdown: CancellationToken,
 }
 
-struct EffectState {
+struct ForwarderState {
     in_flight: HashMap<EffectRef, CancellationToken>,
-    settled: VecDeque<EffectRef>,
-}
-
-impl EffectState {
-    fn knows(&self, effect: &EffectRef) -> bool {
-        self.in_flight.contains_key(effect) || self.settled.contains(effect)
-    }
-
-    fn settle(&mut self, effect: &EffectRef) {
-        if self.in_flight.remove(effect).is_some() {
-            if self.settled.len() == SETTLED_RING {
-                self.settled.pop_front();
-            }
-            self.settled.push_back(effect.clone());
-        }
-    }
 }
 
 /// An inbound `call` as the session layer hands it over.
@@ -121,13 +231,17 @@ impl EffectState {
 pub struct InboundCall {
     pub effect: EffectRef,
     pub module: String,
+    pub surface: CallSurface,
+    pub mutating: Option<bool>,
+    pub peer_mgmt_v1: bool,
     pub deadline_ms: u64,
     pub body: Vec<u8>,
 }
 
-impl<D: LocalDispatch> Forwarder<D> {
+impl<D: LocalDispatch, A: EffectAdmission> Forwarder<D, A> {
     pub fn new(
         dispatch: Arc<D>,
+        admission: Arc<A>,
         store: Arc<FedStore>,
         peer_fingerprint: String,
         max_in_flight: usize,
@@ -135,12 +249,12 @@ impl<D: LocalDispatch> Forwarder<D> {
     ) -> Self {
         Self {
             dispatch,
+            admission,
             store,
             peer_fingerprint,
             max_in_flight,
-            effects: Arc::new(Mutex::new(EffectState {
+            state: Arc::new(Mutex::new(ForwarderState {
                 in_flight: HashMap::new(),
-                settled: VecDeque::with_capacity(SETTLED_RING),
             })),
             out,
             shutdown: CancellationToken::new(),
@@ -155,10 +269,11 @@ impl<D: LocalDispatch> Forwarder<D> {
     pub async fn on_call(&self, peer: &Peer, call: InboundCall) {
         let effect = call.effect.clone();
 
-        // Admission under one lock: duplicate + busy checks are atomic.
+        // Admission under one lock: duplicate checks, settled-ring answers,
+        // and in-flight registration are atomic.
         let cancel = {
-            let mut state = self.effects.lock().await;
-            if state.knows(&effect) {
+            let mut state = self.state.lock().await;
+            if state.in_flight.contains_key(&effect) {
                 drop(state);
                 self.refuse(
                     &effect,
@@ -168,6 +283,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                 )
                 .await;
                 return;
+            }
+            match self.admission.admit(&self.peer_fingerprint, &call) {
+                AdmissionDecision::Admit => {}
+                AdmissionDecision::Refuse { code, message } => {
+                    drop(state);
+                    self.refuse(&effect, &call, code, &message).await;
+                    return;
+                }
+                AdmissionDecision::ReplayRecorded { kind, body } => {
+                    drop(state);
+                    self.replay_recorded(&effect, &call, kind, body).await;
+                    return;
+                }
             }
             if state.in_flight.len() >= self.max_in_flight {
                 drop(state);
@@ -180,9 +308,38 @@ impl<D: LocalDispatch> Forwarder<D> {
             cancel
         };
 
+        let tool_surface = ToolSurface;
+        let management_surface = ManagementSurface;
+        let (surface_kind, surface): (CallSurfaceKind, &dyn SurfaceDispatch) = match &call.surface {
+            CallSurface::Tool => (CallSurfaceKind::Tool, &tool_surface),
+            CallSurface::Management => {
+                if !call.peer_mgmt_v1 {
+                    self.settle_refused(
+                        &effect,
+                        &call,
+                        "fed_bad_call",
+                        "management surface requires mgmt-v1",
+                    )
+                    .await;
+                    return;
+                }
+                (CallSurfaceKind::Management, &management_surface)
+            }
+            CallSurface::Unknown(raw) => {
+                self.settle_refused(
+                    &effect,
+                    &call,
+                    "fed_bad_call",
+                    &format!("unknown call surface '{raw}'"),
+                )
+                .await;
+                return;
+            }
+        };
+
         // §8.3: strict parse → exposure check → re-serialize. All before any
         // loopback contact.
-        let canonical = match canonicalize_call_body(&call.body) {
+        let canonical = match surface.canonicalize(&call.body) {
             Ok(c) => c,
             Err(msg) => {
                 self.settle_refused(&effect, &call, "fed_bad_call", &msg)
@@ -201,14 +358,16 @@ impl<D: LocalDispatch> Forwarder<D> {
             .await;
             return;
         }
-        if !peer.exposes_tool(&call.module, &canonical.tool_name) {
+        if !surface.exposed(peer, &call.module, &canonical.name) {
             self.settle_refused(
                 &effect,
                 &call,
                 "fed_not_exposed",
                 &format!(
-                    "tool '{}' on module '{}' is not exposed to this peer",
-                    canonical.tool_name, call.module
+                    "{} '{}' on module '{}' is not exposed to this peer",
+                    surface_kind.exposure_axis(),
+                    canonical.name,
+                    call.module
                 ),
             )
             .await;
@@ -221,27 +380,28 @@ impl<D: LocalDispatch> Forwarder<D> {
         self.audit(
             &effect,
             &call.module,
-            &canonical.tool_name,
+            &canonical.name,
             "allowed",
             None,
             None,
         );
 
         let dispatch = Arc::clone(&self.dispatch);
-        let effects = Arc::clone(&self.effects);
+        let admission = Arc::clone(&self.admission);
+        let state = Arc::clone(&self.state);
         let out = self.out.clone();
         let shutdown = self.shutdown.clone();
         let store = Arc::clone(&self.store);
         let peer_fingerprint = self.peer_fingerprint.clone();
         let module = call.module.clone();
-        let tool = canonical.tool_name.clone();
+        let call_name = canonical.name.clone();
         let deadline = Duration::from_millis(call.deadline_ms);
         let started = std::time::Instant::now();
 
         tokio::spawn(async move {
             let outcome = tokio::select! {
                 // Winner 1: the module's own terminal.
-                outcome = dispatch.call(&module, canonical.bytes) => TerminalChoice::Dispatched(outcome),
+                outcome = dispatch.call(&module, surface_kind, canonical.bytes) => TerminalChoice::Dispatched(outcome),
                 // Winner 2: deadline expiry.
                 () = tokio::time::sleep(deadline) => TerminalChoice::Deadline,
                 // Winner 3: cancel-abort (call_cancel or partition teardown).
@@ -312,9 +472,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
             };
 
-            // Settle BEFORE emitting: once the terminal is on the queue the
+            // Settle before emitting: once the terminal is on the queue the
             // effect is history; anything later for it is dropped upstream.
-            effects.lock().await.settle(&effect);
+            let mut forwarder_state = state.lock().await;
+            if forwarder_state.in_flight.remove(&effect).is_some() {
+                admission.settle(&peer_fingerprint, &effect, frame.kind, &frame.body);
+            }
+            drop(forwarder_state);
 
             let duration_ms = started.elapsed().as_millis() as u64;
             append_settled_audit(
@@ -322,7 +486,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 &peer_fingerprint,
                 &effect,
                 &module,
-                &tool,
+                &call_name,
                 outcome_code,
                 duration_ms,
             );
@@ -334,7 +498,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// Best-effort cancel (§8.6): flip the in-flight token; unknown/settled
     /// effects are a no-op, never an error.
     pub async fn on_cancel(&self, effect: &EffectRef) {
-        let state = self.effects.lock().await;
+        let state = self.state.lock().await;
         if let Some(token) = state.in_flight.get(effect) {
             token.cancel();
         }
@@ -348,11 +512,11 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     /// In-flight count (health reporting).
     pub async fn in_flight(&self) -> usize {
-        self.effects.lock().await.in_flight.len()
+        self.state.lock().await.in_flight.len()
     }
 
-    /// Refusal before the effect was admitted to in-flight (duplicate/busy):
-    /// audit + typed error frame, nothing else.
+    /// Refusal before the effect was admitted to in-flight (duplicate/busy or
+    /// a ledger/ring refusal): audit + typed error frame, nothing else.
     async fn refuse(&self, effect: &EffectRef, call: &InboundCall, code: &str, message: &str) {
         self.audit(effect, &call.module, "", code, Some(code), None);
         let _ = self
@@ -361,9 +525,27 @@ impl<D: LocalDispatch> Forwarder<D> {
             .await;
     }
 
-    /// Refusal AFTER the effect entered in-flight (bad-call/exposure): settle
-    /// it into the ring so a replay of the same effect id is refused as a
-    /// duplicate rather than re-litigated.
+    async fn replay_recorded(
+        &self,
+        effect: &EffectRef,
+        call: &InboundCall,
+        kind: &'static str,
+        body: Vec<u8>,
+    ) {
+        self.audit(effect, &call.module, "", "replayed", Some(kind), None);
+        let _ = self
+            .out
+            .send(OutboundCallFrame {
+                effect: effect.clone(),
+                kind,
+                body,
+            })
+            .await;
+    }
+
+    /// Refusal after the effect entered in-flight: settle it into the current
+    /// admission backend so a replay is refused or replayed rather than
+    /// re-litigated.
     async fn settle_refused(
         &self,
         effect: &EffectRef,
@@ -371,12 +553,15 @@ impl<D: LocalDispatch> Forwarder<D> {
         code: &str,
         message: &str,
     ) {
-        self.effects.lock().await.settle(effect);
+        let frame = OutboundCallFrame::error(effect, code, message);
+        let mut state = self.state.lock().await;
+        if state.in_flight.remove(effect).is_some() {
+            self.admission
+                .settle(&self.peer_fingerprint, effect, frame.kind, &frame.body);
+        }
+        drop(state);
         self.audit(effect, &call.module, "", code, Some(code), None);
-        let _ = self
-            .out
-            .send(OutboundCallFrame::error(effect, code, message))
-            .await;
+        let _ = self.out.send(frame).await;
     }
 
     fn audit(
@@ -446,11 +631,12 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The §8.3 canonicalization: strict-parse the body, extract the tool name,
-/// re-serialize. The returned bytes are what ships to the loopback route —
-/// checked object and executed object are the same value by construction.
+/// The §8.3 canonicalization: strict-parse the body, extract the checked
+/// surface name, re-serialize. The returned bytes are what ship to the
+/// loopback route — checked object and executed object are the same value by
+/// construction.
 pub struct CanonicalCall {
-    pub tool_name: String,
+    pub name: String,
     pub bytes: Vec<u8>,
 }
 
@@ -470,9 +656,34 @@ pub fn canonicalize_call_body(body: &[u8]) -> Result<CanonicalCall, String> {
         None => return Err("body must carry an 'arguments' object".to_string()),
     }
 
-    let tool_name = name.to_string();
     let bytes = serde_json::to_vec(&doc).expect("re-serialization of parsed JSON cannot fail");
-    Ok(CanonicalCall { tool_name, bytes })
+    Ok(CanonicalCall {
+        name: name.to_string(),
+        bytes,
+    })
+}
+
+fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
+    let doc = fed_core::strict_json::parse(body).map_err(|e| format!("body: {e}"))?;
+    let obj = doc.as_object().expect("strict parse guarantees an object");
+
+    let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
+        return Err("body must carry a string 'method'".to_string());
+    };
+    if !valid_operation_name(method) {
+        return Err("body 'method' must be a valid operation name".to_string());
+    }
+    match obj.get("params") {
+        Some(v) if v.is_object() => {}
+        Some(_) => return Err("body 'params' must be an object".to_string()),
+        None => return Err("body must carry a 'params' object".to_string()),
+    }
+
+    let bytes = serde_json::to_vec(&doc).expect("re-serialization of parsed JSON cannot fail");
+    Ok(CanonicalCall {
+        name: method.to_string(),
+        bytes,
+    })
 }
 
 #[cfg(test)]
@@ -480,6 +691,7 @@ mod tests {
     use super::*;
     use cortexkit_store::{StorageBackend, StorageDescriptor};
     use fed_core::profile::Profile;
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const INC: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
@@ -496,6 +708,7 @@ mod tests {
     struct FakeDispatch {
         calls: AtomicUsize,
         cancels: AtomicUsize,
+        observed: StdMutex<Vec<(String, CallSurfaceKind, Vec<u8>)>>,
         delay: Duration,
         outcome: DispatchOutcome,
     }
@@ -505,6 +718,7 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
+                observed: StdMutex::new(Vec::new()),
                 delay: Duration::ZERO,
                 outcome,
             }
@@ -514,16 +728,33 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
+                observed: StdMutex::new(Vec::new()),
                 delay,
                 outcome,
             }
+        }
+
+        fn observed(&self) -> Vec<(String, CallSurfaceKind, Vec<u8>)> {
+            self.observed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
         }
     }
 
     #[async_trait::async_trait]
     impl LocalDispatch for FakeDispatch {
-        async fn call(&self, _module: &str, _body: Vec<u8>) -> DispatchOutcome {
+        async fn call(
+            &self,
+            module: &str,
+            surface: CallSurfaceKind,
+            body: Vec<u8>,
+        ) -> DispatchOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.observed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((module.to_string(), surface, body));
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
@@ -556,7 +787,7 @@ mod tests {
         (Arc::new(FedStore::open(&desc).unwrap()), dir)
     }
 
-    fn test_peer() -> Profile {
+    fn profile_with_expose(entries: &str) -> Profile {
         let own = fed_core::identity::DeviceKeypair::generate()
             .unwrap()
             .public();
@@ -569,7 +800,7 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
-                   "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                   "expose": [ {entries} ],
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#
@@ -577,12 +808,31 @@ mod tests {
         Profile::parse(&json, own).unwrap()
     }
 
+    fn test_peer() -> Profile {
+        profile_with_expose(r#"{ "module": "stub", "tool": "stub_echo" }"#)
+    }
+
     fn call(seq: u64, module: &str, tool: &str) -> InboundCall {
         InboundCall {
             effect: effect(seq),
             module: module.to_string(),
+            surface: CallSurface::Tool,
+            mutating: None,
+            peer_mgmt_v1: false,
             deadline_ms: 5_000,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
+        }
+    }
+
+    fn management_call(seq: u64, module: &str, method: &str) -> InboundCall {
+        InboundCall {
+            effect: effect(seq),
+            module: module.to_string(),
+            surface: CallSurface::Management,
+            mutating: Some(false),
+            peer_mgmt_v1: true,
+            deadline_ms: 5_000,
+            body: format!(r#"{{"method":"{method}","params":{{}}}}"#).into_bytes(),
         }
     }
 
@@ -593,7 +843,14 @@ mod tests {
     ) -> (Forwarder<D>, mpsc::Receiver<OutboundCallFrame>) {
         let (tx, rx) = mpsc::channel(64);
         (
-            Forwarder::new(dispatch, store, "fp".to_string(), max_in_flight, tx),
+            Forwarder::new(
+                dispatch,
+                Arc::new(RingAdmission::new()),
+                store,
+                "fp".to_string(),
+                max_in_flight,
+                tx,
+            ),
             rx,
         )
     }
@@ -786,8 +1043,8 @@ mod tests {
     async fn module_error_relays_verbatim() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        // Byte-exact ErrorBody with local detail the fed layer must NOT touch
-        // (it is the MODULE's error, § 8.5 verbatim rule).
+        // Byte-exact ErrorBody with local detail the fed layer must not touch
+        // because the module, not federation, authored it.
         let module_error =
             br#"{"code":"tool_failed","message":"/private/path/detail is fine here"}"#;
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
@@ -853,6 +1110,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_surface_is_refused_and_the_next_call_still_dispatches() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"ok".to_vec(),
+        )));
+        let (store, dir) = temp_store("unknown-surface");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        let mut bad = call(1, "stub", "stub_echo");
+        bad.surface = CallSurface::Unknown("future-surface".to_string());
+        fwd.on_call(peer, bad).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_bad_call");
+
+        fwd.on_call(peer, call(2, "stub", "stub_echo")).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(frame.kind, "response");
+        assert_eq!(frame.body, b"ok");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn management_surface_requires_mgmt_v1() {
+        let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.get" }"#);
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("mgmt-gate");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        let mut inbound = management_call(1, "quota", "usage.get");
+        inbound.peer_mgmt_v1 = false;
+        fwd.on_call(peer, inbound).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_bad_call");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn management_surface_canonicalizes_unknown_fields_and_dispatches_on_the_operation_axis()
+    {
+        let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.get" }"#);
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Unavailable(
+            "management dispatch lands in slice C".to_string(),
+        )));
+        let (store, dir) = temp_store("mgmt-allow");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        let mut inbound = management_call(1, "quota", "usage.get");
+        inbound.body =
+            br#"{"method":"usage.get","params":{"scope":"self"},"future_field":{"nested":true}}"#
+                .to_vec();
+        fwd.on_call(peer, inbound).await;
+
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_target_unavailable");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+
+        let observed = dispatch.observed();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].0, "quota");
+        assert_eq!(observed[0].1, CallSurfaceKind::Management);
+        let doc: serde_json::Value = serde_json::from_slice(&observed[0].2).unwrap();
+        assert_eq!(doc["future_field"], json!({ "nested": true }));
+        assert_eq!(doc["params"], json!({ "scope": "self" }));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unexposed_management_operation_is_refused_with_zero_dispatch_calls() {
+        let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.get" }"#);
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("mgmt-refuse");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, management_call(1, "quota", "usage.set"))
+            .await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cross_axis_confusion_refuses_management_calls_with_tool_exposure_only() {
+        let profile = profile_with_expose(r#"{ "module": "m", "tool": "x" }"#);
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("axis-mgmt");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, management_call(1, "m", "x")).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cross_axis_confusion_refuses_tool_calls_with_operation_exposure_only() {
+        let profile = profile_with_expose(r#"{ "module": "m", "operation": "x" }"#);
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("axis-tool");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "m", "x")).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn shutdown_settles_in_flight_with_fed_shutdown() {
         let profile = test_peer();
         let peer = &profile.peers[0];
@@ -878,7 +1248,7 @@ mod tests {
         // and the canonical bytes are exactly one JSON document.
         let body = br#"{"name":"read","arguments":{"path":"x"},"progress_token":"t","future_field":[1,2]}"#;
         let canonical = canonicalize_call_body(body).unwrap();
-        assert_eq!(canonical.tool_name, "read");
+        assert_eq!(canonical.name, "read");
         let doc: serde_json::Value = serde_json::from_slice(&canonical.bytes).unwrap();
         assert_eq!(doc["future_field"], serde_json::json!([1, 2]));
         assert_eq!(doc["progress_token"], "t");
