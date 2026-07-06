@@ -180,6 +180,8 @@ pub async fn run_listener(
         let Ok((stream, _addr)) = accepted else {
             continue;
         };
+        // Interactive data plane: never trade latency for coalescing.
+        let _ = stream.set_nodelay(true);
         let Ok(permit) = Arc::clone(&half_open).try_acquire_owned() else {
             // Over the half-open cap: close immediately (§3.4).
             continue;
@@ -261,6 +263,8 @@ impl PeerRuntime {
     async fn dial(&self, peer: &Peer) -> Option<(TcpStream, NoiseSession)> {
         let address = peer.address.as_deref()?;
         let mut stream = TcpStream::connect(address).await.ok()?;
+        // Interactive data plane: never trade latency for coalescing.
+        let _ = stream.set_nodelay(true);
         let result = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             initiate(&mut stream, &self.shared.keypair, peer.public_key),

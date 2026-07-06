@@ -295,18 +295,23 @@ fn finish(
 }
 
 /// Write one outer record: u32 LE length || payload (§2).
+///
+/// Length and payload go out in ONE write: two separate writes would hand
+/// the kernel a lone 4-byte segment, and on a real WAN the Nagle +
+/// delayed-ACK interaction between that runt segment and the payload write
+/// stalls each record by up to an ACK-timer tick (measured ~4x call latency
+/// on the first cross-WAN run).
 pub(crate) async fn write_outer_record<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), TransportError> {
     debug_assert!(payload.len() <= MAX_NOISE_MESSAGE);
     let len = payload.len() as u32;
+    let mut record = Vec::with_capacity(4 + payload.len());
+    record.extend_from_slice(&len.to_le_bytes());
+    record.extend_from_slice(payload);
     writer
-        .write_all(&len.to_le_bytes())
-        .await
-        .map_err(TransportError::io)?;
-    writer
-        .write_all(payload)
+        .write_all(&record)
         .await
         .map_err(TransportError::io)?;
     writer.flush().await.map_err(TransportError::io)?;
