@@ -21,12 +21,19 @@ use tokio::{
 };
 
 use crate::{
-    frame::{encode_frame, parse_header, FedFrame, FedHeader, FrameAssembler, FrameError},
+    frame::{
+        encode_frame, parse_header, CallFrameKind, CallSurface, EffectRef, EffectStatusKind,
+        FedFrame, FedHeader, FrameAssembler, FrameError,
+    },
     transport::{read_outer_record, write_outer_record, NoiseSession, TransportError},
 };
 
 /// Inner protocol versions this build speaks (fed-wire §6).
 pub const SUPPORTED_VERSIONS: &[u64] = &[1];
+
+pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
+pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
+pub const SUPPORTED_FEATURES: &[&str] = &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1];
 
 /// Frame-assembly wall-clock budget (fed-wire §9).
 pub const ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -45,6 +52,20 @@ pub struct NegotiatedSession {
     pub peer_features: Vec<String>,
 }
 
+impl NegotiatedSession {
+    pub fn peer_supports_mgmt(&self) -> bool {
+        self.peer_features
+            .iter()
+            .any(|feature| feature == FEATURE_MGMT_V1)
+    }
+
+    pub fn peer_supports_effects(&self) -> bool {
+        self.peer_features
+            .iter()
+            .any(|feature| feature == FEATURE_EFFECTS_V1)
+    }
+}
+
 /// Our side's hello parameters (profile + store facts).
 #[derive(Debug, Clone)]
 pub struct HelloParams {
@@ -53,6 +74,7 @@ pub struct HelloParams {
     pub keepalive_interval_ms: u64,
     pub incarnation: String,
     pub device_name: String,
+    pub features: Vec<String>,
 }
 
 impl HelloParams {
@@ -62,7 +84,7 @@ impl HelloParams {
         serde_json::to_vec(&serde_json::json!({
             "type": "hello",
             "versions": SUPPORTED_VERSIONS,
-            "features": [],
+            "features": self.features,
             "max_body_bytes": self.max_body_bytes,
             "max_in_flight": self.max_in_flight,
             "keepalive_interval_ms": self.keepalive_interval_ms,
@@ -113,6 +135,7 @@ pub enum CloseReason {
 #[derive(Debug)]
 pub enum SessionCommand {
     Send(OutboundFrame),
+    SetWatermark(EffectRef),
     /// Graceful close: send `bye {code}` then shut down.
     Bye {
         code: String,
@@ -130,6 +153,13 @@ impl SessionHandle {
     pub async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
         self.tx
             .send(SessionCommand::Send(frame))
+            .await
+            .map_err(|_| SessionClosed)
+    }
+
+    pub async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
+        self.tx
+            .send(SessionCommand::SetWatermark(watermark))
             .await
             .map_err(|_| SessionClosed)
     }
@@ -263,6 +293,7 @@ pub struct SessionDriver<S> {
     noise: NoiseSession,
     negotiated: NegotiatedSession,
     ours: HelloParams,
+    confirmed_watermark: Option<EffectRef>,
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
 }
@@ -287,6 +318,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 noise,
                 negotiated,
                 ours,
+                confirmed_watermark: None,
                 events: evt_tx,
                 commands: cmd_rx,
             },
@@ -365,6 +397,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 return CloseReason::RekeyNeeded;
                             }
                         }
+                        Some(SessionCommand::SetWatermark(watermark)) => {
+                            self.confirmed_watermark = Some(watermark);
+                        }
                         Some(SessionCommand::Bye { code }) => {
                             let _ = self.send_bye(&code).await;
                             return CloseReason::LocalBye { code };
@@ -380,7 +415,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
 
                 // Keepalive cadence (only when we sent nothing else).
                 () = sleep_until(next_keepalive) => {
-                    let bytes = encode_frame(br#"{"type":"keepalive"}"#, &[]);
+                    let header = keepalive_header(self.confirmed_watermark.as_ref());
+                    let bytes = encode_frame(&header, &[]);
                     if let Err(e) = self.send_bytes(&bytes).await {
                         return CloseReason::Transport { what: e.to_string() };
                     }
@@ -409,7 +445,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 // Post-negotiation hello is a violation (§6).
                 Dispatch::Close(self.violation("hello after negotiation").await)
             }
-            FedHeader::Keepalive => Dispatch::Continue,
+            FedHeader::Keepalive { .. } => Dispatch::Continue,
             FedHeader::Bye { code, .. } => {
                 Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
             }
@@ -509,6 +545,20 @@ async fn noise_recv<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(plaintext.len())
 }
 
+/// Build a keepalive header.
+pub fn keepalive_header(confirmed_watermark: Option<&EffectRef>) -> Vec<u8> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), serde_json::Value::String("keepalive".into()));
+    if let Some(watermark) = confirmed_watermark {
+        obj.insert(
+            "confirmed_watermark".into(),
+            effect_json(&watermark.incarnation, watermark.seq),
+        );
+    }
+    serde_json::to_vec(&serde_json::Value::Object(obj))
+        .expect("keepalive header serialization cannot fail")
+}
+
 /// Build a catalog frame header (used by the composition layer; kept here so
 /// the header vocabulary lives in one crate).
 pub fn catalog_header(generation: u64) -> Vec<u8> {
@@ -519,15 +569,44 @@ pub fn catalog_header(generation: u64) -> Vec<u8> {
     .expect("catalog header serialization cannot fail")
 }
 
-/// Build a call frame header.
-pub fn call_header(incarnation: &str, seq: u64, module: &str, deadline_ms: u64) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "type": "call",
-        "effect": { "incarnation": incarnation, "seq": seq },
-        "module": module,
-        "deadline_ms": deadline_ms,
-    }))
-    .expect("call header serialization cannot fail")
+/// Build a call header.
+pub fn call_header(
+    incarnation: &str,
+    seq: u64,
+    module: &str,
+    surface: Option<&CallSurface>,
+    mutating: Option<bool>,
+    confirmed_watermark: Option<&EffectRef>,
+    deadline_ms: u64,
+) -> Vec<u8> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), serde_json::Value::String("call".into()));
+    obj.insert("effect".into(), effect_json(incarnation, seq));
+    obj.insert(
+        "module".into(),
+        serde_json::Value::String(module.to_string()),
+    );
+    if let Some(surface) = surface {
+        obj.insert(
+            "surface".into(),
+            serde_json::Value::String(surface.as_str().to_string()),
+        );
+    }
+    if let Some(mutating) = mutating {
+        obj.insert("mutating".into(), serde_json::Value::Bool(mutating));
+    }
+    if let Some(watermark) = confirmed_watermark {
+        obj.insert(
+            "confirmed_watermark".into(),
+            effect_json(&watermark.incarnation, watermark.seq),
+        );
+    }
+    obj.insert(
+        "deadline_ms".into(),
+        serde_json::Value::Number(deadline_ms.into()),
+    );
+    serde_json::to_vec(&serde_json::Value::Object(obj))
+        .expect("call header serialization cannot fail")
 }
 
 /// Build a call_frame header.
@@ -557,6 +636,65 @@ pub fn call_cancel_header(incarnation: &str, seq: u64) -> Vec<u8> {
     .expect("call_cancel header serialization cannot fail")
 }
 
+/// Build an effect_status header.
+pub fn effect_status_header(incarnation: &str, seq: u64) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "effect_status",
+        "effect": { "incarnation": incarnation, "seq": seq },
+    }))
+    .expect("effect_status header serialization cannot fail")
+}
+
+/// Build an effect_status_result header.
+pub fn effect_status_result_header(
+    incarnation: &str,
+    seq: u64,
+    status: EffectStatusKind,
+    k: Option<CallFrameKind>,
+    body_omitted: bool,
+    ledger_complete: bool,
+) -> Vec<u8> {
+    assert_eq!(
+        k.is_some(),
+        matches!(status, EffectStatusKind::Recorded),
+        "effect_status_result k is present iff status is recorded"
+    );
+    assert!(
+        matches!(status, EffectStatusKind::Recorded) || !body_omitted,
+        "body_omitted only applies to recorded statuses"
+    );
+
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "type".into(),
+        serde_json::Value::String("effect_status_result".into()),
+    );
+    obj.insert("effect".into(), effect_json(incarnation, seq));
+    obj.insert(
+        "status".into(),
+        serde_json::Value::String(status.as_str().to_string()),
+    );
+    if let Some(k) = k {
+        obj.insert(
+            "k".into(),
+            serde_json::Value::String(k.as_str().to_string()),
+        );
+        if body_omitted {
+            obj.insert("body_omitted".into(), serde_json::Value::Bool(true));
+        }
+    }
+    obj.insert(
+        "ledger_complete".into(),
+        serde_json::Value::Bool(ledger_complete),
+    );
+    serde_json::to_vec(&serde_json::Value::Object(obj))
+        .expect("effect_status_result header serialization cannot fail")
+}
+
+fn effect_json(incarnation: &str, seq: u64) -> serde_json::Value {
+    serde_json::json!({ "incarnation": incarnation, "seq": seq })
+}
+
 /// Sanity-parse an outbound header in debug builds (headers we build must
 /// satisfy our own inbound schema — the two-implementations-interop property
 /// checked continuously).
@@ -572,12 +710,20 @@ mod tests {
     use crate::transport::{initiate, respond};
 
     fn params(name: &str, incarnation: &str) -> HelloParams {
+        params_with_features(name, incarnation, &[])
+    }
+
+    fn params_with_features(name: &str, incarnation: &str, features: &[&str]) -> HelloParams {
         HelloParams {
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
             keepalive_interval_ms: 1000,
             incarnation: incarnation.to_string(),
             device_name: name.to_string(),
+            features: features
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
         }
     }
 
@@ -586,6 +732,16 @@ mod tests {
 
     /// Establish two Noise-connected peers over a duplex pipe and run hello.
     async fn establish_pair() -> (
+        (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
+        (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
+    ) {
+        establish_pair_with_params(params("alice", INC_A), params("bob", INC_B)).await
+    }
+
+    async fn establish_pair_with_params(
+        pa: HelloParams,
+        pb: HelloParams,
+    ) -> (
         (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
         (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
     ) {
@@ -600,8 +756,6 @@ mod tests {
         );
         let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
 
-        let pa = params("alice", INC_A);
-        let pb = params("bob", INC_B);
         let (ra, rb) = tokio::join!(
             exchange_hello(&mut a, &mut na, &pa),
             exchange_hello(&mut b, &mut nb, &pb),
@@ -620,6 +774,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hello_feature_helpers_follow_the_effects_matrix() {
+        for (alice_effects, bob_effects) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let alice_features = if alice_effects {
+                vec![FEATURE_EFFECTS_V1, "future-a"]
+            } else {
+                vec!["future-a"]
+            };
+            let bob_features = if bob_effects {
+                vec![FEATURE_EFFECTS_V1, "future-b"]
+            } else {
+                vec!["future-b"]
+            };
+            let ((_, _, ra), (_, _, rb)) = establish_pair_with_params(
+                params_with_features("alice", INC_A, &alice_features),
+                params_with_features("bob", INC_B, &bob_features),
+            )
+            .await;
+            assert_eq!(ra.peer_supports_effects(), bob_effects);
+            assert_eq!(rb.peer_supports_effects(), alice_effects);
+            assert!(!ra.peer_supports_mgmt());
+            assert!(!rb.peer_supports_mgmt());
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_helpers_detect_mgmt_and_ignore_unknown_features() {
+        let ((_, _, ra), (_, _, rb)) = establish_pair_with_params(
+            params_with_features("alice", INC_A, &[FEATURE_MGMT_V1, "future-a"]),
+            params_with_features("bob", INC_B, &["future-b"]),
+        )
+        .await;
+
+        assert!(!ra.peer_supports_mgmt());
+        assert!(!ra.peer_supports_effects());
+        assert!(rb.peer_supports_mgmt());
+        assert!(!rb.peer_supports_effects());
+        assert!(rb
+            .peer_features
+            .iter()
+            .any(|feature| feature == FEATURE_MGMT_V1));
+    }
+
+    #[tokio::test]
     async fn frames_flow_between_two_drivers() {
         let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
         let (da, ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
@@ -629,7 +828,7 @@ mod tests {
 
         // Alice sends a call; Bob receives it typed.
         ha.send(OutboundFrame {
-            header_json: call_header(INC_A, 1, "stub", 300_000),
+            header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
             body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
         })
         .await
@@ -642,6 +841,7 @@ mod tests {
                     effect,
                     module,
                     deadline_ms,
+                    ..
                 } = frame.header
                 else {
                     panic!("expected call, got {frame:?}");
@@ -686,6 +886,54 @@ mod tests {
             evt = eb.recv() => panic!("bob saw unexpected event: {evt:?}"),
             () = tokio::time::sleep(Duration::from_secs(4)) => {}
         }
+    }
+
+    #[tokio::test]
+    async fn idle_keepalive_without_a_watermark_stays_r3_byte_exact() {
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair().await;
+        let (driver, _handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        tokio::spawn(driver.run());
+
+        let mut plaintext = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            noise_recv(&mut sb, &mut nb, &mut plaintext),
+        )
+        .await
+        .expect("keepalive should arrive")
+        .unwrap();
+        assert_eq!(plaintext, encode_frame(br#"{"type":"keepalive"}"#, &[]));
+    }
+
+    #[tokio::test]
+    async fn set_watermark_attaches_it_to_the_next_keepalive() {
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair().await;
+        let (driver, handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        tokio::spawn(driver.run());
+
+        let watermark = EffectRef {
+            incarnation: INC_A.to_string(),
+            seq: 41,
+        };
+        handle.set_watermark(watermark.clone()).await.unwrap();
+
+        let mut plaintext = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            noise_recv(&mut sb, &mut nb, &mut plaintext),
+        )
+        .await
+        .expect("keepalive should arrive")
+        .unwrap();
+        let mut assembler = FrameAssembler::new(1024);
+        let mut frames = assembler.feed(&plaintext).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames.remove(0).header,
+            FedHeader::Keepalive {
+                confirmed_watermark: Some(watermark),
+            }
+        );
     }
 
     #[tokio::test]
@@ -762,14 +1010,14 @@ mod tests {
         tokio::spawn(db.run());
 
         ha.send(OutboundFrame {
-            header_json: call_header(INC_A, 1, "stub", 300_000),
+            header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
             body: vec![0u8; 64],
         })
         .await
         .unwrap();
         // Then a small one that fits.
         ha.send(OutboundFrame {
-            header_json: call_header(INC_A, 2, "stub", 300_000),
+            header_json: call_header(INC_A, 2, "stub", None, None, None, 300_000),
             body: b"tiny".to_vec(),
         })
         .await
@@ -820,12 +1068,45 @@ mod tests {
     async fn outbound_headers_satisfy_inbound_schema() {
         // The interop self-check: every header constructor produces bytes our
         // own inbound parser accepts.
+        let watermark = EffectRef {
+            incarnation: INC_A.to_string(),
+            seq: 7,
+        };
         for header in [
+            keepalive_header(None),
+            keepalive_header(Some(&watermark)),
             catalog_header(7),
-            call_header(INC_A, 42, "aft", 300_000),
+            call_header(INC_A, 42, "aft", None, None, None, 300_000),
+            call_header(
+                INC_A,
+                43,
+                "quota",
+                Some(&CallSurface::Management),
+                Some(true),
+                Some(&watermark),
+                1_000,
+            ),
             call_frame_header(INC_A, 42, "response", false, true),
             call_frame_header(INC_A, 42, "stream_data", true, false),
             call_cancel_header(INC_A, 42),
+            effect_status_header(INC_A, 42),
+            effect_status_result_header(
+                INC_A,
+                42,
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                false,
+                true,
+            ),
+            effect_status_result_header(
+                INC_A,
+                43,
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Error),
+                true,
+                true,
+            ),
+            effect_status_result_header(INC_A, 44, EffectStatusKind::Busy, None, false, false),
         ] {
             parse_header(&header).unwrap();
         }

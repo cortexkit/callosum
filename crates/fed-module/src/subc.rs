@@ -143,7 +143,7 @@ impl CatalogClient {
                 local.push(LocalModule {
                     module_id: entry.module_id.clone(),
                     module_version: "unversioned".to_string(),
-                    concurrency: map_concurrency(&concurrency),
+                    concurrency: Some(map_concurrency(&concurrency)),
                     tools: tools
                         .into_iter()
                         .map(|t| LocalTool {
@@ -153,6 +153,7 @@ impl CatalogClient {
                             schema: t.schema,
                         })
                         .collect(),
+                    management: None,
                 });
             }
         }

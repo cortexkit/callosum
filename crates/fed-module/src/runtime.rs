@@ -25,6 +25,7 @@ use fed_core::{
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header, exchange_hello,
         HelloParams, NegotiatedSession, OutboundFrame, SessionDriver, SessionEvent, SessionHandle,
+        SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -283,6 +284,10 @@ impl PeerRuntime {
             keepalive_interval_ms: peer.keepalive_interval_ms,
             incarnation: self.shared.store.incarnation().to_string(),
             device_name: hostname(),
+            features: SUPPORTED_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
         };
 
         let negotiated = match exchange_hello(&mut stream, &mut noise, &ours).await {
@@ -439,7 +444,11 @@ impl PeerSession {
             return; // nothing changed daemon-side
         }
 
-        let body_value = build_snapshot(&local.modules, self.peer());
+        let body_value = build_snapshot(
+            &local.modules,
+            self.peer(),
+            self.negotiated.peer_supports_mgmt(),
+        );
         let body = serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
         let generation = match self.shared.store.next_catalog_generation() {
             Ok(g) => g,
@@ -480,6 +489,7 @@ impl PeerSession {
                 effect,
                 module,
                 deadline_ms,
+                ..
             } => {
                 forwarder
                     .on_call(
@@ -532,9 +542,10 @@ impl PeerSession {
                     let _ = self.handle.bye("fed_protocol_violation").await;
                 }
             },
-            FedHeader::Hello(_) | FedHeader::Keepalive | FedHeader::Bye { .. } => {
+            FedHeader::Hello(_) | FedHeader::Keepalive { .. } | FedHeader::Bye { .. } => {
                 unreachable!("session driver consumes control frames")
             }
+            FedHeader::EffectStatus { .. } | FedHeader::EffectStatusResult { .. } => {}
             FedHeader::Unknown { .. } => {}
         }
     }
@@ -590,8 +601,11 @@ impl ProviderSet {
         }
         self.last_applied_generation = Some(generation);
 
-        let incoming: HashMap<String, &RemoteModule> =
-            modules.iter().map(|m| (m.module_id.clone(), m)).collect();
+        let incoming: HashMap<String, &RemoteModule> = modules
+            .iter()
+            .filter(|module| !module.tools.is_empty())
+            .map(|module| (module.module_id.clone(), module))
+            .collect();
 
         // Removed modules → GOODBYE (drop the provider connection).
         let removed: Vec<String> = self
@@ -614,7 +628,7 @@ impl ProviderSet {
             let hash = module_hash(module);
             match self.providers.get(&id) {
                 Some(entry) if entry.modules_hash == hash => continue, // unchanged
-                Some(entry) if entry.concurrency == module.concurrency => {
+                Some(entry) if module.concurrency == Some(entry.concurrency) => {
                     // provides changed, concurrency same → P1 catalog.update
                     let provides = vec![reexport_role(module)];
                     match entry.handle.catalog_update(provides).await {
@@ -702,7 +716,9 @@ impl ProviderSet {
             modules_hash: module_hash(module),
             handle,
             task,
-            concurrency: module.concurrency,
+            concurrency: module
+                .concurrency
+                .expect("tool re-export requires remote concurrency"),
         })
     }
 
@@ -731,7 +747,11 @@ fn reexport_role(module: &RemoteModule) -> ProviderRole {
             })
             .collect(),
         identity_scope: vec![],
-        concurrency: to_subc_concurrency(module.concurrency),
+        concurrency: to_subc_concurrency(
+            module
+                .concurrency
+                .expect("tool re-export requires remote concurrency"),
+        ),
         emits_push: false,
         sub_supervises: false,
     }
@@ -809,6 +829,9 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
             &effect.incarnation,
             effect.seq,
             &self.remote_module,
+            None,
+            None,
+            None,
             self.deadline_ms,
         );
         if self

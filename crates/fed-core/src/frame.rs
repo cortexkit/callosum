@@ -74,6 +74,62 @@ impl CallFrameKind {
     }
 }
 
+/// Call surface discriminator (fed-wire §8.1 r4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallSurface {
+    Tool,
+    Management,
+    Unknown(String),
+}
+
+impl CallSurface {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Tool => "tool",
+            Self::Management => "management",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
+    fn from_optional_str(raw: Option<&str>) -> Self {
+        match raw {
+            None | Some("tool") => Self::Tool,
+            Some("management") => Self::Management,
+            Some(other) => Self::Unknown(other.to_string()),
+        }
+    }
+}
+
+/// `effect_status_result.status` vocabulary (fed-wire §8.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectStatusKind {
+    Recorded,
+    NotFound,
+    Expired,
+    Busy,
+}
+
+impl EffectStatusKind {
+    fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "recorded" => Self::Recorded,
+            "not_found" => Self::NotFound,
+            "expired" => Self::Expired,
+            "busy" => Self::Busy,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::NotFound => "not_found",
+            Self::Expired => "expired",
+            Self::Busy => "busy",
+        }
+    }
+}
+
 /// A validated fed-frame header (fed-wire §5.1 registry + §5.0 schemas).
 ///
 /// `Unknown` survives validation by design: unknown types are ignored, not
@@ -85,13 +141,18 @@ pub enum FedHeader {
         code: String,
         message: Option<String>,
     },
-    Keepalive,
+    Keepalive {
+        confirmed_watermark: Option<EffectRef>,
+    },
     Catalog {
         generation: u64,
     },
     Call {
         effect: EffectRef,
         module: String,
+        surface: CallSurface,
+        mutating: Option<bool>,
+        confirmed_watermark: Option<EffectRef>,
         deadline_ms: u64,
     },
     CallFrame {
@@ -103,6 +164,16 @@ pub enum FedHeader {
     CallCancel {
         effect: EffectRef,
     },
+    EffectStatus {
+        effect: EffectRef,
+    },
+    EffectStatusResult {
+        effect: EffectRef,
+        status: EffectStatusKind,
+        k: Option<CallFrameKind>,
+        body_omitted: bool,
+        ledger_complete: bool,
+    },
     /// A type this implementation does not know. Ignored per §5/§11.
     Unknown {
         type_name: String,
@@ -110,17 +181,20 @@ pub enum FedHeader {
 }
 
 impl FedHeader {
-    /// Whether this type carries a body (fed-wire §5.1). Unknown types may
-    /// carry one (a future feature-gated type could); the assembler only
-    /// cap-checks it.
-    pub fn allows_body(&self) -> bool {
-        matches!(
-            self,
+    /// Whether this specific header value allows a non-empty body.
+    pub fn allows_nonempty_body(&self) -> bool {
+        match self {
             Self::Catalog { .. }
-                | Self::Call { .. }
-                | Self::CallFrame { .. }
-                | Self::Unknown { .. }
-        )
+            | Self::Call { .. }
+            | Self::CallFrame { .. }
+            | Self::Unknown { .. } => true,
+            Self::EffectStatusResult {
+                status,
+                body_omitted,
+                ..
+            } => matches!(status, EffectStatusKind::Recorded) && !*body_omitted,
+            _ => false,
+        }
     }
 }
 
@@ -270,13 +344,18 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             code: require_str(obj, "code")?.to_string(),
             message: optional_str(obj, "message")?.map(str::to_string),
         },
-        "keepalive" => FedHeader::Keepalive,
+        "keepalive" => FedHeader::Keepalive {
+            confirmed_watermark: optional_effect(obj, "confirmed_watermark")?,
+        },
         "catalog" => FedHeader::Catalog {
             generation: require_safe_int(obj, "generation")?,
         },
         "call" => FedHeader::Call {
-            effect: require_effect(obj)?,
+            effect: require_effect(obj, "effect")?,
             module: require_str(obj, "module")?.to_string(),
+            surface: CallSurface::from_optional_str(optional_str(obj, "surface")?),
+            mutating: optional_bool(obj, "mutating")?,
+            confirmed_watermark: optional_effect(obj, "confirmed_watermark")?,
             deadline_ms: {
                 let v = require_safe_int(obj, "deadline_ms")?;
                 if !(crate::profile::MIN_DEADLINE_MS..=crate::profile::MAX_DEADLINE_MS).contains(&v)
@@ -289,7 +368,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             },
         },
         "call_frame" => FedHeader::CallFrame {
-            effect: require_effect(obj)?,
+            effect: require_effect(obj, "effect")?,
             kind: {
                 let k = require_str(obj, "k")?;
                 CallFrameKind::from_str(k).ok_or(HeaderError::FieldRange { field: "k" })?
@@ -298,8 +377,38 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             last: require_bool(obj, "last")?,
         },
         "call_cancel" => FedHeader::CallCancel {
-            effect: require_effect(obj)?,
+            effect: require_effect(obj, "effect")?,
         },
+        "effect_status" => FedHeader::EffectStatus {
+            effect: require_effect(obj, "effect")?,
+        },
+        "effect_status_result" => {
+            let status = EffectStatusKind::from_str(require_str(obj, "status")?)
+                .ok_or(HeaderError::FieldRange { field: "status" })?;
+            let raw_k = optional_str(obj, "k")?
+                .map(|k| CallFrameKind::from_str(k).ok_or(HeaderError::FieldRange { field: "k" }))
+                .transpose()?;
+            let k = match status {
+                EffectStatusKind::Recorded => match raw_k {
+                    Some(kind) if kind.is_terminal() => Some(kind),
+                    Some(_) => return Err(HeaderError::FieldRange { field: "k" }),
+                    None => return Err(HeaderError::MissingField { field: "k" }),
+                },
+                _ => {
+                    if raw_k.is_some() {
+                        return Err(HeaderError::FieldRange { field: "k" });
+                    }
+                    None
+                }
+            };
+            FedHeader::EffectStatusResult {
+                effect: require_effect(obj, "effect")?,
+                status,
+                k,
+                body_omitted: optional_bool(obj, "body_omitted")?.unwrap_or(false),
+                ledger_complete: require_bool(obj, "ledger_complete")?,
+            }
+        }
         other => FedHeader::Unknown {
             type_name: other.to_string(),
         },
@@ -329,6 +438,16 @@ fn require_bool(obj: &Obj, field: &'static str) -> Result<bool, HeaderError> {
     require_field(obj, field)?
         .as_bool()
         .ok_or(HeaderError::FieldType { field })
+}
+
+fn optional_bool(obj: &Obj, field: &'static str) -> Result<Option<bool>, HeaderError> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or(HeaderError::FieldType { field }),
+    }
 }
 
 /// §5.0: non-negative integer < 2^53. Floats, negatives, and big ints all
@@ -368,14 +487,18 @@ fn require_str_array(obj: &Obj, field: &'static str) -> Result<Vec<String>, Head
         .collect()
 }
 
-fn require_effect(obj: &Obj) -> Result<EffectRef, HeaderError> {
-    let effect = require_field(obj, "effect")?
+fn require_effect(obj: &Obj, field: &'static str) -> Result<EffectRef, HeaderError> {
+    let effect = require_field(obj, field)?
         .as_object()
-        .ok_or(HeaderError::FieldType { field: "effect" })?;
+        .ok_or(HeaderError::FieldType { field })?;
     let incarnation = require_str(effect, "incarnation")?;
     if !valid_uuid(incarnation) {
         return Err(HeaderError::FieldRange {
-            field: "effect.incarnation",
+            field: match field {
+                "effect" => "effect.incarnation",
+                "confirmed_watermark" => "confirmed_watermark.incarnation",
+                _ => "effect.incarnation",
+            },
         });
     }
     let seq = require_safe_int(effect, "seq")?;
@@ -383,6 +506,13 @@ fn require_effect(obj: &Obj) -> Result<EffectRef, HeaderError> {
         incarnation: incarnation.to_string(),
         seq,
     })
+}
+
+fn optional_effect(obj: &Obj, field: &'static str) -> Result<Option<EffectRef>, HeaderError> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(_) => require_effect(obj, field).map(Some),
+    }
 }
 
 /// Encode a fed-frame from an already-serialized header and raw body.
@@ -483,7 +613,7 @@ impl FrameAssembler {
                     if body_len > self.max_body_bytes {
                         return Err(FrameError::BodyTooLarge { declared: body_len });
                     }
-                    if body_len > 0 && !header.allows_body() {
+                    if body_len > 0 && !header.allows_nonempty_body() {
                         return Err(FrameError::UnexpectedBody {
                             type_name: header_type_name(&header),
                         });
@@ -524,11 +654,13 @@ fn header_type_name(header: &FedHeader) -> String {
     match header {
         FedHeader::Hello(_) => "hello".to_string(),
         FedHeader::Bye { .. } => "bye".to_string(),
-        FedHeader::Keepalive => "keepalive".to_string(),
+        FedHeader::Keepalive { .. } => "keepalive".to_string(),
         FedHeader::Catalog { .. } => "catalog".to_string(),
         FedHeader::Call { .. } => "call".to_string(),
         FedHeader::CallFrame { .. } => "call_frame".to_string(),
         FedHeader::CallCancel { .. } => "call_cancel".to_string(),
+        FedHeader::EffectStatus { .. } => "effect_status".to_string(),
+        FedHeader::EffectStatusResult { .. } => "effect_status_result".to_string(),
         FedHeader::Unknown { type_name } => type_name.clone(),
     }
 }
@@ -563,7 +695,8 @@ pub enum FrameError {
     BodyTooLarge {
         declared: usize,
     },
-    /// A bodyless type declared a nonzero body (fed-wire §5).
+    /// This header value declared a nonzero body where the registry forbids
+    /// one (fed-wire §5.1 / §8.8).
     UnexpectedBody {
         type_name: String,
     },
@@ -581,7 +714,10 @@ impl fmt::Display for FrameError {
                 write!(f, "body declared {declared} bytes over the negotiated cap")
             }
             Self::UnexpectedBody { type_name } => {
-                write!(f, "bodyless type '{type_name}' declared a body")
+                write!(
+                    f,
+                    "header '{type_name}' declared a body where none is allowed"
+                )
             }
             Self::Header(e) => write!(f, "{e}"),
         }
@@ -613,7 +749,12 @@ mod tests {
         let mut assembler = FrameAssembler::new(1024);
         let frames = feed_all(&mut assembler, &frame);
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].header, FedHeader::Keepalive);
+        assert_eq!(
+            frames[0].header,
+            FedHeader::Keepalive {
+                confirmed_watermark: None,
+            }
+        );
         assert!(frames[0].body.is_empty());
         assert!(!assembler.in_progress());
     }
@@ -631,11 +772,17 @@ mod tests {
             FedHeader::Call {
                 effect,
                 module,
+                surface,
+                mutating,
+                confirmed_watermark,
                 deadline_ms,
             } => {
                 assert_eq!(effect.incarnation, "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42");
                 assert_eq!(effect.seq, 1);
                 assert_eq!(module, "stub");
+                assert_eq!(surface, &CallSurface::Tool);
+                assert_eq!(mutating, &None);
+                assert_eq!(confirmed_watermark, &None);
                 assert_eq!(*deadline_ms, 300_000);
             }
             other => panic!("expected call header, got {other:?}"),
@@ -660,7 +807,12 @@ mod tests {
             frames.extend(feed_all(&mut assembler, &[*byte]));
         }
         assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].header, FedHeader::Keepalive);
+        assert_eq!(
+            frames[0].header,
+            FedHeader::Keepalive {
+                confirmed_watermark: None,
+            }
+        );
         assert_eq!(frames[1].header, FedHeader::Catalog { generation: 7 });
         assert_eq!(frames[1].body, br#"{"modules":[]}"#);
     }
@@ -707,6 +859,103 @@ mod tests {
                 type_name: "keepalive".to_string()
             }
         );
+    }
+
+    #[test]
+    fn keepalive_with_confirmed_watermark_round_trips() {
+        let header = br#"{"type":"keepalive","confirmed_watermark":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":9}}"#;
+        let wire = encode_frame(header, &[]);
+
+        let mut assembler = FrameAssembler::new(1024);
+        let frames = feed_all(&mut assembler, &wire);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].header,
+            FedHeader::Keepalive {
+                confirmed_watermark: Some(EffectRef {
+                    incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+                    seq: 9,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn effect_status_result_body_rules_are_enforced_by_assembler() {
+        let recorded = encode_frame(
+            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"response","ledger_complete":true}"#,
+            b"recorded-body",
+        );
+        let mut assembler = FrameAssembler::new(1024);
+        let frames = feed_all(&mut assembler, &recorded);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].body, b"recorded-body");
+        assert!(matches!(
+            frames[0].header,
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::Recorded,
+                k: Some(CallFrameKind::Response),
+                body_omitted: false,
+                ledger_complete: true,
+                ..
+            }
+        ));
+
+        let not_found = encode_frame(
+            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":2},"status":"not_found","ledger_complete":true}"#,
+            b"x",
+        );
+        let mut assembler = FrameAssembler::new(1024);
+        assert_eq!(
+            assembler.feed(&not_found),
+            Err(FrameError::UnexpectedBody {
+                type_name: "effect_status_result".to_string(),
+            })
+        );
+
+        let omitted = encode_frame(
+            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":3},"status":"recorded","k":"error","body_omitted":true,"ledger_complete":true}"#,
+            b"x",
+        );
+        let mut assembler = FrameAssembler::new(1024);
+        assert_eq!(
+            assembler.feed(&omitted),
+            Err(FrameError::UnexpectedBody {
+                type_name: "effect_status_result".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn r3_call_header_defaults_surface_and_mutating() {
+        let header = parse_header(
+            br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":7},"module":"stub","deadline_ms":300000}"#,
+        )
+        .expect("r3 call header parses");
+        assert!(matches!(
+            header,
+            FedHeader::Call {
+                surface: CallSurface::Tool,
+                mutating: None,
+                confirmed_watermark: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unknown_call_surface_is_preserved_without_rejecting_the_header() {
+        let header = parse_header(
+            br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":8},"module":"stub","surface":"quantum","deadline_ms":300000}"#,
+        )
+        .expect("unknown surface should still parse");
+        assert!(matches!(
+            header,
+            FedHeader::Call {
+                surface: CallSurface::Unknown(raw),
+                ..
+            } if raw == "quantum"
+        ));
     }
 
     #[test]
@@ -777,6 +1026,32 @@ mod tests {
                 field: "deadline_ms"
             })
         );
+        // present-but-non-string surface is a schema violation.
+        assert_eq!(
+            parse_header(
+                br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"m","surface":false,"deadline_ms":1000}"#
+            ),
+            Err(HeaderError::FieldType { field: "surface" })
+        );
+        // A recorded effect_status_result must include the final call-frame kind field k.
+        assert_eq!(
+            parse_header(
+                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","ledger_complete":true}"#
+            ),
+            Err(HeaderError::MissingField { field: "k" })
+        );
+        assert_eq!(
+            parse_header(
+                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"push","ledger_complete":true}"#
+            ),
+            Err(HeaderError::FieldRange { field: "k" })
+        );
+        assert_eq!(
+            parse_header(
+                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"expired","k":"error","ledger_complete":true}"#
+            ),
+            Err(HeaderError::FieldRange { field: "k" })
+        );
         // Duplicate keys in a header are a §5.0 violation.
         assert!(matches!(
             parse_header(br#"{"type":"keepalive","type":"call"}"#),
@@ -788,7 +1063,12 @@ mod tests {
     fn unknown_fields_in_known_types_are_ignored() {
         let header = parse_header(br#"{"type":"keepalive","future_field":{"nested":true}}"#)
             .expect("additive evolution");
-        assert_eq!(header, FedHeader::Keepalive);
+        assert_eq!(
+            header,
+            FedHeader::Keepalive {
+                confirmed_watermark: None,
+            }
+        );
     }
 
     #[test]

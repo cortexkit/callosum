@@ -201,7 +201,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             .await;
             return;
         }
-        if !peer.exposes(&call.module, &canonical.tool_name) {
+        if !peer.exposes_tool(&call.module, &canonical.tool_name) {
             self.settle_refused(
                 &effect,
                 &call,

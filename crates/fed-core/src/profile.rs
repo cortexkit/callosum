@@ -15,17 +15,35 @@ pub const MIN_KEEPALIVE_MS: u64 = 1000;
 pub const MAX_KEEPALIVE_MS: u64 = 60_000;
 pub const MIN_DEADLINE_MS: u64 = 1;
 pub const MAX_DEADLINE_MS: u64 = 3_600_000;
+pub const MIN_LEDGER_ROWS_PER_PEER: u64 = 1;
+pub const MIN_LEDGER_BYTES_PER_PEER: u64 = 4096;
+pub const MAX_LEDGER_DISPATCH_MAX_MS: u64 = 7_200_000;
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_IN_FLIGHT: u64 = 64;
 pub const DEFAULT_KEEPALIVE_MS: u64 = 15_000;
 pub const DEFAULT_DEADLINE_MS: u64 = 300_000;
+pub const DEFAULT_LEDGER_RETENTION_GRACE_MS: u64 = 86_400_000;
+pub const DEFAULT_MAX_LEDGER_ROWS_PER_PEER: u64 = 4096;
+pub const DEFAULT_MAX_LEDGER_BYTES_PER_PEER: u64 = 268_435_456;
 
-/// Identifier rules from fed-wire §7.1, applied to module ids, tool names, and
-/// the profile's expose entries: 1–128 bytes of printable ASCII, no `:`, no
-/// whitespace.
+/// Identifier rules from fed-wire §7.1, applied to module ids and tool names:
+/// 1–128 bytes of printable ASCII, no `:`, `.`, or whitespace.
 pub fn valid_identifier(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b':')
+    valid_name(s, false)
+}
+
+/// Management operation names use the same rules as tool names, but dots are
+/// allowed (`usage.get`, fed-wire §7.1 r4).
+pub fn valid_operation_name(s: &str) -> bool {
+    valid_name(s, true)
+}
+
+fn valid_name(s: &str, allow_dot: bool) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b':' && (allow_dot || b != b'.'))
 }
 
 /// A validated profile: what `fed-module` runs from.
@@ -45,34 +63,57 @@ pub struct Peer {
     /// Absent when this peer dials us.
     pub address: Option<String>,
     /// Deny-all default: empty = the peer may connect and call nothing.
-    pub expose: Vec<ExposedTool>,
+    pub expose: Vec<ExposeEntry>,
     pub bind_identity: BindIdentityConfig,
     pub max_body_bytes: u64,
     pub max_in_flight: u64,
     pub keepalive_interval_ms: u64,
     pub default_deadline_ms: u64,
+    pub ledger_retention_grace_ms: u64,
+    pub max_ledger_rows_per_peer: u64,
+    pub max_ledger_bytes_per_peer: u64,
+    pub ledger_dispatch_max_ms: u64,
 }
 
 impl Peer {
-    /// True iff the (module, tool) pair is exposed to this peer. The per-call
-    /// authority (fed-wire §8.3) — checked against the live profile, never a
-    /// catalog snapshot.
-    pub fn exposes(&self, module: &str, tool: &str) -> bool {
-        self.expose
-            .iter()
-            .any(|e| e.module == module && e.tool == tool)
+    /// True iff the (module, tool) pair is exposed to this peer.
+    pub fn exposes_tool(&self, module: &str, tool: &str) -> bool {
+        self.expose.iter().any(|entry| {
+            matches!(entry, ExposeEntry::Tool { module: m, tool: t } if m == module && t == tool)
+        })
     }
 
-    /// Modules with at least one exposed tool (drives §7.2 snapshot filtering).
+    /// True iff the (module, operation) pair is exposed to this peer.
+    pub fn exposes_operation(&self, module: &str, operation: &str) -> bool {
+        self.expose.iter().any(|entry| {
+            matches!(
+                entry,
+                ExposeEntry::Operation {
+                    module: m,
+                    operation: o,
+                } if m == module && o == operation
+            )
+        })
+    }
+
+    /// Modules with at least one exposed entry on either axis.
     pub fn exposed_modules(&self) -> HashSet<&str> {
-        self.expose.iter().map(|e| e.module.as_str()).collect()
+        self.expose.iter().map(ExposeEntry::module).collect()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExposedTool {
-    pub module: String,
-    pub tool: String,
+pub enum ExposeEntry {
+    Tool { module: String, tool: String },
+    Operation { module: String, operation: String },
+}
+
+impl ExposeEntry {
+    fn module(&self) -> &str {
+        match self {
+            Self::Tool { module, .. } | Self::Operation { module, .. } => module,
+        }
+    }
 }
 
 /// The local execution identity stamped on every call a peer makes here
@@ -103,7 +144,7 @@ struct RawPeer {
     #[serde(default)]
     address: Option<String>,
     #[serde(default)]
-    expose: Vec<RawExposedTool>,
+    expose: Vec<RawExposeEntry>,
     bind_identity: RawBindIdentity,
     #[serde(default)]
     max_body_bytes: Option<u64>,
@@ -113,12 +154,23 @@ struct RawPeer {
     keepalive_interval_ms: Option<u64>,
     #[serde(default)]
     default_deadline_ms: Option<u64>,
+    #[serde(default)]
+    ledger_retention_grace_ms: Option<u64>,
+    #[serde(default)]
+    max_ledger_rows_per_peer: Option<u64>,
+    #[serde(default)]
+    max_ledger_bytes_per_peer: Option<u64>,
+    #[serde(default)]
+    ledger_dispatch_max_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
-struct RawExposedTool {
+struct RawExposeEntry {
     module: String,
-    tool: String,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    operation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,24 +214,69 @@ impl Profile {
             }
 
             let mut expose = Vec::with_capacity(peer.expose.len());
-            for e in peer.expose {
-                if !valid_identifier(&e.module) || !valid_identifier(&e.tool) {
-                    return Err(fail(PeerErrorKind::BadExposeEntry {
-                        module: e.module,
-                        tool: e.tool,
-                    }));
+            for entry in peer.expose {
+                match (entry.tool, entry.operation) {
+                    (Some(tool), Some(operation)) => {
+                        return Err(fail(PeerErrorKind::ExposeEntryHasBothFields {
+                            module: entry.module,
+                            tool,
+                            operation,
+                        }));
+                    }
+                    (None, None) => {
+                        return Err(fail(PeerErrorKind::ExposeEntryMissingTarget {
+                            module: entry.module,
+                        }));
+                    }
+                    (Some(tool), None) => {
+                        if !valid_identifier(&entry.module) || !valid_identifier(&tool) {
+                            return Err(fail(PeerErrorKind::BadExposeEntry {
+                                module: entry.module,
+                                axis: "tool",
+                                name: tool,
+                            }));
+                        }
+                        let entry = ExposeEntry::Tool {
+                            module: entry.module,
+                            tool,
+                        };
+                        if expose.contains(&entry) {
+                            let ExposeEntry::Tool { module, tool } = &entry else {
+                                unreachable!();
+                            };
+                            return Err(fail(PeerErrorKind::DuplicateExposeEntry {
+                                module: module.clone(),
+                                axis: "tool",
+                                name: tool.clone(),
+                            }));
+                        }
+                        expose.push(entry);
+                    }
+                    (None, Some(operation)) => {
+                        if !valid_identifier(&entry.module) || !valid_operation_name(&operation) {
+                            return Err(fail(PeerErrorKind::BadExposeEntry {
+                                module: entry.module,
+                                axis: "operation",
+                                name: operation,
+                            }));
+                        }
+                        let entry = ExposeEntry::Operation {
+                            module: entry.module,
+                            operation,
+                        };
+                        if expose.contains(&entry) {
+                            let ExposeEntry::Operation { module, operation } = &entry else {
+                                unreachable!();
+                            };
+                            return Err(fail(PeerErrorKind::DuplicateExposeEntry {
+                                module: module.clone(),
+                                axis: "operation",
+                                name: operation.clone(),
+                            }));
+                        }
+                        expose.push(entry);
+                    }
                 }
-                let entry = ExposedTool {
-                    module: e.module,
-                    tool: e.tool,
-                };
-                if expose.contains(&entry) {
-                    return Err(fail(PeerErrorKind::DuplicateExposeEntry {
-                        module: entry.module,
-                        tool: entry.tool,
-                    }));
-                }
-                expose.push(entry);
             }
 
             if peer.bind_identity.project_root.is_empty()
@@ -225,6 +322,33 @@ impl Profile {
                 MIN_DEADLINE_MS,
                 MAX_DEADLINE_MS,
             )?;
+            let ledger_retention_grace_ms = peer
+                .ledger_retention_grace_ms
+                .unwrap_or(DEFAULT_LEDGER_RETENTION_GRACE_MS);
+            let max_ledger_rows_per_peer = range(
+                "max_ledger_rows_per_peer",
+                peer.max_ledger_rows_per_peer
+                    .unwrap_or(DEFAULT_MAX_LEDGER_ROWS_PER_PEER),
+                MIN_LEDGER_ROWS_PER_PEER,
+                u64::MAX,
+            )?;
+            let max_ledger_bytes_per_peer = range(
+                "max_ledger_bytes_per_peer",
+                peer.max_ledger_bytes_per_peer
+                    .unwrap_or(DEFAULT_MAX_LEDGER_BYTES_PER_PEER),
+                MIN_LEDGER_BYTES_PER_PEER,
+                u64::MAX,
+            )?;
+            let default_ledger_dispatch_max_ms = default_deadline_ms
+                .saturating_mul(2)
+                .min(MAX_LEDGER_DISPATCH_MAX_MS);
+            let ledger_dispatch_max_ms = range(
+                "ledger_dispatch_max_ms",
+                peer.ledger_dispatch_max_ms
+                    .unwrap_or(default_ledger_dispatch_max_ms),
+                default_deadline_ms,
+                MAX_LEDGER_DISPATCH_MAX_MS,
+            )?;
 
             peers.push(Peer {
                 name: peer.name,
@@ -240,6 +364,10 @@ impl Profile {
                 max_in_flight,
                 keepalive_interval_ms,
                 default_deadline_ms,
+                ledger_retention_grace_ms,
+                max_ledger_rows_per_peer,
+                max_ledger_bytes_per_peer,
+                ledger_dispatch_max_ms,
             });
         }
 
@@ -271,11 +399,21 @@ pub enum PeerErrorKind {
     FingerprintCollision,
     BadExposeEntry {
         module: String,
+        axis: &'static str,
+        name: String,
+    },
+    ExposeEntryHasBothFields {
+        module: String,
         tool: String,
+        operation: String,
+    },
+    ExposeEntryMissingTarget {
+        module: String,
     },
     DuplicateExposeEntry {
         module: String,
-        tool: String,
+        axis: &'static str,
+        name: String,
     },
     IncompleteBindIdentity,
     OutOfRange {
@@ -304,13 +442,24 @@ impl fmt::Display for PeerErrorKind {
             Self::FingerprintCollision => {
                 write!(f, "fingerprint collides with another peer's fingerprint")
             }
-            Self::BadExposeEntry { module, tool } => write!(
+            Self::BadExposeEntry { module, axis, name } => write!(
                 f,
-                "expose entry ('{module}', '{tool}') violates identifier rules \
-                 (1-128 printable ASCII bytes, no ':', no whitespace)"
+                "expose {axis} entry ('{module}', '{name}') violates identifier rules \
+                 (1-128 printable ASCII bytes, no ':', no whitespace, and dots only on operations)"
             ),
-            Self::DuplicateExposeEntry { module, tool } => {
-                write!(f, "expose entry ('{module}', '{tool}') is listed twice")
+            Self::ExposeEntryHasBothFields {
+                module,
+                tool,
+                operation,
+            } => write!(
+                f,
+                "expose entry for module '{module}' sets both tool '{tool}' and operation '{operation}'"
+            ),
+            Self::ExposeEntryMissingTarget { module } => {
+                write!(f, "expose entry for module '{module}' sets neither tool nor operation")
+            }
+            Self::DuplicateExposeEntry { module, axis, name } => {
+                write!(f, "expose {axis} entry ('{module}', '{name}') is listed twice")
             }
             Self::IncompleteBindIdentity => write!(
                 f,
@@ -373,9 +522,26 @@ mod tests {
         assert_eq!(peer.max_in_flight, DEFAULT_MAX_IN_FLIGHT);
         assert_eq!(peer.keepalive_interval_ms, DEFAULT_KEEPALIVE_MS);
         assert_eq!(peer.default_deadline_ms, DEFAULT_DEADLINE_MS);
-        assert!(peer.exposes("stub", "stub_echo"));
-        assert!(!peer.exposes("stub", "stub_hidden"));
-        assert!(!peer.exposes("aft", "stub_echo"));
+        assert_eq!(
+            peer.ledger_retention_grace_ms,
+            DEFAULT_LEDGER_RETENTION_GRACE_MS
+        );
+        assert_eq!(
+            peer.max_ledger_rows_per_peer,
+            DEFAULT_MAX_LEDGER_ROWS_PER_PEER
+        );
+        assert_eq!(
+            peer.max_ledger_bytes_per_peer,
+            DEFAULT_MAX_LEDGER_BYTES_PER_PEER
+        );
+        assert_eq!(
+            peer.ledger_dispatch_max_ms,
+            DEFAULT_DEADLINE_MS.saturating_mul(2)
+        );
+        assert!(peer.exposes_tool("stub", "stub_echo"));
+        assert!(!peer.exposes_tool("stub", "stub_hidden"));
+        assert!(!peer.exposes_tool("aft", "stub_echo"));
+        assert!(!peer.exposes_operation("stub", "stub_echo"));
         assert_eq!(profile.peer_by_key(&peer.public_key).unwrap().name, "vps");
     }
 
@@ -399,7 +565,8 @@ mod tests {
         let profile = Profile::parse(&json, own_key()).unwrap();
         let peer = &profile.peers[0];
         assert!(peer.expose.is_empty());
-        assert!(!peer.exposes("anything", "at_all"));
+        assert!(!peer.exposes_tool("anything", "at_all"));
+        assert!(!peer.exposes_operation("anything", "at_all"));
         assert!(profile.listen_addr.is_none());
         assert!(peer.address.is_none());
     }
@@ -457,11 +624,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_expose_identifiers() {
+    fn rejects_bad_tool_expose_identifiers() {
         for (module, tool) in [
             ("has:colon", "t"),
             ("has space", "t"),
             ("", "t"),
+            ("m", "bad.tool"),
             ("m", "café"),
             ("m", &"x".repeat(129)),
         ] {
@@ -481,13 +649,148 @@ mod tests {
                 matches!(
                     err,
                     ProfileError::Peer {
-                        kind: PeerErrorKind::BadExposeEntry { .. },
+                        kind: PeerErrorKind::BadExposeEntry { axis: "tool", .. },
                         ..
                     }
                 ),
                 "expected BadExposeEntry for ({module:?}, {tool:?}), got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn operation_expose_accepts_dotted_names_only_on_the_operation_axis() {
+        let hex = peer_key_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}",
+                   "expose": [
+                     {{ "module": "quota", "operation": "usage.get" }},
+                     {{ "module": "quota", "tool": "usage_get" }}
+                   ],
+                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        let peer = &profile.peers[0];
+        assert!(peer.exposes_operation("quota", "usage.get"));
+        assert!(!peer.exposes_tool("quota", "usage.get"));
+        assert!(peer.exposes_tool("quota", "usage_get"));
+        assert!(peer.exposed_modules().contains("quota"));
+    }
+
+    #[test]
+    fn rejects_bad_operation_expose_identifiers() {
+        for operation in ["bad:name", "has space", "café", ""] {
+            let hex = peer_key_hex();
+            let json = format!(
+                r#"{{
+                  "device_key_path": "/tmp/fed.key",
+                  "peers": [
+                    {{ "name": "p", "public_key_hex": "{hex}",
+                       "expose": [ {{ "module": "m", "operation": "{operation}" }} ],
+                       "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                  ]
+                }}"#
+            );
+            let err = Profile::parse(&json, own_key()).unwrap_err();
+            assert!(matches!(
+                err,
+                ProfileError::Peer {
+                    kind: PeerErrorKind::BadExposeEntry {
+                        axis: "operation",
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_expose_entries_with_both_axes_or_neither_axis() {
+        let hex = peer_key_hex();
+        let both = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}",
+                   "expose": [ {{ "module": "m", "tool": "x", "operation": "x.y" }} ],
+                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        assert!(matches!(
+            Profile::parse(&both, own_key()).unwrap_err(),
+            ProfileError::Peer {
+                kind: PeerErrorKind::ExposeEntryHasBothFields { .. },
+                ..
+            }
+        ));
+
+        let neither = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}",
+                   "expose": [ {{ "module": "m" }} ],
+                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        assert!(matches!(
+            Profile::parse(&neither, own_key()).unwrap_err(),
+            ProfileError::Peer {
+                kind: PeerErrorKind::ExposeEntryMissingTarget { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_expose_entries_per_axis_only() {
+        let hex = peer_key_hex();
+        let duplicate_tool = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}",
+                   "expose": [
+                     {{ "module": "m", "tool": "x" }},
+                     {{ "module": "m", "tool": "x" }}
+                   ],
+                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        assert!(matches!(
+            Profile::parse(&duplicate_tool, own_key()).unwrap_err(),
+            ProfileError::Peer {
+                kind: PeerErrorKind::DuplicateExposeEntry { axis: "tool", .. },
+                ..
+            }
+        ));
+
+        let cross_axis_same_name = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}",
+                   "expose": [
+                     {{ "module": "m", "tool": "x" }},
+                     {{ "module": "m", "operation": "x" }}
+                   ],
+                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        let profile = Profile::parse(&cross_axis_same_name, own_key()).unwrap();
+        let peer = &profile.peers[0];
+        assert!(peer.exposes_tool("m", "x"));
+        assert!(peer.exposes_operation("m", "x"));
     }
 
     #[test]
@@ -498,6 +801,22 @@ mod tests {
             ("keepalive_interval_ms", r#""keepalive_interval_ms": 999"#),
             ("keepalive_interval_ms", r#""keepalive_interval_ms": 60001"#),
             ("default_deadline_ms", r#""default_deadline_ms": 3600001"#),
+            (
+                "max_ledger_rows_per_peer",
+                r#""max_ledger_rows_per_peer": 0"#,
+            ),
+            (
+                "max_ledger_bytes_per_peer",
+                r#""max_ledger_bytes_per_peer": 4095"#,
+            ),
+            (
+                "ledger_dispatch_max_ms",
+                r#""ledger_dispatch_max_ms": 7200001"#,
+            ),
+            (
+                "ledger_dispatch_max_ms",
+                r#""default_deadline_ms": 2000, "ledger_dispatch_max_ms": 1999"#,
+            ),
         ] {
             let hex = peer_key_hex();
             let json = format!(

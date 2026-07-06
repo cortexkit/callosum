@@ -19,7 +19,7 @@ use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
-use crate::profile::{valid_identifier, Peer};
+use crate::profile::{valid_identifier, valid_operation_name, Peer};
 use crate::strict_json::{self, StrictJsonError};
 
 /// Wire vocabulary for `execution_mode` (fed-wire §7.1). Closed set; an
@@ -51,8 +51,7 @@ impl WireExecutionMode {
 }
 
 /// Wire vocabulary for `concurrency` (fed-wire §7.1). Closed set; an unknown
-/// value drops the MODULE at translation (concurrency is a role-fidelity
-/// property — guessing one would misrepresent the remote module to subc).
+/// value drops the MODULE at translation when a tool surface is present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireConcurrency {
     Serial,
@@ -79,13 +78,50 @@ impl WireConcurrency {
     }
 }
 
+/// Wire vocabulary for management operation mutability (fed-wire §7.1 r4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireOpKind {
+    Query,
+    Mutate,
+}
+
+impl WireOpKind {
+    fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "query" => Self::Query,
+            "mutate" => Self::Mutate,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Mutate => "mutate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManagementSurface {
+    pub operations: Vec<ManagementOp>,
+    pub config_schema: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagementOp {
+    pub name: String,
+    pub kind: WireOpKind,
+}
+
 /// A translated (already filtered) remote module entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteModule {
     pub module_id: String,
     pub module_version: String,
-    pub concurrency: WireConcurrency,
+    pub concurrency: Option<WireConcurrency>,
     pub tools: Vec<RemoteTool>,
+    pub management: Option<ManagementSurface>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,8 +139,9 @@ pub struct RemoteTool {
 pub struct LocalModule {
     pub module_id: String,
     pub module_version: String,
-    pub concurrency: WireConcurrency,
+    pub concurrency: Option<WireConcurrency>,
     pub tools: Vec<LocalTool>,
+    pub management: Option<ManagementSurface>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,44 +154,89 @@ pub struct LocalTool {
 
 /// Serving side (§7.2 before-send): the exposed snapshot body for `peer`.
 ///
-/// Only tools in the peer's allowlist appear; modules with zero exposed tools
-/// are absent entirely. The output is the §7.1 body, ready to serialize.
-pub fn build_snapshot(local: &[LocalModule], peer: &Peer) -> Value {
+/// Only surfaces in the peer's allowlist appear. Modules with zero exposed
+/// tools AND zero exposed operations are absent entirely. `management` is
+/// omitted when the peer did not advertise `mgmt-v1`.
+pub fn build_snapshot(local: &[LocalModule], peer: &Peer, peer_mgmt_v1: bool) -> Value {
     let exposed_modules = peer.exposed_modules();
     let mut modules = Vec::new();
     for module in local {
         if !exposed_modules.contains(module.module_id.as_str()) {
             continue;
         }
+
         let tools: Vec<Value> = module
             .tools
             .iter()
-            .filter(|t| peer.exposes(&module.module_id, &t.name))
-            .map(|t| {
+            .filter(|tool| peer.exposes_tool(&module.module_id, &tool.name))
+            .map(|tool| {
                 let mut obj = Map::new();
-                obj.insert("name".into(), Value::String(t.name.clone()));
-                if let Some(d) = &t.description {
-                    obj.insert("description".into(), Value::String(d.clone()));
+                obj.insert("name".into(), Value::String(tool.name.clone()));
+                if let Some(description) = &tool.description {
+                    obj.insert("description".into(), Value::String(description.clone()));
                 }
                 obj.insert(
                     "execution_mode".into(),
-                    Value::String(t.execution_mode.as_str().into()),
+                    Value::String(tool.execution_mode.as_str().into()),
                 );
-                obj.insert("schema".into(), t.schema.clone());
+                obj.insert("schema".into(), tool.schema.clone());
                 Value::Object(obj)
             })
             .collect();
-        // A module can be in the allowlist yet expose zero of ITS tools when
-        // the allowlisted tool vanished locally; skip it then too.
-        if tools.is_empty() {
+
+        let management = if peer_mgmt_v1 {
+            module.management.as_ref().and_then(|surface| {
+                let operations: Vec<Value> = surface
+                    .operations
+                    .iter()
+                    .filter(|op| peer.exposes_operation(&module.module_id, &op.name))
+                    .map(|op| {
+                        json!({
+                            "name": op.name,
+                            "kind": op.kind.as_str(),
+                        })
+                    })
+                    .collect();
+                if operations.is_empty() {
+                    None
+                } else {
+                    Some(json!({
+                        "operations": operations,
+                        "config_schema": surface.config_schema.clone(),
+                    }))
+                }
+            })
+        } else {
+            None
+        };
+
+        if tools.is_empty() && management.is_none() {
             continue;
         }
-        modules.push(json!({
-            "module_id": module.module_id,
-            "module_version": module.module_version,
-            "concurrency": module.concurrency.as_str(),
-            "tools": tools,
-        }));
+
+        let mut obj = Map::new();
+        obj.insert("module_id".into(), Value::String(module.module_id.clone()));
+        obj.insert(
+            "module_version".into(),
+            Value::String(module.module_version.clone()),
+        );
+        if !tools.is_empty() {
+            obj.insert(
+                "concurrency".into(),
+                Value::String(
+                    module
+                        .concurrency
+                        .expect("tool surface requires concurrency")
+                        .as_str()
+                        .into(),
+                ),
+            );
+            obj.insert("tools".into(), Value::Array(tools));
+        }
+        if let Some(management) = management {
+            obj.insert("management".into(), management);
+        }
+        modules.push(Value::Object(obj));
     }
     json!({ "modules": modules })
 }
@@ -165,10 +247,11 @@ pub fn build_snapshot(local: &[LocalModule], peer: &Peer) -> Value {
 /// Drop rules (fed-wire §7.1–§7.2):
 /// - unknown FIELDS anywhere → ignored (additive evolution),
 /// - unknown `execution_mode` / non-string name / bad identifier → drop TOOL,
-/// - unknown `concurrency` / bad module_id / non-object shape → drop MODULE,
-/// - duplicate module_ids or duplicate tool names in one module → reject the
-///   WHOLE snapshot (protocol violation: two implementations must never
-///   expose different surfaces from the same bytes).
+/// - unknown `kind` / non-string name / bad operation name → drop OPERATION,
+/// - unknown `concurrency` / bad module_id / invalid conditional tool shape /
+///   non-object shape → drop MODULE,
+/// - duplicate module_ids / duplicate tool names / duplicate operation names
+///   in one module → reject the WHOLE snapshot.
 pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError> {
     let doc = strict_json::parse(body).map_err(CatalogError::Json)?;
     let modules_raw = doc
@@ -187,77 +270,146 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
             continue;
         };
         if !valid_identifier(module_id) {
-            continue; // includes ':'-bearing and oversized ids (§7.1)
+            continue; // includes ':'-bearing, dotted, and oversized ids (§7.1)
         }
         if !seen_module_ids.insert(module_id.to_string()) {
             return Err(CatalogError::DuplicateModule {
                 module_id: module_id.to_string(),
             });
         }
-        let Some(concurrency) = obj
-            .get("concurrency")
-            .and_then(Value::as_str)
-            .and_then(WireConcurrency::from_str)
-        else {
-            continue; // unknown concurrency: drop module (role fidelity)
-        };
+
         let module_version = obj
             .get("module_version")
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
 
-        let Some(tools_raw) = obj.get("tools").and_then(Value::as_array) else {
-            continue;
-        };
-        let mut seen_tool_names: HashSet<String> = HashSet::new();
-        let mut tools = Vec::new();
-        for tool in tools_raw {
-            let Some(tool_obj) = tool.as_object() else {
-                continue; // non-object tool: drop tool
-            };
-            let Some(name) = tool_obj.get("name").and_then(Value::as_str) else {
+        let tools_present = obj.contains_key("tools");
+        let concurrency_present = obj.contains_key("concurrency");
+        let (concurrency, tools) = if tools_present || concurrency_present {
+            let Some(tools_raw) = obj.get("tools").and_then(Value::as_array) else {
                 continue;
             };
-            if !valid_identifier(name) {
-                continue;
-            }
-            if !seen_tool_names.insert(name.to_string()) {
-                return Err(CatalogError::DuplicateTool {
-                    module_id: module_id.to_string(),
-                    tool: name.to_string(),
+            let Some(concurrency) = obj
+                .get("concurrency")
+                .and_then(Value::as_str)
+                .and_then(WireConcurrency::from_str)
+            else {
+                continue; // concurrency is required with the tool surface
+            };
+            let mut seen_tool_names: HashSet<String> = HashSet::new();
+            let mut tools = Vec::new();
+            for tool in tools_raw {
+                let Some(tool_obj) = tool.as_object() else {
+                    continue; // non-object tool: drop tool
+                };
+                let Some(name) = tool_obj.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !valid_identifier(name) {
+                    continue;
+                }
+                if !seen_tool_names.insert(name.to_string()) {
+                    return Err(CatalogError::DuplicateTool {
+                        module_id: module_id.to_string(),
+                        tool: name.to_string(),
+                    });
+                }
+                let Some(execution_mode) = tool_obj
+                    .get("execution_mode")
+                    .and_then(Value::as_str)
+                    .and_then(WireExecutionMode::from_str)
+                else {
+                    continue; // unknown execution_mode: drop tool
+                };
+                let description = tool_obj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let schema = tool_obj.get("schema").cloned().unwrap_or(json!({}));
+                tools.push(RemoteTool {
+                    name: name.to_string(),
+                    description,
+                    execution_mode,
+                    schema,
                 });
             }
-            let Some(execution_mode) = tool_obj
-                .get("execution_mode")
-                .and_then(Value::as_str)
-                .and_then(WireExecutionMode::from_str)
-            else {
-                continue; // unknown execution_mode: drop tool
+            let concurrency = if tools.is_empty() {
+                None
+            } else {
+                Some(concurrency)
             };
-            let description = tool_obj
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let schema = tool_obj.get("schema").cloned().unwrap_or(json!({}));
-            tools.push(RemoteTool {
-                name: name.to_string(),
-                description,
-                execution_mode,
-                schema,
-            });
-        }
-        // A module whose tools all dropped still re-exports (empty provider)?
-        // No: an empty provides list serves nothing — drop the module. If the
-        // peer later exposes a tool we understand, a fresh snapshot arrives.
-        if tools.is_empty() {
+            (concurrency, tools)
+        } else {
+            (None, Vec::new())
+        };
+
+        let management = if let Some(raw_management) = obj.get("management") {
+            if let Some(management_obj) = raw_management.as_object() {
+                if let Some(operations_raw) =
+                    management_obj.get("operations").and_then(Value::as_array)
+                {
+                    let mut seen_operations: HashSet<String> = HashSet::new();
+                    let mut operations = Vec::new();
+                    for operation in operations_raw {
+                        let Some(operation_obj) = operation.as_object() else {
+                            continue; // non-object op: drop op
+                        };
+                        let Some(name) = operation_obj.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if !valid_operation_name(name) {
+                            continue;
+                        }
+                        let Some(kind) = operation_obj
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .and_then(WireOpKind::from_str)
+                        else {
+                            continue; // unknown kind: drop op
+                        };
+                        if !seen_operations.insert(name.to_string()) {
+                            return Err(CatalogError::DuplicateOperation {
+                                module_id: module_id.to_string(),
+                                operation: name.to_string(),
+                            });
+                        }
+                        operations.push(ManagementOp {
+                            name: name.to_string(),
+                            kind,
+                        });
+                    }
+                    if operations.is_empty() {
+                        None
+                    } else {
+                        Some(ManagementSurface {
+                            operations,
+                            config_schema: management_obj
+                                .get("config_schema")
+                                .cloned()
+                                .unwrap_or(json!({})),
+                        })
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if tools.is_empty() && management.is_none() {
             continue;
         }
+
         modules.push(RemoteModule {
             module_id: module_id.to_string(),
             module_version,
             concurrency,
             tools,
+            management,
         });
     }
     Ok(modules)
@@ -267,8 +419,17 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
 pub enum CatalogError {
     Json(StrictJsonError),
     MissingModules,
-    DuplicateModule { module_id: String },
-    DuplicateTool { module_id: String, tool: String },
+    DuplicateModule {
+        module_id: String,
+    },
+    DuplicateTool {
+        module_id: String,
+        tool: String,
+    },
+    DuplicateOperation {
+        module_id: String,
+        operation: String,
+    },
 }
 
 impl std::fmt::Display for CatalogError {
@@ -282,6 +443,13 @@ impl std::fmt::Display for CatalogError {
             Self::DuplicateTool { module_id, tool } => {
                 write!(f, "catalog repeats tool '{tool}' in module '{module_id}'")
             }
+            Self::DuplicateOperation {
+                module_id,
+                operation,
+            } => write!(
+                f,
+                "catalog repeats operation '{operation}' in module '{module_id}'"
+            ),
         }
     }
 }
@@ -294,13 +462,9 @@ mod tests {
     use crate::identity::DeviceKeypair;
     use crate::profile::Profile;
 
-    fn peer_with_expose(expose: &[(&str, &str)]) -> Peer {
+    fn peer_with_expose(expose_json: &[&str]) -> Peer {
         let own = DeviceKeypair::generate().unwrap().public();
         let peer_hex = DeviceKeypair::generate().unwrap().public().to_hex();
-        let expose_json: Vec<String> = expose
-            .iter()
-            .map(|(m, t)| format!(r#"{{ "module": "{m}", "tool": "{t}" }}"#))
-            .collect();
         let json = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
@@ -321,7 +485,7 @@ mod tests {
             LocalModule {
                 module_id: "stub".into(),
                 module_version: "1.0.0".into(),
-                concurrency: WireConcurrency::StatelessParallel,
+                concurrency: Some(WireConcurrency::StatelessParallel),
                 tools: vec![
                     LocalTool {
                         name: "stub_echo".into(),
@@ -336,33 +500,61 @@ mod tests {
                         schema: json!({"type": "object"}),
                     },
                 ],
+                management: Some(ManagementSurface {
+                    operations: vec![
+                        ManagementOp {
+                            name: "usage.get".into(),
+                            kind: WireOpKind::Query,
+                        },
+                        ManagementOp {
+                            name: "usage.reset".into(),
+                            kind: WireOpKind::Mutate,
+                        },
+                    ],
+                    config_schema: json!({"type": "object", "properties": {"limit": {"type": "integer"}}}),
+                }),
             },
             LocalModule {
                 module_id: "aft".into(),
                 module_version: "0.39.2".into(),
-                concurrency: WireConcurrency::ModuleManaged,
+                concurrency: Some(WireConcurrency::ModuleManaged),
                 tools: vec![LocalTool {
                     name: "read".into(),
                     description: None,
                     execution_mode: WireExecutionMode::Pure,
                     schema: json!({"type": "object"}),
                 }],
+                management: None,
+            },
+            LocalModule {
+                module_id: "quota".into(),
+                module_version: "2.0.0".into(),
+                concurrency: None,
+                tools: vec![],
+                management: Some(ManagementSurface {
+                    operations: vec![ManagementOp {
+                        name: "usage.get".into(),
+                        kind: WireOpKind::Query,
+                    }],
+                    config_schema: json!({"type": "object", "properties": {"window": {"type": "string"}}}),
+                }),
             },
         ]
     }
 
     #[test]
     fn snapshot_contains_only_exposed_tools_and_modules() {
-        let peer = peer_with_expose(&[("stub", "stub_echo")]);
-        let snapshot = build_snapshot(&local_catalog(), &peer);
+        let peer = peer_with_expose(&[r#"{ "module": "stub", "tool": "stub_echo" }"#]);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true);
 
         let modules = snapshot["modules"].as_array().unwrap();
-        // aft has no exposed tools → absent entirely (invisible, not refused).
+        // aft has no exposed tools and no management exposure → absent entirely.
         assert_eq!(modules.len(), 1);
         assert_eq!(modules[0]["module_id"], "stub");
         let tools = modules[0]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "stub_echo");
+        assert!(modules[0].get("management").is_none());
         // stub_hidden must not leak in any field.
         assert!(!snapshot.to_string().contains("stub_hidden"));
     }
@@ -370,37 +562,79 @@ mod tests {
     #[test]
     fn deny_all_peer_gets_empty_snapshot() {
         let peer = peer_with_expose(&[]);
-        let snapshot = build_snapshot(&local_catalog(), &peer);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true);
         assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
     }
 
     #[test]
+    fn management_snapshot_is_feature_gated_and_management_only_modules_can_survive() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "tool": "stub_echo" }"#,
+            r#"{ "module": "quota", "operation": "usage.get" }"#,
+        ]);
+
+        let without_mgmt = build_snapshot(&local_catalog(), &peer, false);
+        let without_mgmt_modules = without_mgmt["modules"].as_array().unwrap();
+        assert_eq!(without_mgmt_modules.len(), 1);
+        assert_eq!(without_mgmt_modules[0]["module_id"], "stub");
+        assert!(without_mgmt_modules[0].get("management").is_none());
+
+        let with_mgmt = build_snapshot(&local_catalog(), &peer, true);
+        let modules = with_mgmt["modules"].as_array().unwrap();
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[0]["module_id"], "stub");
+        assert_eq!(modules[1]["module_id"], "quota");
+        assert!(modules[1].get("concurrency").is_none());
+        assert!(modules[1].get("tools").is_none());
+        assert_eq!(
+            modules[1]["management"]["operations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn own_snapshot_round_trips_through_translate() {
-        let peer = peer_with_expose(&[("stub", "stub_echo"), ("aft", "read")]);
-        let snapshot = build_snapshot(&local_catalog(), &peer);
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "tool": "stub_echo" }"#,
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            r#"{ "module": "aft", "tool": "read" }"#,
+            r#"{ "module": "quota", "operation": "usage.get" }"#,
+        ]);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true);
         let body = serde_json::to_vec(&snapshot).unwrap();
 
         let translated = translate_snapshot(&body).expect("own snapshot translates");
-        assert_eq!(translated.len(), 2);
+        assert_eq!(translated.len(), 3);
         assert_eq!(translated[0].module_id, "stub");
         assert_eq!(
             translated[0].concurrency,
-            WireConcurrency::StatelessParallel
+            Some(WireConcurrency::StatelessParallel)
         );
         assert_eq!(translated[0].tools[0].name, "stub_echo");
         assert_eq!(
-            translated[0].tools[0].execution_mode,
-            WireExecutionMode::Pure
+            translated[0].management.as_ref().unwrap().operations[0].name,
+            "usage.get"
         );
         assert_eq!(translated[1].module_id, "aft");
+        assert_eq!(translated[1].management, None);
+        assert_eq!(translated[2].module_id, "quota");
+        assert_eq!(translated[2].concurrency, None);
+        assert!(translated[2].tools.is_empty());
+        assert_eq!(
+            translated[2].management.as_ref().unwrap().config_schema["properties"]["window"]
+                ["type"],
+            "string"
+        );
     }
 
-    /// GOLDEN FUTURE-VOCABULARY FIXTURE (broker-demanded): a catalog from a
-    /// hypothetical newer peer — unknown execution_mode variant, unknown
-    /// concurrency, unknown role-like and top-level fields, module ids that
-    /// violate v1 rules. The filtered typed result must build, keeping
-    /// exactly the v1-understandable subset. This is the §6.5 property that
-    /// gets exercised for real the first time one side upgrades first.
+    /// GOLDEN FUTURE-VOCABULARY FIXTURE: a catalog from a hypothetical newer
+    /// peer — unknown execution_mode variant, unknown concurrency, extra
+    /// role-like and top-level fields, management ops with future kinds, and
+    /// module ids that violate v1 rules. The filtered typed result must build,
+    /// keeping exactly the v1-understandable subset.
     #[test]
     fn future_vocabulary_catalog_translates_to_the_v1_subset() {
         let body = br#"{
@@ -434,7 +668,38 @@ mod tests {
                   "execution_mode": "mutating",
                   "schema": {"type": "object", "properties": {"x": {"type": "string"}}}
                 }
-              ]
+              ],
+              "management": {
+                "operations": [
+                  {"name": "usage.get", "kind": "query"},
+                  {"name": "usage.future", "kind": "stream"},
+                  {"name": "bad:name", "kind": "mutate"},
+                  {"name": "usage.reset", "kind": "mutate"}
+                ],
+                "config_schema": {"type": "object", "properties": {"limit": {"type": "integer"}}}
+              }
+            },
+            {
+              "module_id": "quota",
+              "module_version": "9.0.0",
+              "management": {
+                "operations": [
+                  {"name": "usage.get", "kind": "query"},
+                  {"name": "usage.reset", "kind": "mutate"}
+                ],
+                "config_schema": {"type": "object"}
+              }
+            },
+            {
+              "module_id": "ops_all_drop",
+              "module_version": "9.0.0",
+              "management": {
+                "operations": [
+                  {"name": "bad:name", "kind": "query"},
+                  {"name": "usage.future", "kind": "stream"}
+                ],
+                "config_schema": {}
+              }
             },
             {
               "module_id": "exotic",
@@ -467,23 +732,41 @@ mod tests {
 
         let translated = translate_snapshot(body).expect("future vocabulary must not fail decode");
 
-        // Only `modern` survives: `exotic` dropped (unknown concurrency),
-        // the `fed:`-injection id dropped (identifier rules), the non-object
-        // dropped, `all_tools_unknown` dropped (zero surviving tools).
-        assert_eq!(translated.len(), 1);
+        // `modern` survives with the v1-understandable tool and management
+        // subset; `quota` survives as management-only; the rest drop.
+        assert_eq!(translated.len(), 2);
+
         let modern = &translated[0];
         assert_eq!(modern.module_id, "modern");
-        assert_eq!(modern.concurrency, WireConcurrency::ModuleManaged);
-
-        // classic_tool + mutator survive; streaming_tool (unknown mode) and
-        // bad:name (identifier) dropped.
-        let names: Vec<&str> = modern.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["classic_tool", "mutator"]);
+        assert_eq!(modern.concurrency, Some(WireConcurrency::ModuleManaged));
+        let tool_names: Vec<&str> = modern.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(tool_names, vec!["classic_tool", "mutator"]);
+        let operations = modern.management.as_ref().unwrap();
+        let operation_names: Vec<&str> = operations
+            .operations
+            .iter()
+            .map(|op| op.name.as_str())
+            .collect();
+        assert_eq!(operation_names, vec!["usage.get", "usage.reset"]);
         assert_eq!(
             modern.tools[1].description.as_deref(),
             Some("writes things")
         );
         assert_eq!(modern.tools[1].schema["properties"]["x"]["type"], "string");
+
+        let quota = &translated[1];
+        assert_eq!(quota.module_id, "quota");
+        assert_eq!(quota.concurrency, None);
+        assert!(quota.tools.is_empty());
+        let quota_ops: Vec<&str> = quota
+            .management
+            .as_ref()
+            .unwrap()
+            .operations
+            .iter()
+            .map(|op| op.name.as_str())
+            .collect();
+        assert_eq!(quota_ops, vec!["usage.get", "usage.reset"]);
     }
 
     #[test]
@@ -520,6 +803,32 @@ mod tests {
             Err(CatalogError::DuplicateTool {
                 module_id: "m".to_string(),
                 tool: "a".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn duplicate_operation_names_reject_the_whole_snapshot() {
+        let body = br#"{
+          "modules": [
+            {
+              "module_id": "m",
+              "module_version": "1",
+              "management": {
+                "operations": [
+                  {"name": "usage.get", "kind": "query"},
+                  {"name": "usage.get", "kind": "mutate"}
+                ],
+                "config_schema": {}
+              }
+            }
+          ]
+        }"#;
+        assert_eq!(
+            translate_snapshot(body),
+            Err(CatalogError::DuplicateOperation {
+                module_id: "m".to_string(),
+                operation: "usage.get".to_string()
             })
         );
     }
