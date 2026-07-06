@@ -12,41 +12,67 @@
 //!   never re-mint a value (restart skips to the persisted block boundary).
 //! - **audit log** (fed-wire §8.4): hash-chained rows, one per inbound call,
 //!   carrying identities and decision codes but never arguments or results.
+//! - **origin send-log** (fed-wire §8.8): one row per ledgered mutating call,
+//!   durable before network send and durably settled before the local reply.
 
 use std::sync::Mutex;
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
+use fed_core::frame::EffectRef;
 
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-        CREATE TABLE fed_identity (
-            id INTEGER PRIMARY KEY CHECK (id = 0),
-            incarnation TEXT NOT NULL
-        );
-        CREATE TABLE fed_counters (
-            name TEXT PRIMARY KEY,
-            reserved INTEGER NOT NULL
-        );
-        CREATE TABLE fed_audit (
-            row_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts_unix_ms INTEGER NOT NULL,
-            peer_fingerprint TEXT NOT NULL,
-            incarnation TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            module TEXT NOT NULL,
-            tool TEXT NOT NULL,
-            decision TEXT NOT NULL,
-            outcome TEXT,
-            duration_ms INTEGER,
-            prev_hash TEXT NOT NULL,
-            row_hash TEXT NOT NULL
-        );
-    ",
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        statements: "
+            CREATE TABLE fed_identity (
+                id INTEGER PRIMARY KEY CHECK (id = 0),
+                incarnation TEXT NOT NULL
+            );
+            CREATE TABLE fed_counters (
+                name TEXT PRIMARY KEY,
+                reserved INTEGER NOT NULL
+            );
+            CREATE TABLE fed_audit (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_unix_ms INTEGER NOT NULL,
+                peer_fingerprint TEXT NOT NULL,
+                incarnation TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                module TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                outcome TEXT,
+                duration_ms INTEGER,
+                prev_hash TEXT NOT NULL,
+                row_hash TEXT NOT NULL
+            );
+        ",
+    },
+    Migration {
+        version: 2,
+        statements: "
+            CREATE TABLE send_log (
+                incarnation TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                peer_fp TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('intent', 'sent', 'recorded', 'not_sent', 'ambiguous')),
+                module TEXT NOT NULL,
+                name TEXT NOT NULL,
+                mutating INTEGER NOT NULL CHECK (mutating IN (0, 1)),
+                outcome_kind TEXT NULL,
+                outcome_body BLOB NULL,
+                created_ms INTEGER NOT NULL,
+                settled_ms INTEGER NULL,
+                PRIMARY KEY (incarnation, seq)
+            );
+            CREATE INDEX send_log_peer_seq ON send_log (peer_fp, incarnation, seq);
+            CREATE INDEX send_log_unsettled ON send_log (state, peer_fp, incarnation, seq);
+        ",
+    },
+];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
 /// initial `allowed` append and set by [`FedStore::settle_audit`] when the
@@ -63,6 +89,22 @@ pub struct AuditEvent {
     pub decision: String,
     pub outcome: Option<String>,
     pub duration_ms: Option<u64>,
+}
+
+/// Durable origin-side row for one ledgered mutating call (fed-wire §8.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendLogRow {
+    pub incarnation: String,
+    pub seq: u64,
+    pub peer_fp: String,
+    pub state: String,
+    pub module: String,
+    pub name: String,
+    pub mutating: bool,
+    pub outcome_kind: Option<String>,
+    pub outcome_body: Option<Vec<u8>>,
+    pub created_ms: u64,
+    pub settled_ms: Option<u64>,
 }
 
 /// The fed-module's lease-guarded, migrated store.
@@ -253,6 +295,160 @@ impl FedStore {
             })
         })
     }
+
+    /// Insert the durable origin intent before the first network write.
+    ///
+    /// `cortexkit-store` exposes the same SQLite autocommit boundary used by the
+    /// audit chain and reserved counters; a successful return from `with_conn`
+    /// means the statement committed under that durability regime.
+    pub fn send_log_intent(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        module: &str,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        let created_ms = now_unix_ms();
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO send_log
+                 (incarnation, seq, peer_fp, state, module, name, mutating,
+                  outcome_kind, outcome_body, created_ms, settled_ms)
+                 VALUES (?1, ?2, ?3, 'intent', ?4, ?5, 1, NULL, NULL, ?6, NULL)",
+                rusqlite::params![
+                    effect.incarnation,
+                    effect.seq as i64,
+                    peer_fp,
+                    module,
+                    name,
+                    created_ms as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Mark a mutating effect as queued to the peer. Durability is intentionally
+    /// not stronger than the normal commit because recovery treats `intent` and
+    /// `sent` identically.
+    pub fn send_log_mark_sent(&self, effect: &EffectRef) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE send_log SET state = 'sent'
+                 WHERE incarnation = ?1 AND seq = ?2 AND state = 'intent'",
+                rusqlite::params![effect.incarnation, effect.seq as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Durable terminal settlement before the local caller can observe a reply.
+    pub fn send_log_settle(
+        &self,
+        effect: &EffectRef,
+        outcome_kind: &str,
+        outcome_body: &[u8],
+    ) -> Result<(), StoreError> {
+        let settled_ms = now_unix_ms();
+        self.store.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE send_log
+                 SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4, settled_ms = ?5
+                 WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
+                rusqlite::params![
+                    effect.incarnation,
+                    effect.seq as i64,
+                    outcome_kind,
+                    outcome_body,
+                    settled_ms as i64,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    /// Non-terminal rows (`intent` or `sent`) consumed by the recovery slice.
+    pub fn send_log_unsettled(&self) -> Result<Vec<SendLogRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT incarnation, seq, peer_fp, state, module, name, mutating,
+                        outcome_kind, outcome_body, created_ms, settled_ms
+                 FROM send_log
+                 WHERE state IN ('intent', 'sent')
+                 ORDER BY peer_fp ASC, incarnation ASC, seq ASC",
+            )?;
+            let rows = stmt
+                .query_map([], row_to_send_log)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn send_log_get(&self, effect: &EffectRef) -> Result<Option<SendLogRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT incarnation, seq, peer_fp, state, module, name, mutating,
+                        outcome_kind, outcome_body, created_ms, settled_ms
+                 FROM send_log
+                 WHERE incarnation = ?1 AND seq = ?2",
+                rusqlite::params![effect.incarnation, effect.seq as i64],
+                row_to_send_log,
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+    }
+
+    /// Highest destination-scoped settled mutating seq for the peer.
+    ///
+    /// The sequence counter is global, so gaps for other peers are irrelevant:
+    /// among this peer's send-log rows, the watermark advances through the
+    /// ordered terminal prefix and stops at the first non-terminal row.
+    pub fn send_log_settled_watermark(
+        &self,
+        peer_fp: &str,
+    ) -> Result<Option<EffectRef>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT incarnation, seq, state
+                 FROM send_log
+                 WHERE peer_fp = ?1 AND mutating = 1
+                 ORDER BY seq ASC",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![peer_fp])?;
+            let mut watermark: Option<EffectRef> = None;
+            while let Some(row) = rows.next()? {
+                let state: String = row.get(2)?;
+                if !is_terminal_send_log_state(&state) {
+                    break;
+                }
+                watermark = Some(EffectRef {
+                    incarnation: row.get(0)?,
+                    seq: row.get::<_, i64>(1)? as u64,
+                });
+            }
+            Ok(watermark)
+        })
+    }
+
+    pub fn send_log_has_unsettled_for_peer(&self, peer_fp: &str) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM send_log
+                     WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
+                 )",
+                rusqlite::params![peer_fp],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+        })
+    }
 }
 
 /// Read a counter's persisted reservation high-water (0 when never reserved).
@@ -264,6 +460,33 @@ fn load_reserved(store: &SqliteStore, name: &str) -> Result<u64, StoreError> {
             |r| r.get::<_, i64>(0).map(|v| v as u64),
         )
     })
+}
+
+fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
+    Ok(SendLogRow {
+        incarnation: row.get(0)?,
+        seq: row.get::<_, i64>(1)? as u64,
+        peer_fp: row.get(2)?,
+        state: row.get(3)?,
+        module: row.get(4)?,
+        name: row.get(5)?,
+        mutating: row.get::<_, i64>(6)? != 0,
+        outcome_kind: row.get(7)?,
+        outcome_body: row.get(8)?,
+        created_ms: row.get::<_, i64>(9)? as u64,
+        settled_ms: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+    })
+}
+
+fn is_terminal_send_log_state(state: &str) -> bool {
+    matches!(state, "recorded" | "not_sent" | "ambiguous")
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 const GENESIS_HASH: &str = "fed-audit-genesis";
@@ -288,6 +511,51 @@ fn hash_row(prev_hash: &str, event: &AuditEvent) -> String {
     feed(event.outcome.as_deref().unwrap_or(""));
     feed(&event.duration_ms.map(|d| d.to_string()).unwrap_or_default());
     hex::encode(hasher.finalize())
+}
+
+#[cfg(any(test, feature = "fault-hooks"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FaultPoint {
+    AfterIntentFsyncBeforeSend,
+    AfterSendBeforeMarkSent,
+    AfterTerminalBeforeSettle,
+}
+
+#[cfg(any(test, feature = "fault-hooks"))]
+pub struct FaultHooks;
+
+#[cfg(any(test, feature = "fault-hooks"))]
+impl FaultHooks {
+    pub fn arm(point: FaultPoint) {
+        fault_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(point);
+    }
+
+    pub fn clear() {
+        fault_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub fn check(point: FaultPoint) {
+        let armed = fault_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&point);
+        if armed {
+            panic!("fed-module fault hook fired at {point:?}");
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fault-hooks"))]
+fn fault_registry() -> &'static Mutex<std::collections::HashSet<FaultPoint>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<std::collections::HashSet<FaultPoint>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
 #[cfg(test)]
@@ -480,6 +748,113 @@ mod tests {
             store.verify_audit_chain().unwrap(),
             Some(2),
             "verifier must pinpoint the tampered row"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn send_log_intent_survives_reopen() {
+        let dir = temp_dir("send-log-reopen");
+        let desc = descriptor(&dir);
+        let effect = EffectRef {
+            incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+            seq: 7,
+        };
+
+        {
+            let store = FedStore::open(&desc).unwrap();
+            store
+                .send_log_intent("peer-a", &effect, "remote", "mutate")
+                .unwrap();
+        }
+
+        let store = FedStore::open(&desc).unwrap();
+        let row = store.send_log_get(&effect).unwrap().unwrap();
+        assert_eq!(row.state, "intent");
+        assert_eq!(row.peer_fp, "peer-a");
+        assert_eq!(row.module, "remote");
+        assert_eq!(row.name, "mutate");
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn send_log_unsettled_returns_only_intent_and_sent() {
+        let dir = temp_dir("send-log-unsettled");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let intent = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        let sent = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 2,
+        };
+        let recorded = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 3,
+        };
+
+        store
+            .send_log_intent("peer-a", &intent, "remote", "mutate")
+            .unwrap();
+        store
+            .send_log_intent("peer-a", &sent, "remote", "mutate")
+            .unwrap();
+        store.send_log_mark_sent(&sent).unwrap();
+        store
+            .send_log_intent("peer-a", &recorded, "remote", "mutate")
+            .unwrap();
+        store.send_log_settle(&recorded, "response", b"ok").unwrap();
+
+        let unsettled = store.send_log_unsettled().unwrap();
+        assert_eq!(unsettled.len(), 2);
+        assert_eq!(unsettled[0].seq, intent.seq);
+        assert_eq!(unsettled[0].state, "intent");
+        assert_eq!(unsettled[1].seq, sent.seq);
+        assert_eq!(unsettled[1].state, "sent");
+        assert_eq!(
+            store.send_log_settled_watermark("peer-a").unwrap(),
+            None,
+            "the first unsettled row holds the watermark back"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn send_log_watermark_ignores_gaps_for_other_peers() {
+        let dir = temp_dir("send-log-watermark");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let a1 = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        let b2 = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 2,
+        };
+        let a3 = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 3,
+        };
+
+        for (peer, effect) in [("peer-a", &a1), ("peer-b", &b2), ("peer-a", &a3)] {
+            store
+                .send_log_intent(peer, effect, "remote", "mutate")
+                .unwrap();
+            store.send_log_mark_sent(effect).unwrap();
+            store.send_log_settle(effect, "response", b"ok").unwrap();
+        }
+
+        assert_eq!(
+            store.send_log_settled_watermark("peer-a").unwrap(),
+            Some(a3)
+        );
+        assert_eq!(
+            store.send_log_settled_watermark("peer-b").unwrap(),
+            Some(b2)
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
