@@ -1,8 +1,8 @@
 # fed-wire — the InterSUBC peer protocol (v1 draft)
 
-**Status:** r3 — GATED (adversarial Oracle pass: 13 findings folded in r2; broker gate PASS with 3 pins folded here: subscription-class calls refused at origin in phase 1, origin-minted deadline from `default_deadline_ms`, header wording). This is the implementation contract for phase 1.
-**Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), `docs/charter.md` (phase-1 scope).
-**Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding, keepalive/partition. Phase-1 surface only; phase-3 ledger ops get reserved type space and a negotiation mechanism, not definitions.
+**Status:** r4 — DRAFT (extends the gated r3 with the phase-2 vocabulary: ManagementSurface catalog entries + `surface` call discriminator behind `mgmt-v1`, and the design-§6.1 effect ledger — `mutating` marker, `effect_status`/`effect_status_result`, `confirmed_watermark`, §8.8 — behind `effects-v1`). r3 semantics are unchanged: an r4 peer speaking to an r3 peer emits exactly the r3 wire.
+**Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), `docs/charter.md`, `docs/phase-2-plan.md` (slice A).
+**Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding (tool + management surfaces), the at-most-once effect ledger, keepalive/partition.
 
 Conventions: MUST/SHOULD/MAY per RFC 2119. "Origin" = the side forwarding a local consumer's call out; "serving" = the side executing it against its local subc. Every session is bidirectional — each side is origin for its own outbound calls and serving for the peer's.
 
@@ -122,8 +122,12 @@ All JSON integers in fed headers/bodies MUST be non-negative integers < 2^53 (sa
 | `call` | origin → serving | opaque | tool-call forward (§8) |
 | `call_frame` | serving → origin | opaque | response/error/progress relay (§8) |
 | `call_cancel` | origin → serving | none | best-effort cancel (§8.6) |
+| `effect_status` | origin → serving | none | ledger query for one effect (§8.8; requires `effects-v1`) |
+| `effect_status_result` | serving → origin | opaque¹ | recorded outcome / not-found / expired (§8.8; requires `effects-v1`) |
 
-Reserved type names (MUST NOT be reused for anything else): `effect_status`, `ledger.*` (phase-3 at-most-once), `relay.*` (phase 4), `leaf.*` (phase 5).
+¹ `effect_status_result` carries a body only when `status:"recorded"` (the recorded terminal's body, verbatim); otherwise `body_len` MUST be 0.
+
+Reserved type names (MUST NOT be reused for anything else): `ledger.*`, `relay.*` (phase 4), `leaf.*` (phase 5).
 
 ## 6. hello — negotiation
 
@@ -143,7 +147,9 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 ```
 
 - **Version:** effective inner version = highest common entry of both `versions`. No common version → `bye {code:"fed_version_unsupported"}` + close (post-auth, so a typed error is safe — no oracle concern).
-- **Features:** capability-gated evolution, like subc's `control_ops`. A sender MUST NOT emit a non-v1-baseline type or field unless the peer advertised the governing feature. Phase 3 introduces `"ledger"` here rather than a version bump. Unknown feature strings are ignored.
+- **Features:** capability-gated evolution, like subc's `control_ops`. A sender MUST NOT emit a non-v1-baseline type or field unless the peer advertised the governing feature. Unknown feature strings are ignored. r4 defines two features:
+  - **`mgmt-v1`** — the peer understands ManagementSurface catalog entries (§7.1) and `surface:"management"` calls (§8.1). A sender never includes `management` entries in snapshots toward, or emits management calls toward, a peer without it.
+  - **`effects-v1`** — the peer implements the §8.8 effect ledger: the `mutating` call marker, `effect_status`/`effect_status_result`, and the `confirmed_watermark` field. A MUTATING call toward a peer without `effects-v1` is refused at the origin with `fed_effects_unsupported` — never sent unprotected. Pure calls interop with phase-1 peers unchanged.
 - **Limits:** effective `max_body_bytes` for each direction = the **receiver's advertised value** (sender enforces the peer's cap on send; receiver enforces its own on receive — the two views agree by construction). Same rule for `max_in_flight`. Defaults: 16 MiB, 64. Both are profile knobs per peer (§13); a sender with a payload over the peer's cap fails the call locally with `fed_body_too_large` — it MUST NOT transmit it.
 - **Valid ranges (hello is rejected outside them):** `max_body_bytes` ∈ [4096, 2^32−1]; `max_in_flight` ∈ [1, 4096]; `keepalive_interval_ms` ∈ [1000, 60000]; `versions` non-empty, ≤ 16 entries; `features` ≤ 64 entries; `incarnation` a UUID-format string; `device_name` ≤ 256 bytes. A hello outside these bounds gets `bye {code:"fed_limits_unsupported"}` + close — a peer advertising a 10^15 ms keepalive is asking to be unreapable, and the answer is no.
 - Until both hellos are processed, only `hello` may be sent. Calls/catalog before negotiation completes are a protocol violation.
@@ -169,18 +175,27 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
           "execution_mode": "pure",     // pure | mutating | unfenceable
           "schema": { /* JSON schema, verbatim */ }
         }
-      ]
+      ],
+      "management": {                  // r4, requires mgmt-v1; optional
+        "operations": [
+          { "name": "usage.get", "kind": "query" }   // shipped subc vocabulary: name + kind only
+        ],
+        "config_schema": { /* JSON schema, verbatim */ }
+      }
     }
   ]
 }
 ```
+
+**Conditional role shape (r4).** `tools` + `concurrency` are required iff the module carries a ToolProvider surface; `management` stands alone for management-only modules. A module MUST carry at least one surface (`tools` non-empty or `management.operations` non-empty after filtering) or it drops entirely. Drop granularity for management mirrors tools: unknown operation `kind` → drop the OPERATION; non-string/invalid operation `name` → drop the operation; all operations dropped → drop the `management` surface (the module survives if tools remain). `management` entries MUST NOT be sent to a peer that did not advertise `mgmt-v1` (receivers that never learned the field ignore it anyway — unknown-field rule — but omission keeps snapshots minimal and honest).
 
 - A receiver applies a snapshot iff `generation` exceeds the last applied generation for the peer's current incarnation; an unseen incarnation (peer's store was recreated) resets the expectation and any generation is accepted as the new baseline. Stale generations are ignored silently.
 - **Identifier validation (receiver, during §7.2 filtering):** `module_id` and tool `name` MUST be 1–128 bytes of printable ASCII excluding `:` and whitespace; entries failing this are dropped (module or tool respectively). **Duplicate `module_id`s in one snapshot, or duplicate tool names within one module, reject the whole snapshot** (protocol violation — a duplicate is never a legitimate encoding and last-wins/first-wins splits would let two implementations expose different surfaces from the same bytes).
 
 ### 7.2 Exposure filtering — both directions
 
-- **Before send (serving side of the future calls):** the snapshot contains **only** tools present in the profile's exposure allowlist for that peer, only modules with ≥ 1 exposed tool, and — phase 1 — only `ToolProvider` tools (ManagementSurface ops are never exported in v1). The unexposed surface is not merely refused at call time; it is **invisible**.
+- **Before send (serving side of the future calls):** the snapshot contains **only** surfaces present in the profile's exposure allowlist for that peer — tools on the `tool` axis, management operations on the `operation` axis (r4) — and only modules with ≥ 1 exposed surface entry. The unexposed surface is not merely refused at call time; it is **invisible**.
+- **Role fidelity (r4):** the re-exported subc manifest advertises exactly the surface kinds that survived filtering — ToolProvider iff any tools, ManagementSurface iff any operations. It never advertises a role the filter emptied, and never advertises capabilities the relay cannot honor (`emits_push` is always `false` in v1: the relay drops non-terminal push frames, §8.5).
 - **Before typed decode (receiving side):** the body is handled as a **raw JSON document** (design §6.5). The receiver filters and translates — drops unknown fields, unknown `execution_mode`/`concurrency` values (dropping the whole tool / module respectively), tools with non-string names, module ids containing `:` — and only then constructs the typed local `ModuleManifest` it HELLOs into its subc. A newer peer's vocabulary cannot fail a closed-enum decode because the closed enums are only ever built from the filtered document.
 
 ### 7.3 Local re-export (behavioral requirements on the receiver)
@@ -200,11 +215,17 @@ Header:
   "type": "call",
   "effect": { "incarnation": "6f0a…-uuid", "seq": 4711 },
   "module": "aft",            // bare remote module id (serving side's local id)
+  "surface": "tool",          // r4: "tool" | "management" — selects body contract + exposure axis
+  "mutating": false,          // r4, requires effects-v1: demands a ledger row before dispatch (§8.8)
+  "confirmed_watermark": { "incarnation": "6f0a…-uuid", "seq": 4600 },  // r4, optional, requires effects-v1 (§8.8)
   "deadline_ms": 300000       // relative budget from serving-side receipt
 }
 ```
 
-Body: the tool-call request body from the origin's loopback provider route, forwarded per §8.3.
+Body: the request body from the origin's loopback provider route, forwarded per §8.3.
+
+- **`surface` (r4).** `"tool"` → body is the v1 tool-call contract (`{name, arguments, …}`), exposure checked on the `tool` axis. `"management"` → body is the management contract (`{method, params}`), exposure checked on the `operation` axis against the parsed `method`; requires the serving peer to have advertised `mgmt-v1`. The field is REQUIRED on every call; a value outside the known set is refused with `fed_bad_call` (fail-closed — never guessed from body shape). Phase-1 peers never see it: an r4 origin talking to a peer whose hello lacked `mgmt-v1`/`effects-v1` omits all r4 fields and sends only `surface:"tool"`-semantics calls in r3 shape (no `surface` field at all); an r4 SERVING side treats an absent `surface` as `"tool"` (r3 compatibility — exactly the phase-1 wire).
+- **`mutating` (r4).** Set by the origin from the tool's `execution_mode` in the peer's own catalog snapshot (`mutating`/`unfenceable` → true). On an `effects-v1` session, `mutating:true` engages the §8.8 admission path; `mutating:true` toward a peer that did not advertise `effects-v1` MUST NOT be sent (origin refuses locally, `fed_effects_unsupported`). Management calls are always `mutating:false` in r4 (subc management ops carry no execution_mode; federating a mutating management op is out of scope).
 
 - `deadline_ms` is always **minted by the origin** from the per-peer profile knob `default_deadline_ms` (default 300 000; §13) — the local loopback wire carries no deadline from the consumer, so the origin is the only place the number can come from. The serving side enforces it per §8.4.
 - **Subscription-class calls are out of scope in phase 1.** The origin fed-module forwards only unary route usage; a local consumer's subscribe-style request (held-open stream) on a `fed:*` route is refused at the origin with `fed_bad_call` (`message: "subscriptions are not federated in v1"`), never forwarded. Rationale: a held-open call would occupy a serving-side in-flight slot until terminal, so N subscriptions would silently exhaust `max_in_flight` and starve every subsequent call with `fed_busy`; refusing at the origin makes the limitation a typed, immediate behavior instead of a remote capacity surprise. A later phase that federates subscriptions will introduce it as a `features` entry with its own flow control.
@@ -214,7 +235,7 @@ Body: the tool-call request body from the origin's loopback provider route, forw
 - `effect_id = (origin_static_pubkey, incarnation, seq)`. The wire carries `incarnation` + `seq`; the **origin pubkey component is always bound from the authenticated session** (I5) — a claimed-origin field does not exist, so forging another origin's ids is structurally impossible.
 - `incarnation`: UUID v4 (lowercase, hyphenated), minted when the fed-module's managed store is created and persisted in it. Store loss/recreation mints a new incarnation — post-loss ids can never collide with pre-loss ids.
 - `seq`: monotonic per incarnation, across all peers. JSON number; MUST be < 2^53 (fail-loud abort if ever approached). **Block reservation** keeps it durable without per-call fsync: the origin persists a reservation high-water in blocks of 1024, mints from RAM within the reserved block, and on restart skips to the next unreserved block — seq can never regress within an incarnation even after a crash that loses in-memory state.
-- Phase 1 mints and transports effect ids; it keeps **no send-log and no dedup ledger** (phase 3 adds tables, not wire). The serving side treats `effect` as an opaque correlation key with one phase-1 uniqueness duty, scoped **per authenticated peer, across all of that peer's concurrent sessions** (not per session — rekey overlap must not open a duplication window): a `call` whose `effect` equals one currently in flight, or one of the peer's most recent 4096 settled effects (bounded in-memory ring, not a durable ledger), is refused with `fed_duplicate_effect` and **never dispatched**. A correct origin never re-sends an effect id (phase 1 has no re-send path at all), so a duplicate is always a peer bug or replay attempt; refusing it fail-loud costs nothing and closes the duplication hole until the phase-3 ledger provides real dedup-with-recorded-outcome.
+- Baseline (r3 / non-`effects-v1` sessions, and ALL pure calls): effect ids are minted and transported with **no send-log and no dedup ledger**. The serving side treats `effect` as an opaque correlation key with one uniqueness duty, scoped **per authenticated peer, across all of that peer's concurrent sessions** (not per session — rekey overlap must not open a duplication window): a `call` whose `effect` equals one currently in flight, or one of the peer's most recent 4096 settled effects (bounded in-memory ring, not a durable ledger), is refused with `fed_duplicate_effect` and **never dispatched**. A correct origin never re-sends an effect id outside §8.8's reconciliation, so a duplicate here is always a peer bug or replay attempt. On `effects-v1` sessions, MUTATING calls graduate to the §8.8 durable ledger (which subsumes this duty with real dedup-with-recorded-outcome); pure calls stay on the ring.
 
 ### 8.3 Exposure enforcement — parse, check, re-serialize (normative)
 
@@ -254,7 +275,8 @@ Body: the loopback frame body, verbatim (opaque).
 
 - `k:"response"` and `k:"error"` are **terminal** for the effect; anything after a terminal frame for the same effect is ignored. `push` / `stream_data` / `stream_end` are non-terminal relays (progress etc.) and MUST be forwarded in loopback arrival order. Phase-1 conformance requires unary calls (`push*` then one terminal); subscription semantics across the hop are out of scope until a later phase defines them.
 - Error taxonomy is two-layer, distinguished by code prefix:
-  - **fed-layer typed errors** (minted by a fed-module, `ErrorBody` JSON in the body, codes prefixed `fed_`): `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_body_too_large`, `fed_busy`, `fed_duplicate_effect`, `fed_deadline`, `fed_cancelled`, `fed_target_unavailable` (loopback route died / module down / pre-dispatch failure), `fed_shutdown` (serving side closing), `fed_internal`. Reserved for phase 3: `fed_seq_fenced`, `fed_outcome_expired`, `fed_ambiguous`.
+  - **fed-layer typed errors** (minted by a fed-module, `ErrorBody` JSON in the body, codes prefixed `fed_`): `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_body_too_large`, `fed_busy`, `fed_duplicate_effect`, `fed_deadline`, `fed_cancelled`, `fed_target_unavailable` (loopback route died / module down / pre-dispatch failure), `fed_shutdown` (serving side closing), `fed_internal`. r4 (`effects-v1`): `fed_seq_fenced`, `fed_outcome_expired`, `fed_effects_unsupported` (origin-local, never on the wire). Reserved: `fed_ambiguous`.
+  - **Effect-id disclosure (r4):** ambiguity-class terminal errors minted by the ORIGIN fed-module toward its local consumer (`fed_partition`, `fed_deadline`, `fed_shutdown` on the origin side) carry the effect in a structured `ErrorBody` extension field `effect: {incarnation, seq}` so the consumer/harness can later query `fed.effect_status`. This is local-loopback vocabulary, not fed-wire — stated here because it is the correlation contract the §8.8 recovery machinery promises.
   - **module errors pass through verbatim** — the serving module's `ErrorBody` bytes relay untouched (`k:"error"`, body verbatim), same discipline as subc's verbatim rejection relay. The fed layer never rewrites, wraps, or truncates a module error.
   - **Pre-dispatch local errors are consumed, never relayed.** Verbatim passthrough applies ONLY to errors a module emits on an established route in response to the forwarded call. Failures before dispatch — `route.open`/`route.bind` rejections, subc-minted errors (`target_unavailable`, `module_reloading`, `config_divergence`, …), connection failures — are serving-side local matters: their `ErrorBody.message` can carry local config diffs and paths (subc's verbatim-relay rule exists to put exactly that detail in front of the LOCAL user). The serving fed-module maps them to `fed_target_unavailable` (module down/reloading/unroutable) or `fed_internal` (anything else), logs the detail locally, and sends the remote peer only the sanitized code.
 - On the origin side, terminal frames map onto the consumer's standard taxonomy: `fed_deadline` / session loss before terminal → the origin fails the local call as outcome-unknown class; `fed_not_exposed` / `fed_unknown_module` / `fed_bad_call` / `fed_busy` → typed errors relayed to the local consumer verbatim (they are proof of non-execution, i.e. not-sent class).
@@ -263,10 +285,49 @@ Body: the loopback frame body, verbatim (opaque).
 
 `{"type":"call_cancel", "effect": {…}}` — best effort. Serving side relays a loopback CANCEL for the mapped corr; the call still settles with a terminal `call_frame` (the module's outcome, or `fed_cancelled` if the serving side aborted it before dispatch). A cancel for an unknown/settled effect is a no-op, never an error.
 
+For LEDGERED calls (§8.8), cancel/deadline arms never abandon a dispatch that may already be executing: the fed terminal (`fed_cancelled`/`fed_deadline`) is emitted per the §8.4 terminal-winner rule, but the local dispatch runs to its own terminal and that outcome is persisted to the ledger — reconciliation and dedup then serve the truth ("the call you gave up on actually did X") instead of a fabricated certainty.
+
 ### 8.7 In-flight limits
 
 - The serving side enforces its advertised `max_in_flight` per peer: an excess `call` is answered immediately with `fed_busy` (typed, retryable-by-caller) and never dispatched.
 - The origin side SHOULD apply the peer's advertised limit locally (refuse or queue at its own edge) so `fed_busy` is the exception, not the regulator.
+
+### 8.8 The effect ledger (r4, requires `effects-v1`) — design §6.1 on the wire
+
+Everything here applies ONLY to calls with `mutating:true` on sessions where both hellos advertised `effects-v1`. Pure calls carry effect ids for correlation and NOTHING here touches them: no fence, no watermark, no ledger rows, full concurrency.
+
+**Origin obligations (send-log, design §6.1):**
+- Before the first network write of a mutating call: a durable (fsynced) `intent` row keyed by the effect id. After the write: mark `sent` (durability optional — recovery treats `intent` and `sent` identically, §8.8-recovery). Before the local consumer sees any terminal: the outcome row is durable.
+- **Mutating admission is serialized per peer in seq order.** The serving fence (below) assumes arrival order matches seq order for mutating calls; the origin guarantees it by not admitting mutating seq N+k to the network before mutating seq N. Pure calls are exempt and stay concurrent.
+- The origin NEVER auto-retries a mutating call post-send. Re-sends happen only via recovery reconciliation (below) or an explicit caller decision — and both are dedup-safe by construction.
+
+**Serving obligations (dedup ledger):** admission per mutating call, in order:
+1. **Fence:** per (session pubkey, incarnation) high-water mark. seq at-or-below the mark AND not an exact ledger hit → `fed_seq_fenced`, zero dispatch. (An unseen incarnation opens a fresh fence space; old-incarnation rows keep answering dedup for their own ids.)
+2. **Dedup:** exact ledger hit → re-send the RECORDED terminal (byte-verbatim body), zero dispatch.
+3. **Admission row, then dispatch, then outcome row.** A durable `admitted` row is fsynced BEFORE local dispatch; the terminal outcome row is fsynced BEFORE the terminal `call_frame` is sent. Both orderings are load-bearing: outcome-before-reply makes a clean ledger answer authoritative, and admitted-before-dispatch makes the crash window ENUMERABLE — on serving restart, every `admitted`-without-outcome row marks its effect as unresolvable-locally (the dispatch may or may not have executed), and `effect_status` for exactly those effects answers `not_found` with `ledger_complete:false`. For every other effect the ledger's answer is complete: miss within retention = proof of non-execution.
+4. **Retention:** a row lives until the origin's confirmed-watermark passes it plus a bounded grace (profile knob, default 24 h). Post-expiry re-arrival → `fed_outcome_expired`, zero dispatch, never a fabricated outcome.
+
+**Confirmed watermark:** `confirmed_watermark: {incarnation, seq}` on origin→serving `call` and `keepalive` headers — "outcomes for all my mutating effects with seq ≤ N in incarnation I are durably recorded on my side." Keyed per (session pubkey, incarnation) at the receiver. Monotonic per incarnation; a regressed watermark is ignored (not a violation — restart windows legitimately replay older values).
+
+**`effect_status` / `effect_status_result`:**
+
+```jsonc
+{ "type": "effect_status", "effect": { "incarnation": "…", "seq": 4711 } }
+
+{ "type": "effect_status_result",
+  "effect": { "incarnation": "…", "seq": 4711 },
+  "status": "recorded",          // recorded | not_found | expired
+  "k": "response",               // present iff recorded: the recorded terminal's kind (response|error)
+  "ledger_complete": true }      // honesty bit, see below
+```
+
+- The serving side answers ONLY for effects whose ledger rows belong to the querying session's authenticated pubkey — the query needs no exposure gating because it can only ever read the caller's own outcomes.
+- `status:"recorded"` → the body carries the recorded terminal's body verbatim; `k` gives its kind. `not_found` / `expired` → empty body.
+- **`ledger_complete` (honesty bit):** true iff the serving ledger can vouch that a missing outcome row means never-executed for THIS effect — false when the effect matches an orphaned `admitted` row (crash between dispatch and outcome fsync), when the queried seq range predates a post-restore gap, or after any retention/pruning anomaly for that incarnation. `not_found` + `ledger_complete:true` + in-retention = proof of non-execution. `not_found` + `ledger_complete:false` = "I cannot know" — the origin records `ambiguous`, never `not_sent`.
+
+**Recovery reconciliation (origin, on restart):** every durable non-terminal row (`intent` OR `sent` — the intent-durable-bytes-maybe-sent crash window is exactly why both) is queried via `effect_status` once the peer is reachable: `recorded` → settle with the recorded outcome; `not_found` + `ledger_complete` → durable `not_sent` tombstone (provably never executed; the caller may re-invoke freely); `expired` or `not_found` without `ledger_complete` → durable `ambiguous` (surfaced, never auto-retried); unreachable → stays `unknown`, retried on next contact. A crash BEFORE the intent fsync leaves no row — the effect provably never left the machine, and the local consumer's `OutcomeUnknown` resolves to "nothing was sent" by the absence itself.
+
+**Local status op:** `fed.effect_status {incarnation, seq} → not_sent | recorded(outcome) | ambiguous | unknown` — a management operation on the fed-module's OWN manifest (local consumers/harnesses); distinct from the wire exchange above.
 
 ## 9. Keepalive and partition
 
@@ -305,7 +366,7 @@ Post-auth resource protection is per-peer and typed (`fed_busy`, `fed_body_too_l
 
 - **Outer** (framing, Noise pattern, prologue): breaking change = new prologue string (`subc-fed/2`); old and new cannot complete a handshake, failing closed and early.
 - **Inner:** additive-only. New header fields on existing types → ignored by old peers. New types → gated by a `features` entry, so a peer never receives a type it didn't advertise support for; the ignore-unknown-types rule is the backstop, not the mechanism. Breaking body reshape = new type name, never an in-place change.
-- The phase-3 ledger (`effect_status`, `ledger.*`, fencing codes) arrives as `features: ["ledger"]` + new types + new tables — zero changes to any v1 message defined here. That non-requirement is the acceptance test for this section.
+- r4 is the first exercise of this section: `mgmt-v1` and `effects-v1` arrived as features + new fields/types with zero changes to any r3 message. An r3 peer receiving an r4 hello sees two unknown feature strings (ignored); an r4 peer receiving an r3 hello simply never emits r4 vocabulary. **Companion conformance vector:** an r3-shaped `call` (no `surface` field) MUST be accepted by an r4 serving side as `surface:"tool"`; a `call` with an UNKNOWN `surface` value MUST produce the typed `fed_bad_call` refusal — never a deserialization failure, never a session close.
 
 ## 12. Protocol violations (post-auth)
 
@@ -358,6 +419,19 @@ A violation from an **authenticated** peer (oversize declared lengths, non-hello
 11. **Duplicate effect refused:** a replayed `call` header (same incarnation+seq, in-flight and settled variants) gets `fed_duplicate_effect` with zero loopback frames.
 12. **Revocation teardown:** removing a peer from the profile mid-session closes its sessions, GOODBYEs its `fed:*` re-exports, and a redial from the removed key dies pre-msg2 with no response bytes.
 13. **Sanitized pre-dispatch errors:** with the serving module stopped, a call returns `fed_target_unavailable` and the wire carries no local path/config detail; fuzz: duplicate JSON keys, non-finite numbers, and 200-deep nesting in headers/catalog/call bodies are rejected per §5.0.
+
+## 14b. Conformance checklist (phase-2 additions, r4)
+
+1. **Surface discrimination:** a management call (`surface:"management"`, body `{method,params}`) routes to the ManagementSurface and is exposure-checked on the `operation` axis; a tool call never matches an operation exposure and vice versa (cross-axis confusion test: same string exposed as a tool name must not admit a management method of the same name).
+2. **r3 compatibility:** an r3-shaped call (no `surface`) executes as a tool call on an r4 serving side; unknown `surface` value → `fed_bad_call`, session survives.
+3. **Feature gating:** management snapshots/calls never sent without `mgmt-v1`; mutating calls never sent without `effects-v1` (typed `fed_effects_unsupported` locally, zero wire traffic for the refused call).
+4. **Ledger WAL ordering, origin:** crash-cut between intent fsync and network send reconciles to `not_sent` with zero serving dispatch.
+5. **Ledger WAL ordering, serving:** `admitted` row durable before dispatch; outcome row durable before the terminal frame. Crash-cut after outcome fsync/before send: reconciliation finds `recorded`, side-effect count 1, a retry dedups. Crash-cut after dispatch/before outcome fsync: no terminal was emitted; on serving restart the orphaned `admitted` row forces `effect_status` to answer `not_found` + `ledger_complete:false` for that effect — reconciliation records `ambiguous`, never a false `not_sent` (assertions must fail if the implementation answers a clean miss for an orphaned admission).
+6. **Fence + dedup separation:** exact re-send → recorded terminal verbatim, zero dispatch; lower unseen seq → `fed_seq_fenced`, zero dispatch; new incarnation resets the fence space without touching old-incarnation dedup.
+7. **Watermark retention:** rows at-or-below the confirmed watermark + grace are pruned; post-expiry re-arrival → `fed_outcome_expired`, zero dispatch.
+8. **Mutating serialization:** concurrent mutating admissions at the origin hit the network in seq order; concurrent pure calls interleave freely and never move fence/watermark state.
+9. **Ledgered cancel honesty:** a deadline/cancel on a ledgered call lets the local dispatch finish and persists its true outcome; a post-hoc `effect_status` returns that truth.
+10. **Role fidelity:** a management-only module re-exports with ONLY a ManagementSurface role; a mixed module whose operations are all unexposed re-exports as ToolProvider only.
 
 ## 15. Wire examples (non-normative)
 
