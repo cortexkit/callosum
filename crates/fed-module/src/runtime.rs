@@ -18,8 +18,8 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use fed_core::{
-    catalog::{build_snapshot, translate_snapshot, RemoteModule},
-    frame::{CallFrameKind, EffectRef, FedFrame, FedHeader},
+    catalog::{build_snapshot, translate_snapshot, RemoteModule, WireExecutionMode},
+    frame::{encode_frame, CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
     identity::{DeviceKeypair, PublicKey},
     profile::{Peer, Profile},
     session::{
@@ -43,6 +43,9 @@ use crate::{
     store::FedStore,
     subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
 };
+
+#[cfg(any(test, feature = "fault-hooks"))]
+use crate::store::{FaultHooks, FaultPoint};
 
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -119,6 +122,11 @@ impl HealthState {
 pub struct PeerRuntime {
     shared: Arc<Shared>,
     peer_index: usize,
+    /// One mutating network-admission lane per peer. The current runtime has at
+    /// most one live session per peer, so this single lane is the cross-session
+    /// drain rule in fed-wire §8.8; future overlap/rekey support can batch here
+    /// as long as it preserves seq order.
+    mutating_lane: Arc<Mutex<()>>,
     /// Sessions hand inbound accepted streams to the owning peer runtime.
     accepted_rx: Mutex<mpsc::Receiver<(TcpStream, NoiseSession)>>,
 }
@@ -148,6 +156,7 @@ pub fn build_runtimes(shared: Arc<Shared>) -> (Vec<PeerRuntime>, AcceptRouter) {
         runtimes.push(PeerRuntime {
             shared: Arc::clone(&shared),
             peer_index: i,
+            mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx: Mutex::new(rx),
         });
     }
@@ -292,15 +301,47 @@ impl PeerRuntime {
             }
         };
 
+        let peer_fp = peer.public_key.fingerprint();
+        match self.shared.store.send_log_has_unsettled_for_peer(&peer_fp) {
+            Ok(true) if !negotiated.peer_supports_effects() => {
+                log::warn!(
+                    "peer {} omitted effects-v1 while unsettled mutating effects exist",
+                    peer.name
+                );
+                let header = serde_json::to_vec(&serde_json::json!({
+                    "type": "bye",
+                    "code": "fed_feature_downgrade",
+                    "message": "effects-v1 is required while mutating effects are unsettled",
+                }))
+                .expect("bye serialization cannot fail");
+                let frame = encode_frame(&header, &[]);
+                let _ = noise.send_all(&mut stream, &frame).await;
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("send-log feature-stability check failed: {e}");
+                return;
+            }
+        }
+
         self.shared.health.set(&peer.name, "established");
         let (driver, handle, events) = SessionDriver::new(stream, noise, negotiated.clone(), ours);
         let driver_task = tokio::spawn(driver.run());
+        match self.shared.store.send_log_settled_watermark(&peer_fp) {
+            Ok(Some(watermark)) => {
+                let _ = handle.set_watermark(watermark).await;
+            }
+            Ok(None) => {}
+            Err(e) => log::error!("send-log session watermark load failed: {e}"),
+        }
 
         let session = PeerSession {
             shared: Arc::clone(&self.shared),
             peer_index: self.peer_index,
             negotiated,
             handle: handle.clone(),
+            mutating_lane: Arc::clone(&self.mutating_lane),
         };
         session.run(events).await;
 
@@ -314,12 +355,23 @@ struct PeerSession {
     peer_index: usize,
     negotiated: NegotiatedSession,
     handle: SessionHandle,
+    mutating_lane: Arc<Mutex<()>>,
 }
 
 /// State for one in-flight OUTBOUND effect (a local consumer's call we
 /// forwarded to the peer).
 struct OutboundEffect {
-    reply: oneshot::Sender<Result<Vec<u8>, subc_protocol::ErrorBody>>,
+    reply: oneshot::Sender<OutboundReply>,
+}
+
+struct OutboundTerminal {
+    kind: CallFrameKind,
+    body: Vec<u8>,
+}
+
+enum OutboundReply {
+    Terminal(OutboundTerminal),
+    LocalError(subc_protocol::ErrorBody),
 }
 
 impl PeerSession {
@@ -353,14 +405,18 @@ impl PeerSession {
         // Origin side: in-flight outbound effects + the re-export provider set.
         let outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let mut providers = ProviderSet::new(
-            Arc::clone(&self.shared),
-            fingerprint.clone(),
-            self.handle.clone(),
-            Arc::clone(&outbound),
-            self.negotiated.peer_max_body_bytes,
-            peer.default_deadline_ms,
-        );
+        let mut providers = ProviderSet {
+            shared: Arc::clone(&self.shared),
+            fingerprint: fingerprint.clone(),
+            session: self.handle.clone(),
+            outbound: Arc::clone(&outbound),
+            peer_max_body: self.negotiated.peer_max_body_bytes,
+            default_deadline_ms: peer.default_deadline_ms,
+            peer_effects_v1: self.negotiated.peer_supports_effects(),
+            mutating_lane: Arc::clone(&self.mutating_lane),
+            last_applied_generation: None,
+            providers: HashMap::new(),
+        };
 
         // Initial exposed-catalog snapshot (§7.1).
         let mut last_sent_generation: Option<u64> = None;
@@ -414,10 +470,12 @@ impl PeerSession {
         forwarder.shutdown();
         let mut pending = outbound.lock().await;
         for (_, effect) in pending.drain() {
-            let _ = effect.reply.send(Err(subc_protocol::ErrorBody {
-                code: "fed_partition".to_string(),
-                message: "session to origin peer lost before terminal".to_string(),
-            }));
+            let _ = effect
+                .reply
+                .send(OutboundReply::LocalError(subc_protocol::ErrorBody {
+                    code: "fed_partition".to_string(),
+                    message: "session to origin peer lost before terminal".to_string(),
+                }));
         }
         drop(pending);
         providers.teardown_all().await;
@@ -524,18 +582,10 @@ impl PeerSession {
                     return; // late frame after settle: dropped (§8.4/§8.5)
                 };
                 drop(pending);
-                let result = match kind {
-                    CallFrameKind::Response => Ok(frame.body),
-                    CallFrameKind::Error => Err(
-                        serde_json::from_slice::<subc_protocol::ErrorBody>(&frame.body)
-                            .unwrap_or_else(|_| subc_protocol::ErrorBody {
-                                code: "fed_internal".to_string(),
-                                message: "peer sent an undecodable error body".to_string(),
-                            }),
-                    ),
-                    _ => unreachable!("is_terminal() checked"),
-                };
-                let _ = entry.reply.send(result);
+                let _ = entry.reply.send(OutboundReply::Terminal(OutboundTerminal {
+                    kind,
+                    body: frame.body,
+                }));
             }
             FedHeader::Catalog { generation } => match translate_snapshot(&frame.body) {
                 Ok(modules) => {
@@ -564,6 +614,8 @@ struct ProviderSet {
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     peer_max_body: u64,
     default_deadline_ms: u64,
+    peer_effects_v1: bool,
+    mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
 }
@@ -576,26 +628,6 @@ struct ProviderEntry {
 }
 
 impl ProviderSet {
-    fn new(
-        shared: Arc<Shared>,
-        fingerprint: String,
-        session: SessionHandle,
-        outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
-        peer_max_body: u64,
-        default_deadline_ms: u64,
-    ) -> Self {
-        Self {
-            shared,
-            fingerprint,
-            session,
-            outbound,
-            peer_max_body,
-            default_deadline_ms,
-            last_applied_generation: None,
-            providers: HashMap::new(),
-        }
-    }
-
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
     async fn reconcile(&mut self, generation: u64, modules: Vec<RemoteModule>) {
         if let Some(last) = self.last_applied_generation {
@@ -676,12 +708,21 @@ impl ProviderSet {
         module: &RemoteModule,
     ) -> Result<ProviderEntry, subc_client_rs::SubcModuleError> {
         let manifest = reexport_manifest(&self.fingerprint, module);
+        let tool_modes = module
+            .tools
+            .iter()
+            .map(|tool| (tool.name.clone(), tool.execution_mode))
+            .collect();
 
         let handler = ReexportHandler {
             session: self.session.clone(),
             outbound: Arc::clone(&self.outbound),
             store: Arc::clone(&self.shared.store),
+            peer_fp: self.fingerprint.clone(),
             remote_module: remote_id.to_string(),
+            tool_modes,
+            peer_effects_v1: self.peer_effects_v1,
+            mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
             peer_max_body: self.peer_max_body,
         };
@@ -736,16 +777,23 @@ struct ReexportHandler {
     session: SessionHandle,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     store: Arc<FedStore>,
+    peer_fp: String,
     remote_module: String,
+    /// Execution modes for re-exported tool calls, copied from the peer's
+    /// translated export snapshot. This handler currently forwards only tool
+    /// calls, so the table is keyed by tool name; if it later forwards
+    /// management calls too, add their mutability modes here as well.
+    tool_modes: HashMap<String, WireExecutionMode>,
+    peer_effects_v1: bool,
+    mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
     peer_max_body: u64,
 }
 
-#[async_trait::async_trait]
-impl subc_client_rs::ModuleHandler for ReexportHandler {
-    async fn handle(
+impl ReexportHandler {
+    async fn handle_request(
         &self,
-        ctx: subc_client_rs::RequestCtx,
+        cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
         // §6 sender-side cap: never transmit over the peer's advertised cap.
@@ -760,7 +808,24 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
             };
         }
 
-        // Mint the effect id (§8.2).
+        let (tool_name, mutating) = self.origin_tool_mutability(&body);
+        if mutating && !self.peer_effects_v1 {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_effects_unsupported".to_string(),
+                message: "peer did not negotiate effects-v1 for a mutating federated call"
+                    .to_string(),
+            };
+        }
+
+        let _lane = if mutating {
+            Some(Arc::clone(&self.mutating_lane).lock_owned().await)
+        } else {
+            None
+        };
+
+        // Assign sequence numbers for mutating operations only after taking the
+        // per-peer serialization lane, so concurrent requests are sent in the
+        // same order as their sequence numbers.
         let seq = match self.store.next_seq() {
             Ok(s) => s,
             Err(e) => {
@@ -776,6 +841,23 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
             seq,
         };
 
+        if mutating {
+            if let Err(e) = self.store.send_log_intent(
+                &self.peer_fp,
+                &effect,
+                &self.remote_module,
+                tool_name.as_deref().unwrap_or(""),
+            ) {
+                log::error!("send-log intent failed: {e}");
+                return subc_client_rs::HandlerOutcome::Error {
+                    code: "fed_internal".to_string(),
+                    message: "send-log intent failed".to_string(),
+                };
+            }
+            #[cfg(any(test, feature = "fault-hooks"))]
+            FaultHooks::check(FaultPoint::AfterIntentFsyncBeforeSend);
+        }
+
         // Register the reply slot BEFORE sending (no answer-before-register race).
         let (reply_tx, reply_rx) = oneshot::channel();
         self.outbound
@@ -783,13 +865,29 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
             .await
             .insert(effect.clone(), OutboundEffect { reply: reply_tx });
 
+        let watermark = if mutating {
+            match self.store.send_log_settled_watermark(&self.peer_fp) {
+                Ok(watermark) => watermark,
+                Err(e) => {
+                    log::error!("send-log watermark read failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mutating_header = if self.peer_effects_v1 {
+            Some(mutating)
+        } else {
+            None
+        };
         let header = call_header(
             &effect.incarnation,
             effect.seq,
             &self.remote_module,
-            None,
-            None,
-            None,
+            Some(&CallSurface::Tool),
+            mutating_header,
+            watermark.as_ref(),
             self.deadline_ms,
         );
         if self
@@ -802,52 +900,210 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
             .is_err()
         {
             self.outbound.lock().await.remove(&effect);
-            return subc_client_rs::HandlerOutcome::Error {
-                code: "fed_partition".to_string(),
-                message: "session to peer is down".to_string(),
-            };
+            return self.ambiguous_error(
+                mutating,
+                &effect,
+                "fed_partition",
+                "session to peer is down",
+            );
+        }
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if mutating {
+            FaultHooks::check(FaultPoint::AfterSendBeforeMarkSent);
+        }
+        if mutating {
+            if let Err(e) = self.store.send_log_mark_sent(&effect) {
+                // `intent` and `sent` recover identically, so a mark failure is
+                // loud but does not fabricate a local failure after bytes may
+                // have been admitted to the session.
+                log::error!("send-log mark-sent failed: {e}");
+            }
         }
 
-        // Await the terminal call_frame, the local consumer's cancel, or the
-        // origin-side deadline backstop (serving side enforces the real one;
-        // +5s grace covers the wire).
-        let backstop = Duration::from_millis(self.deadline_ms) + Duration::from_secs(5);
-        tokio::select! {
-            result = reply_rx => match result {
-                Ok(Ok(bytes)) => subc_client_rs::HandlerOutcome::Response(bytes),
-                Ok(Err(error_body)) => subc_client_rs::HandlerOutcome::Error {
-                    code: error_body.code,
-                    message: error_body.message,
-                },
-                Err(_) => subc_client_rs::HandlerOutcome::Error {
-                    code: "fed_partition".to_string(),
-                    message: "session lost before terminal".to_string(),
-                },
-            },
-            () = ctx.cancelled() => {
-                // Local consumer cancelled: best-effort call_cancel (§8.6).
-                self.outbound.lock().await.remove(&effect);
-                let _ = self
-                    .session
-                    .send(OutboundFrame {
-                        header_json: call_cancel_header(&effect.incarnation, effect.seq),
-                        body: Vec::new(),
-                    })
-                    .await;
-                subc_client_rs::HandlerOutcome::Error {
-                    code: "fed_cancelled".to_string(),
-                    message: "cancelled by local consumer".to_string(),
+        self.await_outcome(effect, mutating, reply_rx, cancellation)
+            .await
+    }
+
+    fn origin_tool_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
+        let tool_name = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .map(str::to_string)
+            });
+        let mutating = tool_name
+            .as_ref()
+            .and_then(|name| self.tool_modes.get(name))
+            .is_some_and(|mode| {
+                matches!(
+                    mode,
+                    WireExecutionMode::Mutating | WireExecutionMode::Unfenceable
+                )
+            });
+        // Unknown or unparsable tool names are not a security decision here: the
+        // serving side is authoritative for exposure and body validation. The
+        // origin lookup only decides whether to trigger its send-log ledger.
+        (tool_name, mutating)
+    }
+
+    async fn await_outcome(
+        &self,
+        effect: EffectRef,
+        mutating: bool,
+        mut reply_rx: oneshot::Receiver<OutboundReply>,
+        cancellation: CancellationToken,
+    ) -> subc_client_rs::HandlerOutcome {
+        // Serving side enforces the real call deadline; +5s is the existing
+        // origin-side ambiguity backstop for a missing terminal.
+        let backstop = sleep(Duration::from_millis(self.deadline_ms) + Duration::from_secs(5));
+        tokio::pin!(backstop);
+        let mut cancel_sent = false;
+        loop {
+            tokio::select! {
+                result = &mut reply_rx => {
+                    let reply = match result {
+                        Ok(reply) => reply,
+                        Err(_) => {
+                            return self.ambiguous_error(
+                                mutating,
+                                &effect,
+                                "fed_partition",
+                                "session lost before terminal",
+                            );
+                        }
+                    };
+                    return match reply {
+                        OutboundReply::Terminal(terminal) => {
+                            if let Err(error) = self.settle_terminal(&effect, mutating, &terminal).await {
+                                return error;
+                            }
+                            terminal_to_handler_outcome(terminal)
+                        }
+                        OutboundReply::LocalError(error_body) => self.ambiguous_error(
+                            mutating,
+                            &effect,
+                            &error_body.code,
+                            &error_body.message,
+                        ),
+                    };
                 }
-            }
-            () = sleep(backstop) => {
-                self.outbound.lock().await.remove(&effect);
-                subc_client_rs::HandlerOutcome::Error {
-                    code: "fed_deadline".to_string(),
-                    message: "no terminal from serving peer within deadline".to_string(),
+                () = cancellation.cancelled(), if !cancel_sent => {
+                    cancel_sent = true;
+                    let _ = self
+                        .session
+                        .send(OutboundFrame {
+                            header_json: call_cancel_header(&effect.incarnation, effect.seq),
+                            body: Vec::new(),
+                        })
+                        .await;
+                    if !mutating {
+                        self.outbound.lock().await.remove(&effect);
+                        return subc_client_rs::HandlerOutcome::Error {
+                            code: "fed_cancelled".to_string(),
+                            message: "cancelled by local consumer".to_string(),
+                        };
+                    }
+                    // Ledgered cancels do not prove non-execution. Keep the
+                    // mutating lane held until a terminal or the backstop.
+                }
+                () = &mut backstop => {
+                    self.outbound.lock().await.remove(&effect);
+                    return self.ambiguous_error(
+                        mutating,
+                        &effect,
+                        "fed_deadline",
+                        "no terminal from serving peer within deadline",
+                    );
                 }
             }
         }
     }
+
+    async fn settle_terminal(
+        &self,
+        effect: &EffectRef,
+        mutating: bool,
+        terminal: &OutboundTerminal,
+    ) -> Result<(), subc_client_rs::HandlerOutcome> {
+        if !mutating {
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "fault-hooks"))]
+        FaultHooks::check(FaultPoint::AfterTerminalBeforeSettle);
+        if let Err(e) = self
+            .store
+            .send_log_settle(effect, terminal.kind.as_str(), &terminal.body)
+        {
+            log::error!("send-log settle failed: {e}");
+            return Err(self.ambiguous_error(
+                true,
+                effect,
+                "fed_internal",
+                "send-log settle failed before the terminal could be returned",
+            ));
+        }
+        match self.store.send_log_settled_watermark(&self.peer_fp) {
+            Ok(Some(watermark)) => {
+                let _ = self.session.set_watermark(watermark).await;
+            }
+            Ok(None) => {}
+            Err(e) => log::error!("send-log watermark advance failed: {e}"),
+        }
+        Ok(())
+    }
+
+    fn ambiguous_error(
+        &self,
+        include_effect: bool,
+        effect: &EffectRef,
+        code: &str,
+        message: &str,
+    ) -> subc_client_rs::HandlerOutcome {
+        let message = if include_effect {
+            with_effect_suffix(message, effect)
+        } else {
+            message.to_string()
+        };
+        subc_client_rs::HandlerOutcome::Error {
+            code: code.to_string(),
+            message,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl subc_client_rs::ModuleHandler for ReexportHandler {
+    async fn handle(
+        &self,
+        ctx: subc_client_rs::RequestCtx,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        self.handle_request(ctx.cancellation_token(), body).await
+    }
+}
+
+fn terminal_to_handler_outcome(terminal: OutboundTerminal) -> subc_client_rs::HandlerOutcome {
+    match terminal.kind {
+        CallFrameKind::Response => subc_client_rs::HandlerOutcome::Response(terminal.body),
+        CallFrameKind::Error => {
+            let error_body = serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body)
+                .unwrap_or_else(|_| subc_protocol::ErrorBody {
+                    code: "fed_internal".to_string(),
+                    message: "peer sent an undecodable error body".to_string(),
+                });
+            subc_client_rs::HandlerOutcome::Error {
+                code: error_body.code,
+                message: error_body.message,
+            }
+        }
+        _ => unreachable!("only terminal call_frame kinds reach the re-export handler"),
+    }
+}
+
+fn with_effect_suffix(message: &str, effect: &EffectRef) -> String {
+    format!("{} [effect:{}:{}]", message, effect.incarnation, effect.seq)
 }
 
 fn hostname() -> String {
@@ -860,4 +1116,588 @@ fn hostname() -> String {
 fn rand_f64() -> f64 {
     use rand::Rng;
     rand::rng().random()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use fed_core::{
+        frame::FrameAssembler,
+        identity::DeviceKeypair,
+        session::{exchange_hello, FEATURE_EFFECTS_V1},
+        transport::{initiate, respond, NoiseSession},
+    };
+    use serde_json::json;
+    use std::{collections::VecDeque, path::PathBuf};
+    use tokio::{io::DuplexStream, time::timeout};
+
+    const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    struct Harness {
+        root: PathBuf,
+        store: Arc<FedStore>,
+        handle: SessionHandle,
+        events: Option<mpsc::Receiver<SessionEvent>>,
+        outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+        lane: Arc<Mutex<()>>,
+        peer_fp: String,
+        peer_stream: DuplexStream,
+        peer_noise: NoiseSession,
+        peer_assembler: FrameAssembler,
+        peer_pending: VecDeque<FedFrame>,
+        driver_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Harness {
+        async fn new(peer_features: &[&str]) -> Self {
+            let root = temp_dir("runtime");
+            let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+            let alice = DeviceKeypair::generate().unwrap();
+            let bob = DeviceKeypair::generate().unwrap();
+            let peer_fp = bob.public().fingerprint();
+            let (mut origin_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
+            let bob_pub = bob.public();
+            let pinned = [alice.public()];
+            let (origin_noise, peer_noise) = tokio::join!(
+                initiate(&mut origin_stream, &alice, bob_pub),
+                respond(&mut peer_stream, &bob, &pinned),
+            );
+            let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
+
+            let origin_params = params("origin", store.incarnation(), &[FEATURE_EFFECTS_V1], 1000);
+            let peer_params = params("peer", INC_B, peer_features, 60_000);
+            let (origin_negotiated, peer_negotiated) = tokio::join!(
+                exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
+                exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
+            );
+            let (driver, handle, events) = SessionDriver::new(
+                origin_stream,
+                origin_noise,
+                origin_negotiated.unwrap(),
+                origin_params,
+            );
+            let driver_task = tokio::spawn(driver.run());
+            let peer_negotiated = peer_negotiated.unwrap();
+
+            Self {
+                root,
+                store,
+                handle,
+                events: Some(events),
+                outbound: Arc::new(Mutex::new(HashMap::new())),
+                lane: Arc::new(Mutex::new(())),
+                peer_fp,
+                peer_stream,
+                peer_noise,
+                peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
+                peer_pending: VecDeque::new(),
+                driver_task,
+            }
+        }
+
+        fn handler(&self, peer_effects_v1: bool, deadline_ms: u64) -> Arc<ReexportHandler> {
+            let tool_modes = HashMap::from([
+                ("pure".to_string(), WireExecutionMode::Pure),
+                ("mutate".to_string(), WireExecutionMode::Mutating),
+                ("unfenceable".to_string(), WireExecutionMode::Unfenceable),
+            ]);
+            Arc::new(ReexportHandler {
+                session: self.handle.clone(),
+                outbound: Arc::clone(&self.outbound),
+                store: Arc::clone(&self.store),
+                peer_fp: self.peer_fp.clone(),
+                remote_module: "remote".to_string(),
+                tool_modes,
+                peer_effects_v1,
+                mutating_lane: Arc::clone(&self.lane),
+                deadline_ms,
+                peer_max_body: 16 * 1024 * 1024,
+            })
+        }
+
+        fn spawn_origin_pump(&mut self) -> tokio::task::JoinHandle<()> {
+            let mut events = self.events.take().expect("origin pump already spawned");
+            let outbound = Arc::clone(&self.outbound);
+            tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        SessionEvent::Frame(frame) => {
+                            if let FedHeader::CallFrame { effect, kind, .. } = frame.header {
+                                if !kind.is_terminal() {
+                                    continue;
+                                }
+                                let entry = outbound.lock().await.remove(&effect);
+                                if let Some(entry) = entry {
+                                    let _ = entry.reply.send(OutboundReply::Terminal(
+                                        OutboundTerminal {
+                                            kind,
+                                            body: frame.body,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        SessionEvent::Closed(_) => {
+                            let mut pending = outbound.lock().await;
+                            for (_, effect) in pending.drain() {
+                                let _ = effect.reply.send(OutboundReply::LocalError(
+                                    subc_protocol::ErrorBody {
+                                        code: "fed_partition".to_string(),
+                                        message: "session to origin peer lost before terminal"
+                                            .to_string(),
+                                    },
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+        }
+
+        async fn next_peer_frame(&mut self, within: Duration) -> FedFrame {
+            if let Some(frame) = self.peer_pending.pop_front() {
+                return frame;
+            }
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let mut plaintext = Vec::new();
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                timeout(
+                    remaining,
+                    self.peer_noise
+                        .recv_chunk(&mut self.peer_stream, &mut plaintext),
+                )
+                .await
+                .expect("peer frame timed out")
+                .unwrap();
+                let frames = self.peer_assembler.feed(&plaintext).unwrap();
+                self.peer_pending.extend(frames);
+                if let Some(frame) = self.peer_pending.pop_front() {
+                    return frame;
+                }
+            }
+        }
+
+        async fn no_peer_frame_for(&mut self, duration: Duration) -> bool {
+            if !self.peer_pending.is_empty() {
+                return false;
+            }
+            let mut plaintext = Vec::new();
+            match timeout(
+                duration,
+                self.peer_noise
+                    .recv_chunk(&mut self.peer_stream, &mut plaintext),
+            )
+            .await
+            {
+                Err(_) => true,
+                Ok(Ok(_)) => {
+                    let frames = self.peer_assembler.feed(&plaintext).unwrap();
+                    self.peer_pending.extend(frames);
+                    false
+                }
+                Ok(Err(_)) => false,
+            }
+        }
+
+        async fn send_terminal(&mut self, effect: &EffectRef, kind: &str, body: Vec<u8>) {
+            let header = call_frame_header(&effect.incarnation, effect.seq, kind, false, true);
+            let frame = encode_frame(&header, &body);
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
+        }
+
+        fn cleanup(self) {
+            self.driver_task.abort();
+            std::fs::remove_dir_all(&self.root).ok();
+        }
+    }
+
+    fn params(
+        name: &str,
+        incarnation: &str,
+        features: &[&str],
+        keepalive_interval_ms: u64,
+    ) -> HelloParams {
+        HelloParams {
+            max_body_bytes: 16 * 1024 * 1024,
+            max_in_flight: 64,
+            keepalive_interval_ms,
+            incarnation: incarnation.to_string(),
+            device_name: name.to_string(),
+            features: features
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
+        }
+    }
+
+    fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
+        StorageDescriptor {
+            module_id: "subc-federation-runtime-test".to_string(),
+            storage_namespace: "default".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fed-runtime-{tag}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn call_body(name: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "name": name, "arguments": {} })).unwrap()
+    }
+
+    fn take_call(frame: FedFrame) -> (EffectRef, Option<bool>, Option<EffectRef>) {
+        match frame.header {
+            FedHeader::Call {
+                effect,
+                surface,
+                mutating,
+                confirmed_watermark,
+                ..
+            } => {
+                assert_eq!(surface, CallSurface::Tool);
+                (effect, mutating, confirmed_watermark)
+            }
+            other => panic!("expected call, got {other:?}"),
+        }
+    }
+
+    fn hook_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[tokio::test]
+    async fn pure_effects_call_skips_send_log_and_marks_wire_non_mutating() {
+        let _hook_guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, mutating, watermark) = take_call(frame);
+        assert_eq!(mutating, Some(false));
+        assert_eq!(watermark, None);
+        assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+
+        harness
+            .send_terminal(&effect, "response", b"pure-ok".to_vec())
+            .await;
+        assert_eq!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"pure-ok".to_vec())
+        );
+        assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mutating_without_effects_is_local_error_with_zero_wire_and_zero_rows() {
+        let _hook_guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let mut harness = Harness::new(&[]).await;
+        let handler = harness.handler(false, 300_000);
+        let outcome = handler
+            .handle_request(CancellationToken::new(), call_body("mutate"))
+            .await;
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_effects_unsupported"
+        ));
+        assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
+        assert!(harness.store.send_log_unsettled().unwrap().is_empty());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mutating_intent_hook_panics_before_wire_bytes() {
+        let _hook_guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        FaultHooks::arm(FaultPoint::AfterIntentFsyncBeforeSend);
+        let task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+
+        let err = task.await.unwrap_err();
+        assert!(err.is_panic());
+        assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
+        let rows = harness.store.send_log_unsettled().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "intent");
+        FaultHooks::clear();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mutating_happy_path_settles_before_reply_and_advances_watermark() {
+        let _hook_guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, mutating, watermark) = take_call(frame);
+        assert_eq!(mutating, Some(true));
+        assert_eq!(watermark, None);
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
+
+        harness
+            .send_terminal(&effect, "response", b"mutated".to_vec())
+            .await;
+        assert_eq!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"mutated".to_vec())
+        );
+        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        assert_eq!(row.state, "recorded");
+        assert_eq!(row.outcome_kind.as_deref(), Some("response"));
+        assert_eq!(row.outcome_body.as_deref(), Some(&b"mutated"[..]));
+
+        let keepalive = harness.next_peer_frame(Duration::from_secs(2)).await;
+        assert_eq!(
+            keepalive.header,
+            FedHeader::Keepalive {
+                confirmed_watermark: Some(effect)
+            }
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn terminal_before_settle_hook_prevents_local_reply() {
+        let _hook_guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, _, _) = take_call(frame);
+
+        FaultHooks::arm(FaultPoint::AfterTerminalBeforeSettle);
+        harness
+            .send_terminal(&effect, "response", b"mutated".to_vec())
+            .await;
+        let err = task.await.unwrap_err();
+        assert!(err.is_panic());
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
+        FaultHooks::clear();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mutating_lane_holds_second_send_until_first_terminal() {
+        let _hook_guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let first = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        let second = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        barrier.wait().await;
+
+        let first_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (first_effect, _, _) = take_call(first_frame);
+        let mut arrived_seqs = vec![first_effect.seq];
+        assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
+
+        harness
+            .send_terminal(&first_effect, "response", b"one".to_vec())
+            .await;
+        let second_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (second_effect, _, _) = take_call(second_frame);
+        arrived_seqs.push(second_effect.seq);
+        let mut sorted = arrived_seqs.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            arrived_seqs, sorted,
+            "mutating calls arrived out of seq order"
+        );
+        harness
+            .send_terminal(&second_effect, "response", b"two".to_vec())
+            .await;
+
+        let mut outcomes = vec![first.await.unwrap(), second.await.unwrap()];
+        outcomes.sort_by_key(|outcome| match outcome {
+            subc_client_rs::HandlerOutcome::Response(bytes) => bytes.clone(),
+            other => panic!("unexpected outcome: {other:?}"),
+        });
+        assert_eq!(
+            outcomes,
+            vec![
+                subc_client_rs::HandlerOutcome::Response(b"one".to_vec()),
+                subc_client_rs::HandlerOutcome::Response(b"two".to_vec()),
+            ]
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pure_calls_bypass_mutating_lane_and_can_both_be_in_flight() {
+        let _hook_guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let first = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+        let second = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+
+        let first_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (first_effect, first_mutating, _) = take_call(first_frame);
+        let second_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (second_effect, second_mutating, _) = take_call(second_frame);
+        assert_eq!(first_mutating, Some(false));
+        assert_eq!(second_mutating, Some(false));
+
+        harness
+            .send_terminal(&first_effect, "response", b"one".to_vec())
+            .await;
+        harness
+            .send_terminal(&second_effect, "response", b"two".to_vec())
+            .await;
+        let mut outcomes = vec![first.await.unwrap(), second.await.unwrap()];
+        outcomes.sort_by_key(|outcome| match outcome {
+            subc_client_rs::HandlerOutcome::Response(bytes) => bytes.clone(),
+            other => panic!("unexpected outcome: {other:?}"),
+        });
+        assert_eq!(
+            outcomes,
+            vec![
+                subc_client_rs::HandlerOutcome::Response(b"one".to_vec()),
+                subc_client_rs::HandlerOutcome::Response(b"two".to_vec()),
+            ]
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn ambiguity_deadline_returns_effect_suffix_and_leaves_row_sent() {
+        let _hook_guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 1);
+        let task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, _, _) = take_call(frame);
+
+        let outcome = timeout(Duration::from_secs(6), task)
+            .await
+            .expect("deadline backstop should fire")
+            .unwrap();
+        match outcome {
+            subc_client_rs::HandlerOutcome::Error { code, message } => {
+                assert_eq!(code, "fed_deadline");
+                assert!(
+                    message.contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+                    "message lacked effect suffix: {message}"
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
+        harness.cleanup();
+    }
 }

@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "fed-module"
 path = "src/main.rs"
 
+[features]
+default = []
+fault-hooks = []
+
 [dependencies]
 fed-core = { path = "../fed-core" }
 subc-protocol = { workspace = true }
