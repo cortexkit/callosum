@@ -110,6 +110,25 @@ Open the fed port on the serving side (`ufw allow 7841/tcp`). The listener
 is the only non-loopback socket in the deployment; the origin side needs no
 inbound rule at all.
 
+## 4b. Starting a rig daemon (full env block)
+
+A rig daemon must be fully isolated from any production daemon on the same
+machine — same-port collision is the failure you hit otherwise (the prod
+daemon typically owns 8757). Set ALL of these, every time:
+
+```sh
+XDG_CONFIG_HOME=/path/to/rig/config \      # holds cortexkit/subc.jsonc
+XDG_RUNTIME_DIR=/path/to/rig/runtime \     # connection file appears here
+XDG_DATA_HOME=/path/to/rig/data \          # managed sqlite stores (lease-guarded: two daemons must never share)
+SUBC_PORT=0 \                              # ephemeral; or pin one that is NOT the prod daemon's
+subc-core
+```
+
+`SUBC_PORT=0` picks an ephemeral port and writes it into the connection
+file, which is how consumers find the daemon — nothing needs the number in
+advance. Pin a port only when something outside the rig must reconnect
+across daemon restarts.
+
 ## 5. Verifying
 
 Watch the origin daemon's log for the re-export registration:
