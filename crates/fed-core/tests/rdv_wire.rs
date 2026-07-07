@@ -1,4 +1,3 @@
-use base64::Engine;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use std::{fs, path::PathBuf};
 
@@ -719,13 +718,25 @@ fn pipe_token_vectors_cover_accept_and_reject_paths() {
         let relay_key = vector.relay_secret.as_bytes();
         match vector.name.as_str() {
             "valid" => {
-                let claims = vector.claims.as_ref().expect("valid vector must include claims");
-                let verify = vector.verify.as_ref().expect("valid vector must include verify input");
+                let claims = vector
+                    .claims
+                    .as_ref()
+                    .expect("valid vector must include claims");
+                let verify = vector
+                    .verify
+                    .as_ref()
+                    .expect("valid vector must include verify input");
                 let decoded = PipeToken::decode(&vector.token, relay_key).unwrap();
                 assert_eq!(decoded.pipe_id, claims.pipe_id);
                 assert_eq!(decoded.side, parse_pipe_side(&claims.side));
-                assert_eq!(decoded.device_x25519_pubkey.to_hex(), claims.device_x25519_pubkey_hex);
-                assert_eq!(decoded.token_version, claims.token_version.parse::<u64>().unwrap());
+                assert_eq!(
+                    decoded.device_x25519_pubkey.to_hex(),
+                    claims.device_x25519_pubkey_hex
+                );
+                assert_eq!(
+                    decoded.token_version,
+                    claims.token_version.parse::<u64>().unwrap()
+                );
                 assert_eq!(decoded.exp_ms, claims.expires_at_ms.parse::<u64>().unwrap());
                 assert_eq!(decoded.nonce_hex(), claims.nonce_hex);
 
@@ -754,8 +765,10 @@ fn pipe_token_vectors_cover_accept_and_reject_paths() {
                     PipeToken::verify_for(
                         &vector.token,
                         relay_key,
-                        PublicKey::from_hex(&vector.verify.as_ref().unwrap().device_x25519_pubkey_hex)
-                            .unwrap(),
+                        PublicKey::from_hex(
+                            &vector.verify.as_ref().unwrap().device_x25519_pubkey_hex
+                        )
+                        .unwrap(),
                         parse_pipe_side(&vector.verify.as_ref().unwrap().side),
                         vector.verify.as_ref().unwrap().now_ms,
                     ),
@@ -768,8 +781,10 @@ fn pipe_token_vectors_cover_accept_and_reject_paths() {
                     PipeToken::verify_for(
                         &vector.token,
                         relay_key,
-                        PublicKey::from_hex(&vector.verify.as_ref().unwrap().device_x25519_pubkey_hex)
-                            .unwrap(),
+                        PublicKey::from_hex(
+                            &vector.verify.as_ref().unwrap().device_x25519_pubkey_hex
+                        )
+                        .unwrap(),
                         parse_pipe_side(&vector.verify.as_ref().unwrap().side),
                         vector.verify.as_ref().unwrap().now_ms,
                     ),
@@ -782,8 +797,10 @@ fn pipe_token_vectors_cover_accept_and_reject_paths() {
                     PipeToken::verify_for(
                         &vector.token,
                         relay_key,
-                        PublicKey::from_hex(&vector.verify.as_ref().unwrap().device_x25519_pubkey_hex)
-                            .unwrap(),
+                        PublicKey::from_hex(
+                            &vector.verify.as_ref().unwrap().device_x25519_pubkey_hex
+                        )
+                        .unwrap(),
                         parse_pipe_side(&vector.verify.as_ref().unwrap().side),
                         vector.verify.as_ref().unwrap().now_ms,
                     ),
@@ -819,37 +836,95 @@ fn pipe_token_vectors_cover_accept_and_reject_paths() {
     let verify = valid_verify.expect("valid verify missing");
     let relay_key = valid_secret.expect("valid relay secret missing");
 
-    let mut device_mutation = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(token.as_bytes())
-        .unwrap();
-    device_mutation[28] ^= 0x01;
-    let device_mutation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(device_mutation);
+    // Structural layout agreement across the TS issuer / Rust verifier seam.
+    //
+    // A raw byte-flip inside the token cannot prove which FIELD a range holds:
+    // the MAC covers the whole body and is checked before any field is parsed
+    // (message.rs decode), so a flip at ANY body offset returns BadMac and the
+    // error carries no information about the field at that offset. The genuine
+    // cross-language offset anchor is the `valid` arm above, which asserts every
+    // decoded field equals the TS-authored claim (a 1-byte offset disagreement
+    // would make one of those equalities fail).
+    //
+    // This block adds the complementary within-verifier proof: that verify_for
+    // reads each field from its own range by mutating exactly one field on the
+    // decoded token, re-MACing via encode (so the MAC passes and the FIELD check
+    // is what fires), and asserting a field-SPECIFIC error — distinct per range.
+    let decoded = PipeToken::decode(&token, relay_key.as_bytes()).unwrap();
+    let expected_device = PublicKey::from_hex(&verify.device_x25519_pubkey_hex).unwrap();
+    let expected_side = parse_pipe_side(&verify.side);
+
+    // Device pubkey range (body 28..60): a different-but-validly-MAC'd device
+    // verifies as WrongDevice against the expected device, and Ok against the
+    // substituted one — proving verify_for reads the device from this range.
+    let other_device =
+        PublicKey::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap();
+    assert_ne!(other_device, expected_device);
+    let device_swapped = PipeToken {
+        device_x25519_pubkey: other_device,
+        ..decoded.clone()
+    }
+    .encode(relay_key.as_bytes())
+    .unwrap();
     assert!(matches!(
         PipeToken::verify_for(
-            &device_mutation,
+            &device_swapped,
             relay_key.as_bytes(),
-            PublicKey::from_hex(&verify.device_x25519_pubkey_hex).unwrap(),
-            parse_pipe_side(&verify.side),
+            expected_device,
+            expected_side,
             verify.now_ms,
         ),
-        Err(fed_core::rdv::PipeTokenError::BadMac | fed_core::rdv::PipeTokenError::WrongDevice)
+        Err(fed_core::rdv::PipeTokenError::WrongDevice)
+    ));
+    assert!(PipeToken::verify_for(
+        &device_swapped,
+        relay_key.as_bytes(),
+        other_device,
+        expected_side,
+        verify.now_ms,
+    )
+    .is_ok());
+
+    // Side range (body 27): flipping the side to its opposite yields the
+    // distinct WrongSide error — a different range, a different signature.
+    let other_side = match expected_side {
+        fed_core::rdv::PipeSide::A => fed_core::rdv::PipeSide::B,
+        fed_core::rdv::PipeSide::B => fed_core::rdv::PipeSide::A,
+    };
+    let side_swapped = PipeToken {
+        side: other_side,
+        ..decoded.clone()
+    }
+    .encode(relay_key.as_bytes())
+    .unwrap();
+    assert!(matches!(
+        PipeToken::verify_for(
+            &side_swapped,
+            relay_key.as_bytes(),
+            expected_device,
+            expected_side,
+            verify.now_ms,
+        ),
+        Err(fed_core::rdv::PipeTokenError::WrongSide)
     ));
 
-    let mut nonce_mutation = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(token.as_bytes())
-        .unwrap();
-    nonce_mutation[76] ^= 0x01;
-    let nonce_mutation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_mutation);
-    assert!(matches!(
-        PipeToken::verify_for(
-            &nonce_mutation,
-            relay_key.as_bytes(),
-            PublicKey::from_hex(&verify.device_x25519_pubkey_hex).unwrap(),
-            parse_pipe_side(&verify.side),
-            verify.now_ms,
-        ),
-        Err(fed_core::rdv::PipeTokenError::BadMac)
-    ));
+    // Nonce range (body 76..92): verify_for does not validate the nonce, so its
+    // range is proven by a decode round-trip — the mutated nonce reads back
+    // exactly at 76..92 while the ADJACENT fields (device at 28..60, exp_ms at
+    // 68..76) are untouched, proving the range is isolated and not overlapping.
+    let nonce_swapped_bytes = [0xABu8; 16];
+    assert_ne!(nonce_swapped_bytes, decoded.nonce);
+    let nonce_swapped = PipeToken {
+        nonce: nonce_swapped_bytes,
+        ..decoded.clone()
+    }
+    .encode(relay_key.as_bytes())
+    .unwrap();
+    let redecoded = PipeToken::decode(&nonce_swapped, relay_key.as_bytes()).unwrap();
+    assert_eq!(redecoded.nonce, nonce_swapped_bytes);
+    assert_eq!(redecoded.device_x25519_pubkey, decoded.device_x25519_pubkey);
+    assert_eq!(redecoded.exp_ms, decoded.exp_ms);
 }
 
 #[test]
