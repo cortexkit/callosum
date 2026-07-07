@@ -4143,8 +4143,16 @@ mod tests {
         harness.cleanup();
     }
 
-    #[tokio::test]
-    async fn r2_recovery_barrier_lock_is_exclusive() {
+    // R2 (double-reconnect racing recovery must not double-run reconcile).
+    // Unit-reachable proof is STRUCTURAL: recovery_barrier holds the per-peer
+    // recovery_lock across reconcile_peer, so a second concurrent barrier for
+    // the same peer blocks on that lock. Driving two real concurrent reconnects
+    // needs a ConnectionManager (behind a live daemon Shared) plus a WsCarrier
+    // that can re-emit a 4000 close — E/H-tier, exercised for real by the H
+    // idle-teardown-mid-effect drill. Here we assert the ordering invariant the
+    // lock guarantees: the lock is taken BEFORE reconciliation begins.
+    #[test]
+    fn r2_recovery_barrier_takes_lock_before_reconcile() {
         let source = include_str!("runtime.rs");
         let barrier = source
             .split("async fn recovery_barrier")
@@ -4160,20 +4168,17 @@ mod tests {
             guard < reconcile,
             "recovery_barrier must take the lock before reconciliation starts"
         );
-
-        let lock = Mutex::new(());
-        let first = lock.lock().await;
-        let second_attempt = timeout(Duration::from_millis(50), lock.lock()).await;
-        assert!(
-            second_attempt.is_err(),
-            "a second recovery barrier must wait while the first holds the lock"
-        );
-        drop(first);
-        let _second = timeout(Duration::from_secs(1), lock.lock())
-            .await
-            .expect("the second recovery barrier should proceed after release");
     }
 
+    // R3 (grace-expiry racing a successful reconnect resolves to ONE outcome).
+    // The real transition owner is ConnectionManager::run_dormant_turn, whose
+    // single tokio::select! makes the race structurally single-owner — but it is
+    // behind a live-daemon Shared, so the unit-reachable surface here is the
+    // PeerLink SLOT dimension only: whichever arm wins, the slot ends either
+    // installed-with-one-live-handle (promote) or cleared-with-none (expiry),
+    // never a half-installed slot. The EXHAUSTIVE post-transition proof over ALL
+    // dimensions (slot + retained providers + reconnect timer) against a real
+    // relay 4000 is a named H-drill acceptance item (see docs/phase-3-plan.md H).
     #[tokio::test]
     async fn r3_dormant_resolution_has_single_visible_slot_outcome() {
         for promote_wins in [true, false] {
@@ -4258,8 +4263,18 @@ mod tests {
         harness.cleanup();
     }
 
+    // R4 (revoke/tombstone during dormant tears the peer down and refuses
+    // reconnect). The real path is close_active_for_tombstone's dormant arm,
+    // which calls teardown_reachable_close and takes the dormant state — behind
+    // a live-daemon ConnectionManager, so unit-unreachable. What IS unit-reachable
+    // is the SLOT-CLEAR SEMANTICS that teardown relies on: clearing the link
+    // fails parked demand as Closed and leaves no reconnectable handle. The real
+    // "revoke lands during live dormancy → providers torn down, parked demand
+    // cleared, reconnect refused" path is a named H-drill acceptance item
+    // (docs/phase-3-plan.md H). This test is named for the slot semantics it
+    // actually drives, not the tombstone control path it does not.
     #[tokio::test]
-    async fn r4_tombstone_clear_fails_parked_demand_and_refuses_retained_session() {
+    async fn dormant_slot_clear_fails_parked_demand_and_leaves_no_handle() {
         let link = PeerLinkHandle::new();
         let gate = link.enter_dormant(Instant::now() + Duration::from_secs(5), 1);
         let parked = tokio::spawn({
@@ -4274,7 +4289,7 @@ mod tests {
         assert_eq!(parked.await.unwrap(), Err(PeerLinkSendError::Closed));
         assert!(
             link.current().is_none(),
-            "tombstone clear must not retain a reconnectable session"
+            "clearing the dormant slot must not retain a reconnectable session"
         );
     }
 
