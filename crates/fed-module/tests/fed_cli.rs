@@ -1,8 +1,19 @@
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
+use fed_core::rdv::{
+    parse_enroll_challenge_request, parse_enroll_request, prove_enroll_context,
+    AccountSigningKeyPin, ChallengeBody, DecimalString, EnrollPopContext, EnrollmentResponse,
+    RegistrySnapshot, SignedEnvelope, SignedPayload,
+};
+use fed_module::rdv_control::load_credential;
 
 fn fed_cli() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fed-cli"))
@@ -151,6 +162,135 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
 }
 
 #[test]
+fn fed_cli_enroll_posts_dual_pop_and_writes_credential() {
+    let temp = TempDir::new("enroll");
+    let key_path = temp.path.join("device.key");
+    let (_, fingerprint) = keygen(&key_path);
+    let device = DeviceKeypair::load(&key_path).unwrap();
+    let challenge = ChallengeBody {
+        challenge_id: "01HYENROLLCHALLENGE7Q59P7R1F".to_string(),
+        nonce: "11".repeat(32),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::new("1710000000000").unwrap(),
+    };
+    let account_signing_key = AccountSigningKeyPin {
+        key_id: "acct-key-01".to_string(),
+        ed25519_pubkey_hex: "ab".repeat(32),
+    };
+    let enrollment = EnrollmentResponse {
+        device_token: "device-token-abc".to_string(),
+        token_expires_at_ms: DecimalString::new("1710003600000").unwrap(),
+        account_signing_key: account_signing_key.clone(),
+        registry_snapshot: SignedEnvelope {
+            key_id: account_signing_key.key_id.clone(),
+            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::new("1").unwrap(),
+                devices: Vec::new(),
+            }),
+            sig_hex: "cd".repeat(64),
+        },
+    };
+    let (control_url, server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
+    let credential_path = temp.path.join("rendezvous.json");
+    let secret_path = temp.path.join("dev-secret.txt");
+    std::fs::write(&secret_path, "topsecret\n").unwrap();
+
+    let output = run_ok(&[
+        "enroll",
+        credential_path.to_str().unwrap(),
+        "--key",
+        key_path.to_str().unwrap(),
+        "--control-url",
+        &control_url,
+        "--account",
+        "acct-example",
+        "--device-name",
+        "Alice Laptop",
+        "--platform",
+        "macos",
+        "--dev-operator-secret",
+        &format!("@{}", secret_path.display()),
+        "--fake-verifier",
+    ]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(&format!(
+        "wrote rendezvous credential: {}",
+        credential_path.display()
+    )));
+    assert!(stdout.contains("account_signing_key_id: acct-key-01"));
+    assert!(stdout.contains(&format!("fingerprint:            {fingerprint}")));
+
+    let credential = load_credential(&credential_path).unwrap();
+    assert_eq!(credential.device_token, enrollment.device_token);
+    assert_eq!(credential.account_signing_key, account_signing_key);
+    assert!(credential.device_joined.is_empty());
+    assert!(credential.acked_device_fingerprints.is_empty());
+    assert!(credential.tombstones.is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&credential_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/v1/device/enroll/challenge");
+    assert_eq!(
+        requests[0].headers.get("authorization"),
+        Some(&"Bearer fake:acct-example".to_string())
+    );
+    assert_eq!(
+        requests[0].headers.get("x-dev-enroll-secret"),
+        Some(&"topsecret".to_string())
+    );
+    let challenge_request = parse_enroll_challenge_request(&requests[0].body).unwrap();
+    assert_eq!(
+        challenge_request.x25519_pubkey_hex,
+        device.public().to_hex()
+    );
+    assert_eq!(
+        challenge_request.ed25519_pubkey_hex,
+        device.cloud_signing_public_hex().unwrap()
+    );
+    assert_eq!(challenge_request.device_name, "Alice Laptop");
+    assert_eq!(challenge_request.platform, "macos");
+
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/v1/device/enroll");
+    assert_eq!(
+        requests[1].headers.get("authorization"),
+        Some(&"Bearer fake:acct-example".to_string())
+    );
+    assert_eq!(
+        requests[1].headers.get("x-dev-enroll-secret"),
+        Some(&"topsecret".to_string())
+    );
+    let enroll_request = parse_enroll_request(&requests[1].body).unwrap();
+    assert_eq!(enroll_request.challenge_id, challenge.challenge_id);
+    assert_eq!(enroll_request.rotation_sig_hex, None);
+    assert_eq!(enroll_request.ed25519_sig_hex.len(), 128);
+    assert!(is_lower_hex(&enroll_request.ed25519_sig_hex));
+    assert_eq!(enroll_request.x25519_proof_hex.len(), 64);
+    assert!(is_lower_hex(&enroll_request.x25519_proof_hex));
+
+    let context =
+        EnrollPopContext::new(&device, "acct-example", &challenge, "Alice Laptop", "macos")
+            .unwrap();
+    let expected_pop = prove_enroll_context(&device, &context).unwrap();
+    assert_eq!(enroll_request.ed25519_sig_hex, expected_pop.ed25519_sig_hex);
+    assert_eq!(
+        enroll_request.x25519_proof_hex,
+        expected_pop.x25519_proof_hex
+    );
+}
+
+#[test]
 fn fed_cli_key_upgrade_preserves_x25519_identity() {
     let temp = TempDir::new("key-upgrade");
     let key = temp.path.join("device.key");
@@ -283,4 +423,129 @@ fn run_ok(args: &[&str]) -> std::process::Output {
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(fed_cli()).args(args).output().unwrap()
+}
+
+#[derive(Debug)]
+struct CapturedHttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn spawn_enroll_server(
+    challenge: ChallengeBody,
+    enrollment: EnrollmentResponse,
+) -> (String, thread::JoinHandle<Vec<CapturedHttpRequest>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for body in [
+            serde_json::to_vec(&challenge).unwrap(),
+            serde_json::to_vec(&enrollment).unwrap(),
+        ] {
+            let mut stream = accept_with_timeout(&listener, Duration::from_secs(5));
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = read_http_request(&mut stream);
+            write_json_response(&mut stream, &body);
+            requests.push(request);
+        }
+        requests
+    });
+    (address, handle)
+}
+
+fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for enroll request"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept failed: {error}"),
+        }
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
+    let mut bytes = Vec::new();
+    let mut header_end = None;
+    let mut body_len = None;
+    loop {
+        let mut buf = [0u8; 4096];
+        let read = stream.read(&mut buf).unwrap();
+        assert!(read > 0, "client closed before sending a full request");
+        bytes.extend_from_slice(&buf[..read]);
+        if header_end.is_none() {
+            if let Some(idx) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                header_end = Some(idx + 4);
+                body_len = Some(parse_content_length(&bytes[..idx + 4]));
+            }
+        }
+        if let (Some(header_end), Some(body_len)) = (header_end, body_len) {
+            if bytes.len() >= header_end + body_len {
+                let header = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+                let mut lines = header.split("\r\n");
+                let request_line = lines.next().unwrap();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap().to_string();
+                let path = parts.next().unwrap().to_string();
+                let mut headers = BTreeMap::new();
+                for line in lines {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                }
+                let body = bytes[header_end..header_end + body_len].to_vec();
+                return CapturedHttpRequest {
+                    method,
+                    path,
+                    headers,
+                    body,
+                };
+            }
+        }
+    }
+}
+
+fn parse_content_length(header: &[u8]) -> usize {
+    let header = String::from_utf8(header.to_vec()).unwrap();
+    for line in header.split("\r\n") {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().unwrap();
+        }
+    }
+    panic!("request missing content-length header");
+}
+
+fn write_json_response(stream: &mut TcpStream, body: &[u8]) {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+    stream.flush().unwrap();
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

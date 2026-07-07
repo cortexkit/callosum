@@ -4,14 +4,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use base64::{
+    engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use fed_core::identity::{verification_code, DeviceKeypair, PublicKey};
 use fed_core::profile::Profile;
-use fed_core::rdv::AccountSigningKeyPin;
+use fed_core::rdv::{
+    parse_challenge_body, parse_enrollment_response, prove_enroll_context, AccountSigningKeyPin,
+    ChallengeBody, EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
+};
+use reqwest::{blocking::Client, StatusCode, Url};
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::rdv_control::{
     load_credential, write_credential, DeviceJoinedNotice, RendezvousCredential,
 };
-use serde_json::{Map, Value};
 
 const EXIT_FAILURE: u8 = 1;
 const EXIT_UNVERIFIED: u8 = 2;
@@ -47,7 +56,7 @@ pub fn run_init_alias(path: Option<PathBuf>) -> ExitCode {
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     let Some(command) = args.first() else {
         return Err(CliError::usage(
-            "usage: fed-cli <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|login|devices|pair> ...",
+            "usage: fed-cli <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|enroll|login|devices|pair> ...",
         ));
     };
     match string_arg(command, "command")?.as_str() {
@@ -57,11 +66,12 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "add-peer" => cmd_add_peer(&args[1..]),
         "expose" => cmd_expose(&args[1..]),
         "verify-code" => cmd_verify_code(&args[1..]),
+        "enroll" => cmd_enroll(&args[1..]),
         "login" => cmd_login(&args[1..]),
         "devices" => cmd_devices(&args[1..]),
         "pair" => cmd_pair(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, verify-code, login, devices, or pair)"
+            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, verify-code, enroll, login, devices, or pair)"
         ))),
     }
 }
@@ -372,6 +382,146 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     }
 
     println!("{code}");
+    Ok(())
+}
+
+fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
+    let Some(credential_path) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli enroll <credential-path> --key <device-key-path> --control-url <https-base> --account <account-id-or-jwt> [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]",
+        ));
+    };
+    let credential_path = Path::new(credential_path);
+    let mut device_key_path = None;
+    let mut control_url = None;
+    let mut account = None;
+    let mut device_name = None;
+    let mut platform = None;
+    let mut dev_secret = None;
+    let mut fake_verifier = false;
+    let mut i = 1;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--key" => device_key_path = Some(parse_path_flag(args, &mut i, "--key")?),
+            "--control-url" => {
+                control_url = Some(parse_string_flag(args, &mut i, "--control-url")?)
+            }
+            "--account" => account = Some(parse_string_flag(args, &mut i, "--account")?),
+            "--device-name" => {
+                device_name = Some(parse_string_flag(args, &mut i, "--device-name")?)
+            }
+            "--platform" => platform = Some(parse_string_flag(args, &mut i, "--platform")?),
+            "--dev-operator-secret" => {
+                dev_secret = Some(parse_string_flag(args, &mut i, "--dev-operator-secret")?)
+            }
+            "--fake-verifier" => {
+                fake_verifier = true;
+                i += 1;
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' (usage: fed-cli enroll <credential-path> --key <device-key-path> --control-url <https-base> --account <account-id-or-jwt> [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
+                )));
+            }
+        }
+    }
+
+    let device_key_path = require_flag(device_key_path, "--key")?;
+    let control_url = require_flag(control_url, "--control-url")?;
+    let account = require_flag(account, "--account")?;
+    let device_name = device_name.unwrap_or_else(default_enroll_device_name);
+    let platform = platform.unwrap_or_else(default_enroll_platform);
+    let dev_secret = parse_dev_operator_secret(dev_secret)?;
+    let auth = enrollment_auth(&account, fake_verifier)?;
+    let client = Client::builder()
+        .build()
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not build enroll client: {e}")))?;
+    let control_base = parse_control_base(&control_url)?;
+
+    let device = DeviceKeypair::load(&device_key_path).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "could not load device key '{}': {e}",
+                device_key_path.display()
+            ),
+        )
+    })?;
+    let cloud_signing = device.require_cloud_signing_key().map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "device key '{}' cannot enroll: {e}",
+                device_key_path.display()
+            ),
+        )
+    })?;
+
+    let challenge_request = EnrollChallengeRequest {
+        x25519_pubkey_hex: device.public().to_hex(),
+        ed25519_pubkey_hex: cloud_signing.public_key_hex(),
+        device_name: device_name.clone(),
+        platform: platform.clone(),
+    };
+    let challenge: ChallengeBody = send_rendezvous_request(
+        &client,
+        control_base
+            .join("v1/device/enroll/challenge")
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("invalid control URL: {e}")))?,
+        &auth.bearer_token,
+        dev_secret.as_deref(),
+        &challenge_request,
+        parse_challenge_body,
+        "challenge",
+    )?;
+    let proof_context = EnrollPopContext::new(
+        &device,
+        auth.account_id.clone(),
+        &challenge,
+        &device_name,
+        &platform,
+    )
+    .map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not build enrollment proof: {e}"),
+        )
+    })?;
+    let pop = prove_enroll_context(&device, &proof_context)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not prove enrollment: {e}")))?;
+    let enroll_request = EnrollRequest {
+        challenge_id: challenge.challenge_id,
+        ed25519_sig_hex: pop.ed25519_sig_hex,
+        x25519_proof_hex: pop.x25519_proof_hex,
+        rotation_sig_hex: None,
+    };
+    let enrollment: EnrollmentResponse = send_rendezvous_request(
+        &client,
+        control_base
+            .join("v1/device/enroll")
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("invalid control URL: {e}")))?,
+        &auth.bearer_token,
+        dev_secret.as_deref(),
+        &enroll_request,
+        parse_enrollment_response,
+        "enrollment",
+    )?;
+
+    let credential = RendezvousCredential {
+        device_token: enrollment.device_token,
+        account_signing_key: enrollment.account_signing_key.clone(),
+        device_joined: Vec::<DeviceJoinedNotice>::new(),
+        acked_device_fingerprints: Vec::new(),
+        tombstones: Vec::new(),
+    };
+    write_credential(credential_path, &credential)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
+    println!("wrote rendezvous credential: {}", credential_path.display());
+    println!(
+        "account_signing_key_id: {}",
+        enrollment.account_signing_key.key_id
+    );
+    println!("fingerprint:            {}", device.public().fingerprint());
     Ok(())
 }
 
@@ -880,6 +1030,187 @@ fn string_arg(arg: &OsString, label: &str) -> Result<String, CliError> {
     arg.clone()
         .into_string()
         .map_err(|_| CliError::new(EXIT_FAILURE, format!("{label} must be valid UTF-8")))
+}
+
+fn default_enroll_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "unknown-device".to_string())
+}
+
+fn default_enroll_platform() -> String {
+    std::env::consts::OS.to_string()
+}
+
+fn parse_dev_operator_secret(raw: Option<String>) -> Result<Option<String>, CliError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Some(path) = raw.strip_prefix('@') else {
+        return Ok(Some(raw));
+    };
+    if path.is_empty() {
+        return Err(CliError::usage(
+            "--dev-operator-secret @file requires a non-empty path",
+        ));
+    }
+    let contents = fs::read_to_string(path).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not read dev operator secret '{}': {e}", path),
+        )
+    })?;
+    Ok(Some(contents.trim_end_matches(['\r', '\n']).to_string()))
+}
+
+fn enrollment_auth(account: &str, fake_verifier: bool) -> Result<EnrollmentAuth, CliError> {
+    if fake_verifier {
+        return Ok(EnrollmentAuth {
+            account_id: account.to_string(),
+            bearer_token: format!("fake:{account}"),
+        });
+    }
+    let payload = decode_account_jwt(account)?;
+    let account_id = payload.account_id.or(payload.sub).ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            "--account JWT payload must contain account_id or sub when --fake-verifier is not set",
+        )
+    })?;
+    Ok(EnrollmentAuth {
+        account_id,
+        bearer_token: account.to_string(),
+    })
+}
+
+fn decode_account_jwt(jwt: &str) -> Result<AccountJwtPayload, CliError> {
+    let mut parts = jwt.split('.');
+    let _header = parts.next();
+    let payload = parts.next();
+    let _sig = parts.next();
+    if _header.is_none() || payload.is_none() || _sig.is_none() || parts.next().is_some() {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "--account must be a JWT when --fake-verifier is not set",
+        ));
+    }
+    let payload = payload.expect("checked above");
+    let decoded = URL_SAFE_NO_PAD
+        .decode(payload)
+        .or_else(|_| URL_SAFE.decode(payload))
+        .map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not decode --account JWT payload: {e}"),
+            )
+        })?;
+    serde_json::from_slice(&decoded).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not parse --account JWT payload as JSON: {e}"),
+        )
+    })
+}
+
+fn parse_control_base(control_url: &str) -> Result<Url, CliError> {
+    let mut url = Url::parse(control_url).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("invalid --control-url '{control_url}': {e}"),
+        )
+    })?;
+    if !url.path().ends_with('/') {
+        let mut path = url.path().to_string();
+        path.push('/');
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+fn send_rendezvous_request<T, R>(
+    client: &Client,
+    url: Url,
+    bearer_token: &str,
+    dev_secret: Option<&str>,
+    body: &T,
+    parse: fn(&[u8]) -> Result<R, fed_core::rdv::MessageError>,
+    stage: &str,
+) -> Result<R, CliError>
+where
+    T: serde::Serialize,
+{
+    let mut request = client.post(url).bearer_auth(bearer_token).json(body);
+    if let Some(secret) = dev_secret {
+        request = request.header("x-dev-enroll-secret", secret);
+    }
+    let response = request
+        .send()
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll {stage} request failed: {e}")))?;
+    parse_rendezvous_response(response, parse, stage)
+}
+
+fn parse_rendezvous_response<R>(
+    response: reqwest::blocking::Response,
+    parse: fn(&[u8]) -> Result<R, fed_core::rdv::MessageError>,
+    stage: &str,
+) -> Result<R, CliError> {
+    let status = response.status();
+    let bytes = response.bytes().map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not read enroll {stage} response: {e}"),
+        )
+    })?;
+    if !status.is_success() {
+        return Err(server_error(status, &bytes, stage));
+    }
+    parse(&bytes).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("enroll {stage} response was invalid: {e}"),
+        )
+    })
+}
+
+fn server_error(status: StatusCode, bytes: &[u8], stage: &str) -> CliError {
+    if let Ok(body) = serde_json::from_slice::<ServerErrorBody>(bytes) {
+        return CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "enroll {stage} failed (HTTP {}): {{\"error\":\"{}\",\"message\":\"{}\"}}",
+                status.as_u16(),
+                body.error,
+                body.message
+            ),
+        );
+    }
+    let raw = String::from_utf8_lossy(bytes);
+    CliError::new(
+        EXIT_FAILURE,
+        format!("enroll {stage} failed (HTTP {}): {raw}", status.as_u16()),
+    )
+}
+
+#[derive(Debug)]
+struct EnrollmentAuth {
+    account_id: String,
+    bearer_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AccountJwtPayload {
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    sub: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerErrorBody {
+    error: String,
+    message: String,
 }
 
 struct LoadedProfile {
