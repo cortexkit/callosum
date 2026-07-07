@@ -15,17 +15,24 @@
 //! it accepts, handshakes against ALL pinned peer keys, and hands the
 //! session to the owning peer's runtime.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use fed_core::{
     catalog::{build_snapshot, translate_snapshot, RemoteModule, WireExecutionMode},
-    frame::{encode_frame, CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
+    frame::{
+        encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
+    },
     identity::{DeviceKeypair, PublicKey},
     profile::{Peer, Profile},
     session::{
-        call_cancel_header, call_frame_header, call_header, catalog_header, exchange_hello,
-        HelloParams, NegotiatedSession, OutboundFrame, SessionDriver, SessionEvent, SessionHandle,
-        SUPPORTED_FEATURES,
+        call_cancel_header, call_frame_header, call_header, catalog_header,
+        effect_status_result_header, exchange_hello, HelloParams, NegotiatedSession, OutboundFrame,
+        SessionDriver, SessionEvent, SessionHandle, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -40,8 +47,11 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     forwarder::{EffectAdmission, Forwarder, InboundCall, OutboundCallFrame, RingAdmission},
     ledger::{LedgerAdmission, LedgerRetention},
+    recovery::{
+        pending_status_queries, spawn_reconciliation, PendingStatusQueries, StatusQueryAnswer,
+    },
     reexport::{reexport_manifest, reexportable},
-    store::FedStore,
+    store::{FedStore, LedgerAnswer},
     subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
 };
 
@@ -51,6 +61,10 @@ use crate::store::{FaultHooks, FaultPoint};
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
+const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
+const EFFECT_STATUS_RATE_BURST: f64 = 32.0;
 
 /// Catalog poll cadence rides the keepalive interval (broker guidance: no
 /// separate knob; catalog lag is bounded by a constant that already exists).
@@ -345,15 +359,32 @@ impl PeerRuntime {
             Err(e) => log::error!("send-log session watermark load failed: {e}"),
         }
 
+        let pending_status = pending_status_queries();
+        let recovery_task = if negotiated.peer_supports_effects() {
+            Some(spawn_reconciliation(
+                Arc::clone(&self.shared.store),
+                peer_fp.clone(),
+                handle.clone(),
+                Arc::clone(&pending_status),
+            ))
+        } else {
+            None
+        };
+
         let session = PeerSession {
             shared: Arc::clone(&self.shared),
             peer_index: self.peer_index,
             negotiated,
             handle: handle.clone(),
             mutating_lane: Arc::clone(&self.mutating_lane),
+            pending_status,
+            effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
         };
         session.run(events).await;
 
+        if let Some(task) = recovery_task {
+            task.abort();
+        }
         driver_task.abort();
     }
 }
@@ -365,6 +396,66 @@ struct PeerSession {
     negotiated: NegotiatedSession,
     handle: SessionHandle,
     mutating_lane: Arc<Mutex<()>>,
+    pending_status: PendingStatusQueries,
+    effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
+}
+
+struct EffectStatusLimiter {
+    outstanding: usize,
+    tokens: f64,
+    last_refill: Instant,
+    rate_limited_once: bool,
+}
+
+enum EffectStatusAdmission {
+    Admit,
+    Busy,
+    Drop,
+}
+
+impl EffectStatusLimiter {
+    fn new() -> Self {
+        Self {
+            outstanding: 0,
+            tokens: EFFECT_STATUS_RATE_BURST,
+            last_refill: Instant::now(),
+            rate_limited_once: false,
+        }
+    }
+
+    fn admit(&mut self) -> EffectStatusAdmission {
+        self.refill();
+        if self.outstanding >= EFFECT_STATUS_CONCURRENT_LIMIT {
+            return EffectStatusAdmission::Busy;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            self.outstanding += 1;
+            self.rate_limited_once = false;
+            return EffectStatusAdmission::Admit;
+        }
+        if self.rate_limited_once {
+            EffectStatusAdmission::Drop
+        } else {
+            self.rate_limited_once = true;
+            EffectStatusAdmission::Busy
+        }
+    }
+
+    fn finish(&mut self) {
+        self.outstanding = self.outstanding.saturating_sub(1);
+    }
+
+    fn refill(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens =
+            (self.tokens + elapsed * EFFECT_STATUS_RATE_PER_SECOND).min(EFFECT_STATUS_RATE_BURST);
+        if self.tokens >= 1.0 {
+            self.rate_limited_once = false;
+        }
+    }
 }
 
 /// State for one in-flight OUTBOUND effect (a local consumer's call we
@@ -454,7 +545,7 @@ impl PeerSession {
                 event = events.recv() => {
                     match event {
                         Some(SessionEvent::Frame(frame)) => {
-                            self.on_frame(frame, &forwarder, &retention, &outbound, &mut providers).await;
+                            self.on_frame(frame, &forwarder, &retention, &outbound, &self.pending_status, &mut providers).await;
                         }
                         Some(SessionEvent::Watermark(watermark)) => {
                             retention.note_watermark(&watermark);
@@ -522,6 +613,7 @@ impl PeerSession {
                 }));
         }
         drop(pending);
+        self.pending_status.lock().await.clear();
         providers.teardown_all().await;
     }
 
@@ -580,6 +672,7 @@ impl PeerSession {
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
         outbound: &Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+        pending_status: &PendingStatusQueries,
         providers: &mut ProviderSet,
     ) {
         match frame.header {
@@ -648,12 +741,169 @@ impl PeerSession {
                     let _ = self.handle.bye("fed_protocol_violation").await;
                 }
             },
+            FedHeader::EffectStatus { effect } => {
+                self.on_effect_status(effect).await;
+            }
+            FedHeader::EffectStatusResult {
+                effect,
+                status,
+                k,
+                body_omitted,
+                ledger_complete,
+            } => {
+                if let Some(answer) = StatusQueryAnswer::from_wire(
+                    status,
+                    k,
+                    body_omitted,
+                    ledger_complete,
+                    frame.body,
+                ) {
+                    if let Some(reply) = pending_status.lock().await.remove(&effect) {
+                        let _ = reply.send(answer);
+                    }
+                }
+            }
             FedHeader::Hello(_) | FedHeader::Keepalive { .. } | FedHeader::Bye { .. } => {
                 unreachable!("session driver consumes control frames")
             }
-            FedHeader::EffectStatus { .. } | FedHeader::EffectStatusResult { .. } => {}
             FedHeader::Unknown { .. } => {}
         }
+    }
+
+    async fn on_effect_status(&self, effect: EffectRef) {
+        match self.effect_status_limiter.lock().await.admit() {
+            EffectStatusAdmission::Admit => {
+                let store = Arc::clone(&self.shared.store);
+                let peer_fp = self.peer().public_key.fingerprint();
+                let peer_max_body = self.negotiated.peer_max_body_bytes;
+                let handle = self.handle.clone();
+                let limiter = Arc::clone(&self.effect_status_limiter);
+                tokio::spawn(async move {
+                    let (header, body) =
+                        effect_status_answer(&store, &peer_fp, &effect, peer_max_body);
+                    let _ = handle
+                        .send(OutboundFrame {
+                            header_json: header,
+                            body,
+                        })
+                        .await;
+                    limiter.lock().await.finish();
+                });
+            }
+            EffectStatusAdmission::Busy => {
+                // `ledger_complete` is schema-required but meaningless for busy;
+                // true avoids implying an incomplete ledger for a throttled query.
+                let header = effect_status_result_header(
+                    &effect.incarnation,
+                    effect.seq,
+                    EffectStatusKind::Busy,
+                    None,
+                    false,
+                    true,
+                );
+                let _ = self
+                    .handle
+                    .send(OutboundFrame {
+                        header_json: header,
+                        body: Vec::new(),
+                    })
+                    .await;
+            }
+            EffectStatusAdmission::Drop => {
+                log::warn!(
+                    "dropping over-rate effect_status from {} for {}:{}",
+                    self.peer().name,
+                    effect.incarnation,
+                    effect.seq
+                );
+            }
+        }
+    }
+}
+
+fn effect_status_answer(
+    store: &FedStore,
+    peer_fp: &str,
+    effect: &EffectRef,
+    peer_max_body: u64,
+) -> (Vec<u8>, Vec<u8>) {
+    match store.ledger_lookup(peer_fp, effect) {
+        Ok(LedgerAnswer::Recorded { kind, body }) => {
+            let Some(kind) = terminal_kind_from_store(&kind) else {
+                log::error!(
+                    "ledger row for {}:{} has invalid recorded kind '{kind}'",
+                    effect.incarnation,
+                    effect.seq
+                );
+                return busy_effect_status(effect);
+            };
+            let body_omitted = body.len() as u64 > peer_max_body;
+            let header = effect_status_result_header(
+                &effect.incarnation,
+                effect.seq,
+                EffectStatusKind::Recorded,
+                Some(kind),
+                body_omitted,
+                true,
+            );
+            if body_omitted {
+                (header, Vec::new())
+            } else {
+                (header, body)
+            }
+        }
+        Ok(LedgerAnswer::NotFound { ledger_complete }) => (
+            effect_status_result_header(
+                &effect.incarnation,
+                effect.seq,
+                EffectStatusKind::NotFound,
+                None,
+                false,
+                ledger_complete,
+            ),
+            Vec::new(),
+        ),
+        Ok(LedgerAnswer::Expired) => (
+            effect_status_result_header(
+                &effect.incarnation,
+                effect.seq,
+                EffectStatusKind::Expired,
+                None,
+                false,
+                true,
+            ),
+            Vec::new(),
+        ),
+        Err(e) => {
+            log::error!(
+                "ledger lookup failed for {}:{} from {peer_fp}: {e}",
+                effect.incarnation,
+                effect.seq
+            );
+            busy_effect_status(effect)
+        }
+    }
+}
+
+fn busy_effect_status(effect: &EffectRef) -> (Vec<u8>, Vec<u8>) {
+    (
+        effect_status_result_header(
+            &effect.incarnation,
+            effect.seq,
+            EffectStatusKind::Busy,
+            None,
+            false,
+            true,
+        ),
+        Vec::new(),
+    )
+}
+
+fn terminal_kind_from_store(kind: &str) -> Option<CallFrameKind> {
+    match kind {
+        "response" => Some(CallFrameKind::Response),
+        "error" => Some(CallFrameKind::Error),
+        _ => None,
     }
 }
 
@@ -1175,12 +1425,14 @@ mod tests {
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::{
-        frame::FrameAssembler,
+        frame::{parse_header, FrameAssembler},
         identity::DeviceKeypair,
         session::{exchange_hello, FEATURE_EFFECTS_V1},
         transport::{initiate, respond, NoiseSession},
     };
     use serde_json::json;
+
+    use crate::store::LedgerMeta;
     use std::{collections::VecDeque, path::PathBuf};
     use tokio::{io::DuplexStream, time::timeout};
 
@@ -1437,6 +1689,118 @@ mod tests {
 
     fn hook_test_lock() -> &'static tokio::sync::Mutex<()> {
         crate::store::fault_hook_test_lock()
+    }
+
+    #[test]
+    fn effect_status_answer_maps_ledger_outcomes_and_body_caps() {
+        let dir = temp_dir("effect-status-answer");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-status";
+        let recorded = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        store.ledger_admit(peer_fp, &recorded).unwrap();
+        store
+            .ledger_record(peer_fp, &recorded, "response", b"recorded-body")
+            .unwrap();
+
+        let (header_json, body) = effect_status_answer(&store, peer_fp, &recorded, 100);
+        let header = parse_header(&header_json).unwrap();
+        assert_eq!(body, b"recorded-body");
+        assert!(matches!(
+            header,
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::Recorded,
+                k: Some(CallFrameKind::Response),
+                body_omitted: false,
+                ledger_complete: true,
+                ..
+            }
+        ));
+
+        let (header_json, body) = effect_status_answer(&store, peer_fp, &recorded, 1);
+        assert!(body.is_empty());
+        assert!(matches!(
+            parse_header(&header_json).unwrap(),
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::Recorded,
+                body_omitted: true,
+                ..
+            }
+        ));
+
+        let complete_miss = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 2,
+        };
+        let (header_json, body) = effect_status_answer(&store, peer_fp, &complete_miss, 100);
+        assert!(body.is_empty());
+        assert!(matches!(
+            parse_header(&header_json).unwrap(),
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::NotFound,
+                ledger_complete: true,
+                ..
+            }
+        ));
+
+        let orphan = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 3,
+        };
+        store.ledger_admit(peer_fp, &orphan).unwrap();
+        let (header_json, body) = effect_status_answer(&store, peer_fp, &orphan, 100);
+        assert!(body.is_empty());
+        assert!(matches!(
+            parse_header(&header_json).unwrap(),
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::NotFound,
+                ledger_complete: false,
+                ..
+            }
+        ));
+
+        let expired = EffectRef {
+            incarnation: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
+            seq: 4,
+        };
+        store
+            .ledger_meta_set(
+                peer_fp,
+                &expired.incarnation,
+                &LedgerMeta {
+                    expired_floor_seq: Some(expired.seq),
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+        let (header_json, body) = effect_status_answer(&store, peer_fp, &expired, 100);
+        assert!(body.is_empty());
+        assert!(matches!(
+            parse_header(&header_json).unwrap(),
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::Expired,
+                ledger_complete: true,
+                ..
+            }
+        ));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn effect_status_limiter_busy_then_drops_over_rate_queries() {
+        let mut limiter = EffectStatusLimiter::new();
+        limiter.tokens = 0.0;
+        limiter.last_refill = Instant::now();
+        assert!(matches!(limiter.admit(), EffectStatusAdmission::Busy));
+        assert!(matches!(limiter.admit(), EffectStatusAdmission::Drop));
+
+        limiter.tokens = EFFECT_STATUS_RATE_BURST;
+        limiter.rate_limited_once = false;
+        limiter.outstanding = EFFECT_STATUS_CONCURRENT_LIMIT;
+        assert!(matches!(limiter.admit(), EffectStatusAdmission::Busy));
     }
 
     #[tokio::test]

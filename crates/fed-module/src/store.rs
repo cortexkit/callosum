@@ -440,6 +440,32 @@ impl FedStore {
         })
     }
 
+    /// Durable non-recorded recovery settlement (`not_sent` or `ambiguous`).
+    pub fn send_log_settle_state(&self, effect: &EffectRef, state: &str) -> Result<(), StoreError> {
+        assert!(
+            matches!(state, "not_sent" | "ambiguous"),
+            "send-log recovery state must be not_sent or ambiguous"
+        );
+        let settled_ms = now_unix_ms();
+        self.store.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE send_log
+                 SET state = ?3, outcome_kind = NULL, outcome_body = NULL, settled_ms = ?4
+                 WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
+                rusqlite::params![
+                    effect.incarnation,
+                    effect.seq as i64,
+                    state,
+                    settled_ms as i64,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
     /// Non-terminal rows (`intent` or `sent`) consumed by the recovery slice.
     pub fn send_log_unsettled(&self) -> Result<Vec<SendLogRow>, StoreError> {
         self.store.with_conn(|conn| {
@@ -452,6 +478,26 @@ impl FedStore {
             )?;
             let rows = stmt
                 .query_map([], row_to_send_log)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Non-terminal rows for one destination peer, oldest first.
+    pub fn send_log_unsettled_for_peer(
+        &self,
+        peer_fp: &str,
+    ) -> Result<Vec<SendLogRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT incarnation, seq, peer_fp, state, module, name, mutating,
+                        outcome_kind, outcome_body, created_ms, settled_ms
+                 FROM send_log
+                 WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![peer_fp], row_to_send_log)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
@@ -1249,6 +1295,53 @@ mod tests {
             store.send_log_settled_watermark("peer-a").unwrap(),
             None,
             "the first unsettled row holds the watermark back"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn send_log_recovery_states_are_terminal_for_peer_watermarks() {
+        let dir = temp_dir("send-log-recovery-state-watermark");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let not_sent = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        let ambiguous = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 2,
+        };
+        let other_peer = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 3,
+        };
+
+        store
+            .send_log_intent("peer-a", &not_sent, "remote", "mutate")
+            .unwrap();
+        store.send_log_settle_state(&not_sent, "not_sent").unwrap();
+        store
+            .send_log_intent("peer-a", &ambiguous, "remote", "mutate")
+            .unwrap();
+        store
+            .send_log_settle_state(&ambiguous, "ambiguous")
+            .unwrap();
+        store
+            .send_log_intent("peer-b", &other_peer, "remote", "mutate")
+            .unwrap();
+
+        assert_eq!(
+            store.send_log_settled_watermark("peer-a").unwrap(),
+            Some(ambiguous.clone())
+        );
+        assert_eq!(
+            store.send_log_unsettled_for_peer("peer-a").unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.send_log_unsettled_for_peer("peer-b").unwrap()[0].seq,
+            other_peer.seq
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();

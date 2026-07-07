@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_module::runtime::{build_runtimes, run_listener, HealthState, Shared};
@@ -21,7 +22,8 @@ use fed_module::store::FedStore;
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
-    Bindings, IdentityBinding, ModuleManifest, StorageBinding, StorageKind, StorageScope, TrustTier,
+    Bindings, IdentityBinding, ManagementOperation, ManagementOperationKind, ModuleManifest,
+    ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 const FED_PROFILE_ENV: &str = "FED_PROFILE";
 
 const MODULE_ID: &str = "subc-federation";
+const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -86,15 +89,22 @@ async fn run_module() -> Result<(), String> {
     let profile_raw = std::fs::read_to_string(&profile_path)
         .map_err(|e| format!("could not read profile '{profile_path}': {e}"))?;
 
-    // Register this module as a consumer only: it serves no tools under its
-    // own id (remote tools appear as separately registered fed:* providers),
-    // and health.check stays enabled so the daemon can probe it.
+    // Register the federation control surface on this module's own id. Remote
+    // tools still appear as separately registered fed:* providers.
     let manifest = ModuleManifest {
         module_id: module_id.clone(),
         module_version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_ver: 1,
         trust_tier: TrustTier::FirstParty,
-        provides: vec![],
+        provides: vec![ProviderRole::ManagementSurface {
+            operations: vec![ManagementOperation {
+                name: "fed.effect_status".to_string(),
+                kind: ManagementOperationKind::Query,
+            }],
+            config_schema: serde_json::json!({ "type": "object" }),
+            observability: vec![],
+            identity_scope: vec![],
+        }],
         consumes: vec![subc_protocol::manifest::ConsumerRole::ToolClient { of: vec![] }],
         scheduled_tasks: vec![],
         bindings: Bindings {
@@ -114,9 +124,13 @@ async fn run_module() -> Result<(), String> {
     // Register: the storage descriptor arrives on HELLO_ACK.
     let health = Arc::new(HealthState::default());
     let (storage_tx, storage_rx) = tokio::sync::oneshot::channel();
-    let handler = FedModuleHandler {
+    let handler_state = Arc::new(FedModuleHandlerState {
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
+        store: std::sync::Mutex::new(None),
         health: Arc::clone(&health),
+    });
+    let handler = FedModuleHandler {
+        state: Arc::clone(&handler_state),
     };
     let (_handle, serve_future) = serve_with_handle(&connection_file, manifest, handler)
         .await
@@ -134,6 +148,10 @@ async fn run_module() -> Result<(), String> {
         serde_json::from_value(storage_value)
             .map_err(|e| format!("undecodable storage descriptor: {e}"))?;
     let store = Arc::new(FedStore::open(&descriptor).map_err(|e| format!("store open: {e}"))?);
+    *handler_state
+        .store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&store));
 
     // Device identity + profile (validated against our own public key).
     let device_key_path = extract_device_key_path(&profile_raw)?;
@@ -192,25 +210,39 @@ async fn run_module() -> Result<(), String> {
     }
 }
 
-/// Registration-connection handler: fed-module serves no data-plane tools on
-/// its own id; it captures the HELLO_ACK storage descriptor and answers
-/// health checks.
+/// Registration-connection handler: captures HELLO_ACK storage, serves the
+/// local federation management operation, and answers health checks.
 struct FedModuleHandler {
+    state: Arc<FedModuleHandlerState>,
+}
+
+struct FedModuleHandlerState {
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
+    store: std::sync::Mutex<Option<Arc<FedStore>>>,
     health: Arc<HealthState>,
 }
 
 #[async_trait::async_trait]
 impl ModuleHandler for FedModuleHandler {
-    async fn handle(&self, _ctx: RequestCtx, _body: Vec<u8>) -> HandlerOutcome {
-        HandlerOutcome::Error {
-            code: "no_tools".to_string(),
-            message: "subc-federation serves tools via its fed:* re-exports only".to_string(),
-        }
+    async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let store = self
+            .state
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(store) = store else {
+            return HandlerOutcome::Error {
+                code: "fed_not_ready".to_string(),
+                message: "federation store is not ready yet".to_string(),
+            };
+        };
+        handle_local_effect_status(&store, &body)
     }
 
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
         if let Some(tx) = self
+            .state
             .storage_tx
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -223,7 +255,7 @@ impl ModuleHandler for FedModuleHandler {
     async fn health(&self) -> subc_protocol::session::HealthReport {
         // Health is reported from per-peer tunnel state: failing when every
         // configured peer is down, degraded when some are.
-        let (all_down, some_down) = self.health.status();
+        let (all_down, some_down) = self.state.health.status();
         subc_protocol::session::HealthReport {
             status: if all_down {
                 subc_protocol::session::HealthStatus::Failing
@@ -233,9 +265,95 @@ impl ModuleHandler for FedModuleHandler {
                 subc_protocol::session::HealthStatus::Ok
             },
             detail: None,
-            metrics: Some(self.health.snapshot()),
+            metrics: Some(self.state.health.snapshot()),
         }
     }
+}
+
+fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
+    let effect = match parse_local_effect_status_request(body) {
+        Ok(effect) => effect,
+        Err(message) => {
+            return HandlerOutcome::Error {
+                code: "fed_bad_request".to_string(),
+                message,
+            };
+        }
+    };
+
+    let response = match store.send_log_get(&effect) {
+        Ok(None) => serde_json::json!({ "status": "not_sent" }),
+        Ok(Some(row)) => match row.state.as_str() {
+            "intent" | "sent" => serde_json::json!({ "status": "unknown" }),
+            "recorded" => {
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "status".into(),
+                    serde_json::Value::String("recorded".into()),
+                );
+                if let Some(kind) = row.outcome_kind {
+                    obj.insert("outcome_kind".into(), serde_json::Value::String(kind));
+                }
+                // The local management response remains bounded even if the
+                // serving ledger retained a large terminal body.
+                if let Some(body) = row.outcome_body {
+                    if body.len() <= LOCAL_STATUS_BODY_CAP {
+                        let outcome = serde_json::from_slice(&body).unwrap_or_else(|_| {
+                            serde_json::Value::String(String::from_utf8_lossy(&body).into_owned())
+                        });
+                        obj.insert("outcome".into(), outcome);
+                    }
+                }
+                serde_json::Value::Object(obj)
+            }
+            "not_sent" | "ambiguous" => serde_json::json!({ "status": row.state }),
+            _ => serde_json::json!({ "status": "unknown" }),
+        },
+        Err(e) => {
+            log::error!("fed.effect_status send-log lookup failed: {e}");
+            return HandlerOutcome::Error {
+                code: "fed_internal".to_string(),
+                message: "send-log lookup failed".to_string(),
+            };
+        }
+    };
+
+    HandlerOutcome::Response(
+        serde_json::to_vec(&response)
+            .expect("fed.effect_status response serialization cannot fail"),
+    )
+}
+
+fn parse_local_effect_status_request(body: &[u8]) -> Result<EffectRef, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("request body must be JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "request body must be an object".to_string())?;
+    let method = obj
+        .get("method")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "request body must carry a string 'method'".to_string())?;
+    if method != "fed.effect_status" {
+        return Err(format!("unknown management method '{method}'"));
+    }
+    let params = obj
+        .get("params")
+        .and_then(|value| value.as_object())
+        .ok_or_else(|| "request body must carry an object 'params'".to_string())?;
+    let incarnation = params
+        .get("incarnation")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "params.incarnation must be a non-empty string".to_string())?;
+    let seq = params
+        .get("seq")
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| "params.seq must be a non-negative integer".to_string())?;
+    Ok(EffectRef {
+        incarnation: incarnation.to_string(),
+        seq,
+    })
 }
 
 fn parse_subc_arg() -> Option<PathBuf> {
@@ -257,4 +375,155 @@ fn extract_device_key_path(profile_raw: &str) -> Result<PathBuf, String> {
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
         .ok_or_else(|| "profile missing device_key_path".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use serde_json::json;
+
+    fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
+        StorageDescriptor {
+            module_id: "subc-federation-main-test".to_string(),
+            storage_namespace: "default".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fed-main-{tag}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(effect: &EffectRef) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "method": "fed.effect_status",
+            "params": {
+                "incarnation": effect.incarnation,
+                "seq": effect.seq,
+            }
+        }))
+        .unwrap()
+    }
+
+    fn response_value(outcome: HandlerOutcome) -> serde_json::Value {
+        match outcome {
+            HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            other => panic!("unexpected handler outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_effect_status_reports_all_send_log_states() {
+        let dir = temp_dir("local-effect-status");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let missing = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 99,
+        };
+        assert_eq!(
+            response_value(handle_local_effect_status(&store, &request(&missing))),
+            json!({ "status": "not_sent" })
+        );
+
+        let unknown = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        store
+            .send_log_intent("peer", &unknown, "remote", "mutate")
+            .unwrap();
+        assert_eq!(
+            response_value(handle_local_effect_status(&store, &request(&unknown))),
+            json!({ "status": "unknown" })
+        );
+
+        let recorded = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 2,
+        };
+        store
+            .send_log_intent("peer", &recorded, "remote", "mutate")
+            .unwrap();
+        store
+            .send_log_settle(&recorded, "response", br#"{"ok":true}"#)
+            .unwrap();
+        assert_eq!(
+            response_value(handle_local_effect_status(&store, &request(&recorded))),
+            json!({
+                "status": "recorded",
+                "outcome_kind": "response",
+                "outcome": { "ok": true },
+            })
+        );
+
+        let not_sent = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 3,
+        };
+        store
+            .send_log_intent("peer", &not_sent, "remote", "mutate")
+            .unwrap();
+        store.send_log_settle_state(&not_sent, "not_sent").unwrap();
+        assert_eq!(
+            response_value(handle_local_effect_status(&store, &request(&not_sent))),
+            json!({ "status": "not_sent" })
+        );
+
+        let ambiguous = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 4,
+        };
+        store
+            .send_log_intent("peer", &ambiguous, "remote", "mutate")
+            .unwrap();
+        store
+            .send_log_settle_state(&ambiguous, "ambiguous")
+            .unwrap();
+        assert_eq!(
+            response_value(handle_local_effect_status(&store, &request(&ambiguous))),
+            json!({ "status": "ambiguous" })
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn local_effect_status_omits_large_recorded_bodies() {
+        let dir = temp_dir("local-effect-status-large");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        store
+            .send_log_intent("peer", &effect, "remote", "mutate")
+            .unwrap();
+        store
+            .send_log_settle(&effect, "response", &vec![b'x'; LOCAL_STATUS_BODY_CAP + 1])
+            .unwrap();
+        assert_eq!(
+            response_value(handle_local_effect_status(&store, &request(&effect))),
+            json!({
+                "status": "recorded",
+                "outcome_kind": "response",
+            })
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
