@@ -17,11 +17,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
     identity::PublicKey,
     rdv::{
-        canonical_json, parse_server_message, prove_hello_context, verify_payload_signature,
-        AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody, ClientMessage,
-        ConnectAccept, ConnectRequest, DecimalString, EnvelopeVerificationError, Hello,
-        HelloPopContext, LanCandidate, LocalTombstoneRecord, RegistryRow, ServerMessage,
-        SignedPayload, TombstoneAck,
+        canonical_json, is_global_unicast, parse_server_message, prove_hello_context,
+        verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody,
+        ClientMessage, ConnectAccept, ConnectRequest, DecimalString, EnvelopeVerificationError,
+        Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord, PublicCandidate, RegistryRow,
+        ServerMessage, SignedPayload, TombstoneAck,
     },
 };
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -398,29 +398,38 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    let (listen_port, lan_candidates) = local_candidate_advertisement(shared);
+    let (listen_port, lan_candidates, public_candidates) = local_candidate_advertisement(shared);
     let update = ClientMessage::CandidateUpdate(CandidateUpdate {
         seq: state.next_seq()?,
         listen_port: DecimalString::new(listen_port.to_string()).map_err(ControlError::Message)?,
         lan_candidates,
+        public_candidates,
     });
     send_client_message(ws, &update).await
 }
 
-fn local_candidate_advertisement(shared: &Shared) -> (u16, Vec<LanCandidate>) {
+fn local_candidate_advertisement(
+    shared: &Shared,
+) -> (u16, Vec<LanCandidate>, Vec<PublicCandidate>) {
     let Some(addr) = shared.profile.listen_addr.as_deref() else {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     };
     let Ok(socket) = addr.parse::<SocketAddr>() else {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     };
     let mut lan = Vec::new();
+    let mut public = Vec::new();
     if is_lan_advertisable(socket.ip()) {
         lan.push(LanCandidate {
             addr: socket.to_string(),
         });
     }
-    (socket.port(), lan)
+    if is_global_unicast(socket.ip()) {
+        public.push(PublicCandidate {
+            addr: socket.to_string(),
+        });
+    }
+    (socket.port(), lan, public)
 }
 
 fn is_lan_advertisable(ip: IpAddr) -> bool {

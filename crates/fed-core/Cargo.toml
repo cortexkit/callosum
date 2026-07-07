@@ -20,6 +20,8 @@ hmac = "0.12.1"
 log = "0.4"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+tokio-tungstenite = { version = "0.26", default-features = false }
+futures-util = "0.3"
 unicode-normalization = "0.1"
 
 [dev-dependencies]

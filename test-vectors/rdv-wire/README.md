@@ -15,6 +15,10 @@ rather than shipping.
   bytes to the strict rdv-wire parser MUST reject. Covers duplicate keys,
   JSON number literals in signed payloads, non-NFC strings, and
   non-minimal string escapes (solidus, uppercase hex, escaped printable).
+- `candidate-record.jsonl` — each line `{name, value, canonical,
+  expected_public_dial_order}`: a shared registry-row fixture for the
+  candidate schema, canonical byte form, mandatory per-candidate
+  provenance, and observed-before-self_reported public dial ordering.
 
 Signature conformance (added by slices B and C): a fixed Ed25519 test
 keypair signs each canonical-valid payload; each side commits its signed

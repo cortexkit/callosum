@@ -731,8 +731,10 @@ the signed bytes for enveloped types.
 
 Shared **registry row**: `{x25519_pubkey_hex, ed25519_pubkey_hex, name,
 platform, candidates:[<candidate>], last_seen_ms, online,
-reenrolled_after_tombstone}`. **Candidate**: `{kind, addr?, generation,
-observed_at_ms, expires_at_ms}` — `addr` absent for `kind:"relay"`.
+reenrolled_after_tombstone}`. **Candidate**: `{kind, provenance,
+addr?, generation, observed_at_ms, expires_at_ms}` — `provenance` is
+mandatory on every kind (`"observed"|"self_reported"`); `addr` stays
+absent for `kind:"relay"`.
 
 Device→DO:
 
@@ -740,7 +742,7 @@ Device→DO:
 |---|---|
 | `hello` | `{type, seq:"1", challenge_id, ed25519_sig_hex, x25519_proof_hex}` |
 | `relay_hello` (→RelayDO) | `{type, challenge_id, ed25519_sig_hex, x25519_proof_hex}` (no seq — post-PoP binary pipe) |
-| `candidate_update` | `{type, seq, listen_port, lan_candidates:[{addr}]}` |
+| `candidate_update` | `{type, seq, listen_port, lan_candidates:[{addr}], public_candidates:[{addr}]}` |
 | `connect_request` | `{type, seq, to, offer_nonce}` |
 | `connect_accept` | `{type, seq, offer_nonce, candidates:[<candidate>]}` (no `to`; offer resolved by (offer_nonce, proven sender)) |
 | `relay_open` | `{type, seq, to, nonce}` |

@@ -142,9 +142,17 @@ impl PipeSide {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateProvenance {
+    Observed,
+    SelfReported,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     pub kind: CandidateKind,
+    pub provenance: CandidateProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
     pub generation: DecimalString,
@@ -200,6 +208,18 @@ pub struct LanCandidate {
 }
 
 impl LanCandidate {
+    fn validate(&self) -> Result<(), MessageError> {
+        parse_socket_addr(&self.addr)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicCandidate {
+    pub addr: String,
+}
+
+impl PublicCandidate {
     fn validate(&self) -> Result<(), MessageError> {
         parse_socket_addr(&self.addr)?;
         Ok(())
@@ -284,6 +304,8 @@ pub struct CandidateUpdate {
     pub listen_port: DecimalString,
     #[serde(default)]
     pub lan_candidates: Vec<LanCandidate>,
+    #[serde(default)]
+    pub public_candidates: Vec<PublicCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,7 +633,20 @@ impl ClientMessage {
             }
             Self::RelayHello(_) => {}
             Self::CandidateUpdate(update) => {
+                if update.lan_candidates.len() > 4 {
+                    return Err(MessageError::Validation(
+                        "candidate_update allows at most 4 lan_candidates".into(),
+                    ));
+                }
+                if update.public_candidates.len() > 4 {
+                    return Err(MessageError::Validation(
+                        "candidate_update allows at most 4 public_candidates".into(),
+                    ));
+                }
                 for candidate in &update.lan_candidates {
+                    candidate.validate()?;
+                }
+                for candidate in &update.public_candidates {
                     candidate.validate()?;
                 }
             }

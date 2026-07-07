@@ -1087,8 +1087,9 @@ fn row_to_ledger_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerMeta> {
 
 fn candidate_key(candidate: &Candidate) -> String {
     format!(
-        "{:?}|{}|{}",
+        "{:?}|{:?}|{}|{}",
         candidate.kind,
+        candidate.provenance,
         candidate.addr.as_deref().unwrap_or(""),
         candidate.generation.as_str()
     )
@@ -1669,6 +1670,7 @@ mod tests {
             .public();
         let candidate = Candidate {
             kind: fed_core::rdv::CandidateKind::Public,
+            provenance: fed_core::rdv::CandidateProvenance::Observed,
             addr: Some("8.8.8.8:7841".to_string()),
             generation: fed_core::rdv::DecimalString::new("1").unwrap(),
             observed_at_ms: fed_core::rdv::DecimalString::new("1000").unwrap(),

@@ -1,6 +1,6 @@
 # fed-wire — the InterSUBC peer protocol (v1 draft)
 
-**Status:** r4.1 — DRAFT (r4 plus the documented profile v1.5, the per-peer verified gate, and the manual verification-code derivation. r3 semantics are unchanged: an r4.1 peer speaking to an r3 peer emits exactly the r3 wire, and r4 peers remain wire-compatible with r4.1 because the new material is profile-side rather than on-wire.)
+**Status:** r5 — DRAFT (r4.1 plus the optional `connection_attempt_id` in `hello` and the WebSocket outer carrier. r3 semantics are unchanged on TCP: an r5 peer speaking to an r3 peer emits exactly the r3 wire, and r4/r4.1 peers remain wire-compatible with r5 because the new inner field is additive and the WS carrier is a new outer path rather than a TCP reshape.)
 **Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), `docs/charter.md`, `docs/phase-2-plan.md` (slice A).
 **Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding (tool + management surfaces), the at-most-once effect ledger, keepalive/partition.
 
@@ -26,6 +26,13 @@ Conventions: MUST/SHOULD/MAY per RFC 2119. "Origin" = the side forwarding a loca
   - `len` MUST be ≤ 65535 (the Noise message cap). A record declaring more is a protocol violation: pre-establishment → I2 drop; post-establishment → §12 violation close.
   - All multi-byte integers in fed-wire (outer record len, inner frame lens) are **little-endian** — one rule, matching the subc envelope both implementations already speak. fed-wire is deliberately not NoiseSocket-compatible.
 - No plaintext protocol bytes ever cross the TCP stream except outer record lengths and Noise handshake messages themselves. There is no plaintext hello, banner, or version probe: version binding is in the prologue (§3.2).
+
+### 2.0.1 WebSocket outer carrier (r5)
+
+- A relay pipe MAY carry fed outer records over WebSocket **binary** messages instead of TCP bytes. The payload format inside each message is unchanged: one fed outer record remains `u32 len (LE) || payload`, where `payload` is one Noise message.
+- **Framing invariant (normative): exactly ONE fed outer record per WebSocket binary message.** The receiver MUST validate `ws_message_len == 4 + length_prefix_value` before any bytes reach the Noise or fed-frame layers. The prefix is a consistency check, not the length source.
+- Any mismatch is a typed framing failure and the carrier closes fail-loud: empty message, concatenated records in one message, prefix disagreement, or a record split across multiple WebSocket messages are all invalid. Receivers MUST NOT cross-message buffer, splice, or silently truncate.
+- The carrier still speaks no plaintext application bytes: only the 4-byte outer length plus Noise handshake / transport payloads live inside the authenticated WebSocket binary messages.
 
 ### 2.1 Roles: who dials
 
@@ -142,7 +149,8 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   "max_in_flight": 64,             // concurrent inbound calls this side will serve
   "keepalive_interval_ms": 15000,  // this side's own send cadence when idle
   "incarnation": "6f0a…-uuid",     // origin incarnation (§8.2)
-  "device_name": "alex-laptop"     // display only, never trusted for anything
+  "device_name": "alex-laptop",    // display only, never trusted for anything
+  "connection_attempt_id": "0123456789abcdef0123456789abcdef" // optional, r5
 }
 ```
 
@@ -152,6 +160,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   - **`effects-v1`** — the peer implements the §8.8 effect ledger: the `mutating` call marker, `effect_status`/`effect_status_result`, and the `confirmed_watermark` field. A MUTATING call toward a peer without `effects-v1` is refused at the origin with `fed_effects_unsupported` — never sent unprotected. Pure calls interop with phase-1 peers unchanged.
 - **Limits:** effective `max_body_bytes` for each direction = the **receiver's advertised value** (sender enforces the peer's cap on send; receiver enforces its own on receive — the two views agree by construction). Same rule for `max_in_flight`. Defaults: 16 MiB, 64. Both are profile knobs per peer (§13); a sender with a payload over the peer's cap fails the call locally with `fed_body_too_large` — it MUST NOT transmit it.
 - **Valid ranges (hello is rejected outside them):** `max_body_bytes` ∈ [4096, 2^32−1]; `max_in_flight` ∈ [1, 4096]; `keepalive_interval_ms` ∈ [1000, 60000]; `versions` non-empty, ≤ 16 entries; `features` ≤ 64 entries; `incarnation` a UUID-format string; `device_name` ≤ 256 bytes. A hello outside these bounds gets `bye {code:"fed_limits_unsupported"}` + close — a peer advertising a 10^15 ms keepalive is asking to be unreapable, and the answer is no.
+- **`connection_attempt_id` (r5):** optional 16 raw bytes encoded as 32 lowercase hex chars, minted once per dial attempt. When both competing live sessions carry it, duplicate-session arbitration prefers the lexicographically lower attempt id after the §3.5 rekey rule and before the legacy lower-initiator tie-break.
 - Until both hellos are processed, only `hello` may be sent. Calls/catalog before negotiation completes are a protocol violation.
 
 ## 7. Catalog exchange

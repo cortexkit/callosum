@@ -9,15 +9,15 @@ use fed_core::{
         parse_challenge_body, parse_client_message, parse_enroll_challenge_request,
         parse_enroll_request, parse_enrollment_response, parse_json, parse_server_message,
         prove_enroll_context, prove_hello_context, prove_relay_context, verify_payload_signature,
-        AccountSigningKeyPair, Candidate, CandidateDisposition, CandidateKind,
+        AccountSigningKeyPair, Candidate, CandidateDisposition, CandidateKind, CandidateProvenance,
         CandidateRejectReason, CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept,
         ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString, DeviceJoined, DialPlan,
         EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
         EnvelopeVerificationError, Hello, HelloChallenge, HelloPopContext, LocalTombstoneRecord,
-        PipeSide, PipeToken, PrivateSubnet, Refusal, RegistryChange, RegistryDelta, RegistryRow,
-        RegistrySnapshot, RelayChallenge, RelayGrant, RelayHello, RelayOpen, RelayPopContext,
-        ResyncRequired, ServerMessage, SessionCandidate, SessionWinner, SignedEnvelope,
-        SignedPayload, Tombstone, TombstoneAck,
+        PipeSide, PipeToken, PrivateSubnet, PublicCandidate, Refusal, RegistryChange,
+        RegistryDelta, RegistryRow, RegistrySnapshot, RelayChallenge, RelayGrant, RelayHello,
+        RelayOpen, RelayPopContext, ResyncRequired, ServerMessage, SessionCandidate, SessionWinner,
+        SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
     },
 };
 use serde::Deserialize;
@@ -58,6 +58,14 @@ struct SignedFixtureLine {
     key_id: String,
     payload: Value,
     sig_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CandidateRecordVector {
+    name: String,
+    value: RegistryRow,
+    canonical: String,
+    expected_public_dial_order: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +118,14 @@ fn expected_signing_key_fixture() -> String {
     .unwrap()
 }
 
+fn candidate_record_vectors() -> Vec<CandidateRecordVector> {
+    fs::read_to_string(vectors_dir().join("candidate-record.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 fn generated_signed_fixture_lines() -> Vec<String> {
     let key = account_key();
     canonical_vectors()
@@ -147,6 +163,7 @@ fn registry_row() -> RegistryRow {
 fn lan_candidate(addr: &str) -> Candidate {
     Candidate {
         kind: CandidateKind::Lan,
+        provenance: CandidateProvenance::Observed,
         addr: Some(addr.into()),
         generation: DecimalString::from(7),
         observed_at_ms: DecimalString::from(1_783_419_580_000),
@@ -157,6 +174,7 @@ fn lan_candidate(addr: &str) -> Candidate {
 fn public_candidate(addr: &str) -> Candidate {
     Candidate {
         kind: CandidateKind::Public,
+        provenance: CandidateProvenance::Observed,
         addr: Some(addr.into()),
         generation: DecimalString::from(7),
         observed_at_ms: DecimalString::from(1_783_419_580_000),
@@ -167,6 +185,7 @@ fn public_candidate(addr: &str) -> Candidate {
 fn relay_candidate() -> Candidate {
     Candidate {
         kind: CandidateKind::Relay,
+        provenance: CandidateProvenance::Observed,
         addr: None,
         generation: DecimalString::from(7),
         observed_at_ms: DecimalString::from(1_783_419_580_000),
@@ -266,6 +285,77 @@ fn canonical_vectors_match_committed_bytes() {
         assert_eq!(
             fed_core::rdv::canonical_string(&reparsed).unwrap(),
             vector.canonical
+        );
+    }
+}
+
+#[test]
+fn candidate_record_vectors_pin_provenance_and_public_dial_order() {
+    let vectors = candidate_record_vectors();
+    assert!(
+        !vectors.is_empty(),
+        "candidate-record.jsonl must carry at least one shared fixture"
+    );
+    for vector in vectors {
+        assert_eq!(canonical_json(&vector.value).unwrap(), vector.canonical);
+
+        let reparsed: RegistryRow =
+            serde_json::from_value(parse_json(vector.canonical.as_bytes()).unwrap()).unwrap();
+        assert_eq!(reparsed, vector.value, "fixture {} drifted", vector.name);
+
+        let public_provenance = reparsed
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.kind == CandidateKind::Public)
+            .map(|candidate| (candidate.addr.clone().unwrap(), candidate.provenance))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            public_provenance,
+            vec![
+                (
+                    "8.8.8.8:7841".to_string(),
+                    CandidateProvenance::SelfReported
+                ),
+                (
+                    "[2606:4700:4700::1111]:7841".to_string(),
+                    CandidateProvenance::Observed,
+                ),
+            ],
+            "fixture {} must preserve the mixed public provenances",
+            vector.name
+        );
+        assert!(
+            reparsed.candidates.iter().any(|candidate| {
+                candidate.kind == CandidateKind::Relay
+                    && candidate.provenance == CandidateProvenance::Observed
+                    && candidate.addr.is_none()
+            }),
+            "fixture {} must carry an observed relay candidate",
+            vector.name
+        );
+
+        let plan = DialPlan::new(&reparsed.candidates, true, None, 2_000);
+        let public_attempts = plan
+            .attempts()
+            .iter()
+            .filter(|attempt| attempt.kind == CandidateKind::Public)
+            .map(|attempt| attempt.addr.unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            public_attempts, vector.expected_public_dial_order,
+            "fixture {} public dial order drifted",
+            vector.name
+        );
+        assert!(
+            matches!(
+                plan.attempts()
+                    .iter()
+                    .find(|attempt| attempt.kind == CandidateKind::Relay)
+                    .map(|attempt| attempt.provenance),
+                Some(CandidateProvenance::Observed)
+            ),
+            "fixture {} relay candidate must stay observed in the dial plan",
+            vector.name
         );
     }
 }
@@ -438,6 +528,9 @@ fn every_message_shape_round_trips_to_a_stable_canonical_form() {
             listen_port: DecimalString::from(7841),
             lan_candidates: vec![fed_core::rdv::LanCandidate {
                 addr: "192.168.1.34:7841".into(),
+            }],
+            public_candidates: vec![PublicCandidate {
+                addr: "8.8.8.8:7841".into(),
             }],
         }),
         ClientMessage::ConnectRequest(ConnectRequest {

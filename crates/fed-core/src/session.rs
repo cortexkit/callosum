@@ -732,7 +732,20 @@ pub fn debug_assert_header_valid(header_json: &[u8]) {
 mod tests {
     use super::*;
     use crate::identity::DeviceKeypair;
-    use crate::transport::{initiate, respond};
+    use crate::transport::{initiate, respond, WsCarrier};
+    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+    trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}
+
+    impl<T> TestIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+    type TestStream = Box<dyn TestIo>;
+
+    #[derive(Debug, Clone, Copy)]
+    enum CarrierKind {
+        Tcp,
+        Ws,
+    }
 
     fn params(name: &str, incarnation: &str) -> HelloParams {
         params_with_features(name, incarnation, &[])
@@ -757,46 +770,81 @@ mod tests {
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
     /// Establish two Noise-connected peers over a duplex pipe and run hello.
-    async fn establish_pair() -> (
-        (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
-        (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
+    async fn establish_pair(
+        carrier: CarrierKind,
+    ) -> (
+        (TestStream, NoiseSession, NegotiatedSession),
+        (TestStream, NoiseSession, NegotiatedSession),
     ) {
-        establish_pair_with_params(params("alice", INC_A), params("bob", INC_B)).await
+        establish_pair_with_params(carrier, params("alice", INC_A), params("bob", INC_B)).await
     }
 
     async fn establish_pair_with_params(
+        carrier: CarrierKind,
         pa: HelloParams,
         pb: HelloParams,
     ) -> (
-        (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
-        (tokio::io::DuplexStream, NoiseSession, NegotiatedSession),
+        (TestStream, NoiseSession, NegotiatedSession),
+        (TestStream, NoiseSession, NegotiatedSession),
     ) {
         let alice = DeviceKeypair::generate().unwrap();
         let bob = DeviceKeypair::generate().unwrap();
-        let (mut a, mut b) = tokio::io::duplex(1 << 20);
-        let bob_pub = bob.public();
-        let pinned = [alice.public()];
-        let (na, nb) = tokio::join!(
-            initiate(&mut a, &alice, bob_pub),
-            respond(&mut b, &bob, &pinned),
-        );
-        let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
-
-        let (ra, rb) = tokio::join!(
-            exchange_hello(&mut a, &mut na, &pa),
-            exchange_hello(&mut b, &mut nb, &pb),
-        );
-        ((a, na, ra.unwrap()), (b, nb, rb.unwrap()))
+        match carrier {
+            CarrierKind::Tcp => {
+                let (mut a, mut b) = tokio::io::duplex(1 << 20);
+                let bob_pub = bob.public();
+                let pinned = [alice.public()];
+                let (na, nb) = tokio::join!(
+                    initiate(&mut a, &alice, bob_pub),
+                    respond(&mut b, &bob, &pinned),
+                );
+                let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
+                let (ra, rb) = tokio::join!(
+                    exchange_hello(&mut a, &mut na, &pa),
+                    exchange_hello(&mut b, &mut nb, &pb),
+                );
+                (
+                    (Box::new(a), na, ra.unwrap()),
+                    (Box::new(b), nb, rb.unwrap()),
+                )
+            }
+            CarrierKind::Ws => {
+                let (raw_a, raw_b) = tokio::io::duplex(1 << 20);
+                let mut a = WsCarrier::new(
+                    WebSocketStream::from_raw_socket(raw_a, Role::Client, None).await,
+                );
+                let mut b = WsCarrier::new(
+                    WebSocketStream::from_raw_socket(raw_b, Role::Server, None).await,
+                );
+                let bob_pub = bob.public();
+                let pinned = [alice.public()];
+                let (na, nb) = tokio::join!(
+                    initiate(&mut a, &alice, bob_pub),
+                    respond(&mut b, &bob, &pinned),
+                );
+                let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
+                let (ra, rb) = tokio::join!(
+                    exchange_hello(&mut a, &mut na, &pa),
+                    exchange_hello(&mut b, &mut nb, &pb),
+                );
+                (
+                    (Box::new(a), na, ra.unwrap()),
+                    (Box::new(b), nb, rb.unwrap()),
+                )
+            }
+        }
     }
 
     #[tokio::test]
     async fn hello_negotiates_symmetrically() {
-        let ((_, _, ra), (_, _, rb)) = establish_pair().await;
-        assert_eq!(ra.version, 1);
-        assert_eq!(rb.version, 1);
-        assert_eq!(ra.peer_incarnation, INC_B);
-        assert_eq!(rb.peer_incarnation, INC_A);
-        assert_eq!(ra.peer_max_body_bytes, 16 * 1024 * 1024);
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((_, _, ra), (_, _, rb)) = establish_pair(carrier).await;
+            assert_eq!(ra.version, 1);
+            assert_eq!(rb.version, 1);
+            assert_eq!(ra.peer_incarnation, INC_B);
+            assert_eq!(rb.peer_incarnation, INC_A);
+            assert_eq!(ra.peer_max_body_bytes, 16 * 1024 * 1024);
+        }
     }
 
     #[tokio::test]
@@ -806,15 +854,18 @@ mod tests {
         let mut bob = params("bob", INC_B);
         bob.connection_attempt_id = Some("0000000000000000000000000000000b".to_string());
 
-        let ((_, _, alice_view), (_, _, bob_view)) = establish_pair_with_params(alice, bob).await;
-        assert_eq!(
-            alice_view.peer_connection_attempt_id.as_deref(),
-            Some("0000000000000000000000000000000b")
-        );
-        assert_eq!(
-            bob_view.peer_connection_attempt_id.as_deref(),
-            Some("0000000000000000000000000000000a")
-        );
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((_, _, alice_view), (_, _, bob_view)) =
+                establish_pair_with_params(carrier, alice.clone(), bob.clone()).await;
+            assert_eq!(
+                alice_view.peer_connection_attempt_id.as_deref(),
+                Some("0000000000000000000000000000000b")
+            );
+            assert_eq!(
+                bob_view.peer_connection_attempt_id.as_deref(),
+                Some("0000000000000000000000000000000a")
+            );
+        }
     }
 
     #[tokio::test]
@@ -832,304 +883,330 @@ mod tests {
             } else {
                 vec!["future-b"]
             };
-            let ((_, _, ra), (_, _, rb)) = establish_pair_with_params(
-                params_with_features("alice", INC_A, &alice_features),
-                params_with_features("bob", INC_B, &bob_features),
-            )
-            .await;
-            assert_eq!(ra.peer_supports_effects(), bob_effects);
-            assert_eq!(rb.peer_supports_effects(), alice_effects);
-            assert!(!ra.peer_supports_mgmt());
-            assert!(!rb.peer_supports_mgmt());
+            for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+                let ((_, _, ra), (_, _, rb)) = establish_pair_with_params(
+                    carrier,
+                    params_with_features("alice", INC_A, &alice_features),
+                    params_with_features("bob", INC_B, &bob_features),
+                )
+                .await;
+                assert_eq!(ra.peer_supports_effects(), bob_effects);
+                assert_eq!(rb.peer_supports_effects(), alice_effects);
+                assert!(!ra.peer_supports_mgmt());
+                assert!(!rb.peer_supports_mgmt());
+            }
         }
     }
 
     #[tokio::test]
     async fn hello_helpers_detect_mgmt_and_ignore_unknown_features() {
-        let ((_, _, ra), (_, _, rb)) = establish_pair_with_params(
-            params_with_features("alice", INC_A, &[FEATURE_MGMT_V1, "future-a"]),
-            params_with_features("bob", INC_B, &["future-b"]),
-        )
-        .await;
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((_, _, ra), (_, _, rb)) = establish_pair_with_params(
+                carrier,
+                params_with_features("alice", INC_A, &[FEATURE_MGMT_V1, "future-a"]),
+                params_with_features("bob", INC_B, &["future-b"]),
+            )
+            .await;
 
-        assert!(!ra.peer_supports_mgmt());
-        assert!(!ra.peer_supports_effects());
-        assert!(rb.peer_supports_mgmt());
-        assert!(!rb.peer_supports_effects());
-        assert!(rb
-            .peer_features
-            .iter()
-            .any(|feature| feature == FEATURE_MGMT_V1));
+            assert!(!ra.peer_supports_mgmt());
+            assert!(!ra.peer_supports_effects());
+            assert!(rb.peer_supports_mgmt());
+            assert!(!rb.peer_supports_effects());
+            assert!(rb
+                .peer_features
+                .iter()
+                .any(|feature| feature == FEATURE_MGMT_V1));
+        }
     }
 
     #[tokio::test]
     async fn frames_flow_between_two_drivers() {
-        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
-        let (da, ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        let (db, hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
-        tokio::spawn(da.run());
-        tokio::spawn(db.run());
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (da, ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            let (db, hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(da.run());
+            tokio::spawn(db.run());
 
-        // Alice sends a call; Bob receives it typed.
-        ha.send(OutboundFrame {
-            header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
-            body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
-        })
-        .await
-        .unwrap();
+            // Alice sends a call; Bob receives it typed.
+            ha.send(OutboundFrame {
+                header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
+                body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
+            })
+            .await
+            .unwrap();
 
-        let evt = eb.recv().await.unwrap();
-        match evt {
-            SessionEvent::Frame(frame) => {
-                let FedHeader::Call {
-                    effect,
-                    module,
-                    deadline_ms,
-                    ..
-                } = frame.header
-                else {
-                    panic!("expected call, got {frame:?}");
-                };
-                assert_eq!(effect.incarnation, INC_A);
-                assert_eq!(effect.seq, 1);
-                assert_eq!(module, "stub");
-                assert_eq!(deadline_ms, 300_000);
-                assert_eq!(frame.body, br#"{"name":"stub_echo","arguments":{}}"#);
+            let evt = eb.recv().await.unwrap();
+            match evt {
+                SessionEvent::Frame(frame) => {
+                    let FedHeader::Call {
+                        effect,
+                        module,
+                        deadline_ms,
+                        ..
+                    } = frame.header
+                    else {
+                        panic!("expected call, got {frame:?}");
+                    };
+                    assert_eq!(effect.incarnation, INC_A);
+                    assert_eq!(effect.seq, 1);
+                    assert_eq!(module, "stub");
+                    assert_eq!(deadline_ms, 300_000);
+                    assert_eq!(frame.body, br#"{"name":"stub_echo","arguments":{}}"#);
+                }
+                other => panic!("expected frame, got {other:?}"),
             }
-            other => panic!("expected frame, got {other:?}"),
-        }
 
-        // Bob replies with a call_frame; Alice receives it.
-        hb.send(OutboundFrame {
-            header_json: call_frame_header(INC_A, 1, "response", false, true),
-            body: b"result".to_vec(),
-        })
-        .await
-        .unwrap();
-        match ea.recv().await.unwrap() {
-            SessionEvent::Frame(frame) => {
-                assert!(matches!(frame.header, FedHeader::CallFrame { .. }));
-                assert_eq!(frame.body, b"result");
+            // Bob replies with a call_frame; Alice receives it.
+            hb.send(OutboundFrame {
+                header_json: call_frame_header(INC_A, 1, "response", false, true),
+                body: b"result".to_vec(),
+            })
+            .await
+            .unwrap();
+            match ea.recv().await.unwrap() {
+                SessionEvent::Frame(frame) => {
+                    assert!(matches!(frame.header, FedHeader::CallFrame { .. }));
+                    assert_eq!(frame.body, b"result");
+                }
+                other => panic!("expected frame, got {other:?}"),
             }
-            other => panic!("expected frame, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn keepalives_maintain_the_session_and_are_consumed() {
-        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
-        // 1s keepalive cadence, 3s staleness window: run 4s idle — the
-        // session must survive on keepalives alone and surface no events.
-        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
-        tokio::spawn(da.run());
-        tokio::spawn(db.run());
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            // 1s keepalive cadence, 3s staleness window: run 4s idle — the
+            // session must survive on keepalives alone and surface no events.
+            let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(da.run());
+            tokio::spawn(db.run());
 
-        tokio::select! {
-            evt = ea.recv() => panic!("alice saw unexpected event: {evt:?}"),
-            evt = eb.recv() => panic!("bob saw unexpected event: {evt:?}"),
-            () = tokio::time::sleep(Duration::from_secs(4)) => {}
+            tokio::select! {
+                evt = ea.recv() => panic!("alice saw unexpected event: {evt:?}"),
+                evt = eb.recv() => panic!("bob saw unexpected event: {evt:?}"),
+                () = tokio::time::sleep(Duration::from_secs(4)) => {}
+            }
         }
     }
 
     #[tokio::test]
     async fn idle_keepalive_without_a_watermark_stays_r3_byte_exact() {
-        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair().await;
-        let (driver, _handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        tokio::spawn(driver.run());
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(carrier).await;
+            let (driver, _handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            tokio::spawn(driver.run());
 
-        let mut plaintext = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            noise_recv(&mut sb, &mut nb, &mut plaintext),
-        )
-        .await
-        .expect("keepalive should arrive")
-        .unwrap();
-        assert_eq!(plaintext, encode_frame(br#"{"type":"keepalive"}"#, &[]));
+            let mut plaintext = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                noise_recv(&mut sb, &mut nb, &mut plaintext),
+            )
+            .await
+            .expect("keepalive should arrive")
+            .unwrap();
+            assert_eq!(plaintext, encode_frame(br#"{"type":"keepalive"}"#, &[]));
+        }
     }
 
     #[tokio::test]
     async fn set_watermark_attaches_it_to_the_next_keepalive() {
-        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair().await;
-        let (driver, handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        tokio::spawn(driver.run());
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(carrier).await;
+            let (driver, handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            tokio::spawn(driver.run());
 
-        let watermark = EffectRef {
-            incarnation: INC_A.to_string(),
-            seq: 41,
-        };
-        handle.set_watermark(watermark.clone()).await.unwrap();
+            let watermark = EffectRef {
+                incarnation: INC_A.to_string(),
+                seq: 41,
+            };
+            handle.set_watermark(watermark.clone()).await.unwrap();
 
-        let mut plaintext = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            noise_recv(&mut sb, &mut nb, &mut plaintext),
-        )
-        .await
-        .expect("keepalive should arrive")
-        .unwrap();
-        let mut assembler = FrameAssembler::new(1024);
-        let mut frames = assembler.feed(&plaintext).unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(
-            frames.remove(0).header,
-            FedHeader::Keepalive {
-                confirmed_watermark: Some(watermark),
-            }
-        );
+            let mut plaintext = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                noise_recv(&mut sb, &mut nb, &mut plaintext),
+            )
+            .await
+            .expect("keepalive should arrive")
+            .unwrap();
+            let mut assembler = FrameAssembler::new(1024);
+            let mut frames = assembler.feed(&plaintext).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(
+                frames.remove(0).header,
+                FedHeader::Keepalive {
+                    confirmed_watermark: Some(watermark),
+                }
+            );
+        }
     }
 
     #[tokio::test]
     async fn keepalive_with_watermark_surfaces_as_an_event() {
-        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
-        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        let (db, hb, _eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
-        tokio::spawn(da.run());
-        tokio::spawn(db.run());
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            let (db, hb, _eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(da.run());
+            tokio::spawn(db.run());
 
-        let watermark = EffectRef {
-            incarnation: INC_B.to_string(),
-            seq: 42,
-        };
-        hb.set_watermark(watermark.clone()).await.unwrap();
+            let watermark = EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 42,
+            };
+            hb.set_watermark(watermark.clone()).await.unwrap();
 
-        match tokio::time::timeout(Duration::from_secs(2), ea.recv())
-            .await
-            .expect("watermark event should arrive")
-            .unwrap()
-        {
-            SessionEvent::Watermark(seen) => assert_eq!(seen, watermark),
-            other => panic!("expected watermark event, got {other:?}"),
+            match tokio::time::timeout(Duration::from_secs(2), ea.recv())
+                .await
+                .expect("watermark event should arrive")
+                .unwrap()
+            {
+                SessionEvent::Watermark(seen) => assert_eq!(seen, watermark),
+                other => panic!("expected watermark event, got {other:?}"),
+            }
         }
     }
 
     #[tokio::test]
     async fn silent_peer_goes_stale_within_the_window() {
-        let ((sa, na, ra), (sb, _nb, _rb)) = establish_pair().await;
-        // Bob's driver never runs: no keepalives from him. Alice negotiated
-        // bob's 1s cadence → 3s window.
-        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        tokio::spawn(da.run());
-        drop(sb); // keep the pipe open? no — dropping closes it; hold instead
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (sb, _nb, _rb)) = establish_pair(carrier).await;
+            // Bob's driver never runs: no keepalives from him. Alice negotiated
+            // bob's 1s cadence → 3s window.
+            let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            tokio::spawn(da.run());
+            drop(sb); // keep the pipe open? no — dropping closes it; hold instead
 
-        let start = std::time::Instant::now();
-        match ea.recv().await.unwrap() {
-            SessionEvent::Closed(reason) => {
-                // Dropping sb closes the duplex: alice sees transport EOF, not
-                // staleness. Either way the session must end promptly.
-                assert!(
-                    matches!(reason, CloseReason::Transport { .. } | CloseReason::Stale),
-                    "unexpected close reason: {reason:?}"
-                );
+            let start = std::time::Instant::now();
+            match ea.recv().await.unwrap() {
+                SessionEvent::Closed(reason) => {
+                    // Dropping sb closes the duplex: alice sees transport EOF, not
+                    // staleness. Either way the session must end promptly.
+                    assert!(
+                        matches!(reason, CloseReason::Transport { .. } | CloseReason::Stale),
+                        "unexpected close reason: {reason:?}"
+                    );
+                }
+                other => panic!("expected close, got {other:?}"),
             }
-            other => panic!("expected close, got {other:?}"),
+            assert!(start.elapsed() < Duration::from_secs(5));
         }
-        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
     async fn stale_close_fires_when_peer_holds_pipe_open_silently() {
-        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
-        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        tokio::spawn(da.run());
-        // Hold bob's endpoint open without running a driver: alice must reap
-        // on staleness (3 × bob's advertised 1000ms) rather than hang.
-        let _held = (sb, nb, rb);
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            tokio::spawn(da.run());
+            // Hold bob's endpoint open without running a driver: alice must reap
+            // on staleness (3 × bob's advertised 1000ms) rather than hang.
+            let _held = (sb, nb, rb);
 
-        let start = std::time::Instant::now();
-        match ea.recv().await.unwrap() {
-            SessionEvent::Closed(CloseReason::Stale) => {}
-            other => panic!("expected stale close, got {other:?}"),
+            let start = std::time::Instant::now();
+            match ea.recv().await.unwrap() {
+                SessionEvent::Closed(CloseReason::Stale) => {}
+                other => panic!("expected stale close, got {other:?}"),
+            }
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_secs(6),
+                "stale close at {elapsed:?}, expected ~3s"
+            );
         }
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(2900) && elapsed < Duration::from_secs(6),
-            "stale close at {elapsed:?}, expected ~3s"
-        );
     }
 
     #[tokio::test]
     async fn peer_bye_surfaces_with_code() {
-        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
-        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        let (db, hb, _eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
-        tokio::spawn(da.run());
-        tokio::spawn(db.run());
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            let (db, hb, _eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(da.run());
+            tokio::spawn(db.run());
 
-        hb.bye("fed_shutdown").await.unwrap();
-        match ea.recv().await.unwrap() {
-            SessionEvent::Closed(CloseReason::PeerBye { code }) => {
-                assert_eq!(code, "fed_shutdown");
+            hb.bye("fed_shutdown").await.unwrap();
+            match ea.recv().await.unwrap() {
+                SessionEvent::Closed(CloseReason::PeerBye { code }) => {
+                    assert_eq!(code, "fed_shutdown");
+                }
+                other => panic!("expected peer bye, got {other:?}"),
             }
-            other => panic!("expected peer bye, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn oversize_outbound_body_is_dropped_not_sent() {
-        let ((sa, na, mut ra), (sb, nb, rb)) = establish_pair().await;
-        // Pretend the peer advertised a tiny cap: our engine must refuse to
-        // transmit an over-cap body (the §6 sender-side rule).
-        ra.peer_max_body_bytes = 8;
-        let (da, ha, _ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
-        let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
-        tokio::spawn(da.run());
-        tokio::spawn(db.run());
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, mut ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            // Pretend the peer advertised a tiny cap: our engine must refuse to
+            // transmit an over-cap body (the §6 sender-side rule).
+            ra.peer_max_body_bytes = 8;
+            let (da, ha, _ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(da.run());
+            tokio::spawn(db.run());
 
-        ha.send(OutboundFrame {
-            header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
-            body: vec![0u8; 64],
-        })
-        .await
-        .unwrap();
-        // Then a small one that fits.
-        ha.send(OutboundFrame {
-            header_json: call_header(INC_A, 2, "stub", None, None, None, 300_000),
-            body: b"tiny".to_vec(),
-        })
-        .await
-        .unwrap();
+            ha.send(OutboundFrame {
+                header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
+                body: vec![0u8; 64],
+            })
+            .await
+            .unwrap();
+            // Then a small one that fits.
+            ha.send(OutboundFrame {
+                header_json: call_header(INC_A, 2, "stub", None, None, None, 300_000),
+                body: b"tiny".to_vec(),
+            })
+            .await
+            .unwrap();
 
-        // Bob sees ONLY seq 2 — the oversize frame never hit the wire.
-        match eb.recv().await.unwrap() {
-            SessionEvent::Frame(frame) => match frame.header {
-                FedHeader::Call { effect, .. } => assert_eq!(effect.seq, 2),
-                other => panic!("expected call, got {other:?}"),
-            },
-            other => panic!("expected frame, got {other:?}"),
+            // Bob sees ONLY seq 2 — the oversize frame never hit the wire.
+            match eb.recv().await.unwrap() {
+                SessionEvent::Frame(frame) => match frame.header {
+                    FedHeader::Call { effect, .. } => assert_eq!(effect.seq, 2),
+                    other => panic!("expected call, got {other:?}"),
+                },
+                other => panic!("expected frame, got {other:?}"),
+            }
         }
     }
 
     #[tokio::test]
     async fn violation_close_sends_bye_and_reports() {
-        let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair().await;
-        let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
-        tokio::spawn(db.run());
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(db.run());
 
-        // Alice bypasses the engine and sends a hello post-negotiation (§6
-        // violation) — bob must bye + close with Violation.
-        let hello_again = encode_frame(&params("alice", INC_A).encode(), &[]);
-        send_plaintext(&mut sa, &mut na, &hello_again)
-            .await
-            .unwrap();
+            // Alice bypasses the engine and sends a hello post-negotiation (§6
+            // violation) — bob must bye + close with Violation.
+            let hello_again = encode_frame(&params("alice", INC_A).encode(), &[]);
+            send_plaintext(&mut sa, &mut na, &hello_again)
+                .await
+                .unwrap();
 
-        match eb.recv().await.unwrap() {
-            SessionEvent::Closed(CloseReason::Violation { what }) => {
-                assert!(what.contains("hello"), "unexpected violation label: {what}");
+            match eb.recv().await.unwrap() {
+                SessionEvent::Closed(CloseReason::Violation { what }) => {
+                    assert!(what.contains("hello"), "unexpected violation label: {what}");
+                }
+                other => panic!("expected violation close, got {other:?}"),
             }
-            other => panic!("expected violation close, got {other:?}"),
-        }
 
-        // And alice can read the bye off the wire.
-        let mut plaintext = Vec::new();
-        noise_recv(&mut sa, &mut na, &mut plaintext).await.unwrap();
-        let mut asm = FrameAssembler::new(1024);
-        let frames = asm.feed(&plaintext).unwrap();
-        assert!(frames.iter().any(|f| matches!(
-            &f.header,
-            FedHeader::Bye { code, .. } if code == "fed_protocol_violation"
-        )));
+            // And alice can read the bye off the wire.
+            let mut plaintext = Vec::new();
+            noise_recv(&mut sa, &mut na, &mut plaintext).await.unwrap();
+            let mut asm = FrameAssembler::new(1024);
+            let frames = asm.feed(&plaintext).unwrap();
+            assert!(frames.iter().any(|f| matches!(
+                &f.header,
+                FedHeader::Bye { code, .. } if code == "fed_protocol_violation"
+            )));
+        }
     }
 
     #[tokio::test]

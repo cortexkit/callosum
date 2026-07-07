@@ -34,8 +34,9 @@ use fed_core::{
         DEFAULT_MAX_LEDGER_BYTES_PER_PEER, DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
     },
     rdv::{
-        choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind, DialPlan,
-        LocalTombstoneRecord, RegistryRow, SessionCandidate, SessionWinner,
+        choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind,
+        CandidateProvenance, DialPlan, LocalTombstoneRecord, RegistryRow, SessionCandidate,
+        SessionWinner,
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
@@ -46,6 +47,7 @@ use fed_core::{
 };
 use subc_client_rs::{serve_with_handle, ModuleHandle};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot, Mutex},
     time::sleep,
@@ -64,6 +66,12 @@ use crate::{
     store::{FedStore, LedgerAnswer},
     subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
 };
+
+trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T> SessionStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+type BoxedSessionStream = Box<dyn SessionStream>;
 
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
@@ -185,7 +193,7 @@ pub struct PeerRuntime {
     /// as long as it preserves seq order.
     mutating_lane: Arc<Mutex<()>>,
     /// Sessions hand inbound accepted streams to the owning peer runtime.
-    accepted_rx: mpsc::Receiver<(TcpStream, NoiseSession)>,
+    accepted_rx: mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
     /// Account-scoped rendezvous control messages wake the peer loop without
     /// going through the data-plane SessionDriver or its staleness timers.
     control_rx: mpsc::Receiver<PeerControl>,
@@ -234,7 +242,7 @@ pub struct AcceptRouter {
 }
 
 struct AcceptRouterInner {
-    senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(TcpStream, NoiseSession)>>>,
+    senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
     store: Arc<FedStore>,
 }
 
@@ -248,7 +256,7 @@ impl AcceptRouter {
         }
     }
 
-    fn register(&self, pubkey: PublicKey, tx: mpsc::Sender<(TcpStream, NoiseSession)>) {
+    fn register(&self, pubkey: PublicKey, tx: mpsc::Sender<(BoxedSessionStream, NoiseSession)>) {
         self.inner
             .senders
             .lock()
@@ -286,7 +294,7 @@ impl AcceptRouter {
         if let Some(tx) = sender {
             // try_send: a peer runtime mid-session refuses extra accepts by
             // dropping them (bounded at 2 queued, §3.5 tolerance).
-            let _ = tx.try_send((stream, session));
+            let _ = tx.try_send((Box::new(stream), session));
         }
     }
 }
@@ -552,6 +560,7 @@ enum DirectCandidateKind {
 struct DirectCandidate {
     source: CandidateSource,
     kind: DirectCandidateKind,
+    provenance: Option<CandidateProvenance>,
     addr: String,
 }
 
@@ -567,6 +576,7 @@ impl CandidateSet {
             set.direct.push(DirectCandidate {
                 source: CandidateSource::StaticProfile,
                 kind: DirectCandidateKind::StaticProfile,
+                provenance: None,
                 addr: address.clone(),
             });
         }
@@ -629,22 +639,22 @@ fn rendezvous_direct_candidates(
             attempt.addr.map(|addr| DirectCandidate {
                 source,
                 kind: DirectCandidateKind::Rendezvous(attempt.kind),
+                provenance: Some(attempt.provenance),
                 addr: addr.to_string(),
             })
         })
         .collect()
 }
 
-#[derive(Debug)]
 struct RawConnection {
-    stream: TcpStream,
+    stream: BoxedSessionStream,
     noise: NoiseSession,
     local_attempt_id: Option<String>,
     source: CandidateSource,
 }
 
 struct PreparedSession {
-    stream: TcpStream,
+    stream: BoxedSessionStream,
     noise: NoiseSession,
     negotiated: NegotiatedSession,
     ours: HelloParams,
@@ -660,7 +670,7 @@ struct ActivePeerSession {
 
 enum ActiveEvent {
     SessionClosed(CloseReason),
-    Accepted(TcpStream, NoiseSession),
+    Accepted(BoxedSessionStream, NoiseSession),
     AcceptedClosed,
     Control(PeerControl),
     ControlClosed,
@@ -669,7 +679,7 @@ enum ActiveEvent {
 
 async fn wait_active_event(
     active: &mut ActivePeerSession,
-    accepted_rx: &mut mpsc::Receiver<(TcpStream, NoiseSession)>,
+    accepted_rx: &mut mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
     control_rx: &mut mpsc::Receiver<PeerControl>,
     shutdown: &CancellationToken,
 ) -> ActiveEvent {
@@ -838,9 +848,21 @@ impl ConnectionManager {
             .filter(|candidate| dial_permitted(candidate.kind, may_initiate_relay))
             .cloned()
             .collect::<Vec<_>>();
-        if let Some(winner) = self.winning_transport {
-            candidates.sort_by_key(|candidate| candidate.source != winner);
-        }
+        let winner = self.winning_transport;
+        candidates.sort_by_key(|candidate| {
+            let class_rank = match candidate.kind {
+                DirectCandidateKind::StaticProfile => 0,
+                DirectCandidateKind::Rendezvous(CandidateKind::Lan) => 1,
+                DirectCandidateKind::Rendezvous(CandidateKind::Public) => 2,
+                DirectCandidateKind::Rendezvous(CandidateKind::Relay) => 3,
+            };
+            let provenance_rank = match candidate.provenance {
+                Some(CandidateProvenance::Observed) | None => 0,
+                Some(CandidateProvenance::SelfReported) => 1,
+            };
+            let winner_rank = winner.map_or(0, |preferred| u8::from(candidate.source != preferred));
+            (class_rank, provenance_rank, winner_rank)
+        });
         candidates
     }
 
@@ -922,7 +944,7 @@ impl ConnectionManager {
                         candidate.addr
                     );
                     return Some(RawConnection {
-                        stream,
+                        stream: Box::new(stream),
                         noise,
                         local_attempt_id: Some(attempt_id),
                         source: candidate.source,
@@ -1218,7 +1240,7 @@ fn classify_close(reason: &CloseReason) -> SessionCloseClass {
 }
 
 async fn send_bye_frame(
-    stream: &mut TcpStream,
+    stream: &mut BoxedSessionStream,
     noise: &mut NoiseSession,
     code: &str,
     message: &str,
@@ -2340,15 +2362,22 @@ mod tests {
         frame::{parse_header, FrameAssembler},
         identity::DeviceKeypair,
         session::{exchange_hello, FEATURE_EFFECTS_V1},
-        transport::{initiate, respond, NoiseSession},
+        transport::{initiate, respond, NoiseSession, WsCarrier},
     };
     use serde_json::json;
 
     use crate::store::LedgerMeta;
     use std::{collections::VecDeque, path::PathBuf};
     use tokio::{io::DuplexStream, net::TcpListener, time::timeout};
+    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    #[derive(Debug, Clone, Copy)]
+    enum ArbitrationCarrier {
+        Tcp,
+        Ws,
+    }
 
     struct Harness {
         root: PathBuf,
@@ -2719,19 +2748,192 @@ mod tests {
             tokio::join!(dial, accept);
         let (right_stream, right_noise, right_negotiated, right_params) = right;
         let left = active_from_driver(
-            left_stream,
+            Box::new(left_stream),
             left_noise,
             left_negotiated,
             left_params,
             left_pub,
         );
-        let right =
-            close_task_from_driver(right_stream, right_noise, right_negotiated, right_params);
+        let right = close_task_from_driver(
+            Box::new(right_stream),
+            right_noise,
+            right_negotiated,
+            right_params,
+        );
         (left, right)
     }
 
+    async fn established_session(
+        carrier: ArbitrationCarrier,
+        keepalive_ms: u64,
+        local_attempt_id: &str,
+    ) -> (
+        BoxedSessionStream,
+        NoiseSession,
+        NegotiatedSession,
+        HelloParams,
+        PublicKey,
+        tokio::task::JoinHandle<CloseReason>,
+    ) {
+        let left_key = DeviceKeypair::generate().unwrap();
+        let right_key = DeviceKeypair::generate().unwrap();
+        let left_pub = left_key.public();
+        let right_pub = right_key.public();
+        let left_params = {
+            let mut params = params(
+                "left",
+                "1777d7c4-4245-476a-b5b0-658f375c8df6",
+                &[FEATURE_EFFECTS_V1],
+                keepalive_ms,
+            );
+            params.connection_attempt_id = Some(local_attempt_id.to_string());
+            params
+        };
+        let right_params = params("right", INC_B, &[FEATURE_EFFECTS_V1], keepalive_ms);
+
+        match carrier {
+            ArbitrationCarrier::Tcp => {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let accept = async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let _ = stream.set_nodelay(true);
+                    let pinned = [left_pub];
+                    let mut noise = respond(&mut stream, &right_key, &pinned).await.unwrap();
+                    let negotiated = exchange_hello(&mut stream, &mut noise, &right_params)
+                        .await
+                        .unwrap();
+                    (stream, noise, negotiated, right_params)
+                };
+                let dial = async {
+                    let mut stream = TcpStream::connect(addr).await.unwrap();
+                    let _ = stream.set_nodelay(true);
+                    let mut noise = initiate(&mut stream, &left_key, right_pub).await.unwrap();
+                    let negotiated = exchange_hello(&mut stream, &mut noise, &left_params)
+                        .await
+                        .unwrap();
+                    (stream, noise, negotiated, left_params)
+                };
+                let ((left_stream, left_noise, left_negotiated, left_params), right) =
+                    tokio::join!(dial, accept);
+                let (right_stream, right_noise, right_negotiated, right_params) = right;
+                let right = close_task_from_driver(
+                    Box::new(right_stream),
+                    right_noise,
+                    right_negotiated,
+                    right_params,
+                );
+                (
+                    Box::new(left_stream),
+                    left_noise,
+                    left_negotiated,
+                    left_params,
+                    left_pub,
+                    right,
+                )
+            }
+            ArbitrationCarrier::Ws => {
+                let (left_raw, right_raw) = tokio::io::duplex(1 << 20);
+                let mut left_stream = WsCarrier::new(
+                    WebSocketStream::from_raw_socket(left_raw, Role::Client, None).await,
+                );
+                let mut right_stream = WsCarrier::new(
+                    WebSocketStream::from_raw_socket(right_raw, Role::Server, None).await,
+                );
+                let pinned = [left_pub];
+                let (left_noise, right_noise) = tokio::join!(
+                    initiate(&mut left_stream, &left_key, right_pub),
+                    respond(&mut right_stream, &right_key, &pinned),
+                );
+                let (mut left_noise, mut right_noise) = (left_noise.unwrap(), right_noise.unwrap());
+                let (left_negotiated, right_negotiated) = tokio::join!(
+                    exchange_hello(&mut left_stream, &mut left_noise, &left_params),
+                    exchange_hello(&mut right_stream, &mut right_noise, &right_params),
+                );
+                let right = close_task_from_driver(
+                    Box::new(right_stream),
+                    right_noise,
+                    right_negotiated.unwrap(),
+                    right_params,
+                );
+                (
+                    Box::new(left_stream),
+                    left_noise,
+                    left_negotiated.unwrap(),
+                    left_params,
+                    left_pub,
+                    right,
+                )
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_and_ws_double_win_keeps_one_survivor_and_never_byes_it() {
+        let (
+            active_stream,
+            active_noise,
+            active_negotiated,
+            active_params,
+            initiator_pubkey,
+            tcp_peer,
+        ) = established_session(
+            ArbitrationCarrier::Tcp,
+            1_000,
+            "0000000000000000000000000000000a",
+        )
+        .await;
+        let mut active = active_from_driver(
+            active_stream,
+            active_noise,
+            active_negotiated,
+            active_params,
+            initiator_pubkey,
+        );
+        active.candidate.connection_attempt_id_hex =
+            Some("0000000000000000000000000000000a".to_string());
+
+        let (mut ws_stream, mut ws_noise, _ws_negotiated, _ws_params, _, ws_peer) =
+            established_session(
+                ArbitrationCarrier::Ws,
+                1_000,
+                "0000000000000000000000000000000b",
+            )
+            .await;
+        let losing_candidate = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: Some("0000000000000000000000000000000b".to_string()),
+            initiator_pubkey,
+        };
+
+        assert_eq!(
+            choose_session_winner(&active.candidate, &losing_candidate).unwrap(),
+            SessionWinner::First,
+            "the lower attempt id must keep the tcp winner even when the challenger is ws"
+        );
+
+        send_bye_frame(
+            &mut ws_stream,
+            &mut ws_noise,
+            DUPLICATE_SESSION_BYE,
+            "duplicate session lost deterministic arbitration",
+        )
+        .await;
+        let ws_close = ws_peer.await.unwrap();
+        assert!(
+            matches!(ws_close, CloseReason::PeerBye { ref code } if code == DUPLICATE_SESSION_BYE),
+            "the ws challenger must receive the duplicate-session bye, got {ws_close:?}"
+        );
+        assert!(
+            timeout(Duration::from_millis(250), tcp_peer).await.is_err(),
+            "the surviving tcp session must not receive a duplicate-session bye"
+        );
+        active.handle.bye(SHUTDOWN_BYE).await.unwrap();
+        let _ = active.task.await.unwrap();
+    }
+
     fn active_from_driver(
-        stream: tokio::net::TcpStream,
+        stream: BoxedSessionStream,
         noise: NoiseSession,
         negotiated: NegotiatedSession,
         params: HelloParams,
@@ -2751,7 +2953,7 @@ mod tests {
     }
 
     fn close_task_from_driver(
-        stream: tokio::net::TcpStream,
+        stream: BoxedSessionStream,
         noise: NoiseSession,
         negotiated: NegotiatedSession,
         params: HelloParams,
@@ -2760,23 +2962,23 @@ mod tests {
         close_task_holding_handle(driver, events, handle)
     }
 
-    fn close_task(
-        driver: SessionDriver<tokio::net::TcpStream>,
+    fn close_task<S: SessionStream + 'static>(
+        driver: SessionDriver<S>,
         events: mpsc::Receiver<SessionEvent>,
     ) -> tokio::task::JoinHandle<CloseReason> {
         close_task_inner(driver, events, None)
     }
 
-    fn close_task_holding_handle(
-        driver: SessionDriver<tokio::net::TcpStream>,
+    fn close_task_holding_handle<S: SessionStream + 'static>(
+        driver: SessionDriver<S>,
         events: mpsc::Receiver<SessionEvent>,
         handle: SessionHandle,
     ) -> tokio::task::JoinHandle<CloseReason> {
         close_task_inner(driver, events, Some(handle))
     }
 
-    fn close_task_inner(
-        driver: SessionDriver<tokio::net::TcpStream>,
+    fn close_task_inner<S: SessionStream + 'static>(
+        driver: SessionDriver<S>,
         mut events: mpsc::Receiver<SessionEvent>,
         keepalive_handle: Option<SessionHandle>,
     ) -> tokio::task::JoinHandle<CloseReason> {

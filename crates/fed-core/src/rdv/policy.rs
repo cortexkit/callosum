@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::PublicKey;
 
-use super::message::{Candidate, CandidateKind, DecimalString, Tombstone};
+use super::message::{Candidate, CandidateKind, CandidateProvenance, DecimalString, Tombstone};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateSubnet {
@@ -38,6 +38,7 @@ impl PrivateSubnet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedCandidate {
     pub kind: CandidateKind,
+    pub provenance: CandidateProvenance,
     pub addr: Option<SocketAddr>,
 }
 
@@ -70,6 +71,7 @@ pub fn classify_candidate(
             } else {
                 CandidateDisposition::Accepted(AcceptedCandidate {
                     kind: CandidateKind::Relay,
+                    provenance: candidate.provenance,
                     addr: None,
                 })
             }
@@ -97,6 +99,7 @@ pub fn classify_candidate(
             }
             CandidateDisposition::Accepted(AcceptedCandidate {
                 kind: CandidateKind::Lan,
+                provenance: candidate.provenance,
                 addr: Some(socket),
             })
         }
@@ -112,6 +115,7 @@ pub fn classify_candidate(
             }
             CandidateDisposition::Accepted(AcceptedCandidate {
                 kind: CandidateKind::Public,
+                provenance: candidate.provenance,
                 addr: Some(socket),
             })
         }
@@ -121,6 +125,7 @@ pub fn classify_candidate(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialAttempt {
     pub kind: CandidateKind,
+    pub provenance: CandidateProvenance,
     pub addr: Option<SocketAddr>,
     pub budget_ms: u64,
 }
@@ -147,6 +152,7 @@ impl DialPlan {
             {
                 let attempt = DialAttempt {
                     kind: accepted.kind,
+                    provenance: accepted.provenance,
                     addr: accepted.addr,
                     budget_ms: per_candidate_budget_ms,
                 };
@@ -157,6 +163,10 @@ impl DialPlan {
                 }
             }
         }
+        public.sort_by_key(|attempt| match attempt.provenance {
+            CandidateProvenance::Observed => 0,
+            CandidateProvenance::SelfReported => 1,
+        });
         let attempts = [lan, public, relay].concat();
         Self { attempts, index: 0 }
     }
@@ -291,7 +301,7 @@ fn is_private_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_global_unicast(ip: IpAddr) -> bool {
+pub fn is_global_unicast(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ![
             (Ipv4Addr::new(0, 0, 0, 0), 8),

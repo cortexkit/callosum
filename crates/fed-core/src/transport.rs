@@ -7,10 +7,18 @@
 //! duplex pipes and production runs on TCP — the address-agnostic invariant
 //! (I6) by construction.
 
-use std::{error::Error, fmt, time::Duration};
+use std::{
+    error::Error,
+    fmt, io,
+    pin::Pin,
+    task::{ready, Context, Poll},
+    time::Duration,
+};
 
+use futures_util::{Sink, Stream};
 use snow::{Builder, HandshakeState, TransportState};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::identity::{DeviceKeypair, PublicKey, KEY_LEN};
 
@@ -45,6 +53,207 @@ pub const NONCE_HARD_LIMIT: u64 = 1 << 48;
 enum PinCheck {
     Pinned(PublicKey),
     Unknown,
+}
+
+/// Typed framing violations for the WebSocket outer carrier (fed-wire r5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsFramingError {
+    EmptyMessage,
+    PrefixMismatch { declared: usize, actual: usize },
+    NonBinaryMessage { kind: &'static str },
+}
+
+impl fmt::Display for WsFramingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyMessage => {
+                write!(f, "websocket carrier received an empty message")
+            }
+            Self::PrefixMismatch { declared, actual } => write!(
+                f,
+                "websocket carrier expected {} record bytes from the length prefix, got {}",
+                4 + declared,
+                actual
+            ),
+            Self::NonBinaryMessage { kind } => {
+                write!(f, "websocket carrier requires binary messages, got {kind}")
+            }
+        }
+    }
+}
+
+impl Error for WsFramingError {}
+
+/// Message-aware WebSocket outer carrier.
+///
+/// One fed outer record MUST occupy exactly one binary WebSocket message.
+/// This adapter enforces the invariant before any bytes reach the Noise or
+/// fed-frame layers, then exposes the validated record bytes through the
+/// familiar `AsyncRead + AsyncWrite` seam the rest of the session stack already
+/// speaks.
+pub struct WsCarrier<S> {
+    stream: S,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    write_buf: Vec<u8>,
+    eof: bool,
+}
+
+impl<S> WsCarrier<S> {
+    pub fn new(stream: S) -> Self {
+        Self {
+            stream,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            write_buf: Vec::new(),
+            eof: false,
+        }
+    }
+
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+
+    fn take_message(&mut self, message: Message) -> Result<(), WsFramingError> {
+        match message {
+            Message::Binary(bytes) => {
+                validate_ws_message(&bytes)?;
+                self.read_buf = bytes.to_vec();
+                self.read_pos = 0;
+                Ok(())
+            }
+            Message::Close(_) => {
+                self.eof = true;
+                Ok(())
+            }
+            Message::Ping(_) => Ok(()),
+            Message::Pong(_) => Ok(()),
+            Message::Text(_) => Err(WsFramingError::NonBinaryMessage { kind: "text" }),
+            Message::Frame(_) => Ok(()),
+        }
+    }
+
+    fn write_is_empty(&self) -> bool {
+        self.write_buf.is_empty()
+    }
+}
+
+impl<S> AsyncRead for WsCarrier<S>
+where
+    S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if self.read_pos < self.read_buf.len() {
+                let remaining = &self.read_buf[self.read_pos..];
+                let take = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..take]);
+                self.read_pos += take;
+                if self.read_pos == self.read_buf.len() {
+                    self.read_buf.clear();
+                    self.read_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            if self.eof {
+                return Poll::Ready(Ok(()));
+            }
+
+            match Pin::new(&mut self.stream).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(message))) => {
+                    if let Err(error) = self.take_message(message) {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+                    }
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(io::Error::other(error.to_string())));
+                }
+            }
+        }
+    }
+}
+
+impl<S> AsyncWrite for WsCarrier<S>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.write_buf.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_is_empty() {
+            return match Pin::new(&mut self.stream).poll_flush(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(io::Error::other(error.to_string()))),
+                Poll::Pending => Poll::Pending,
+            };
+        }
+
+        validate_ws_message(&self.write_buf)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+
+        match Pin::new(&mut self.stream).poll_ready(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => {
+                return Poll::Ready(Err(io::Error::other(error.to_string())));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
+        let payload = std::mem::take(&mut self.write_buf);
+        Pin::new(&mut self.stream)
+            .start_send(Message::Binary(payload.into()))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        match Pin::new(&mut self.stream).poll_flush(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(io::Error::other(error.to_string()))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        match Pin::new(&mut self.stream).poll_close(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(io::Error::other(error.to_string()))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn validate_ws_message(bytes: &[u8]) -> Result<(), WsFramingError> {
+    if bytes.is_empty() {
+        return Err(WsFramingError::EmptyMessage);
+    }
+    if bytes.len() < 4 {
+        return Err(WsFramingError::PrefixMismatch {
+            declared: 0,
+            actual: bytes.len(),
+        });
+    }
+    let declared = u32::from_le_bytes(bytes[..4].try_into().expect("prefix width")) as usize;
+    if bytes.len() != 4 + declared {
+        return Err(WsFramingError::PrefixMismatch {
+            declared,
+            actual: bytes.len(),
+        });
+    }
+    Ok(())
 }
 
 /// An established Noise session: the encrypted, authenticated byte pipe.
@@ -353,6 +562,8 @@ pub enum TransportError {
     /// Send-nonce hard backstop hit (rekey failed to happen).
     NonceExhausted,
     MissingRemoteStatic,
+    /// WebSocket outer-carrier framing invariant failed before decrypt.
+    WsFraming(WsFramingError),
     /// Noise-level failure: bad MAC, wrong key, malformed message. The inner
     /// error is deliberately reduced to a string without key material.
     Noise(String),
@@ -365,6 +576,12 @@ impl TransportError {
     }
 
     fn io(e: std::io::Error) -> Self {
+        if let Some(inner) = e
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<WsFramingError>())
+        {
+            return Self::WsFraming(inner.clone());
+        }
         Self::Io(e)
     }
 }
@@ -383,6 +600,7 @@ impl fmt::Display for TransportError {
             }
             Self::NonceExhausted => write!(f, "send nonce hard limit reached without rekey"),
             Self::MissingRemoteStatic => write!(f, "handshake exposed no remote static key"),
+            Self::WsFraming(error) => write!(f, "websocket framing: {error}"),
             Self::Noise(e) => write!(f, "noise: {e}"),
             Self::Io(e) => write!(f, "io: {e}"),
         }
@@ -394,6 +612,8 @@ impl Error for TransportError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
+    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     /// Run initiator and responder concurrently over an in-memory duplex.
     async fn establish(
@@ -413,6 +633,17 @@ mod tests {
             respond(&mut b, responder_kp, &pinned_on_responder),
         );
         (init_res, resp_res, a, b)
+    }
+
+    async fn websocket_pair() -> (
+        WsCarrier<WebSocketStream<tokio::io::DuplexStream>>,
+        WsCarrier<WebSocketStream<tokio::io::DuplexStream>>,
+    ) {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        (
+            WsCarrier::new(WebSocketStream::from_raw_socket(a, Role::Client, None).await),
+            WsCarrier::new(WebSocketStream::from_raw_socket(b, Role::Server, None).await),
+        )
     }
 
     #[tokio::test]
@@ -439,6 +670,28 @@ mod tests {
         let mut buf = Vec::new();
         init.recv_chunk(&mut a, &mut buf).await.unwrap();
         assert_eq!(buf, b"hello from bob");
+    }
+
+    #[tokio::test]
+    async fn websocket_carrier_preserves_handshake_and_message_boundaries() {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut a, mut b) = websocket_pair().await;
+        let responder_static = bob.public();
+        let pinned = [alice.public()];
+        let (init, resp) = tokio::join!(
+            initiate(&mut a, &alice, responder_static),
+            respond(&mut b, &bob, &pinned),
+        );
+        let mut init = init.unwrap();
+        let mut resp = resp.unwrap();
+
+        init.send_all(&mut a, b"hello over websocket")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        resp.recv_chunk(&mut b, &mut buf).await.unwrap();
+        assert_eq!(buf, b"hello over websocket");
     }
 
     #[tokio::test]
@@ -605,5 +858,84 @@ mod tests {
         assert!(matches!(resp_res, Err(TransportError::Noise(_))));
         // And the initiator never got a msg2.
         assert!(init_msg2.is_err());
+    }
+
+    #[tokio::test]
+    async fn websocket_carrier_rejects_empty_message() {
+        let (client, mut server) = websocket_pair().await;
+        let mut client = client.into_inner();
+        client
+            .send(Message::Binary(Vec::new().into()))
+            .await
+            .unwrap();
+
+        let err = read_outer_record(&mut server).await;
+        assert!(matches!(
+            err,
+            Err(TransportError::WsFraming(WsFramingError::EmptyMessage))
+        ));
+    }
+
+    #[tokio::test]
+    async fn websocket_carrier_rejects_two_records_in_one_message() {
+        let (client, mut server) = websocket_pair().await;
+        let mut client = client.into_inner();
+        let mut message = Vec::new();
+        message.extend_from_slice(&1u32.to_le_bytes());
+        message.push(0xaa);
+        message.extend_from_slice(&1u32.to_le_bytes());
+        message.push(0xbb);
+        client.send(Message::Binary(message.into())).await.unwrap();
+
+        let err = read_outer_record(&mut server).await;
+        assert!(matches!(
+            err,
+            Err(TransportError::WsFraming(WsFramingError::PrefixMismatch {
+                declared: 1,
+                actual: 10,
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn websocket_carrier_rejects_prefix_mismatch() {
+        let (client, mut server) = websocket_pair().await;
+        let mut client = client.into_inner();
+        let mut message = Vec::new();
+        message.extend_from_slice(&2u32.to_le_bytes());
+        message.push(0xaa);
+        client.send(Message::Binary(message.into())).await.unwrap();
+
+        let err = read_outer_record(&mut server).await;
+        assert!(matches!(
+            err,
+            Err(TransportError::WsFraming(WsFramingError::PrefixMismatch {
+                declared: 2,
+                actual: 5,
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn websocket_carrier_rejects_record_split_across_messages() {
+        let (client, mut server) = websocket_pair().await;
+        let mut client = client.into_inner();
+        let mut first = Vec::new();
+        first.extend_from_slice(&4u32.to_le_bytes());
+        first.extend_from_slice(&[0xaa, 0xbb]);
+        client.send(Message::Binary(first.into())).await.unwrap();
+        client
+            .send(Message::Binary(vec![0xcc, 0xdd].into()))
+            .await
+            .unwrap();
+
+        let err = read_outer_record(&mut server).await;
+        assert!(matches!(
+            err,
+            Err(TransportError::WsFraming(WsFramingError::PrefixMismatch {
+                declared: 4,
+                actual: 6,
+            }))
+        ));
     }
 }
