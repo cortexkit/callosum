@@ -23,7 +23,7 @@ use std::{
 };
 
 use fed_core::{
-    catalog::{build_snapshot, translate_snapshot, RemoteModule, WireExecutionMode},
+    catalog::{build_snapshot, translate_snapshot, RemoteModule, WireExecutionMode, WireOpKind},
     frame::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
     },
@@ -45,7 +45,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    forwarder::{EffectAdmission, Forwarder, InboundCall, OutboundCallFrame, RingAdmission},
+    forwarder::{
+        CallSurfaceKind, EffectAdmission, Forwarder, InboundCall, OutboundCallFrame, RingAdmission,
+    },
     ledger::{LedgerAdmission, LedgerRetention},
     recovery::{
         pending_status_queries, spawn_reconciliation, PendingStatusQueries, StatusQueryAnswer,
@@ -926,7 +928,7 @@ struct ProviderEntry {
     modules_hash: u64,
     handle: ModuleHandle,
     task: tokio::task::JoinHandle<()>,
-    concurrency: fed_core::catalog::WireConcurrency,
+    concurrency: Option<fed_core::catalog::WireConcurrency>,
 }
 
 impl ProviderSet {
@@ -966,7 +968,7 @@ impl ProviderSet {
             let hash = module_hash(module);
             match self.providers.get(&id) {
                 Some(entry) if entry.modules_hash == hash => continue, // unchanged
-                Some(entry) if module.concurrency == Some(entry.concurrency) => {
+                Some(entry) if module.concurrency == entry.concurrency => {
                     // provides changed, concurrency same → P1 catalog.update
                     let provides = reexport_manifest(&self.fingerprint, module).provides;
                     match entry.handle.catalog_update(provides).await {
@@ -1015,6 +1017,28 @@ impl ProviderSet {
             .iter()
             .map(|tool| (tool.name.clone(), tool.execution_mode))
             .collect();
+        let ops_modes = module
+            .management
+            .as_ref()
+            .map(|management| {
+                management
+                    .operations
+                    .iter()
+                    .map(|operation| (operation.name.clone(), operation.kind))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let surface_kind = if module.tools.is_empty() {
+            CallSurfaceKind::Management
+        } else {
+            if module.management.is_some() {
+                log::info!(
+                    "re-export fed:{}:{remote_id} omits the remote management surface for this mixed module until multi-surface loopback routing lands",
+                    self.fingerprint
+                );
+            }
+            CallSurfaceKind::Tool
+        };
 
         let handler = ReexportHandler {
             session: self.session.clone(),
@@ -1022,7 +1046,9 @@ impl ProviderSet {
             store: Arc::clone(&self.shared.store),
             peer_fp: self.fingerprint.clone(),
             remote_module: remote_id.to_string(),
+            surface_kind,
             tool_modes,
+            ops_modes,
             peer_effects_v1: self.peer_effects_v1,
             mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
@@ -1041,9 +1067,7 @@ impl ProviderSet {
             modules_hash: module_hash(module),
             handle,
             task,
-            concurrency: module
-                .concurrency
-                .expect("tool re-export requires remote concurrency"),
+            concurrency: module.concurrency,
         })
     }
 
@@ -1063,12 +1087,20 @@ fn module_hash(module: &RemoteModule) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     module.module_id.hash(&mut hasher);
     module.module_version.hash(&mut hasher);
-    format!("{:?}", module.concurrency).hash(&mut hasher);
-    for tool in &module.tools {
-        tool.name.hash(&mut hasher);
-        tool.description.hash(&mut hasher);
-        format!("{:?}", tool.execution_mode).hash(&mut hasher);
-        tool.schema.to_string().hash(&mut hasher);
+    if !module.tools.is_empty() {
+        format!("{:?}", module.concurrency).hash(&mut hasher);
+        for tool in &module.tools {
+            tool.name.hash(&mut hasher);
+            tool.description.hash(&mut hasher);
+            format!("{:?}", tool.execution_mode).hash(&mut hasher);
+            tool.schema.to_string().hash(&mut hasher);
+        }
+    } else if let Some(management) = module.management.as_ref() {
+        for operation in &management.operations {
+            operation.name.hash(&mut hasher);
+            format!("{:?}", operation.kind).hash(&mut hasher);
+        }
+        management.config_schema.to_string().hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -1081,11 +1113,16 @@ struct ReexportHandler {
     store: Arc<FedStore>,
     peer_fp: String,
     remote_module: String,
+    /// Surface actually re-exported on this loopback provider connection.
+    /// Mixed remote modules are exposed here as tool-only because this handler
+    /// cannot yet split one remote module into separate local route kinds.
+    surface_kind: CallSurfaceKind,
     /// Execution modes for re-exported tool calls, copied from the peer's
-    /// translated export snapshot. This handler currently forwards only tool
-    /// calls, so the table is keyed by tool name; if it later forwards
-    /// management calls too, add their mutability modes here as well.
+    /// translated export snapshot.
     tool_modes: HashMap<String, WireExecutionMode>,
+    /// Operation kinds for re-exported management calls, copied from the
+    /// peer's translated export snapshot.
+    ops_modes: HashMap<String, WireOpKind>,
     peer_effects_v1: bool,
     mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
@@ -1110,7 +1147,7 @@ impl ReexportHandler {
             };
         }
 
-        let (tool_name, mutating) = self.origin_tool_mutability(&body);
+        let (call_name, mutating) = self.origin_call_mutability(&body);
         if mutating && !self.peer_effects_v1 {
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_effects_unsupported".to_string(),
@@ -1148,7 +1185,7 @@ impl ReexportHandler {
                 &self.peer_fp,
                 &effect,
                 &self.remote_module,
-                tool_name.as_deref().unwrap_or(""),
+                call_name.as_deref().unwrap_or(""),
             ) {
                 log::error!("send-log intent failed: {e}");
                 return subc_client_rs::HandlerOutcome::Error {
@@ -1185,11 +1222,15 @@ impl ReexportHandler {
         } else {
             None
         };
+        let surface = match self.surface_kind {
+            CallSurfaceKind::Tool => CallSurface::Tool,
+            CallSurfaceKind::Management => CallSurface::Management,
+        };
         let header = call_header(
             &effect.incarnation,
             effect.seq,
             &self.remote_module,
-            Some(&CallSurface::Tool),
+            Some(&surface),
             mutating_header,
             watermark.as_ref(),
             self.deadline_ms,
@@ -1230,28 +1271,38 @@ impl ReexportHandler {
             .await
     }
 
-    fn origin_tool_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
-        let tool_name = serde_json::from_slice::<serde_json::Value>(body)
+    fn origin_call_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
+        let name_field = match self.surface_kind {
+            CallSurfaceKind::Tool => "name",
+            CallSurfaceKind::Management => "method",
+        };
+        let call_name = serde_json::from_slice::<serde_json::Value>(body)
             .ok()
             .and_then(|value| {
                 value
-                    .get("name")
+                    .get(name_field)
                     .and_then(|name| name.as_str())
                     .map(str::to_string)
             });
-        let mutating = tool_name
-            .as_ref()
-            .and_then(|name| self.tool_modes.get(name))
-            .is_some_and(|mode| {
-                matches!(
-                    mode,
-                    WireExecutionMode::Mutating | WireExecutionMode::Unfenceable
-                )
-            });
-        // Unknown or unparsable tool names are not a security decision here: the
+        let mutating = match self.surface_kind {
+            CallSurfaceKind::Tool => call_name
+                .as_ref()
+                .and_then(|name| self.tool_modes.get(name))
+                .is_some_and(|mode| {
+                    matches!(
+                        mode,
+                        WireExecutionMode::Mutating | WireExecutionMode::Unfenceable
+                    )
+                }),
+            CallSurfaceKind::Management => call_name
+                .as_ref()
+                .and_then(|name| self.ops_modes.get(name))
+                .is_some_and(|kind| matches!(kind, WireOpKind::Mutate)),
+        };
+        // Unknown or unparsable call names are not a security decision here: the
         // serving side is authoritative for exposure and body validation. The
         // origin lookup only decides whether to trigger its send-log ledger.
-        (tool_name, mutating)
+        (call_name, mutating)
     }
 
     async fn await_outcome(
@@ -1518,7 +1569,33 @@ mod tests {
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
                 remote_module: "remote".to_string(),
+                surface_kind: CallSurfaceKind::Tool,
                 tool_modes,
+                ops_modes: HashMap::new(),
+                peer_effects_v1,
+                mutating_lane: Arc::clone(&self.lane),
+                deadline_ms,
+                peer_max_body: 16 * 1024 * 1024,
+            })
+        }
+
+        fn management_handler(
+            &self,
+            peer_effects_v1: bool,
+            deadline_ms: u64,
+        ) -> Arc<ReexportHandler> {
+            Arc::new(ReexportHandler {
+                session: self.handle.clone(),
+                outbound: Arc::clone(&self.outbound),
+                store: Arc::clone(&self.store),
+                peer_fp: self.peer_fp.clone(),
+                remote_module: "remote".to_string(),
+                surface_kind: CallSurfaceKind::Management,
+                tool_modes: HashMap::new(),
+                ops_modes: HashMap::from([
+                    ("usage.get".to_string(), WireOpKind::Query),
+                    ("usage.reset".to_string(), WireOpKind::Mutate),
+                ]),
                 peer_effects_v1,
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
@@ -1677,7 +1754,13 @@ mod tests {
         serde_json::to_vec(&json!({ "name": name, "arguments": {} })).unwrap()
     }
 
-    fn take_call(frame: FedFrame) -> (EffectRef, Option<bool>, Option<EffectRef>) {
+    fn management_call_body(method: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "method": method, "params": {} })).unwrap()
+    }
+
+    fn take_call_surface(
+        frame: FedFrame,
+    ) -> (EffectRef, CallSurface, Option<bool>, Option<EffectRef>) {
         match frame.header {
             FedHeader::Call {
                 effect,
@@ -1685,12 +1768,15 @@ mod tests {
                 mutating,
                 confirmed_watermark,
                 ..
-            } => {
-                assert_eq!(surface, CallSurface::Tool);
-                (effect, mutating, confirmed_watermark)
-            }
+            } => (effect, surface, mutating, confirmed_watermark),
             other => panic!("expected call, got {other:?}"),
         }
+    }
+
+    fn take_call(frame: FedFrame) -> (EffectRef, Option<bool>, Option<EffectRef>) {
+        let (effect, surface, mutating, confirmed_watermark) = take_call_surface(frame);
+        assert_eq!(surface, CallSurface::Tool);
+        (effect, mutating, confirmed_watermark)
     }
 
     #[test]
@@ -1833,6 +1919,57 @@ mod tests {
             subc_client_rs::HandlerOutcome::Response(b"pure-ok".to_vec())
         );
         assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn management_query_call_skips_send_log_and_uses_management_surface() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.management_handler(true, 300_000);
+        let task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), management_call_body("usage.get"))
+                    .await
+            }
+        });
+
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, surface, mutating, watermark) = take_call_surface(frame);
+        assert_eq!(surface, CallSurface::Management);
+        assert_eq!(mutating, Some(false));
+        assert_eq!(watermark, None);
+        assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+
+        harness
+            .send_terminal(&effect, "response", b"usage-ok".to_vec())
+            .await;
+        assert_eq!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"usage-ok".to_vec())
+        );
+        assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn management_mutation_without_effects_is_local_error_with_zero_wire_and_zero_rows() {
+        let mut harness = Harness::new(&[]).await;
+        let handler = harness.management_handler(false, 300_000);
+        let outcome = handler
+            .handle_request(
+                CancellationToken::new(),
+                management_call_body("usage.reset"),
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_effects_unsupported"
+        ));
+        assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
+        assert!(harness.store.send_log_unsettled().unwrap().is_empty());
         harness.cleanup();
     }
 

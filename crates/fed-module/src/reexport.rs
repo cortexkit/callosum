@@ -6,32 +6,25 @@
 
 use fed_core::catalog::RemoteModule;
 use subc_protocol::manifest::{
-    Bindings, IdentityBinding, ModuleManifest, ProviderRole, StorageBinding, StorageKind,
-    StorageScope, Tool, TrustTier,
+    Bindings, IdentityBinding, ManagementOperation, ModuleManifest, ProviderRole, StorageBinding,
+    StorageKind, StorageScope, Tool, TrustTier,
 };
 
-use crate::subc::{to_subc_concurrency, to_subc_execution_mode};
+use crate::subc::{to_subc_concurrency, to_subc_execution_mode, to_subc_operation_kind};
 
 /// True when this build can re-export the remote module through a loopback
 /// provider connection.
 ///
-/// Today only the tool surface is locally routable, so a module needs at least
-/// one tool to be re-exportable.
+/// Modules that expose tools remain re-exportable, and this build also allows
+/// modules that expose only management operations.
 pub fn reexportable(module: &RemoteModule) -> bool {
-    !module.tools.is_empty()
+    !module.tools.is_empty() || module.management.is_some()
 }
 
 /// Build the full manifest for one `fed:<peer-fingerprint>:<module>` re-export.
 pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     let module_id = format!("fed:{fp}:{}", module.module_id);
-    let mut provides = Vec::new();
-
-    if !module.tools.is_empty() {
-        provides.push(tool_provider_role(module));
-    }
-
-    // Management surfaces are intentionally omitted until this build can
-    // route them through a local loopback provider.
+    let provides = provider_roles(module);
 
     ModuleManifest {
         module_id,
@@ -57,6 +50,22 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     }
 }
 
+fn provider_roles(module: &RemoteModule) -> Vec<ProviderRole> {
+    let mut provides = Vec::new();
+
+    if !module.tools.is_empty() {
+        provides.push(tool_provider_role(module));
+    }
+
+    if module.tools.is_empty() {
+        if let Some(management) = module.management.as_ref() {
+            provides.push(management_provider_role(management));
+        }
+    }
+
+    provides
+}
+
 fn tool_provider_role(module: &RemoteModule) -> ProviderRole {
     ProviderRole::ToolProvider {
         tools: module
@@ -80,6 +89,22 @@ fn tool_provider_role(module: &RemoteModule) -> ProviderRole {
     }
 }
 
+fn management_provider_role(management: &fed_core::catalog::ManagementSurface) -> ProviderRole {
+    ProviderRole::ManagementSurface {
+        operations: management
+            .operations
+            .iter()
+            .map(|operation| ManagementOperation {
+                name: operation.name.clone(),
+                kind: to_subc_operation_kind(operation.kind),
+            })
+            .collect(),
+        config_schema: management.config_schema.clone(),
+        observability: vec![],
+        identity_scope: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +113,7 @@ mod tests {
         WireExecutionMode, WireOpKind,
     };
     use serde_json::json;
+    use subc_protocol::manifest::ManagementOperationKind;
 
     fn tool_module() -> RemoteModule {
         RemoteModule {
@@ -141,12 +167,26 @@ mod tests {
     }
 
     #[test]
-    fn management_only_module_is_not_reexportable_yet() {
+    fn management_only_module_reexports_as_management_surface() {
         let module = management_only_module();
-        assert!(!reexportable(&module));
+        assert!(reexportable(&module));
 
         let manifest = reexport_manifest("peer-fp", &module);
-        assert!(manifest.provides.is_empty());
+        assert_eq!(manifest.provides.len(), 1);
+        assert!(matches!(
+            &manifest.provides[0],
+            ProviderRole::ManagementSurface {
+                operations,
+                config_schema,
+                observability,
+                identity_scope,
+            } if operations.len() == 1
+                && operations[0].name == "usage.get"
+                && operations[0].kind == ManagementOperationKind::Query
+                && *config_schema == json!({ "type": "object" })
+                && observability.is_empty()
+                && identity_scope.is_empty()
+        ));
     }
 
     #[test]

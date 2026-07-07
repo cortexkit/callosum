@@ -11,11 +11,14 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use fed_core::catalog::{LocalModule, LocalTool, WireConcurrency, WireExecutionMode};
+use fed_core::catalog::{
+    LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency, WireExecutionMode,
+    WireOpKind,
+};
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
-use subc_control::{ClientControlRequest, ClientControlResponse};
+use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
 use subc_protocol::{
-    manifest::{Concurrency, ExecutionMode, ProviderRole},
+    manifest::{Concurrency, ExecutionMode, ManagementOperationKind, ProviderRole},
     BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget,
 };
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -37,7 +40,7 @@ pub struct CatalogClient {
 }
 
 /// One `catalog.list` result: the daemon's own generation counter plus the
-/// ToolProvider surface mapped into fed-core's wire vocabulary.
+/// local daemon's federatable surfaces mapped into fed-core's wire vocabulary.
 #[derive(Debug, Clone)]
 pub struct LocalCatalog {
     pub generation: u64,
@@ -53,7 +56,7 @@ impl CatalogClient {
         }
     }
 
-    /// `catalog.list` → generation + ToolProvider modules.
+    /// `catalog.list` → generation + modules with any federatable surface.
     ///
     /// Modules whose ids violate fed identifier rules (e.g. contain `:` —
     /// which includes every `fed:*` re-export we ourselves registered) are
@@ -130,31 +133,8 @@ impl CatalogClient {
 
         let mut local = Vec::new();
         for entry in modules {
-            if !fed_core::profile::valid_identifier(&entry.module_id) {
-                continue;
-            }
-            for role in entry.roles {
-                let ProviderRole::ToolProvider {
-                    tools, concurrency, ..
-                } = role
-                else {
-                    continue; // v1 federates ToolProvider surfaces only (§7.2)
-                };
-                local.push(LocalModule {
-                    module_id: entry.module_id.clone(),
-                    module_version: "unversioned".to_string(),
-                    concurrency: Some(map_concurrency(&concurrency)),
-                    tools: tools
-                        .into_iter()
-                        .map(|t| LocalTool {
-                            name: t.name,
-                            description: t.description,
-                            execution_mode: map_execution_mode(t.execution_mode),
-                            schema: t.schema,
-                        })
-                        .collect(),
-                    management: None,
-                });
+            if let Some(module) = local_module_from_catalog_entry(entry) {
+                local.push(module);
             }
         }
         Ok(LocalCatalog {
@@ -223,6 +203,76 @@ fn map_execution_mode(m: ExecutionMode) -> WireExecutionMode {
     }
 }
 
+fn map_operation_kind(kind: ManagementOperationKind) -> WireOpKind {
+    match kind {
+        ManagementOperationKind::Query => WireOpKind::Query,
+        ManagementOperationKind::Mutate => WireOpKind::Mutate,
+    }
+}
+
+fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
+    if !fed_core::profile::valid_identifier(&entry.module_id) {
+        return None;
+    }
+
+    let mut concurrency = None;
+    let mut tools = Vec::new();
+    let mut management = None;
+
+    for role in entry.roles {
+        match role {
+            ProviderRole::ToolProvider {
+                tools: role_tools,
+                concurrency: role_concurrency,
+                ..
+            } => {
+                let mapped_tools: Vec<LocalTool> = role_tools
+                    .into_iter()
+                    .map(|tool| LocalTool {
+                        name: tool.name,
+                        description: tool.description,
+                        execution_mode: map_execution_mode(tool.execution_mode),
+                        schema: tool.schema,
+                    })
+                    .collect();
+                concurrency =
+                    (!mapped_tools.is_empty()).then(|| map_concurrency(&role_concurrency));
+                tools = mapped_tools;
+            }
+            ProviderRole::ManagementSurface {
+                operations,
+                config_schema,
+                ..
+            } => {
+                let mapped_ops: Vec<ManagementOp> = operations
+                    .into_iter()
+                    .map(|operation| ManagementOp {
+                        name: operation.name,
+                        kind: map_operation_kind(operation.kind),
+                    })
+                    .collect();
+                management = (!mapped_ops.is_empty()).then_some(ManagementSurface {
+                    operations: mapped_ops,
+                    config_schema,
+                });
+            }
+            ProviderRole::PipelineStage { .. } | ProviderRole::InternalService { .. } => {}
+        }
+    }
+
+    if tools.is_empty() && management.is_none() {
+        return None;
+    }
+
+    Some(LocalModule {
+        module_id: entry.module_id,
+        module_version: "unversioned".to_string(),
+        concurrency,
+        tools,
+        management,
+    })
+}
+
 /// Reverse mappings for building re-export manifests.
 pub fn to_subc_concurrency(c: WireConcurrency) -> Concurrency {
     match c {
@@ -237,6 +287,13 @@ pub fn to_subc_execution_mode(m: WireExecutionMode) -> ExecutionMode {
         WireExecutionMode::Pure => ExecutionMode::Pure,
         WireExecutionMode::Mutating => ExecutionMode::Mutating,
         WireExecutionMode::Unfenceable => ExecutionMode::Unfenceable,
+    }
+}
+
+pub fn to_subc_operation_kind(kind: WireOpKind) -> ManagementOperationKind {
+    match kind {
+        WireOpKind::Query => ManagementOperationKind::Query,
+        WireOpKind::Mutate => ManagementOperationKind::Mutate,
     }
 }
 
@@ -276,11 +333,9 @@ impl LocalDispatch for PeerDispatch {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
             },
-            CallSurfaceKind::Management => {
-                return DispatchOutcome::Unavailable(
-                    "management dispatch lands in slice C".to_string(),
-                )
-            }
+            CallSurfaceKind::Management => RouteTarget::ManagementSurface {
+                module_id: module.to_string(),
+            },
         };
         // The forwarder owns the fed deadline and drops this future when it
         // expires; this local timeout is only the backstop for a forwarder
@@ -323,5 +378,111 @@ impl LocalDispatch for PeerDispatch {
         // discarded by the consumer's pending-map cleanup. Fed-layer
         // semantics stay correct (the terminal-winner already emitted);
         // flagged to the subc owner as an SDK gap.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use subc_protocol::manifest::{
+        ManagementOperation, PipelineAppliesTo, PipelineStageKind, Tool,
+    };
+
+    fn tool_role() -> ProviderRole {
+        ProviderRole::ToolProvider {
+            tools: vec![Tool {
+                name: "read".to_string(),
+                description: Some("Read a file".to_string()),
+                execution_mode: ExecutionMode::Pure,
+                schema: json!({ "type": "object" }),
+            }],
+            identity_scope: vec![],
+            concurrency: Concurrency::StatelessParallel,
+            emits_push: false,
+            sub_supervises: false,
+        }
+    }
+
+    fn management_role() -> ProviderRole {
+        ProviderRole::ManagementSurface {
+            operations: vec![
+                ManagementOperation {
+                    name: "usage.get".to_string(),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: "usage.reset".to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+            ],
+            config_schema: json!({
+                "type": "object",
+                "properties": {
+                    "provider": { "type": "string" }
+                }
+            }),
+            observability: vec![],
+            identity_scope: vec![],
+        }
+    }
+
+    #[test]
+    fn catalog_entry_maps_management_only_modules_without_concurrency() {
+        let module = local_module_from_catalog_entry(CatalogEntry {
+            module_id: "quota".to_string(),
+            roles: vec![management_role()],
+            control_ops: vec![],
+        })
+        .expect("management-only module should survive catalog mapping");
+
+        assert_eq!(module.module_id, "quota");
+        assert_eq!(module.concurrency, None);
+        assert!(module.tools.is_empty());
+        let management = module.management.expect("management surface");
+        assert_eq!(management.operations.len(), 2);
+        assert_eq!(management.operations[0].name, "usage.get");
+        assert_eq!(management.operations[0].kind, WireOpKind::Query);
+        assert_eq!(management.operations[1].kind, WireOpKind::Mutate);
+        assert_eq!(
+            management.config_schema["properties"]["provider"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn catalog_entry_merges_tool_and_management_roles() {
+        let module = local_module_from_catalog_entry(CatalogEntry {
+            module_id: "quota".to_string(),
+            roles: vec![tool_role(), management_role()],
+            control_ops: vec![],
+        })
+        .expect("mixed module should survive catalog mapping");
+
+        assert_eq!(module.concurrency, Some(WireConcurrency::StatelessParallel));
+        assert_eq!(module.tools.len(), 1);
+        assert_eq!(module.tools[0].name, "read");
+        assert!(module.management.is_some());
+    }
+
+    #[test]
+    fn catalog_entry_drops_non_federated_role_only_modules() {
+        let module = local_module_from_catalog_entry(CatalogEntry {
+            module_id: "pipeline".to_string(),
+            roles: vec![ProviderRole::PipelineStage {
+                stage: PipelineStageKind::Transform,
+                applies_to: PipelineAppliesTo {
+                    provider: "anthropic".to_string(),
+                    model: "claude".to_string(),
+                },
+                interface: "iface".to_string(),
+                declares_frozen_floor: false,
+                needs_signals: vec![],
+                conformance_class: "lossless".to_string(),
+            }],
+            control_ops: vec![],
+        });
+
+        assert!(module.is_none());
     }
 }
