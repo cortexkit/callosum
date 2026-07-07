@@ -14,8 +14,10 @@
 //!   carrying identities and decision codes but never arguments or results.
 //! - **origin send-log** (fed-wire §8.8): one row per ledgered mutating call,
 //!   durable before network send and durably settled before the local reply.
+//! - **serving dedup ledger** (fed-wire §8.8): per-origin metadata plus one
+//!   durable row per admitted mutating effect on the serving side.
 
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::Mutex};
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
 use fed_core::frame::EffectRef;
@@ -72,6 +74,33 @@ const MIGRATIONS: &[Migration] = &[
             CREATE INDEX send_log_unsettled ON send_log (state, peer_fp, incarnation, seq);
         ",
     },
+    Migration {
+        version: 3,
+        statements: "
+            ALTER TABLE fed_identity ADD COLUMN ledger_epoch TEXT;
+            CREATE TABLE dedup_ledger (
+                peer_fp TEXT NOT NULL,
+                incarnation TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('admitted', 'recorded')),
+                outcome_kind TEXT NULL,
+                outcome_body BLOB NULL,
+                admitted_ms INTEGER NOT NULL,
+                recorded_ms INTEGER NULL,
+                PRIMARY KEY (peer_fp, incarnation, seq)
+            );
+            CREATE INDEX dedup_ledger_peer_state_seq
+                ON dedup_ledger (peer_fp, incarnation, state, seq);
+            CREATE TABLE ledger_meta (
+                peer_fp TEXT NOT NULL,
+                incarnation TEXT NOT NULL,
+                high_water_seq INTEGER NOT NULL,
+                expired_floor_seq INTEGER NOT NULL,
+                confirmed_watermark_seq INTEGER NOT NULL,
+                PRIMARY KEY (peer_fp, incarnation)
+            );
+        ",
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -107,10 +136,35 @@ pub struct SendLogRow {
     pub settled_ms: Option<u64>,
 }
 
+/// Durable per-origin metadata for the serving-side dedup ledger.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerMeta {
+    pub high_water_seq: Option<u64>,
+    pub expired_floor_seq: Option<u64>,
+    pub confirmed_watermark_seq: Option<u64>,
+}
+
+/// Serving-side answer for one effect lookup (fed-wire §8.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LedgerAnswer {
+    Recorded { kind: String, body: Vec<u8> },
+    NotFound { ledger_complete: bool },
+    Expired,
+}
+
+/// One known origin incarnation for a peer, plus its current ledger metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerLedgerMeta {
+    pub peer_fp: String,
+    pub incarnation: String,
+    pub meta: LedgerMeta,
+}
+
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
     store: SqliteStore,
     incarnation: String,
+    ledger_epoch: String,
     seq: Mutex<CounterState>,
     generation: Mutex<CounterState>,
 }
@@ -133,12 +187,12 @@ impl FedStore {
         let store = open_sqlite(descriptor)?;
         store.migrate("fed", MIGRATIONS)?;
 
-        let incarnation = store.with_conn(|conn| {
-            let existing: Option<String> = conn
+        let (incarnation, ledger_epoch) = store.with_conn(|conn| {
+            let existing: Option<(String, Option<String>)> = conn
                 .query_row(
-                    "SELECT incarnation FROM fed_identity WHERE id = 0",
+                    "SELECT incarnation, ledger_epoch FROM fed_identity WHERE id = 0",
                     [],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map(Some)
                 .or_else(|e| match e {
@@ -146,14 +200,23 @@ impl FedStore {
                     other => Err(other),
                 })?;
             match existing {
-                Some(u) => Ok(u),
-                None => {
-                    let minted = uuid::Uuid::new_v4().to_string();
+                Some((incarnation, Some(ledger_epoch))) => Ok((incarnation, ledger_epoch)),
+                Some((incarnation, None)) => {
+                    let ledger_epoch = uuid::Uuid::new_v4().to_string();
                     conn.execute(
-                        "INSERT INTO fed_identity (id, incarnation) VALUES (0, ?1)",
-                        rusqlite::params![minted],
+                        "UPDATE fed_identity SET ledger_epoch = ?1 WHERE id = 0",
+                        rusqlite::params![ledger_epoch],
                     )?;
-                    Ok(minted)
+                    Ok((incarnation, ledger_epoch))
+                }
+                None => {
+                    let incarnation = uuid::Uuid::new_v4().to_string();
+                    let ledger_epoch = uuid::Uuid::new_v4().to_string();
+                    conn.execute(
+                        "INSERT INTO fed_identity (id, incarnation, ledger_epoch) VALUES (0, ?1, ?2)",
+                        rusqlite::params![incarnation, ledger_epoch],
+                    )?;
+                    Ok((incarnation, ledger_epoch))
                 }
             }
         })?;
@@ -164,6 +227,7 @@ impl FedStore {
         Ok(Self {
             store,
             incarnation,
+            ledger_epoch,
             seq: Mutex::new(CounterState {
                 next: seq_reserved,
                 reserved: seq_reserved,
@@ -178,6 +242,12 @@ impl FedStore {
     /// The persisted origin incarnation (fed-wire §8.2).
     pub fn incarnation(&self) -> &str {
         &self.incarnation
+    }
+
+    /// The serving ledger epoch. Recreating the store mints a new value, so a
+    /// caller must treat it as a proof boundary for any miss across restarts.
+    pub fn ledger_epoch(&self) -> &str {
+        &self.ledger_epoch
     }
 
     /// Mint the next effect seq (monotonic per incarnation, across all peers).
@@ -449,7 +519,281 @@ impl FedStore {
             )
         })
     }
+
+    /// Read one origin incarnation's serving-side ledger metadata.
+    pub fn ledger_meta_get(
+        &self,
+        peer_fp: &str,
+        incarnation: &str,
+    ) -> Result<Option<LedgerMeta>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq
+                 FROM ledger_meta
+                 WHERE peer_fp = ?1 AND incarnation = ?2",
+                rusqlite::params![peer_fp, incarnation],
+                row_to_ledger_meta,
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+    }
+
+    /// Persist one origin incarnation's serving-side ledger metadata.
+    pub fn ledger_meta_set(
+        &self,
+        peer_fp: &str,
+        incarnation: &str,
+        meta: &LedgerMeta,
+    ) -> Result<(), StoreError> {
+        self.store
+            .with_conn(|conn| upsert_ledger_meta(conn, peer_fp, incarnation, meta))
+    }
+
+    /// All known ledger incarnations for one peer, used by retention.
+    pub fn ledger_meta_for_peer(&self, peer_fp: &str) -> Result<Vec<PeerLedgerMeta>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT peer_fp, incarnation, high_water_seq, expired_floor_seq, confirmed_watermark_seq
+                 FROM ledger_meta
+                 WHERE peer_fp = ?1
+                 ORDER BY incarnation ASC",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![peer_fp], |row| {
+                    Ok(PeerLedgerMeta {
+                        peer_fp: row.get(0)?,
+                        incarnation: row.get(1)?,
+                        meta: LedgerMeta {
+                            high_water_seq: decode_seq_option(row.get::<_, i64>(2)?),
+                            expired_floor_seq: decode_seq_option(row.get::<_, i64>(3)?),
+                            confirmed_watermark_seq: decode_seq_option(row.get::<_, i64>(4)?),
+                        },
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Exact admitted rows are serving-side orphans after a restart. They must
+    /// remain queryable so recovery can answer `ledger_complete:false` honestly.
+    pub fn ledger_orphans(
+        &self,
+        peer_fp: &str,
+        incarnation: &str,
+    ) -> Result<BTreeSet<u64>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq FROM dedup_ledger
+                 WHERE peer_fp = ?1 AND incarnation = ?2 AND state = 'admitted'
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![peer_fp, incarnation], |row| {
+                    row.get::<_, i64>(0).map(|seq| seq as u64)
+                })?
+                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Durable admitted row before serving-side dispatch.
+    pub fn ledger_admit(&self, peer_fp: &str, effect: &EffectRef) -> Result<(), StoreError> {
+        let admitted_ms = now_unix_ms();
+        with_write_transaction(&self.store, |conn| {
+            let mut meta =
+                query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
+            meta.high_water_seq = Some(
+                meta.high_water_seq
+                    .map_or(effect.seq, |high| high.max(effect.seq)),
+            );
+            conn.execute(
+                "INSERT INTO dedup_ledger
+                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms, recorded_ms)
+                 VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL)",
+                rusqlite::params![
+                    peer_fp,
+                    effect.incarnation,
+                    effect.seq as i64,
+                    admitted_ms as i64,
+                ],
+            )?;
+            upsert_ledger_meta(conn, peer_fp, &effect.incarnation, &meta)
+        })
+    }
+
+    /// Durable terminal outcome before the serving side can externalize it.
+    pub fn ledger_record(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        kind: &str,
+        body: &[u8],
+    ) -> Result<(), StoreError> {
+        let recorded_ms = now_unix_ms();
+        self.store.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE dedup_ledger
+                 SET state = 'recorded', outcome_kind = ?4, outcome_body = ?5, recorded_ms = ?6
+                 WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3 AND state = 'admitted'",
+                rusqlite::params![
+                    peer_fp,
+                    effect.incarnation,
+                    effect.seq as i64,
+                    kind,
+                    body,
+                    recorded_ms as i64,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+    }
+
+    /// Query one serving-side ledger effect answer.
+    pub fn ledger_lookup(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+    ) -> Result<LedgerAnswer, StoreError> {
+        self.store.with_conn(|conn| {
+            let row: Option<(String, Option<String>, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT state, outcome_kind, outcome_body
+                     FROM dedup_ledger
+                     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            if let Some((state, kind, body)) = &row {
+                if state == "recorded" {
+                    return Ok(LedgerAnswer::Recorded {
+                        kind: kind.clone().expect("recorded row must carry outcome_kind"),
+                        body: body.clone().unwrap_or_default(),
+                    });
+                }
+            }
+
+            let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?;
+            if meta
+                .as_ref()
+                .and_then(|meta| meta.expired_floor_seq)
+                .is_some_and(|floor| effect.seq <= floor)
+            {
+                return Ok(LedgerAnswer::Expired);
+            }
+
+            if matches!(
+                row.as_ref().map(|(state, _, _)| state.as_str()),
+                Some("admitted")
+            ) {
+                return Ok(LedgerAnswer::NotFound {
+                    ledger_complete: false,
+                });
+            }
+
+            // A plain miss is complete within the current on-disk epoch. Callers
+            // that need cross-restart honesty must compare `ledger_epoch()` too:
+            // a recreated store has no local evidence for the prior epoch's rows.
+            Ok(LedgerAnswer::NotFound {
+                ledger_complete: true,
+            })
+        })
+    }
+
+    /// Current quota usage for one peer across all its ledgered incarnations.
+    pub fn ledger_quota_usage(&self, peer_fp: &str) -> Result<(u64, u64), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(COALESCE(LENGTH(outcome_body), 0)), 0)
+                 FROM dedup_ledger
+                 WHERE peer_fp = ?1",
+                rusqlite::params![peer_fp],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+            )
+        })
+    }
+
+    /// Note an origin-provided confirmed settlement watermark. Regressions are
+    /// ignored, as required by fed-wire §8.8.
+    pub fn ledger_note_confirmed_watermark(
+        &self,
+        peer_fp: &str,
+        watermark: &EffectRef,
+    ) -> Result<Option<u64>, StoreError> {
+        with_write_transaction(&self.store, |conn| {
+            let mut meta =
+                query_ledger_meta(conn, peer_fp, &watermark.incarnation)?.unwrap_or_default();
+            let current = meta.confirmed_watermark_seq;
+            if current.is_some_and(|seq| seq >= watermark.seq) {
+                return Ok(current);
+            }
+            meta.confirmed_watermark_seq = Some(watermark.seq);
+            upsert_ledger_meta(conn, peer_fp, &watermark.incarnation, &meta)?;
+            Ok(meta.confirmed_watermark_seq)
+        })
+    }
+
+    /// Prune rows the watermark and grace have both released, advancing the
+    /// expired floor to the highest pruned sequence.
+    pub fn ledger_prune(
+        &self,
+        peer_fp: &str,
+        incarnation: &str,
+        up_to_seq: u64,
+        retention_grace_ms: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let now_ms = now_unix_ms();
+        with_write_transaction(&self.store, |conn| {
+            let cutoff_ms = now_ms.saturating_sub(retention_grace_ms);
+            let pruned_high: Option<u64> = conn.query_row(
+                "SELECT MAX(seq) FROM dedup_ledger
+                 WHERE peer_fp = ?1
+                   AND incarnation = ?2
+                   AND seq <= ?3
+                   AND state IN ('recorded', 'admitted')
+                   AND COALESCE(recorded_ms, admitted_ms) <= ?4",
+                rusqlite::params![peer_fp, incarnation, up_to_seq as i64, cutoff_ms as i64],
+                |row| {
+                    row.get::<_, Option<i64>>(0)
+                        .map(|value| value.map(|seq| seq as u64))
+                },
+            )?;
+            let Some(pruned_high) = pruned_high else {
+                return Ok(None);
+            };
+            conn.execute(
+                "DELETE FROM dedup_ledger
+                 WHERE peer_fp = ?1
+                   AND incarnation = ?2
+                   AND seq <= ?3
+                   AND state IN ('recorded', 'admitted')
+                   AND COALESCE(recorded_ms, admitted_ms) <= ?4",
+                rusqlite::params![peer_fp, incarnation, up_to_seq as i64, cutoff_ms as i64],
+            )?;
+            let mut meta = query_ledger_meta(conn, peer_fp, incarnation)?.unwrap_or_default();
+            meta.expired_floor_seq = Some(
+                meta.expired_floor_seq
+                    .map_or(pruned_high, |floor| floor.max(pruned_high)),
+            );
+            upsert_ledger_meta(conn, peer_fp, incarnation, &meta)?;
+            Ok(Some(pruned_high))
+        })
+    }
 }
+
+const NONE_SEQ: i64 = -1;
 
 /// Read a counter's persisted reservation high-water (0 when never reserved).
 fn load_reserved(store: &SqliteStore, name: &str) -> Result<u64, StoreError> {
@@ -459,6 +803,85 @@ fn load_reserved(store: &SqliteStore, name: &str) -> Result<u64, StoreError> {
             rusqlite::params![name],
             |r| r.get::<_, i64>(0).map(|v| v as u64),
         )
+    })
+}
+
+fn with_write_transaction<T, F>(store: &SqliteStore, f: F) -> Result<T, StoreError>
+where
+    F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+{
+    store.with_conn(|conn| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(conn) {
+            Ok(value) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    })
+}
+
+fn query_ledger_meta(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+) -> rusqlite::Result<Option<LedgerMeta>> {
+    conn.query_row(
+        "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq
+         FROM ledger_meta
+         WHERE peer_fp = ?1 AND incarnation = ?2",
+        rusqlite::params![peer_fp, incarnation],
+        row_to_ledger_meta,
+    )
+    .map(Some)
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other),
+    })
+}
+
+fn upsert_ledger_meta(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+    meta: &LedgerMeta,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO ledger_meta
+         (peer_fp, incarnation, high_water_seq, expired_floor_seq, confirmed_watermark_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(peer_fp, incarnation) DO UPDATE SET
+             high_water_seq = excluded.high_water_seq,
+             expired_floor_seq = excluded.expired_floor_seq,
+             confirmed_watermark_seq = excluded.confirmed_watermark_seq",
+        rusqlite::params![
+            peer_fp,
+            incarnation,
+            encode_seq_option(meta.high_water_seq),
+            encode_seq_option(meta.expired_floor_seq),
+            encode_seq_option(meta.confirmed_watermark_seq),
+        ],
+    )?;
+    Ok(())
+}
+
+fn encode_seq_option(value: Option<u64>) -> i64 {
+    value.map(|seq| seq as i64).unwrap_or(NONE_SEQ)
+}
+
+fn decode_seq_option(value: i64) -> Option<u64> {
+    (value != NONE_SEQ).then_some(value as u64)
+}
+
+fn row_to_ledger_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerMeta> {
+    Ok(LedgerMeta {
+        high_water_seq: decode_seq_option(row.get(0)?),
+        expired_floor_seq: decode_seq_option(row.get(1)?),
+        confirmed_watermark_seq: decode_seq_option(row.get(2)?),
     })
 }
 
@@ -519,6 +942,8 @@ pub enum FaultPoint {
     AfterIntentFsyncBeforeSend,
     AfterSendBeforeMarkSent,
     AfterTerminalBeforeSettle,
+    AfterAdmittedFsyncBeforeDispatch,
+    AfterOutcomeFsyncBeforeTerminalSend,
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
@@ -556,6 +981,12 @@ fn fault_registry() -> &'static Mutex<std::collections::HashSet<FaultPoint>> {
     static REGISTRY: std::sync::OnceLock<Mutex<std::collections::HashSet<FaultPoint>>> =
         std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn fault_hook_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 #[cfg(test)]
@@ -855,6 +1286,128 @@ mod tests {
         assert_eq!(
             store.send_log_settled_watermark("peer-b").unwrap(),
             Some(b2)
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ledger_epoch_persists_across_reopen_and_changes_on_recreate() {
+        let dir = temp_dir("ledger-epoch");
+        let desc = descriptor(&dir);
+
+        let first = {
+            let store = FedStore::open(&desc).unwrap();
+            store.ledger_epoch().to_string()
+        };
+        let second = {
+            let store = FedStore::open(&desc).unwrap();
+            store.ledger_epoch().to_string()
+        };
+        assert_eq!(first, second, "same database, same ledger epoch");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FedStore::open(&desc).unwrap();
+        assert_ne!(
+            store.ledger_epoch(),
+            first,
+            "recreated store, new ledger epoch"
+        );
+        assert!(fed_core::frame::valid_uuid(store.ledger_epoch()));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn admitted_rows_reopen_as_orphans_and_lookup_is_incomplete() {
+        let dir = temp_dir("ledger-orphan");
+        let desc = descriptor(&dir);
+        let effect = EffectRef {
+            incarnation: "11111111-1111-4111-8111-111111111111".to_string(),
+            seq: 7,
+        };
+
+        {
+            let store = FedStore::open(&desc).unwrap();
+            store.ledger_admit("peer-a", &effect).unwrap();
+        }
+
+        let store = FedStore::open(&desc).unwrap();
+        assert_eq!(
+            store.ledger_orphans("peer-a", &effect.incarnation).unwrap(),
+            BTreeSet::from([7])
+        );
+        assert_eq!(
+            store.ledger_lookup("peer-a", &effect).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn watermark_pruning_advances_the_floor_and_regressions_are_ignored_per_incarnation() {
+        let dir = temp_dir("ledger-watermark");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let inc_a = "11111111-1111-4111-8111-111111111111";
+        let inc_b = "22222222-2222-4222-8222-222222222222";
+        let a1 = EffectRef {
+            incarnation: inc_a.to_string(),
+            seq: 1,
+        };
+
+        store.ledger_admit("peer-a", &a1).unwrap();
+        store
+            .ledger_record("peer-a", &a1, "response", b"ok")
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("peer-a", &a1)
+            .unwrap();
+        assert_eq!(store.ledger_prune("peer-a", inc_a, 1, 0).unwrap(), Some(1));
+        assert_eq!(
+            store.ledger_lookup("peer-a", &a1).unwrap(),
+            LedgerAnswer::Expired
+        );
+        let meta_a = store.ledger_meta_get("peer-a", inc_a).unwrap().unwrap();
+        assert_eq!(meta_a.expired_floor_seq, Some(1));
+        assert_eq!(meta_a.confirmed_watermark_seq, Some(1));
+
+        store
+            .ledger_note_confirmed_watermark(
+                "peer-a",
+                &EffectRef {
+                    incarnation: inc_a.to_string(),
+                    seq: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .ledger_meta_get("peer-a", inc_a)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(1),
+            "regressed watermark must be ignored"
+        );
+
+        let b7 = EffectRef {
+            incarnation: inc_b.to_string(),
+            seq: 7,
+        };
+        store
+            .ledger_note_confirmed_watermark("peer-a", &b7)
+            .unwrap();
+        let meta_b = store.ledger_meta_get("peer-a", inc_b).unwrap().unwrap();
+        assert_eq!(meta_b.confirmed_watermark_seq, Some(7));
+        assert_eq!(meta_b.expired_floor_seq, None);
+        assert_eq!(
+            store.ledger_meta_for_peer("peer-a").unwrap().len(),
+            2,
+            "each origin incarnation tracks its own watermark state"
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();

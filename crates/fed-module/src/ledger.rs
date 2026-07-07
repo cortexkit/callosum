@@ -1,0 +1,263 @@
+use std::sync::Arc;
+
+use crate::{
+    forwarder::{AdmissionDecision, EffectAdmission, InboundCall, RingAdmission},
+    store::{FedStore, LedgerAnswer},
+};
+
+/// Serving-side retention helper for one authenticated peer.
+///
+/// Watermark updates are cheap point writes. Pruning runs on the peer runtime's
+/// existing catalog tick so the serving ledger does not grow its own timer
+/// surface.
+pub struct LedgerRetention {
+    store: Arc<FedStore>,
+    peer_fp: String,
+    retention_grace_ms: u64,
+}
+
+impl LedgerRetention {
+    pub fn new(store: Arc<FedStore>, peer_fp: String, retention_grace_ms: u64) -> Self {
+        Self {
+            store,
+            peer_fp,
+            retention_grace_ms,
+        }
+    }
+
+    pub fn note_watermark(&self, watermark: &fed_core::frame::EffectRef) {
+        if let Err(error) = self
+            .store
+            .ledger_note_confirmed_watermark(&self.peer_fp, watermark)
+        {
+            log::error!(
+                "serving ledger watermark update failed for {}:{}: {}",
+                self.peer_fp,
+                watermark.seq,
+                error
+            );
+        }
+    }
+
+    pub fn prune_due(&self) {
+        let metas = match self.store.ledger_meta_for_peer(&self.peer_fp) {
+            Ok(metas) => metas,
+            Err(error) => {
+                log::error!(
+                    "serving ledger metadata scan failed for {}: {}",
+                    self.peer_fp,
+                    error
+                );
+                return;
+            }
+        };
+        for entry in metas {
+            let Some(watermark_seq) = entry.meta.confirmed_watermark_seq else {
+                continue;
+            };
+            if let Err(error) = self.store.ledger_prune(
+                &self.peer_fp,
+                &entry.incarnation,
+                watermark_seq,
+                self.retention_grace_ms,
+            ) {
+                log::error!(
+                    "serving ledger prune failed for {}:{} up to {}: {}",
+                    self.peer_fp,
+                    entry.incarnation,
+                    watermark_seq,
+                    error
+                );
+            }
+        }
+    }
+}
+
+/// Effects-v1 serving admission: durable dedup for mutating calls, the legacy
+/// in-memory ring for pure calls, and one shared namespace so a ledgered effect
+/// id cannot be replayed later as `mutating:false`.
+pub struct LedgerAdmission {
+    store: Arc<FedStore>,
+    inner: RingAdmission,
+    max_rows_per_peer: u64,
+    max_bytes_per_peer: u64,
+}
+
+impl LedgerAdmission {
+    pub fn new(store: Arc<FedStore>, max_rows_per_peer: u64, max_bytes_per_peer: u64) -> Self {
+        Self {
+            store,
+            inner: RingAdmission::new(),
+            max_rows_per_peer,
+            max_bytes_per_peer,
+        }
+    }
+
+    fn admit_mutating(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+        match self.store.ledger_lookup(peer_fp, &call.effect) {
+            Ok(LedgerAnswer::Recorded { kind, body }) => {
+                return match recorded_kind(&kind) {
+                    Some(kind) => AdmissionDecision::ReplayRecorded { kind, body },
+                    None => AdmissionDecision::Refuse {
+                        code: "fed_internal",
+                        message: format!(
+                            "unknown recorded outcome kind '{kind}' in the serving ledger"
+                        ),
+                    },
+                };
+            }
+            Ok(LedgerAnswer::Expired) => {
+                return AdmissionDecision::Refuse {
+                    code: "fed_outcome_expired",
+                    message: "outcome expired from the serving ledger".to_string(),
+                };
+            }
+            Ok(LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }) => {
+                return AdmissionDecision::Refuse {
+                    code: "fed_seq_fenced",
+                    message: "effect id already exists in the serving ledger".to_string(),
+                };
+            }
+            Ok(LedgerAnswer::NotFound { .. }) => {}
+            Err(error) => {
+                return AdmissionDecision::Refuse {
+                    code: "fed_internal",
+                    message: format!("serving ledger lookup failed: {error}"),
+                };
+            }
+        }
+
+        match self
+            .store
+            .ledger_meta_get(peer_fp, &call.effect.incarnation)
+        {
+            Ok(Some(meta))
+                if meta
+                    .high_water_seq
+                    .is_some_and(|seq| call.effect.seq <= seq) =>
+            {
+                return AdmissionDecision::Refuse {
+                    code: "fed_seq_fenced",
+                    message: "effect sequence is fenced by the serving ledger high-water mark"
+                        .to_string(),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return AdmissionDecision::Refuse {
+                    code: "fed_internal",
+                    message: format!("serving ledger metadata read failed: {error}"),
+                }
+            }
+        }
+
+        match self.store.ledger_quota_usage(peer_fp) {
+            Ok((rows, bytes))
+                if rows >= self.max_rows_per_peer || bytes >= self.max_bytes_per_peer =>
+            {
+                AdmissionDecision::Refuse {
+                    code: "fed_ledger_full",
+                    message: "serving ledger quota is exhausted for this peer".to_string(),
+                }
+            }
+            Ok(_) => AdmissionDecision::Admit,
+            Err(error) => AdmissionDecision::Refuse {
+                code: "fed_internal",
+                message: format!("serving ledger quota read failed: {error}"),
+            },
+        }
+    }
+
+    fn admit_pure(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+        match self.store.ledger_lookup(peer_fp, &call.effect) {
+            Ok(LedgerAnswer::Recorded { kind, body }) => match recorded_kind(&kind) {
+                Some(kind) => AdmissionDecision::ReplayRecorded { kind, body },
+                None => AdmissionDecision::Refuse {
+                    code: "fed_internal",
+                    message: format!(
+                        "unknown recorded outcome kind '{kind}' in the serving ledger"
+                    ),
+                },
+            },
+            Ok(LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }) => {
+                if self
+                    .store
+                    .ledger_orphans(peer_fp, &call.effect.incarnation)
+                    .is_ok_and(|orphans| orphans.contains(&call.effect.seq))
+                {
+                    return AdmissionDecision::Refuse {
+                        code: "fed_seq_fenced",
+                        message: "effect id already exists in the serving ledger".to_string(),
+                    };
+                }
+                self.inner.admit(peer_fp, call)
+            }
+            Ok(LedgerAnswer::NotFound { .. }) | Ok(LedgerAnswer::Expired) => {
+                self.inner.admit(peer_fp, call)
+            }
+            Err(error) => AdmissionDecision::Refuse {
+                code: "fed_internal",
+                message: format!("serving ledger lookup failed: {error}"),
+            },
+        }
+    }
+}
+
+impl EffectAdmission for LedgerAdmission {
+    fn admit(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+        if matches!(call.mutating, Some(true)) {
+            self.admit_mutating(peer_fp, call)
+        } else {
+            self.admit_pure(peer_fp, call)
+        }
+    }
+
+    fn record_admission(&self, peer_fp: &str, call: &InboundCall) -> Result<(), String> {
+        if !matches!(call.mutating, Some(true)) {
+            return Ok(());
+        }
+        self.store
+            .ledger_admit(peer_fp, &call.effect)
+            .map_err(|error| {
+                format!(
+                    "serving ledger admission write failed for {}:{}: {error}",
+                    call.effect.incarnation, call.effect.seq
+                )
+            })
+    }
+
+    fn settle(
+        &self,
+        peer_fp: &str,
+        call: &InboundCall,
+        outcome_kind: &str,
+        body: &[u8],
+    ) -> Result<(), String> {
+        if matches!(call.mutating, Some(true)) {
+            self.store
+                .ledger_record(peer_fp, &call.effect, outcome_kind, body)
+                .map_err(|error| {
+                    format!(
+                        "serving ledger outcome write failed for {}:{}: {error}",
+                        call.effect.incarnation, call.effect.seq
+                    )
+                })
+        } else {
+            self.inner
+                .settle(peer_fp, call, outcome_kind, body)
+                .map_err(|error| format!("ring settle failed unexpectedly: {error}"))
+        }
+    }
+}
+
+fn recorded_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "response" => Some("response"),
+        "error" => Some("error"),
+        _ => None,
+    }
+}

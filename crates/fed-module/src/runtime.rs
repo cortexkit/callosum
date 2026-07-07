@@ -38,7 +38,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    forwarder::{Forwarder, InboundCall, OutboundCallFrame, RingAdmission},
+    forwarder::{EffectAdmission, Forwarder, InboundCall, OutboundCallFrame, RingAdmission},
+    ledger::{LedgerAdmission, LedgerRetention},
     reexport::{reexport_manifest, reexportable},
     store::FedStore,
     subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
@@ -401,12 +402,27 @@ impl PeerSession {
                 session: peer.bind_identity.session.clone(),
             },
         ));
+        let retention = Arc::new(LedgerRetention::new(
+            Arc::clone(&self.shared.store),
+            fingerprint.clone(),
+            peer.ledger_retention_grace_ms,
+        ));
+        let admission: Arc<dyn EffectAdmission> = if self.negotiated.peer_supports_effects() {
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&self.shared.store),
+                peer.max_ledger_rows_per_peer,
+                peer.max_ledger_bytes_per_peer,
+            ))
+        } else {
+            Arc::new(RingAdmission::new())
+        };
         let forwarder = Arc::new(Forwarder::new(
             dispatch,
-            Arc::new(RingAdmission::new()),
+            admission,
             Arc::clone(&self.shared.store),
             fingerprint.clone(),
             peer.max_in_flight as usize,
+            Duration::from_millis(peer.ledger_dispatch_max_ms),
             fwd_out_tx,
         ));
 
@@ -438,7 +454,10 @@ impl PeerSession {
                 event = events.recv() => {
                     match event {
                         Some(SessionEvent::Frame(frame)) => {
-                            self.on_frame(frame, &forwarder, &outbound, &mut providers).await;
+                            self.on_frame(frame, &forwarder, &retention, &outbound, &mut providers).await;
+                        }
+                        Some(SessionEvent::Watermark(watermark)) => {
+                            retention.note_watermark(&watermark);
                         }
                         Some(SessionEvent::Closed(reason)) => {
                             log::info!("session with {} closed: {reason:?}", self.peer().name);
@@ -480,6 +499,7 @@ impl PeerSession {
                 // Catalog change detection (generation-compare poll).
                 _ = catalog_tick.tick() => {
                     self.send_snapshot(&mut last_sent_generation).await;
+                    retention.prune_due();
                 }
                 () = self.shared.shutdown.cancelled() => {
                     let _ = self.handle.bye("fed_shutdown").await;
@@ -558,6 +578,7 @@ impl PeerSession {
         &self,
         frame: FedFrame,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
+        retention: &Arc<LedgerRetention>,
         outbound: &Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         providers: &mut ProviderSet,
     ) {
@@ -570,10 +591,17 @@ impl PeerSession {
                 confirmed_watermark,
                 deadline_ms,
             } => {
-                // The forwarder does not consume the confirmed settlement
-                // watermark. The serving ledger path reads it directly from the
-                // session header handling when durable admission lands.
-                let _ = confirmed_watermark;
+                if self.negotiated.peer_supports_effects() && mutating.is_none() {
+                    log::warn!(
+                        "peer {} omitted mutating on an effects-v1 call",
+                        self.peer().name
+                    );
+                    let _ = self.handle.bye("fed_protocol_violation").await;
+                    return;
+                }
+                if let Some(watermark) = confirmed_watermark.as_ref() {
+                    retention.note_watermark(watermark);
+                }
                 forwarder
                     .on_call(
                         self.peer(),
@@ -1262,6 +1290,7 @@ mod tests {
                                 }
                             }
                         }
+                        SessionEvent::Watermark(_) => {}
                         SessionEvent::Closed(_) => {
                             let mut pending = outbound.lock().await;
                             for (_, effect) in pending.drain() {
@@ -1407,8 +1436,7 @@ mod tests {
     }
 
     fn hook_test_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        crate::store::fault_hook_test_lock()
     }
 
     #[tokio::test]

@@ -26,6 +26,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::store::{AuditEvent, FedStore};
 
+#[cfg(any(test, feature = "fault-hooks"))]
+use crate::store::{FaultHooks, FaultPoint};
+
 /// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
 const SETTLED_RING: usize = 4096;
 
@@ -122,15 +125,30 @@ pub enum AdmissionDecision {
 /// Ledger admission seam for inbound calls.
 ///
 /// Implementations are called while the forwarder holds its admission lock, so
-/// they must stay non-blocking and avoid async work.
+/// `admit()` must stay non-blocking and avoid async work. The durable admitted
+/// row is written later via [`EffectAdmission::record_admission`] after the
+/// forwarder releases that lock, which keeps the mutex from holding a blocking
+/// sqlite call.
 pub trait EffectAdmission: Send + Sync + 'static {
     /// Called before dispatch. Returns Admit, or a typed refusal, or a
     /// recorded terminal to replay for a dedup hit.
     fn admit(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision;
 
-    /// Called when an admitted effect reaches a terminal the forwarder will
-    /// emit on the wire.
-    fn settle(&self, peer_fp: &str, effect: &EffectRef, outcome_kind: &str, body: &[u8]);
+    /// Durable pre-dispatch admission write. Ring-backed implementations are a
+    /// no-op; the serving ledger uses it to fsync the `admitted` row before any
+    /// side effect can begin.
+    fn record_admission(&self, _peer_fp: &str, _call: &InboundCall) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Durable settlement before the forwarder can externalize a terminal.
+    fn settle(
+        &self,
+        peer_fp: &str,
+        call: &InboundCall,
+        outcome_kind: &str,
+        body: &[u8],
+    ) -> Result<(), String>;
 }
 
 /// Admission backed by the existing per-peer settled ring, unchanged from the current behavior.
@@ -171,15 +189,22 @@ impl EffectAdmission for RingAdmission {
         }
     }
 
-    fn settle(&self, _peer_fp: &str, effect: &EffectRef, _outcome_kind: &str, _body: &[u8]) {
+    fn settle(
+        &self,
+        _peer_fp: &str,
+        call: &InboundCall,
+        _outcome_kind: &str,
+        _body: &[u8],
+    ) -> Result<(), String> {
         let mut state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
-        if state.settled.contains(effect) {
-            return;
+        if state.settled.contains(&call.effect) {
+            return Ok(());
         }
         if state.settled.len() == SETTLED_RING {
             state.settled.pop_front();
         }
-        state.settled.push_back(effect.clone());
+        state.settled.push_back(call.effect.clone());
+        Ok(())
     }
 }
 
@@ -209,12 +234,13 @@ impl OutboundCallFrame {
 /// Per-peer forwarder: one exists per authenticated peer, shared across that
 /// peer's concurrent sessions (§8.2 duplicate scope is the PEER, not the
 /// session).
-pub struct Forwarder<D, A = RingAdmission> {
+pub struct Forwarder<D> {
     dispatch: Arc<D>,
-    admission: Arc<A>,
+    admission: Arc<dyn EffectAdmission>,
     store: Arc<FedStore>,
     peer_fingerprint: String,
     max_in_flight: usize,
+    ledger_dispatch_max: Duration,
     /// One lock keeps duplicate checks, settled-ring updates, and in-flight
     /// registration atomic with respect to one another.
     state: Arc<Mutex<ForwarderState>>,
@@ -227,7 +253,7 @@ struct ForwarderState {
 }
 
 /// An inbound `call` as the session layer hands it over.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InboundCall {
     pub effect: EffectRef,
     pub module: String,
@@ -238,13 +264,14 @@ pub struct InboundCall {
     pub body: Vec<u8>,
 }
 
-impl<D: LocalDispatch, A: EffectAdmission> Forwarder<D, A> {
+impl<D: LocalDispatch> Forwarder<D> {
     pub fn new(
         dispatch: Arc<D>,
-        admission: Arc<A>,
+        admission: Arc<dyn EffectAdmission>,
         store: Arc<FedStore>,
         peer_fingerprint: String,
         max_in_flight: usize,
+        ledger_dispatch_max: Duration,
         out: mpsc::Sender<OutboundCallFrame>,
     ) -> Self {
         Self {
@@ -253,6 +280,7 @@ impl<D: LocalDispatch, A: EffectAdmission> Forwarder<D, A> {
             store,
             peer_fingerprint,
             max_in_flight,
+            ledger_dispatch_max,
             state: Arc::new(Mutex::new(ForwarderState {
                 in_flight: HashMap::new(),
             })),
@@ -307,6 +335,32 @@ impl<D: LocalDispatch, A: EffectAdmission> Forwarder<D, A> {
             state.in_flight.insert(effect.clone(), cancel.clone());
             cancel
         };
+
+        if let Err(message) = self
+            .admission
+            .record_admission(&self.peer_fingerprint, &call)
+        {
+            let mut state = self.state.lock().await;
+            state.in_flight.remove(&effect);
+            drop(state);
+            self.audit(
+                &effect,
+                &call.module,
+                "",
+                "fed_internal",
+                Some("fed_internal"),
+                None,
+            );
+            let _ = self
+                .out
+                .send(OutboundCallFrame::error(&effect, "fed_internal", &message))
+                .await;
+            return;
+        }
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if matches!(call.mutating, Some(true)) {
+            FaultHooks::check(FaultPoint::AfterAdmittedFsyncBeforeDispatch);
+        }
 
         let tool_surface = ToolSurface;
         let management_surface = ManagementSurface;
@@ -396,102 +450,205 @@ impl<D: LocalDispatch, A: EffectAdmission> Forwarder<D, A> {
         let module = call.module.clone();
         let call_name = canonical.name.clone();
         let deadline = Duration::from_millis(call.deadline_ms);
+        let ledger_dispatch_max = self.ledger_dispatch_max;
+        let ledgered = matches!(call.mutating, Some(true));
+        let settle_call = InboundCall {
+            body: Vec::new(),
+            ..call.clone()
+        };
         let started = std::time::Instant::now();
 
+        if !ledgered {
+            tokio::spawn(async move {
+                let outcome = tokio::select! {
+                    outcome = dispatch.call(&module, surface_kind, canonical.bytes) => TerminalChoice::Dispatched(outcome),
+                    () = tokio::time::sleep(deadline) => TerminalChoice::Deadline,
+                    () = cancel.cancelled() => TerminalChoice::Cancelled,
+                    () = shutdown.cancelled() => TerminalChoice::Shutdown,
+                };
+
+                let (frame, outcome_code) = match outcome {
+                    TerminalChoice::Dispatched(outcome) => {
+                        dispatch_outcome_to_frame(&effect, &module, outcome)
+                    }
+                    TerminalChoice::Deadline => {
+                        dispatch.cancel(&module).await;
+                        control_terminal(&effect, "fed_deadline", "deadline exceeded")
+                    }
+                    TerminalChoice::Cancelled => {
+                        dispatch.cancel(&module).await;
+                        control_terminal(&effect, "fed_cancelled", "cancelled")
+                    }
+                    TerminalChoice::Shutdown => {
+                        dispatch.cancel(&module).await;
+                        control_terminal(&effect, "fed_shutdown", "serving side closing")
+                    }
+                    TerminalChoice::BoundExpired => {
+                        unreachable!("non-ledgered calls do not watch the bound")
+                    }
+                };
+
+                let mut forwarder_state = state.lock().await;
+                if forwarder_state.in_flight.remove(&effect).is_some() {
+                    if let Err(error) =
+                        admission.settle(&peer_fingerprint, &settle_call, frame.kind, &frame.body)
+                    {
+                        drop(forwarder_state);
+                        log::error!(
+                            "forwarder settle failed for {}:{}: {error}",
+                            effect.incarnation,
+                            effect.seq
+                        );
+                        return;
+                    }
+                }
+                drop(forwarder_state);
+
+                let duration_ms = started.elapsed().as_millis() as u64;
+                append_settled_audit(
+                    &store,
+                    &peer_fingerprint,
+                    &effect,
+                    &module,
+                    &call_name,
+                    outcome_code,
+                    duration_ms,
+                );
+
+                let _ = out.send(frame).await;
+            });
+            return;
+        }
+
         tokio::spawn(async move {
+            let dispatch_body = canonical.bytes;
+            let mut dispatch_task = tokio::spawn({
+                let dispatch = Arc::clone(&dispatch);
+                let module = module.clone();
+                async move { dispatch.call(&module, surface_kind, dispatch_body).await }
+            });
+
+            let dispatch_bound = tokio::time::Instant::now() + ledger_dispatch_max;
+            let deadline_sleep = tokio::time::sleep(deadline);
+            tokio::pin!(deadline_sleep);
+            let bound_sleep = tokio::time::sleep_until(dispatch_bound);
+            tokio::pin!(bound_sleep);
+
             let outcome = tokio::select! {
-                // Winner 1: the module's own terminal.
-                outcome = dispatch.call(&module, surface_kind, canonical.bytes) => TerminalChoice::Dispatched(outcome),
-                // Winner 2: deadline expiry.
-                () = tokio::time::sleep(deadline) => TerminalChoice::Deadline,
-                // Winner 3: cancel-abort (call_cancel or partition teardown).
+                outcome = &mut dispatch_task => TerminalChoice::Dispatched(joined_dispatch_outcome(outcome)),
+                () = &mut deadline_sleep => TerminalChoice::Deadline,
                 () = cancel.cancelled() => TerminalChoice::Cancelled,
-                // Winner 4: forwarder shutdown.
                 () = shutdown.cancelled() => TerminalChoice::Shutdown,
+                () = &mut bound_sleep => TerminalChoice::BoundExpired,
             };
 
-            let (frame, outcome_code) = match outcome {
-                TerminalChoice::Dispatched(DispatchOutcome::Response(bytes)) => (
-                    OutboundCallFrame {
-                        effect: effect.clone(),
-                        kind: "response",
-                        body: bytes,
-                    },
-                    "response",
-                ),
-                TerminalChoice::Dispatched(DispatchOutcome::ModuleError(bytes)) => (
-                    // Verbatim relay: the module's ErrorBody bytes untouched.
-                    OutboundCallFrame {
-                        effect: effect.clone(),
-                        kind: "error",
-                        body: bytes,
-                    },
-                    "module_error",
-                ),
-                TerminalChoice::Dispatched(DispatchOutcome::Unavailable(detail)) => {
-                    // Sanitized (§8.5): detail is logged locally, never relayed.
-                    log::warn!("dispatch unavailable for {module}: {detail}");
-                    (
-                        OutboundCallFrame::error(
-                            &effect,
-                            "fed_target_unavailable",
-                            "target module is unavailable",
-                        ),
-                        "fed_target_unavailable",
-                    )
-                }
-                TerminalChoice::Dispatched(DispatchOutcome::Internal(detail)) => {
-                    log::warn!("dispatch internal failure for {module}: {detail}");
-                    (
-                        OutboundCallFrame::error(&effect, "fed_internal", "internal error"),
-                        "fed_internal",
-                    )
-                }
-                TerminalChoice::Deadline => {
-                    // The dispatch future was dropped by select; relay a
-                    // loopback CANCEL for the abandoned corr (§8.4).
-                    dispatch.cancel(&module).await;
-                    (
-                        OutboundCallFrame::error(&effect, "fed_deadline", "deadline exceeded"),
-                        "fed_deadline",
-                    )
-                }
-                TerminalChoice::Cancelled => {
-                    dispatch.cancel(&module).await;
-                    (
-                        OutboundCallFrame::error(&effect, "fed_cancelled", "cancelled"),
-                        "fed_cancelled",
-                    )
-                }
-                TerminalChoice::Shutdown => {
-                    dispatch.cancel(&module).await;
-                    (
-                        OutboundCallFrame::error(&effect, "fed_shutdown", "serving side closing"),
-                        "fed_shutdown",
-                    )
-                }
-            };
+            match outcome {
+                TerminalChoice::Dispatched(outcome) => {
+                    let (frame, outcome_code) =
+                        dispatch_outcome_to_frame(&effect, &module, outcome);
+                    let mut forwarder_state = state.lock().await;
+                    if forwarder_state.in_flight.remove(&effect).is_some() {
+                        if let Err(error) = admission.settle(
+                            &peer_fingerprint,
+                            &settle_call,
+                            frame.kind,
+                            &frame.body,
+                        ) {
+                            drop(forwarder_state);
+                            log::error!(
+                                "forwarder settle failed for {}:{}: {error}",
+                                effect.incarnation,
+                                effect.seq
+                            );
+                            return;
+                        }
+                    }
+                    drop(forwarder_state);
+                    #[cfg(any(test, feature = "fault-hooks"))]
+                    FaultHooks::check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
 
-            // Settle before emitting: once the terminal is on the queue the
-            // effect is history; anything later for it is dropped upstream.
-            let mut forwarder_state = state.lock().await;
-            if forwarder_state.in_flight.remove(&effect).is_some() {
-                admission.settle(&peer_fingerprint, &effect, frame.kind, &frame.body);
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    append_settled_audit(
+                        &store,
+                        &peer_fingerprint,
+                        &effect,
+                        &module,
+                        &call_name,
+                        outcome_code,
+                        duration_ms,
+                    );
+                    let _ = out.send(frame).await;
+                }
+                TerminalChoice::Deadline | TerminalChoice::Cancelled | TerminalChoice::Shutdown => {
+                    let (frame, outcome_code) = match outcome {
+                        TerminalChoice::Deadline => {
+                            dispatch.cancel(&module).await;
+                            control_terminal(&effect, "fed_deadline", "deadline exceeded")
+                        }
+                        TerminalChoice::Cancelled => {
+                            dispatch.cancel(&module).await;
+                            control_terminal(&effect, "fed_cancelled", "cancelled")
+                        }
+                        TerminalChoice::Shutdown => {
+                            dispatch.cancel(&module).await;
+                            control_terminal(&effect, "fed_shutdown", "serving side closing")
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    let mut forwarder_state = state.lock().await;
+                    forwarder_state.in_flight.remove(&effect);
+                    drop(forwarder_state);
+
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    append_settled_audit(
+                        &store,
+                        &peer_fingerprint,
+                        &effect,
+                        &module,
+                        &call_name,
+                        outcome_code,
+                        duration_ms,
+                    );
+                    let _ = out.send(frame).await;
+
+                    match tokio::select! {
+                        outcome = &mut dispatch_task => Some(outcome),
+                        () = &mut bound_sleep => None,
+                    } {
+                        Some(outcome) => {
+                            if let Some((frame, _outcome_code)) =
+                                late_joined_dispatch_frame(&effect, &module, outcome)
+                            {
+                                if let Err(error) = admission.settle(
+                                    &peer_fingerprint,
+                                    &settle_call,
+                                    frame.kind,
+                                    &frame.body,
+                                ) {
+                                    log::error!(
+                                        "late serving ledger settle failed for {}:{}: {error}",
+                                        effect.incarnation,
+                                        effect.seq
+                                    );
+                                }
+                            }
+                        }
+                        None => {
+                            dispatch_task.abort();
+                            dispatch.cancel(&module).await;
+                            let _ = (&mut dispatch_task).await;
+                        }
+                    }
+                }
+                TerminalChoice::BoundExpired => {
+                    dispatch_task.abort();
+                    dispatch.cancel(&module).await;
+                    let _ = (&mut dispatch_task).await;
+                    let mut forwarder_state = state.lock().await;
+                    forwarder_state.in_flight.remove(&effect);
+                }
             }
-            drop(forwarder_state);
-
-            let duration_ms = started.elapsed().as_millis() as u64;
-            append_settled_audit(
-                &store,
-                &peer_fingerprint,
-                &effect,
-                &module,
-                &call_name,
-                outcome_code,
-                duration_ms,
-            );
-
-            let _ = out.send(frame).await;
         });
     }
 
@@ -556,8 +713,18 @@ impl<D: LocalDispatch, A: EffectAdmission> Forwarder<D, A> {
         let frame = OutboundCallFrame::error(effect, code, message);
         let mut state = self.state.lock().await;
         if state.in_flight.remove(effect).is_some() {
-            self.admission
-                .settle(&self.peer_fingerprint, effect, frame.kind, &frame.body);
+            if let Err(error) =
+                self.admission
+                    .settle(&self.peer_fingerprint, call, frame.kind, &frame.body)
+            {
+                drop(state);
+                log::error!(
+                    "forwarder refusal settle failed for {}:{}: {error}",
+                    effect.incarnation,
+                    effect.seq
+                );
+                return;
+            }
         }
         drop(state);
         self.audit(effect, &call.module, "", code, Some(code), None);
@@ -597,6 +764,86 @@ enum TerminalChoice {
     Deadline,
     Cancelled,
     Shutdown,
+    BoundExpired,
+}
+
+fn joined_dispatch_outcome(
+    outcome: Result<DispatchOutcome, tokio::task::JoinError>,
+) -> DispatchOutcome {
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => DispatchOutcome::Internal(format!("dispatch task failed: {error}")),
+    }
+}
+
+fn late_joined_dispatch_frame(
+    effect: &EffectRef,
+    module: &str,
+    outcome: Result<DispatchOutcome, tokio::task::JoinError>,
+) -> Option<(OutboundCallFrame, &'static str)> {
+    match outcome {
+        Ok(outcome) => Some(dispatch_outcome_to_frame(effect, module, outcome)),
+        Err(error) if error.is_cancelled() => None,
+        Err(error) => {
+            log::warn!(
+                "late dispatch task for {}:{} failed after a wire terminal: {error}",
+                effect.incarnation,
+                effect.seq
+            );
+            None
+        }
+    }
+}
+
+fn dispatch_outcome_to_frame(
+    effect: &EffectRef,
+    module: &str,
+    outcome: DispatchOutcome,
+) -> (OutboundCallFrame, &'static str) {
+    match outcome {
+        DispatchOutcome::Response(bytes) => (
+            OutboundCallFrame {
+                effect: effect.clone(),
+                kind: "response",
+                body: bytes,
+            },
+            "response",
+        ),
+        DispatchOutcome::ModuleError(bytes) => (
+            OutboundCallFrame {
+                effect: effect.clone(),
+                kind: "error",
+                body: bytes,
+            },
+            "module_error",
+        ),
+        DispatchOutcome::Unavailable(detail) => {
+            log::warn!("dispatch unavailable for {module}: {detail}");
+            (
+                OutboundCallFrame::error(
+                    effect,
+                    "fed_target_unavailable",
+                    "target module is unavailable",
+                ),
+                "fed_target_unavailable",
+            )
+        }
+        DispatchOutcome::Internal(detail) => {
+            log::warn!("dispatch internal failure for {module}: {detail}");
+            (
+                OutboundCallFrame::error(effect, "fed_internal", "internal error"),
+                "fed_internal",
+            )
+        }
+    }
+}
+
+fn control_terminal(
+    effect: &EffectRef,
+    code: &'static str,
+    message: &'static str,
+) -> (OutboundCallFrame, &'static str) {
+    (OutboundCallFrame::error(effect, code, message), code)
 }
 
 fn append_settled_audit(
@@ -689,10 +936,11 @@ fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{FaultHooks, FaultPoint, LedgerAnswer, LedgerMeta};
     use cortexkit_store::{StorageBackend, StorageDescriptor};
     use fed_core::profile::Profile;
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const INC: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
 
@@ -703,14 +951,21 @@ mod tests {
         }
     }
 
-    /// Scripted dispatch: counts calls, optionally delays, returns a fixed
-    /// outcome. Cancel calls are counted too.
+    #[derive(Clone)]
+    enum DispatchPlan {
+        Finish(DispatchOutcome),
+        Never,
+    }
+
+    /// Scripted dispatch: counts calls, optionally delays, and can either
+    /// return a fixed outcome or stay pending until the forwarder aborts it.
     struct FakeDispatch {
         calls: AtomicUsize,
         cancels: AtomicUsize,
+        completed: AtomicBool,
         observed: StdMutex<Vec<(String, CallSurfaceKind, Vec<u8>)>>,
         delay: Duration,
-        outcome: DispatchOutcome,
+        plan: DispatchPlan,
     }
 
     impl FakeDispatch {
@@ -718,9 +973,10 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
+                completed: AtomicBool::new(false),
                 observed: StdMutex::new(Vec::new()),
                 delay: Duration::ZERO,
-                outcome,
+                plan: DispatchPlan::Finish(outcome),
             }
         }
 
@@ -728,9 +984,21 @@ mod tests {
             Self {
                 calls: AtomicUsize::new(0),
                 cancels: AtomicUsize::new(0),
+                completed: AtomicBool::new(false),
                 observed: StdMutex::new(Vec::new()),
                 delay,
-                outcome,
+                plan: DispatchPlan::Finish(outcome),
+            }
+        }
+
+        fn never() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                cancels: AtomicUsize::new(0),
+                completed: AtomicBool::new(false),
+                observed: StdMutex::new(Vec::new()),
+                delay: Duration::ZERO,
+                plan: DispatchPlan::Never,
             }
         }
 
@@ -739,6 +1007,10 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
+        }
+
+        fn completed(&self) -> bool {
+            self.completed.load(Ordering::SeqCst)
         }
     }
 
@@ -758,11 +1030,28 @@ mod tests {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            self.outcome.clone()
+            match &self.plan {
+                DispatchPlan::Finish(outcome) => {
+                    self.completed.store(true, Ordering::SeqCst);
+                    outcome.clone()
+                }
+                DispatchPlan::Never => std::future::pending().await,
+            }
         }
 
         async fn cancel(&self, _module: &str) {
             self.cancels.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn store_descriptor(dir: &std::path::Path) -> StorageDescriptor {
+        StorageDescriptor {
+            module_id: "subc-federation".to_string(),
+            storage_namespace: "default".to_string(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
         }
     }
 
@@ -776,15 +1065,10 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let desc = StorageDescriptor {
-            module_id: "subc-federation".to_string(),
-            storage_namespace: "default".to_string(),
-            isolation: cortexkit_store::Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: dir.join("store.db").to_string_lossy().into_owned(),
-            },
-        };
-        (Arc::new(FedStore::open(&desc).unwrap()), dir)
+        (
+            Arc::new(FedStore::open(&store_descriptor(&dir)).unwrap()),
+            dir,
+        )
     }
 
     fn profile_with_expose(entries: &str) -> Profile {
@@ -836,6 +1120,18 @@ mod tests {
         }
     }
 
+    fn effects_call(seq: u64, module: &str, tool: &str, mutating: bool) -> InboundCall {
+        InboundCall {
+            effect: effect(seq),
+            module: module.to_string(),
+            surface: CallSurface::Tool,
+            mutating: Some(mutating),
+            peer_mgmt_v1: false,
+            deadline_ms: 5_000,
+            body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
+        }
+    }
+
     fn forwarder<D: LocalDispatch>(
         dispatch: Arc<D>,
         store: Arc<FedStore>,
@@ -849,6 +1145,34 @@ mod tests {
                 store,
                 "fp".to_string(),
                 max_in_flight,
+                Duration::from_secs(30),
+                tx,
+            ),
+            rx,
+        )
+    }
+
+    fn ledger_forwarder<D: LocalDispatch>(
+        dispatch: Arc<D>,
+        store: Arc<FedStore>,
+        max_in_flight: usize,
+        max_rows: u64,
+        max_bytes: u64,
+        ledger_dispatch_max: Duration,
+    ) -> (Forwarder<D>, mpsc::Receiver<OutboundCallFrame>) {
+        let (tx, rx) = mpsc::channel(64);
+        (
+            Forwarder::new(
+                dispatch,
+                Arc::new(crate::ledger::LedgerAdmission::new(
+                    store.clone(),
+                    max_rows,
+                    max_bytes,
+                )),
+                store,
+                "fp".to_string(),
+                max_in_flight,
+                ledger_dispatch_max,
                 tx,
             ),
             rx,
@@ -861,6 +1185,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    fn hook_test_lock() -> &'static tokio::sync::Mutex<()> {
+        crate::store::fault_hook_test_lock()
     }
 
     #[tokio::test]
@@ -1239,6 +1567,440 @@ mod tests {
 
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_shutdown");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn recorded_hit_beats_expired_floor_and_replays_verbatim() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("ledger-recorded-floor");
+        let recorded_body = br#"{  "answer" : true }"#.to_vec();
+        let effect = effect(1);
+
+        store.ledger_admit("fp", &effect).unwrap();
+        store
+            .ledger_record("fp", &effect, "response", &recorded_body)
+            .unwrap();
+        store
+            .ledger_meta_set(
+                "fp",
+                &effect.incarnation,
+                &LedgerMeta {
+                    high_water_seq: Some(1),
+                    expired_floor_seq: Some(1),
+                    confirmed_watermark_seq: Some(1),
+                },
+            )
+            .unwrap();
+
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(frame.kind, "response");
+        assert_eq!(frame.body, recorded_body);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn expired_floor_beats_fence_for_mutating_calls() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("ledger-expired");
+        let effect = effect(3);
+
+        store.ledger_admit("fp", &effect).unwrap();
+        store
+            .ledger_record("fp", &effect, "response", b"ok")
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("fp", &effect)
+            .unwrap();
+        store
+            .ledger_prune("fp", &effect.incarnation, effect.seq, 0)
+            .unwrap();
+
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        fwd.on_call(peer, effects_call(3, "stub", "stub_echo", true))
+            .await;
+
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_outcome_expired");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn lower_unseen_mutating_seq_is_fenced_above_the_floor() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("ledger-fence");
+        let high_water = effect(5);
+
+        store.ledger_admit("fp", &high_water).unwrap();
+        store
+            .ledger_record("fp", &high_water, "response", b"ok")
+            .unwrap();
+
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        fwd.on_call(peer, effects_call(4, "stub", "stub_echo", true))
+            .await;
+
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_seq_fenced");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn row_quota_refuses_the_third_mutating_call_until_prune_frees_space() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"ok".to_vec(),
+        )));
+        let (store, dir) = temp_store("ledger-quota");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            2,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        fwd.on_call(peer, effects_call(2, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+
+        fwd.on_call(peer, effects_call(3, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_ledger_full");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 2);
+
+        store
+            .ledger_note_confirmed_watermark("fp", &effect(2))
+            .unwrap();
+        store.ledger_prune("fp", INC, 2, 0).unwrap();
+
+        fwd.on_call(peer, effects_call(4, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn after_admitted_hook_reopens_as_an_orphan_with_zero_dispatch() {
+        let _guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"ok".to_vec(),
+        )));
+        let (store, dir) = temp_store("ledger-admitted-hook");
+        let (fwd, _rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        FaultHooks::arm(FaultPoint::AfterAdmittedFsyncBeforeDispatch);
+
+        let task = tokio::spawn(async move {
+            let profile = test_peer();
+            let peer = &profile.peers[0];
+            fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+                .await;
+        });
+        let err = task.await.unwrap_err();
+        assert!(err.is_panic());
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        FaultHooks::clear();
+        drop(dispatch);
+        drop(store);
+
+        let reopened = FedStore::open(&store_descriptor(&dir)).unwrap();
+        assert_eq!(
+            reopened.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
+        assert_eq!(
+            reopened.ledger_orphans("fp", INC).unwrap(),
+            std::collections::BTreeSet::from([1])
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn after_outcome_hook_leaves_a_recorded_row_without_sending_a_terminal() {
+        let _guard = hook_test_lock().lock().await;
+        FaultHooks::clear();
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let recorded_body = br#"{ "spaced" : true }"#.to_vec();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            recorded_body.clone(),
+        )));
+        let (store, dir) = temp_store("ledger-outcome-hook");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        FaultHooks::arm(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "the panic cut must happen before the terminal is queued"
+        );
+        FaultHooks::clear();
+        drop(fwd);
+        drop(dispatch);
+        drop(rx);
+        drop(store);
+
+        let reopened = FedStore::open(&store_descriptor(&dir)).unwrap();
+        assert_eq!(
+            reopened.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: recorded_body,
+            }
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ledgered_deadline_keeps_dispatch_running_and_records_the_true_outcome_later() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Response(b"truth".to_vec()),
+            Duration::from_millis(120),
+        ));
+        let (store, dir) = temp_store("ledger-truth");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let mut inbound = effects_call(1, "stub", "stub_echo", true);
+        inbound.deadline_ms = 20;
+        fwd.on_call(peer, inbound).await;
+
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_deadline");
+        assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dispatch.completed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: b"truth".to_vec(),
+            }
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "the late truth must not emit a second call_frame"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn dispatch_bound_expiry_leaves_an_orphan_and_releases_in_flight_state() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::never());
+        let (store, dir) = temp_store("ledger-bound");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_millis(50),
+        );
+        let mut inbound = effects_call(1, "stub", "stub_echo", true);
+        inbound.deadline_ms = 60_000;
+        fwd.on_call(peer, inbound).await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "bound expiry does not fabricate a terminal"
+        );
+        assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(fwd.in_flight().await, 0);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn mutating_effect_replays_byte_verbatim_when_resent_as_pure() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let response_body = br#"{  "kept" : [ 1 , 2 ] }"#.to_vec();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            response_body.clone(),
+        )));
+        let (store, dir) = temp_store("ledger-smuggle");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.kind, "response");
+        assert_eq!(first.body, response_body);
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+        let replay = rx.recv().await.unwrap();
+        assert_eq!(replay.kind, "response");
+        assert_eq!(replay.body, response_body);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pure_effects_v1_calls_never_touch_the_serving_ledger() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"ok".to_vec(),
+        )));
+        let (store, dir) = temp_store("ledger-pure");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
+
+        fwd.on_call(peer, effects_call(9, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        fwd.on_call(peer, effects_call(2, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn new_incarnation_low_seq_admits_while_the_old_incarnation_still_replays() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"new-incarnation".to_vec(),
+        )));
+        let (store, dir) = temp_store("ledger-incarnation");
+        let old_effect = effect(1);
+        store.ledger_admit("fp", &old_effect).unwrap();
+        store
+            .ledger_record("fp", &old_effect, "response", b"old-incarnation")
+            .unwrap();
+
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        let mut new_incarnation = effects_call(1, "stub", "stub_echo", true);
+        new_incarnation.effect.incarnation = "99999999-9999-4999-8999-999999999999".to_string();
+        fwd.on_call(peer, new_incarnation).await;
+        let admitted = rx.recv().await.unwrap();
+        assert_eq!(admitted.kind, "response");
+        assert_eq!(admitted.body, b"new-incarnation");
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let replay = rx.recv().await.unwrap();
+        assert_eq!(replay.kind, "response");
+        assert_eq!(replay.body, b"old-incarnation");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

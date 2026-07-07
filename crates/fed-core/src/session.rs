@@ -106,9 +106,11 @@ pub struct OutboundFrame {
 /// Inbound events surfaced to the composition layer.
 #[derive(Debug)]
 pub enum SessionEvent {
-    /// A complete, schema-valid inbound fed-frame (never `hello`, never
-    /// `keepalive` — the engine consumes those).
+    /// A complete, schema-valid inbound fed-frame (never `hello`, never a
+    /// bodyless `keepalive` — the engine consumes those).
     Frame(FedFrame),
+    /// A consumed keepalive carried a confirmed settlement watermark.
+    Watermark(EffectRef),
     /// The session closed. Terminal: no further events follow.
     Closed(CloseReason),
 }
@@ -445,7 +447,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 // Post-negotiation hello is a violation (§6).
                 Dispatch::Close(self.violation("hello after negotiation").await)
             }
-            FedHeader::Keepalive { .. } => Dispatch::Continue,
+            FedHeader::Keepalive {
+                confirmed_watermark,
+            } => {
+                if let Some(watermark) = confirmed_watermark.clone() {
+                    if self
+                        .events
+                        .send(SessionEvent::Watermark(watermark))
+                        .await
+                        .is_err()
+                    {
+                        return Dispatch::Close(CloseReason::LocalBye {
+                            code: "fed_shutdown".to_string(),
+                        });
+                    }
+                }
+                Dispatch::Continue
+            }
             FedHeader::Bye { code, .. } => {
                 Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
             }
@@ -934,6 +952,30 @@ mod tests {
                 confirmed_watermark: Some(watermark),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn keepalive_with_watermark_surfaces_as_an_event() {
+        let ((sa, na, ra), (sb, nb, rb)) = establish_pair().await;
+        let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let (db, hb, _eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+        tokio::spawn(da.run());
+        tokio::spawn(db.run());
+
+        let watermark = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 42,
+        };
+        hb.set_watermark(watermark.clone()).await.unwrap();
+
+        match tokio::time::timeout(Duration::from_secs(2), ea.recv())
+            .await
+            .expect("watermark event should arrive")
+            .unwrap()
+        {
+            SessionEvent::Watermark(seen) => assert_eq!(seen, watermark),
+            other => panic!("expected watermark event, got {other:?}"),
+        }
     }
 
     #[tokio::test]
