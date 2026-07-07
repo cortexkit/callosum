@@ -1,0 +1,832 @@
+use base64::Engine;
+use curve25519_dalek::montgomery::MontgomeryPoint;
+use std::{fs, path::PathBuf};
+
+use fed_core::{
+    identity::{DeviceKeypair, PublicKey},
+    rdv::{
+        canonical_json, choose_session_winner, classify_candidate, lower_pubkey_initiates,
+        parse_challenge_body, parse_client_message, parse_enroll_challenge_request,
+        parse_enroll_request, parse_enrollment_response, parse_json, parse_server_message,
+        prove_enroll_context, prove_hello_context, prove_relay_context, verify_payload_signature,
+        AccountSigningKeyPair, Candidate, CandidateDisposition, CandidateKind,
+        CandidateRejectReason, CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept,
+        ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString, DeviceJoined, DialPlan,
+        EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
+        EnvelopeVerificationError, Hello, HelloChallenge, HelloPopContext, LocalTombstoneRecord,
+        PipeSide, PipeToken, PrivateSubnet, Refusal, RegistryChange, RegistryDelta, RegistryRow,
+        RegistrySnapshot, RelayChallenge, RelayGrant, RelayHello, RelayOpen, RelayPopContext,
+        ResyncRequired, ServerMessage, SessionCandidate, SessionWinner, SignedEnvelope,
+        SignedPayload, Tombstone, TombstoneAck,
+    },
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+const TEST_KEY_ID: &str = "0011223344556677";
+const TEST_KEY_SEED: [u8; 32] = [
+    0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f,
+];
+
+const POP_X25519_PRIVATE: [u8; 32] = [
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+];
+const POP_ED25519_PRIVATE: [u8; 32] = [
+    0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+    0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf,
+];
+
+#[derive(Debug, Deserialize)]
+struct CanonicalVector {
+    name: String,
+    value: Value,
+    canonical: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RejectVector {
+    name: String,
+    raw: String,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignedFixtureLine {
+    name: String,
+    key_id: String,
+    payload: Value,
+    sig_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SigningKeyFixture {
+    key_id: String,
+    ed25519_private_hex: String,
+    ed25519_pubkey_hex: String,
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn vectors_dir() -> PathBuf {
+    repo_root().join("test-vectors/rdv-wire")
+}
+
+fn account_key() -> AccountSigningKeyPair {
+    AccountSigningKeyPair::from_seed(TEST_KEY_ID, TEST_KEY_SEED)
+}
+
+fn canonical_vectors() -> Vec<CanonicalVector> {
+    fs::read_to_string(vectors_dir().join("canonical-valid.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn reject_vectors() -> Vec<RejectVector> {
+    fs::read_to_string(vectors_dir().join("parse-reject.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn expected_signing_key_fixture() -> String {
+    let pin = account_key().pin();
+    serde_json::to_string_pretty(&json!({
+        "key_id": TEST_KEY_ID,
+        "ed25519_private_hex": hex::encode(TEST_KEY_SEED),
+        "ed25519_pubkey_hex": pin.ed25519_pubkey_hex,
+    }))
+    .unwrap()
+}
+
+fn generated_signed_fixture_lines() -> Vec<String> {
+    let key = account_key();
+    canonical_vectors()
+        .into_iter()
+        .map(|vector| {
+            let sig_hex = key.sign_value(&vector.value).unwrap();
+            serde_json::to_string(&json!({
+                "name": vector.name,
+                "key_id": TEST_KEY_ID,
+                "payload": vector.value,
+                "sig_hex": sig_hex,
+            }))
+            .unwrap()
+        })
+        .collect()
+}
+
+fn registry_row() -> RegistryRow {
+    RegistryRow {
+        x25519_pubkey_hex: "11".repeat(32),
+        ed25519_pubkey_hex: "22".repeat(32),
+        name: "laptop".into(),
+        platform: "macos".into(),
+        candidates: vec![
+            public_candidate("203.0.120.10:7841"),
+            lan_candidate("192.168.1.44:7841"),
+            relay_candidate(),
+        ],
+        last_seen_ms: DecimalString::from(1_783_419_580_000),
+        online: true,
+        reenrolled_after_tombstone: false,
+    }
+}
+
+fn lan_candidate(addr: &str) -> Candidate {
+    Candidate {
+        kind: CandidateKind::Lan,
+        addr: Some(addr.into()),
+        generation: DecimalString::from(7),
+        observed_at_ms: DecimalString::from(1_783_419_580_000),
+        expires_at_ms: DecimalString::from(1_783_505_980_000),
+    }
+}
+
+fn public_candidate(addr: &str) -> Candidate {
+    Candidate {
+        kind: CandidateKind::Public,
+        addr: Some(addr.into()),
+        generation: DecimalString::from(7),
+        observed_at_ms: DecimalString::from(1_783_419_580_000),
+        expires_at_ms: DecimalString::from(1_783_505_980_000),
+    }
+}
+
+fn relay_candidate() -> Candidate {
+    Candidate {
+        kind: CandidateKind::Relay,
+        addr: None,
+        generation: DecimalString::from(7),
+        observed_at_ms: DecimalString::from(1_783_419_580_000),
+        expires_at_ms: DecimalString::from(1_783_505_980_000),
+    }
+}
+
+fn fixed_pop_device() -> DeviceKeypair {
+    let dir = std::env::temp_dir().join(format!("rdv-pop-kat-{}", std::process::id()));
+    let path = dir.join("device.key");
+    let public = MontgomeryPoint::mul_base_clamped(POP_X25519_PRIVATE).to_bytes();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&json!({
+            "private_key_hex": hex::encode(POP_X25519_PRIVATE),
+            "public_key_hex": hex::encode(public),
+            "ed25519_private_hex": hex::encode(POP_ED25519_PRIVATE),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let device = DeviceKeypair::load(&path).unwrap();
+    fs::remove_dir_all(&dir).ok();
+    device
+}
+
+fn sample_challenge() -> ChallengeBody {
+    ChallengeBody {
+        challenge_id: "01J4K9M3T2D0RZ1P1A9P7D6V5Q".into(),
+        nonce: "55".repeat(32),
+        server_eph_x25519_pubkey: "33".repeat(32),
+        expires_at_ms: DecimalString::from(1_783_419_640_000),
+    }
+}
+
+fn sample_signed_payloads() -> Vec<SignedPayload> {
+    vec![
+        SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(9),
+            devices: vec![registry_row()],
+        }),
+        SignedPayload::RegistryDelta(RegistryDelta {
+            server_seq: DecimalString::from(10),
+            device: registry_row(),
+            change: RegistryChange::Updated,
+        }),
+        SignedPayload::ConnectOffer(ConnectOffer {
+            server_seq: DecimalString::from(11),
+            from: "44".repeat(32),
+            candidates: vec![public_candidate("203.0.120.11:7841"), relay_candidate()],
+            offer_nonce: "aa".repeat(16),
+            snapshot_hash: "bb".repeat(32),
+            issued_at_ms: DecimalString::from(1_783_419_580_100),
+            expires_at_ms: DecimalString::from(1_783_419_610_100),
+        }),
+        SignedPayload::ConnectAccepted(ConnectAccepted {
+            server_seq: DecimalString::from(12),
+            from: "55".repeat(32),
+            candidates: vec![lan_candidate("192.168.1.55:7841"), relay_candidate()],
+            offer_nonce: "cc".repeat(16),
+            issued_at_ms: DecimalString::from(1_783_419_580_200),
+        }),
+        SignedPayload::DeviceJoined(DeviceJoined {
+            server_seq: DecimalString::from(13),
+            device: registry_row(),
+            issued_at_ms: DecimalString::from(1_783_419_580_300),
+        }),
+        SignedPayload::Tombstone(Tombstone {
+            server_seq: DecimalString::from(14),
+            x25519_pubkey_hex: "66".repeat(32),
+            enrollment_id: "01J4K9N2Z7YQ2W4M5K8R1V7P9C".into(),
+            generation: DecimalString::from(19),
+            issued_at_ms: DecimalString::from(1_783_419_580_400),
+        }),
+        SignedPayload::ResyncRequired(ResyncRequired {
+            server_seq: DecimalString::from(15),
+        }),
+    ]
+}
+
+#[test]
+fn canonical_vectors_match_committed_bytes() {
+    for vector in canonical_vectors() {
+        let canonical = fed_core::rdv::canonical_string(&vector.value).unwrap();
+        assert_eq!(
+            canonical, vector.canonical,
+            "vector {} drifted",
+            vector.name
+        );
+        let reparsed = parse_json(canonical.as_bytes()).unwrap();
+        assert_eq!(
+            fed_core::rdv::canonical_string(&reparsed).unwrap(),
+            vector.canonical
+        );
+    }
+}
+
+#[test]
+fn reject_vectors_fail_strict_parser() {
+    let mut saw_non_nfc = false;
+    for vector in reject_vectors() {
+        let err = parse_json(vector.raw.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains(&vector.reason),
+            "reject vector {} expected reason containing {:?}, got {}",
+            vector.name,
+            vector.reason,
+            err
+        );
+        if vector.name == "non-nfc-string" {
+            saw_non_nfc = true;
+        }
+    }
+    assert!(
+        saw_non_nfc,
+        "parse-reject.jsonl must contain the non-NFC vector"
+    );
+}
+
+#[test]
+fn committed_signing_key_fixture_matches_the_test_seed() {
+    let fixture: SigningKeyFixture =
+        serde_json::from_str(&fs::read_to_string(vectors_dir().join("signing-key.json")).unwrap())
+            .unwrap();
+    let pin = account_key().pin();
+    assert_eq!(fixture.key_id, TEST_KEY_ID);
+    assert_eq!(fixture.ed25519_private_hex, hex::encode(TEST_KEY_SEED));
+    assert_eq!(fixture.ed25519_pubkey_hex, pin.ed25519_pubkey_hex);
+    assert_eq!(
+        fs::read_to_string(vectors_dir().join("signing-key.json"))
+            .unwrap()
+            .trim(),
+        expected_signing_key_fixture().trim()
+    );
+}
+
+#[test]
+fn rust_signed_fixture_file_matches_generated_output() {
+    let expected = generated_signed_fixture_lines().join("\n") + "\n";
+    let actual = fs::read_to_string(vectors_dir().join("rust-signed.jsonl")).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn rust_and_optional_ts_signed_fixtures_verify() {
+    let pin = account_key().pin();
+    for file_name in ["rust-signed.jsonl", "ts-signed.jsonl"] {
+        let path = vectors_dir().join(file_name);
+        if !path.exists() {
+            eprintln!(
+                "SKIP: {} not present yet; verification loop will close when slice B lands",
+                file_name
+            );
+            continue;
+        }
+        for line in fs::read_to_string(path).unwrap().lines() {
+            let fixture: SignedFixtureLine = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                fixture.key_id, TEST_KEY_ID,
+                "fixture {} key_id drifted",
+                fixture.name
+            );
+            verify_payload_signature(&pin, &fixture.key_id, &fixture.payload, &fixture.sig_hex)
+                .unwrap_or_else(|e| panic!("fixture {} failed verification: {e}", fixture.name));
+        }
+    }
+}
+
+#[test]
+fn signed_envelope_verification_accepts_valid_and_rejects_mismatch_cases() {
+    let key = account_key();
+    let pin = key.pin();
+    let payload = SignedPayload::RegistrySnapshot(RegistrySnapshot {
+        server_seq: DecimalString::from(5),
+        devices: vec![registry_row()],
+    });
+    let envelope = SignedEnvelope::sign(payload.clone(), &key).unwrap();
+    let raw = envelope.to_raw().unwrap();
+    assert_eq!(raw.clone().verify(&pin).unwrap().payload, payload);
+
+    let mut bad_sig = raw.clone();
+    bad_sig.sig_hex.replace_range(..2, "00");
+    assert!(matches!(
+        bad_sig.verify(&pin),
+        Err(EnvelopeVerificationError::BadSignature)
+    ));
+
+    let mut wrong_key_id = raw;
+    wrong_key_id.key_id = "ffffffffffffffff".into();
+    assert!(matches!(
+        wrong_key_id.verify(&pin),
+        Err(EnvelopeVerificationError::AccountKeyMismatch { .. })
+    ));
+
+    let non_canonical =
+        br#"{"type":"signed","key_id":"0011223344556677","payload":{"seq":42},"sig_hex":"00"}"#;
+    assert!(parse_server_message(non_canonical).is_err());
+}
+
+#[test]
+fn every_message_shape_round_trips_to_a_stable_canonical_form() {
+    let key = account_key();
+    let challenge = sample_challenge();
+    let signed_payload = sample_signed_payloads()[0].clone();
+    let signed_envelope = SignedEnvelope::sign(signed_payload, &key).unwrap();
+
+    let enroll_challenge_request = EnrollChallengeRequest {
+        x25519_pubkey_hex: "11".repeat(32),
+        ed25519_pubkey_hex: "22".repeat(32),
+        device_name: "macbook".into(),
+        platform: "macos".into(),
+    };
+    let enroll_request = EnrollRequest {
+        challenge_id: challenge.challenge_id.clone(),
+        ed25519_sig_hex: "aa".repeat(64),
+        x25519_proof_hex: "bb".repeat(32),
+        rotation_sig_hex: Some("cc".repeat(64)),
+    };
+    let enrollment_response = EnrollmentResponse {
+        device_token: "opaque-token".into(),
+        token_expires_at_ms: DecimalString::from(1_783_509_580_000),
+        account_signing_key: key.pin(),
+        registry_snapshot: signed_envelope.clone(),
+    };
+
+    let challenge_json = canonical_json(&challenge).unwrap();
+    assert_eq!(
+        canonical_json(&parse_challenge_body(challenge_json.as_bytes()).unwrap()).unwrap(),
+        challenge_json
+    );
+    let challenge_request_json = canonical_json(&enroll_challenge_request).unwrap();
+    assert_eq!(
+        canonical_json(&parse_enroll_challenge_request(challenge_request_json.as_bytes()).unwrap())
+            .unwrap(),
+        challenge_request_json
+    );
+    let enroll_request_json = canonical_json(&enroll_request).unwrap();
+    assert_eq!(
+        canonical_json(&parse_enroll_request(enroll_request_json.as_bytes()).unwrap()).unwrap(),
+        enroll_request_json
+    );
+    let enrollment_response_json = canonical_json(&enrollment_response).unwrap();
+    assert_eq!(
+        canonical_json(&parse_enrollment_response(enrollment_response_json.as_bytes()).unwrap())
+            .unwrap(),
+        enrollment_response_json
+    );
+
+    let client_messages = vec![
+        ClientMessage::Hello(Hello {
+            seq: DecimalString::from(1),
+            challenge_id: challenge.challenge_id.clone(),
+            ed25519_sig_hex: "11".repeat(64),
+            x25519_proof_hex: "22".repeat(32),
+        }),
+        ClientMessage::RelayHello(RelayHello {
+            challenge_id: challenge.challenge_id.clone(),
+            ed25519_sig_hex: "33".repeat(64),
+            x25519_proof_hex: "44".repeat(32),
+        }),
+        ClientMessage::CandidateUpdate(CandidateUpdate {
+            seq: DecimalString::from(2),
+            listen_port: DecimalString::from(7841),
+            lan_candidates: vec![fed_core::rdv::LanCandidate {
+                addr: "192.168.1.34:7841".into(),
+            }],
+        }),
+        ClientMessage::ConnectRequest(ConnectRequest {
+            seq: DecimalString::from(3),
+            to: "33".repeat(32),
+            offer_nonce: "44".repeat(16),
+        }),
+        ClientMessage::ConnectAccept(ConnectAccept {
+            seq: DecimalString::from(4),
+            offer_nonce: "55".repeat(16),
+            candidates: vec![lan_candidate("192.168.1.34:7841"), relay_candidate()],
+        }),
+        ClientMessage::RelayOpen(RelayOpen {
+            seq: DecimalString::from(5),
+            to: "66".repeat(32),
+            nonce: "77".repeat(16),
+        }),
+        ClientMessage::TombstoneAck(TombstoneAck {
+            seq: DecimalString::from(6),
+            x25519_pubkey_hex: "88".repeat(32),
+            generation: DecimalString::from(9),
+        }),
+    ];
+    for message in client_messages {
+        let canonical = canonical_json(&message).unwrap();
+        let parsed = parse_client_message(canonical.as_bytes()).unwrap();
+        assert_eq!(canonical_json(&parsed).unwrap(), canonical);
+    }
+
+    let server_messages = vec![
+        ServerMessage::HelloChallenge(HelloChallenge {
+            challenge_id: challenge.challenge_id.clone(),
+            nonce: challenge.nonce.clone(),
+            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
+            expires_at_ms: challenge.expires_at_ms.clone(),
+        }),
+        ServerMessage::RelayChallenge(RelayChallenge {
+            challenge_id: challenge.challenge_id.clone(),
+            nonce: challenge.nonce.clone(),
+            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
+            expires_at_ms: challenge.expires_at_ms.clone(),
+        }),
+        ServerMessage::RelayGrant(RelayGrant {
+            server_seq: DecimalString::from(7),
+            pipe_id: "01J4K9Q1T4M6N8P0R2S4V6X8YZ".into(),
+            relay_url: "wss://relay.example.test/v1/pipe/01J4K9Q1T4M6N8P0R2S4V6X8YZ".into(),
+            pipe_token: "opaque".into(),
+            side: PipeSide::A,
+            peer: "99".repeat(32),
+            issued_at_ms: DecimalString::from(1_783_419_580_700),
+            expires_at_ms: DecimalString::from(1_783_419_640_700),
+        }),
+        ServerMessage::Refusal(Refusal {
+            server_seq: DecimalString::from(8),
+            of_type: "connect_request".into(),
+            of_seq: DecimalString::from(3),
+            code: "not_initiator".into(),
+            message: "lower pubkey must initiate".into(),
+            retry_after_ms: Some(DecimalString::from(5000)),
+        }),
+        ServerMessage::Signed(signed_envelope.to_raw().unwrap()),
+    ];
+    for message in server_messages {
+        let canonical = canonical_json(&message).unwrap();
+        let parsed = parse_server_message(canonical.as_bytes()).unwrap();
+        assert_eq!(canonical_json(&parsed).unwrap(), canonical);
+    }
+}
+
+#[test]
+fn dual_pop_known_answer_vectors_match_expected_bytes() {
+    let device = fixed_pop_device();
+    let challenge = sample_challenge();
+
+    let enroll =
+        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos").unwrap();
+    let enroll_proof = prove_enroll_context(&device, &enroll).unwrap();
+    assert_eq!(
+        canonical_json(&enroll).unwrap(),
+        r#"{"account_id":"acct-demo","challenge_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q","device_name":"laptop","domain":"rdv-v1/enroll","ed25519_pubkey_hex":"4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4","nonce":"5555555555555555555555555555555555555555555555555555555555555555","platform":"macos","server_eph_x25519_pubkey":"3333333333333333333333333333333333333333333333333333333333333333","x25519_pubkey_hex":"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"}"#
+    );
+    assert_eq!(
+        enroll_proof.context_hash_hex,
+        "743621931ba7054c76060412028cedb2f99397bbb03c7e1e1a47b88dfeb87321"
+    );
+    assert_eq!(enroll_proof.ed25519_sig_hex, "cf04afa2fb90a10249f230bae2318a2fa0eeddb5f617b9dc354a93150f3d9285952f8a9bd291207ee6c69e4b90c3ed4a85d3144b7014ac06ac315caf2088b906");
+    assert_eq!(
+        enroll_proof.x25519_proof_hex,
+        "0c0288c76bff07223a8bf17cb41c4a6653dd3415bf08d1191870d579ac3f9270"
+    );
+
+    let hello = HelloPopContext::new(&device, "acct-demo", "token-demo", "7", &challenge);
+    let hello_proof = prove_hello_context(&device, &hello).unwrap();
+    assert_eq!(
+        canonical_json(&hello).unwrap(),
+        r#"{"account_id":"acct-demo","challenge_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q","domain":"rdv-v1/hello","nonce":"5555555555555555555555555555555555555555555555555555555555555555","server_eph_x25519_pubkey":"3333333333333333333333333333333333333333333333333333333333333333","token_id":"token-demo","token_version":"7","x25519_pubkey_hex":"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"}"#
+    );
+    assert_eq!(
+        hello_proof.context_hash_hex,
+        "14b2da440612f3d900aca5fa749cf8704aae693ccc2d40d335edea10b4510e3d"
+    );
+    assert_eq!(hello_proof.ed25519_sig_hex, "e5406ae35c1b01d1e5d7a522e7a5886392027c665fb46ee60f858490569e29a62533a7bde9403ceb27b816891df8135ecebfd89fe1cf46290b8cbbb2902e4b08");
+    assert_eq!(
+        hello_proof.x25519_proof_hex,
+        "19e23bf0448d231ed23e1e57c8f05eada91c76869907c54d25ec1bffc204048a"
+    );
+
+    let relay = RelayPopContext::new(
+        &device,
+        "acct-demo",
+        "01J4KAR6D2V8Z1M4N7P0Q3R6ST",
+        PipeSide::B,
+        b"pipe-token",
+        &challenge,
+    );
+    let relay_proof = prove_relay_context(&device, &relay).unwrap();
+    assert_eq!(
+        canonical_json(&relay).unwrap(),
+        r#"{"account_id":"acct-demo","challenge_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q","domain":"rdv-v1/relay","nonce":"5555555555555555555555555555555555555555555555555555555555555555","pipe_id":"01J4KAR6D2V8Z1M4N7P0Q3R6ST","pipe_token_hash":"3de8b13a8d52467dc6061e84d7423b9a21070a64e12bae4e4a05fea96c369650","server_eph_x25519_pubkey":"3333333333333333333333333333333333333333333333333333333333333333","side":"b","x25519_pubkey_hex":"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"}"#
+    );
+    assert_eq!(
+        relay_proof.context_hash_hex,
+        "5ebf954b180a0d05d7b24c6eb9d3163250cf8aac6dbedb6464116b281c8b5386"
+    );
+    assert_eq!(relay_proof.ed25519_sig_hex, "378c581af2dfe6bdf2fdd14bbfc2021fa3e2b1839428223b5a3ce25324b0f6a7ec2fb29a9c25592eb1a4b1cb6efee77dac93fdb55d656d932240ec21b2be8704");
+    assert_eq!(
+        relay_proof.x25519_proof_hex,
+        "a9d44cf21f3a8ea7ea2aad77ad3e17a271eae4ada310074e363e987553f1196a"
+    );
+}
+
+#[test]
+fn pipe_token_vectors_cover_accept_and_reject_paths() {
+    let relay_key = b"test-relay-key-for-rdv-wire";
+    let device = PublicKey([0x42; 32]);
+    let token = PipeToken {
+        pipe_id: "01J4K9Q1T4M6N8P0R2S4V6X8YZ".into(),
+        side: PipeSide::B,
+        device_x25519_pubkey: device,
+        token_version: 7,
+        exp_ms: 1_783_419_640_000,
+        nonce: [0x33; 16],
+    };
+    let encoded = token.encode(relay_key).unwrap();
+    let decoded =
+        PipeToken::verify_for(&encoded, relay_key, device, PipeSide::B, 1_783_419_580_000).unwrap();
+    assert_eq!(decoded, token);
+    assert_eq!(decoded.nonce_hex(), "33".repeat(16));
+    assert!(matches!(
+        PipeToken::verify_for(
+            &encoded,
+            relay_key,
+            PublicKey([0x43; 32]),
+            PipeSide::B,
+            1_783_419_580_000
+        ),
+        Err(fed_core::rdv::PipeTokenError::WrongDevice)
+    ));
+    assert!(matches!(
+        PipeToken::verify_for(&encoded, relay_key, device, PipeSide::A, 1_783_419_580_000),
+        Err(fed_core::rdv::PipeTokenError::WrongSide)
+    ));
+    assert!(matches!(
+        PipeToken::verify_for(&encoded, relay_key, device, PipeSide::B, 1_783_419_650_000),
+        Err(fed_core::rdv::PipeTokenError::Expired)
+    ));
+
+    let mut tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .unwrap();
+    tampered[10] ^= 0x01;
+    let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tampered);
+    assert!(matches!(
+        PipeToken::decode(&tampered, relay_key),
+        Err(fed_core::rdv::PipeTokenError::BadMac)
+    ));
+
+    let truncated = &encoded[..encoded.len() - 2];
+    assert!(matches!(
+        PipeToken::decode(truncated, relay_key),
+        Err(fed_core::rdv::PipeTokenError::Truncated | fed_core::rdv::PipeTokenError::Malformed(_))
+    ));
+
+    let mut wrong_version = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .unwrap();
+    wrong_version[0] = 0x02;
+    let mac = {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = Hmac::<Sha256>::new_from_slice(relay_key).unwrap();
+        mac.update(b"rdv-v1 pipe-token");
+        mac.update(&wrong_version[..92]);
+        mac.finalize().into_bytes()
+    };
+    wrong_version[92..].copy_from_slice(&mac);
+    let wrong_version = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wrong_version);
+    assert!(matches!(
+        PipeToken::decode(&wrong_version, relay_key),
+        Err(fed_core::rdv::PipeTokenError::UnknownVersion(0x02))
+    ));
+}
+
+#[test]
+fn candidate_hygiene_table_and_dial_order_follow_the_spec() {
+    let subnet = PrivateSubnet::new("192.168.1.0".parse().unwrap(), 24).unwrap();
+    let lan_ok = lan_candidate("192.168.1.77:7841");
+    let lan_wrong_subnet = lan_candidate("192.168.2.77:7841");
+    let lan_public = lan_candidate("203.0.113.77:7841");
+    let public_ok = public_candidate("8.8.8.8:7841");
+    let public_metadata = public_candidate("100.100.100.200:80");
+    let public_link_local = public_candidate("169.254.169.254:80");
+    let relay = relay_candidate();
+
+    assert!(matches!(
+        classify_candidate(&lan_ok, true, Some(&subnet)),
+        CandidateDisposition::Accepted(_)
+    ));
+    assert!(matches!(
+        classify_candidate(&lan_ok, false, Some(&subnet)),
+        CandidateDisposition::Rejected(CandidateRejectReason::UnverifiedPeerLanBlocked)
+    ));
+    assert!(matches!(
+        classify_candidate(&lan_wrong_subnet, true, Some(&subnet)),
+        CandidateDisposition::Rejected(CandidateRejectReason::NotOwnPrivateSubnet)
+    ));
+    assert!(matches!(
+        classify_candidate(&lan_public, true, Some(&subnet)),
+        CandidateDisposition::Rejected(CandidateRejectReason::NotPrivateLan)
+    ));
+    assert!(matches!(
+        classify_candidate(&public_ok, true, Some(&subnet)),
+        CandidateDisposition::Accepted(_)
+    ));
+    assert!(matches!(
+        classify_candidate(&public_metadata, true, Some(&subnet)),
+        CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast)
+    ));
+    assert!(matches!(
+        classify_candidate(&public_link_local, true, Some(&subnet)),
+        CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast)
+    ));
+    assert!(matches!(
+        classify_candidate(&relay, false, None),
+        CandidateDisposition::Accepted(_)
+    ));
+
+    let verified_plan = DialPlan::new(
+        &[
+            relay.clone(),
+            public_ok.clone(),
+            lan_ok.clone(),
+            lan_wrong_subnet.clone(),
+        ],
+        true,
+        Some(&subnet),
+        2_000,
+    );
+    assert_eq!(
+        verified_plan
+            .attempts()
+            .iter()
+            .map(|attempt| attempt.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            CandidateKind::Lan,
+            CandidateKind::Public,
+            CandidateKind::Relay
+        ]
+    );
+    assert_eq!(verified_plan.attempts()[0].budget_ms, 2_000);
+
+    let unverified_plan = DialPlan::new(&[lan_ok, public_ok, relay], false, Some(&subnet), 2_000);
+    assert_eq!(
+        unverified_plan
+            .attempts()
+            .iter()
+            .map(|attempt| attempt.kind)
+            .collect::<Vec<_>>(),
+        vec![CandidateKind::Public, CandidateKind::Relay]
+    );
+}
+
+#[test]
+fn initiator_rule_and_session_arbitration_follow_precedence_order() {
+    let low = PublicKey([0x01; 32]);
+    let high = PublicKey([0x02; 32]);
+    assert!(lower_pubkey_initiates(low, high));
+    assert!(!lower_pubkey_initiates(high, low));
+
+    let first = SessionCandidate {
+        is_rekey_replacement: true,
+        connection_attempt_id_hex: Some("ff".repeat(16)),
+        initiator_pubkey: high,
+    };
+    let second = SessionCandidate {
+        is_rekey_replacement: false,
+        connection_attempt_id_hex: Some("00".repeat(16)),
+        initiator_pubkey: low,
+    };
+    assert_eq!(
+        choose_session_winner(&first, &second).unwrap(),
+        SessionWinner::First
+    );
+
+    let first = SessionCandidate {
+        is_rekey_replacement: false,
+        connection_attempt_id_hex: Some("00".repeat(16)),
+        initiator_pubkey: high,
+    };
+    let second = SessionCandidate {
+        is_rekey_replacement: false,
+        connection_attempt_id_hex: Some("01".repeat(16)),
+        initiator_pubkey: low,
+    };
+    assert_eq!(
+        choose_session_winner(&first, &second).unwrap(),
+        SessionWinner::First
+    );
+
+    let first = SessionCandidate {
+        is_rekey_replacement: false,
+        connection_attempt_id_hex: None,
+        initiator_pubkey: low,
+    };
+    let second = SessionCandidate {
+        is_rekey_replacement: false,
+        connection_attempt_id_hex: Some("00".repeat(16)),
+        initiator_pubkey: high,
+    };
+    assert_eq!(
+        choose_session_winner(&first, &second).unwrap(),
+        SessionWinner::First
+    );
+}
+
+#[test]
+fn tombstone_predicate_is_keyed_on_the_peer_static() {
+    let tombstone = Tombstone {
+        server_seq: DecimalString::from(99),
+        x25519_pubkey_hex: "ab".repeat(32),
+        enrollment_id: "01J4KA2J1S7H8M9P0Q1R2T3V4W".into(),
+        generation: DecimalString::from(17),
+        issued_at_ms: DecimalString::from(1_783_419_580_900),
+    };
+    let local = LocalTombstoneRecord::from(&tombstone);
+    assert!(local.forbids_pubkey(PublicKey([0xab; 32])));
+    assert!(!local.forbids_pubkey(PublicKey([0xcd; 32])));
+}
+
+#[test]
+#[ignore = "fixture generator for committed rdv-wire vectors"]
+fn print_generated_rdv_fixtures() {
+    println!(
+        "--- signing-key.json ---\n{}",
+        expected_signing_key_fixture()
+    );
+    println!("--- rust-signed.jsonl ---");
+    for line in generated_signed_fixture_lines() {
+        println!("{line}");
+    }
+
+    let device = fixed_pop_device();
+    let challenge = sample_challenge();
+    let enroll =
+        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos").unwrap();
+    let hello = HelloPopContext::new(&device, "acct-demo", "token-demo", "7", &challenge);
+    let relay = RelayPopContext::new(
+        &device,
+        "acct-demo",
+        "01J4KAR6D2V8Z1M4N7P0Q3R6ST",
+        PipeSide::B,
+        b"pipe-token",
+        &challenge,
+    );
+    println!("--- pop-kat ---");
+    println!("enroll_context={}", canonical_json(&enroll).unwrap());
+    println!(
+        "enroll_proof={:?}",
+        prove_enroll_context(&device, &enroll).unwrap()
+    );
+    println!("hello_context={}", canonical_json(&hello).unwrap());
+    println!(
+        "hello_proof={:?}",
+        prove_hello_context(&device, &hello).unwrap()
+    );
+    println!("relay_context={}", canonical_json(&relay).unwrap());
+    println!(
+        "relay_proof={:?}",
+        prove_relay_context(&device, &relay).unwrap()
+    );
+}

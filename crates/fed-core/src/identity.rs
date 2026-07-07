@@ -2,10 +2,15 @@
 
 use std::{error::Error, fmt, fs, io::Write, path::Path};
 
+use ed25519_dalek::SigningKey;
+use rand::random;
 use sha2::{Digest, Sha256};
 
 /// Bytes in an X25519 public or private key.
 pub const KEY_LEN: usize = 32;
+
+/// Bytes in an Ed25519 private seed or public key.
+pub const ED25519_KEY_LEN: usize = 32;
 
 /// Hex chars in a fingerprint: first 16 bytes (128 bits) of SHA-256(pubkey).
 pub const FINGERPRINT_HEX_LEN: usize = 32;
@@ -15,6 +20,7 @@ const VERIFY_CODE_DIGITS_PER_GROUP: usize = 5;
 const VERIFY_CODE_DIGITS: usize = VERIFY_CODE_GROUPS * VERIFY_CODE_DIGITS_PER_GROUP;
 const VERIFY_CODE_MODULUS: u128 = 1_000_000_000_000_000_000_000_000_000_000;
 const VERIFY_CODE_DOMAIN: &[u8] = b"fed-verify-v1";
+const CLOUD_KEY_UPGRADE_HINT: &str = "fed-cli key upgrade <device-key-path>";
 
 /// A peer's authoritative identity: its 32-byte X25519 static public key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -144,12 +150,57 @@ pub fn verification_code(a: PublicKey, b: PublicKey) -> String {
         .join(" ")
 }
 
+/// Ed25519 companion keypair used only for rdv-wire signatures and proofs.
+#[derive(Clone)]
+pub struct CloudSigningKeypair {
+    signing: SigningKey,
+}
+
+impl CloudSigningKeypair {
+    fn generate() -> Self {
+        Self::from_seed(random())
+    }
+
+    fn from_seed(seed: [u8; ED25519_KEY_LEN]) -> Self {
+        Self {
+            signing: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; ED25519_KEY_LEN] {
+        self.signing.verifying_key().to_bytes()
+    }
+
+    pub fn public_key_hex(&self) -> String {
+        hex::encode(self.public_key_bytes())
+    }
+
+    pub fn private_key_bytes(&self) -> [u8; ED25519_KEY_LEN] {
+        self.signing.to_bytes()
+    }
+
+    pub fn private_key_hex(&self) -> String {
+        hex::encode(self.private_key_bytes())
+    }
+
+    pub(crate) fn signing_key(&self) -> &SigningKey {
+        &self.signing
+    }
+}
+
+impl fmt::Debug for CloudSigningKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CloudSigningKeypair(pub {})", self.public_key_hex())
+    }
+}
+
 /// This device's static keypair. The private key stays in this struct and the
 /// key file; it is never logged, serialized into errors, or sent anywhere
 /// (fed-wire I4) — Noise consumes it by reference at handshake build time.
 pub struct DeviceKeypair {
     private: [u8; KEY_LEN],
     public: PublicKey,
+    cloud_signing: Option<CloudSigningKeypair>,
 }
 
 impl DeviceKeypair {
@@ -175,11 +226,33 @@ impl DeviceKeypair {
         Ok(Self {
             private,
             public: PublicKey(public),
+            cloud_signing: Some(CloudSigningKeypair::generate()),
         })
     }
 
     pub fn public(&self) -> PublicKey {
         self.public
+    }
+
+    pub fn has_cloud_signing_key(&self) -> bool {
+        self.cloud_signing.is_some()
+    }
+
+    pub fn cloud_signing_public_hex(&self) -> Option<String> {
+        self.cloud_signing
+            .as_ref()
+            .map(CloudSigningKeypair::public_key_hex)
+    }
+
+    /// Return the rdv-wire signing key when the device key file includes it.
+    /// Older key files can still load for fingerprinting, verification-code, and
+    /// Noise setup, but cloud enrollment and cloud-authenticated WebSocket flows
+    /// must stop here with an upgrade hint instead of guessing past the missing
+    /// signing material.
+    pub fn require_cloud_signing_key(&self) -> Result<&CloudSigningKeypair, IdentityError> {
+        self.cloud_signing
+            .as_ref()
+            .ok_or(IdentityError::CloudSigningKeyMissing)
     }
 
     /// Private key bytes for the Noise builder. Crate-internal: only the
@@ -188,27 +261,15 @@ impl DeviceKeypair {
         &self.private
     }
 
-    /// Load from the key file: JSON `{private_key_hex, public_key_hex}`,
-    /// refused unless permissions are exactly 0600 (fed-wire §13).
+    /// Load from the key file: JSON `{private_key_hex, public_key_hex,
+    /// ed25519_private_hex?}`, refused unless permissions are exactly 0600
+    /// (fed-wire §13).
     pub fn load(path: &Path) -> Result<Self, IdentityError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = fs::metadata(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-            let mode = meta.permissions().mode() & 0o777;
-            if mode != 0o600 {
-                return Err(IdentityError::KeyFilePermissions { mode });
-            }
-        }
+        check_permissions(path)?;
         let raw = fs::read_to_string(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         let parsed: KeyFile =
             serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
-        let private = hex::decode(&parsed.private_key_hex)
-            .map_err(|_| IdentityError::BadKeyHex)?
-            .try_into()
-            .map_err(|_| IdentityError::BadKeyLen)?;
-        let public = PublicKey::from_hex(&parsed.public_key_hex)?;
-        Ok(Self { private, public })
+        Self::from_key_file(parsed)
     }
 
     /// Write the key file with 0600 permissions, refusing to overwrite.
@@ -219,24 +280,56 @@ impl DeviceKeypair {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         }
-        let contents = serde_json::to_string_pretty(&KeyFile {
+        write_new_key_file(path, &self.key_file())
+    }
+
+    /// Append the rdv-wire Ed25519 companion key to an existing device-key file
+    /// without changing the X25519 identity. The rewrite is atomic on the target
+    /// path so a crash cannot leave a half-written key file behind.
+    pub fn upgrade_with_signing_key(path: &Path) -> Result<Self, IdentityError> {
+        check_permissions(path)?;
+        let raw = fs::read_to_string(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+        let mut parsed: KeyFile =
+            serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
+        if parsed.ed25519_private_hex.is_none() {
+            parsed.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex());
+            atomic_rewrite_key_file(path, &parsed)?;
+        }
+        Self::from_key_file(parsed)
+    }
+
+    fn from_key_file(parsed: KeyFile) -> Result<Self, IdentityError> {
+        let private = hex::decode(&parsed.private_key_hex)
+            .map_err(|_| IdentityError::BadKeyHex)?
+            .try_into()
+            .map_err(|_| IdentityError::BadKeyLen)?;
+        let public = PublicKey::from_hex(&parsed.public_key_hex)?;
+        let cloud_signing = match parsed.ed25519_private_hex {
+            Some(seed_hex) => {
+                let seed: [u8; ED25519_KEY_LEN] = hex::decode(seed_hex)
+                    .map_err(|_| IdentityError::BadSigningKeyHex)?
+                    .try_into()
+                    .map_err(|_| IdentityError::BadSigningKeyLen)?;
+                Some(CloudSigningKeypair::from_seed(seed))
+            }
+            None => None,
+        };
+        Ok(Self {
+            private,
+            public,
+            cloud_signing,
+        })
+    }
+
+    fn key_file(&self) -> KeyFile {
+        KeyFile {
             private_key_hex: hex::encode(self.private),
             public_key_hex: self.public.to_hex(),
-        })
-        .expect("key file struct serializes");
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            ed25519_private_hex: self
+                .cloud_signing
+                .as_ref()
+                .map(CloudSigningKeypair::private_key_hex),
         }
-        let mut file = opts
-            .open(path)
-            .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-        file.write_all(contents.as_bytes())
-            .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-        Ok(())
     }
 }
 
@@ -247,22 +340,75 @@ impl fmt::Debug for DeviceKeypair {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct KeyFile {
     private_key_hex: String,
     public_key_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ed25519_private_hex: Option<String>,
+}
+
+fn check_permissions(path: &Path) -> Result<(), IdentityError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(IdentityError::KeyFilePermissions { mode });
+        }
+    }
+    Ok(())
+}
+
+fn write_new_key_file(path: &Path, key_file: &KeyFile) -> Result<(), IdentityError> {
+    let contents = serde_json::to_string_pretty(key_file).expect("key file struct serializes");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    Ok(())
+}
+
+fn atomic_rewrite_key_file(path: &Path, key_file: &KeyFile) -> Result<(), IdentityError> {
+    let parent = path.parent().ok_or_else(|| {
+        IdentityError::KeyFileIo(format!("'{}' has no parent directory", path.display()))
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        IdentityError::KeyFileIo(format!("'{}' has no file name", path.display()))
+    })?;
+    let temp_path = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        random::<u64>()
+    ));
+    write_new_key_file(&temp_path, key_file)?;
+    fs::rename(&temp_path, path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityError {
     BadKeyHex,
     BadKeyLen,
+    BadSigningKeyHex,
+    BadSigningKeyLen,
     SmallOrderKey,
     Keygen,
     KeyFileExists,
     KeyFilePermissions { mode: u32 },
     KeyFileIo(String),
     KeyFileParse(String),
+    CloudSigningKeyMissing,
 }
 
 impl fmt::Display for IdentityError {
@@ -270,6 +416,11 @@ impl fmt::Display for IdentityError {
         match self {
             Self::BadKeyHex => write!(f, "key is not valid hex"),
             Self::BadKeyLen => write!(f, "key must be exactly 32 bytes (64 hex chars)"),
+            Self::BadSigningKeyHex => write!(f, "Ed25519 signing key is not valid hex"),
+            Self::BadSigningKeyLen => write!(
+                f,
+                "Ed25519 signing key must be exactly 32 bytes (64 hex chars)"
+            ),
             Self::SmallOrderKey => write!(
                 f,
                 "key is a small-order X25519 point and can never be a legitimate peer key"
@@ -282,6 +433,10 @@ impl fmt::Display for IdentityError {
             ),
             Self::KeyFileIo(e) => write!(f, "key file io: {e}"),
             Self::KeyFileParse(e) => write!(f, "key file parse: {e}"),
+            Self::CloudSigningKeyMissing => write!(
+                f,
+                "cloud rendezvous requires the Ed25519 companion key; run: {CLOUD_KEY_UPGRADE_HINT}"
+            ),
         }
     }
 }
@@ -384,6 +539,11 @@ mod tests {
         let loaded = DeviceKeypair::load(&path).expect("load");
         assert_eq!(loaded.public(), kp.public());
         assert_eq!(loaded.private_bytes(), kp.private_bytes());
+        assert_eq!(
+            loaded.cloud_signing_public_hex(),
+            kp.cloud_signing_public_hex()
+        );
+        assert!(loaded.has_cloud_signing_key());
 
         // Refuses loose permissions.
         #[cfg(unix)]
@@ -399,10 +559,66 @@ mod tests {
     }
 
     #[test]
+    fn legacy_phase_two_key_file_loads_but_cloud_paths_fail_with_upgrade_hint() {
+        let dir = std::env::temp_dir().join(format!("fed-legacy-{}", std::process::id()));
+        let path = dir.join("device.key");
+        let kp = DeviceKeypair::generate().expect("keygen");
+        let legacy = KeyFile {
+            private_key_hex: hex::encode(kp.private_bytes()),
+            public_key_hex: kp.public().to_hex(),
+            ed25519_private_hex: None,
+        };
+        fs::create_dir_all(&dir).unwrap();
+        write_new_key_file(&path, &legacy).unwrap();
+
+        let loaded = DeviceKeypair::load(&path).expect("legacy file still loads");
+        assert_eq!(loaded.public(), kp.public());
+        assert!(!loaded.has_cloud_signing_key());
+        let err = loaded.require_cloud_signing_key().unwrap_err();
+        assert_eq!(err, IdentityError::CloudSigningKeyMissing);
+        assert!(err.to_string().contains(CLOUD_KEY_UPGRADE_HINT));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn upgrade_with_signing_key_is_atomic_and_keeps_x25519_identity() {
+        let dir = std::env::temp_dir().join(format!("fed-upgrade-{}", std::process::id()));
+        let path = dir.join("device.key");
+        let kp = DeviceKeypair::generate().expect("keygen");
+        let legacy = KeyFile {
+            private_key_hex: hex::encode(kp.private_bytes()),
+            public_key_hex: kp.public().to_hex(),
+            ed25519_private_hex: None,
+        };
+        fs::create_dir_all(&dir).unwrap();
+        write_new_key_file(&path, &legacy).unwrap();
+
+        let upgraded = DeviceKeypair::upgrade_with_signing_key(&path).expect("upgrade");
+        assert_eq!(upgraded.public(), kp.public());
+        assert_eq!(upgraded.private_bytes(), kp.private_bytes());
+        assert!(upgraded.has_cloud_signing_key());
+        let cloud_pub = upgraded.cloud_signing_public_hex().expect("signing key");
+
+        let reloaded = DeviceKeypair::load(&path).expect("reload upgraded file");
+        assert_eq!(reloaded.public(), kp.public());
+        assert_eq!(reloaded.private_bytes(), kp.private_bytes());
+        assert_eq!(reloaded.cloud_signing_public_hex(), Some(cloud_pub.clone()));
+
+        let upgraded_again =
+            DeviceKeypair::upgrade_with_signing_key(&path).expect("idempotent upgrade");
+        assert_eq!(upgraded_again.cloud_signing_public_hex(), Some(cloud_pub));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn debug_never_contains_private_key() {
         let kp = DeviceKeypair::generate().expect("keygen");
         let private_hex = hex::encode(kp.private_bytes());
         let debug = format!("{kp:?}");
         assert!(!debug.contains(&private_hex));
+        let cloud_debug = format!("{:?}", kp.require_cloud_signing_key().unwrap());
+        assert!(!cloud_debug.contains(&kp.require_cloud_signing_key().unwrap().private_key_hex()));
     }
 }

@@ -1,10 +1,12 @@
-//! InterSUBC federation core: pure protocol logic per `docs/fed-wire.md` (r3).
+//! InterSUBC federation core: pure protocol logic per `docs/fed-wire.md` and
+//! `docs/rdv-wire.md`.
 //!
 //! This crate owns everything below the subc wiring: device identity and
-//! fingerprints (§4), profile v1.5 parsing/validation (§13), the Noise IK session
-//! layer over outer records (§2–§3), and — in later slices — the fed-frame
-//! codec (§5) and catalog filter/translate (§7). `fed-module` composes these
-//! with the subc loopback side.
+//! fingerprints, profile parsing and validation, the Noise IK session layer over
+//! outer records, fed-frame and catalog logic, and the cloud rendezvous
+//! vocabulary (strict JSON, signed account-state verification, dual proof of
+//! possession, candidate hygiene, and pure session/dial decisions).
+//! `fed-module` composes these pieces with the subc loopback side.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +14,7 @@ pub mod catalog;
 pub mod frame;
 pub mod identity;
 pub mod profile;
+pub mod rdv;
 pub mod session;
 pub mod strict_json;
 pub mod transport;

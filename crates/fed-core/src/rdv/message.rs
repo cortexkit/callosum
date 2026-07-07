@@ -1,0 +1,1029 @@
+//! rdv-wire message vocabulary, signing, PoP helpers, and pipe tokens.
+
+use std::{error::Error, fmt, net::SocketAddr, str::FromStr};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use curve25519_dalek::montgomery::MontgomeryPoint;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hmac::{Hmac, Mac};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::identity::{DeviceKeypair, PublicKey, ED25519_KEY_LEN, KEY_LEN};
+
+use super::json;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const POP_HMAC_DOMAIN: &[u8] = b"rdv-v1 pop";
+const PIPE_TOKEN_DOMAIN: &[u8] = b"rdv-v1 pipe-token";
+const PIPE_TOKEN_LAYOUT_VERSION: u8 = 0x01;
+const PIPE_TOKEN_BODY_LEN: usize = 92;
+const PIPE_TOKEN_TOTAL_LEN: usize = PIPE_TOKEN_BODY_LEN + 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DecimalString(String);
+
+impl DecimalString {
+    pub fn new(raw: impl Into<String>) -> Result<Self, MessageError> {
+        let raw = raw.into();
+        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            Ok(Self(raw))
+        } else {
+            Err(MessageError::Validation(
+                "decimal-string field must contain only ASCII digits".into(),
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn parse_u64(&self) -> Result<u64, MessageError> {
+        self.0
+            .parse::<u64>()
+            .map_err(|e| MessageError::Validation(format!("decimal-string out of range: {e}")))
+    }
+}
+
+impl fmt::Display for DecimalString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<u64> for DecimalString {
+    fn from(value: u64) -> Self {
+        Self(value.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSigningKeyPin {
+    pub key_id: String,
+    pub ed25519_pubkey_hex: String,
+}
+
+impl AccountSigningKeyPin {
+    pub fn verifying_key(&self) -> Result<VerifyingKey, EnvelopeVerificationError> {
+        let bytes = decode_hex::<ED25519_KEY_LEN>(&self.ed25519_pubkey_hex, "ed25519_pubkey_hex")
+            .map_err(EnvelopeVerificationError::Message)?;
+        VerifyingKey::from_bytes(&bytes).map_err(|e| {
+            EnvelopeVerificationError::Message(MessageError::Crypto(format!(
+                "invalid account signing public key: {e}"
+            )))
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountSigningKeyPair {
+    key_id: String,
+    signing: SigningKey,
+}
+
+impl AccountSigningKeyPair {
+    pub fn from_seed(key_id: impl Into<String>, seed: [u8; ED25519_KEY_LEN]) -> Self {
+        Self {
+            key_id: key_id.into(),
+            signing: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub fn pin(&self) -> AccountSigningKeyPin {
+        AccountSigningKeyPin {
+            key_id: self.key_id.clone(),
+            ed25519_pubkey_hex: hex::encode(self.signing.verifying_key().to_bytes()),
+        }
+    }
+
+    pub fn sign_value(&self, payload: &Value) -> Result<String, MessageError> {
+        let digest = canonical_payload_digest(payload)?;
+        Ok(hex::encode(self.signing.sign(&digest).to_bytes()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidateKind {
+    Lan,
+    Public,
+    Relay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PipeSide {
+    A,
+    B,
+}
+
+impl PipeSide {
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::A => 0,
+            Self::B => 1,
+        }
+    }
+
+    fn from_u8(raw: u8) -> Result<Self, PipeTokenError> {
+        match raw {
+            0 => Ok(Self::A),
+            1 => Ok(Self::B),
+            _ => Err(PipeTokenError::WrongSide),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub kind: CandidateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    pub generation: DecimalString,
+    pub observed_at_ms: DecimalString,
+    pub expires_at_ms: DecimalString,
+}
+
+impl Candidate {
+    fn validate(&self) -> Result<(), MessageError> {
+        match self.kind {
+            CandidateKind::Relay => {
+                if self.addr.is_some() {
+                    return Err(MessageError::Validation(
+                        "relay candidates must not carry an addr".into(),
+                    ));
+                }
+            }
+            CandidateKind::Lan | CandidateKind::Public => {
+                let addr = self.addr.as_deref().ok_or_else(|| {
+                    MessageError::Validation("lan/public candidates must carry an addr".into())
+                })?;
+                parse_socket_addr(addr)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryRow {
+    pub x25519_pubkey_hex: String,
+    pub ed25519_pubkey_hex: String,
+    pub name: String,
+    pub platform: String,
+    pub candidates: Vec<Candidate>,
+    pub last_seen_ms: DecimalString,
+    pub online: bool,
+    pub reenrolled_after_tombstone: bool,
+}
+
+impl RegistryRow {
+    fn validate(&self) -> Result<(), MessageError> {
+        for candidate in &self.candidates {
+            candidate.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanCandidate {
+    pub addr: String,
+}
+
+impl LanCandidate {
+    fn validate(&self) -> Result<(), MessageError> {
+        parse_socket_addr(&self.addr)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeBody {
+    pub challenge_id: String,
+    pub nonce: String,
+    pub server_eph_x25519_pubkey: String,
+    pub expires_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollChallengeRequest {
+    pub x25519_pubkey_hex: String,
+    pub ed25519_pubkey_hex: String,
+    pub device_name: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollRequest {
+    pub challenge_id: String,
+    pub ed25519_sig_hex: String,
+    pub x25519_proof_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_sig_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentResponse {
+    pub device_token: String,
+    pub token_expires_at_ms: DecimalString,
+    pub account_signing_key: AccountSigningKeyPin,
+    pub registry_snapshot: SignedEnvelope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClientMessage {
+    #[serde(rename = "hello")]
+    Hello(Hello),
+    #[serde(rename = "relay_hello")]
+    RelayHello(RelayHello),
+    #[serde(rename = "candidate_update")]
+    CandidateUpdate(CandidateUpdate),
+    #[serde(rename = "connect_request")]
+    ConnectRequest(ConnectRequest),
+    #[serde(rename = "connect_accept")]
+    ConnectAccept(ConnectAccept),
+    #[serde(rename = "relay_open")]
+    RelayOpen(RelayOpen),
+    #[serde(rename = "tombstone_ack")]
+    TombstoneAck(TombstoneAck),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub seq: DecimalString,
+    pub challenge_id: String,
+    pub ed25519_sig_hex: String,
+    pub x25519_proof_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayHello {
+    pub challenge_id: String,
+    pub ed25519_sig_hex: String,
+    pub x25519_proof_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateUpdate {
+    pub seq: DecimalString,
+    pub listen_port: DecimalString,
+    #[serde(default)]
+    pub lan_candidates: Vec<LanCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectRequest {
+    pub seq: DecimalString,
+    pub to: String,
+    pub offer_nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectAccept {
+    pub seq: DecimalString,
+    pub offer_nonce: String,
+    pub candidates: Vec<Candidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayOpen {
+    pub seq: DecimalString,
+    pub to: String,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TombstoneAck {
+    pub seq: DecimalString,
+    pub x25519_pubkey_hex: String,
+    pub generation: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ServerMessage {
+    #[serde(rename = "hello_challenge")]
+    HelloChallenge(HelloChallenge),
+    #[serde(rename = "relay_challenge")]
+    RelayChallenge(RelayChallenge),
+    #[serde(rename = "relay_grant")]
+    RelayGrant(RelayGrant),
+    #[serde(rename = "refusal")]
+    Refusal(Refusal),
+    #[serde(rename = "signed")]
+    Signed(RawSignedEnvelope),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloChallenge {
+    pub challenge_id: String,
+    pub nonce: String,
+    pub server_eph_x25519_pubkey: String,
+    pub expires_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayChallenge {
+    pub challenge_id: String,
+    pub nonce: String,
+    pub server_eph_x25519_pubkey: String,
+    pub expires_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayGrant {
+    pub server_seq: DecimalString,
+    pub pipe_id: String,
+    pub relay_url: String,
+    pub pipe_token: String,
+    pub side: PipeSide,
+    pub peer: String,
+    pub issued_at_ms: DecimalString,
+    pub expires_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub server_seq: DecimalString,
+    pub of_type: String,
+    pub of_seq: DecimalString,
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<DecimalString>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawSignedEnvelope {
+    pub key_id: String,
+    pub payload: Value,
+    pub sig_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedEnvelope {
+    pub key_id: String,
+    pub payload: SignedPayload,
+    pub sig_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum SignedPayload {
+    #[serde(rename = "registry_snapshot")]
+    RegistrySnapshot(RegistrySnapshot),
+    #[serde(rename = "registry_delta")]
+    RegistryDelta(RegistryDelta),
+    #[serde(rename = "connect_offer")]
+    ConnectOffer(ConnectOffer),
+    #[serde(rename = "connect_accepted")]
+    ConnectAccepted(ConnectAccepted),
+    #[serde(rename = "device_joined")]
+    DeviceJoined(DeviceJoined),
+    #[serde(rename = "tombstone")]
+    Tombstone(Tombstone),
+    #[serde(rename = "resync_required")]
+    ResyncRequired(ResyncRequired),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrySnapshot {
+    pub server_seq: DecimalString,
+    pub devices: Vec<RegistryRow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryChange {
+    Added,
+    Removed,
+    Updated,
+    Online,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryDelta {
+    pub server_seq: DecimalString,
+    pub device: RegistryRow,
+    pub change: RegistryChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectOffer {
+    pub server_seq: DecimalString,
+    pub from: String,
+    pub candidates: Vec<Candidate>,
+    pub offer_nonce: String,
+    pub snapshot_hash: String,
+    pub issued_at_ms: DecimalString,
+    pub expires_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectAccepted {
+    pub server_seq: DecimalString,
+    pub from: String,
+    pub candidates: Vec<Candidate>,
+    pub offer_nonce: String,
+    pub issued_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceJoined {
+    pub server_seq: DecimalString,
+    pub device: RegistryRow,
+    pub issued_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub server_seq: DecimalString,
+    pub x25519_pubkey_hex: String,
+    pub enrollment_id: String,
+    pub generation: DecimalString,
+    pub issued_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResyncRequired {
+    pub server_seq: DecimalString,
+}
+
+impl RawSignedEnvelope {
+    pub fn verify(
+        self,
+        pinned: &AccountSigningKeyPin,
+    ) -> Result<SignedEnvelope, EnvelopeVerificationError> {
+        verify_payload_signature(pinned, &self.key_id, &self.payload, &self.sig_hex)?;
+        let payload =
+            parse_signed_payload_value(self.payload).map_err(EnvelopeVerificationError::Message)?;
+        Ok(SignedEnvelope {
+            key_id: pinned.key_id.clone(),
+            payload,
+            sig_hex: self.sig_hex,
+        })
+    }
+
+    pub fn canonical_payload(&self) -> Result<String, MessageError> {
+        Ok(json::canonical_string(&self.payload)?)
+    }
+}
+
+impl SignedEnvelope {
+    pub fn sign(
+        payload: SignedPayload,
+        account_key: &AccountSigningKeyPair,
+    ) -> Result<Self, MessageError> {
+        let payload_value = serde_json::to_value(&payload)
+            .map_err(|e| MessageError::Serde(format!("serialize signed payload: {e}")))?;
+        let sig_hex = account_key.sign_value(&payload_value)?;
+        Ok(Self {
+            key_id: account_key.key_id.clone(),
+            payload,
+            sig_hex,
+        })
+    }
+
+    pub fn to_raw(&self) -> Result<RawSignedEnvelope, MessageError> {
+        Ok(RawSignedEnvelope {
+            key_id: self.key_id.clone(),
+            payload: serde_json::to_value(&self.payload)
+                .map_err(|e| MessageError::Serde(format!("serialize signed payload: {e}")))?,
+            sig_hex: self.sig_hex.clone(),
+        })
+    }
+}
+
+impl SignedPayload {
+    fn validate(&self) -> Result<(), MessageError> {
+        match self {
+            Self::RegistrySnapshot(snapshot) => {
+                for device in &snapshot.devices {
+                    device.validate()?;
+                }
+            }
+            Self::RegistryDelta(delta) => delta.device.validate()?,
+            Self::ConnectOffer(offer) => validate_candidates(&offer.candidates)?,
+            Self::ConnectAccepted(accepted) => validate_candidates(&accepted.candidates)?,
+            Self::DeviceJoined(joined) => joined.device.validate()?,
+            Self::Tombstone(_) | Self::ResyncRequired(_) => {}
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_enroll_challenge_request(
+    bytes: &[u8],
+) -> Result<EnrollChallengeRequest, MessageError> {
+    parse_object(bytes)
+}
+
+pub fn parse_challenge_body(bytes: &[u8]) -> Result<ChallengeBody, MessageError> {
+    parse_object(bytes)
+}
+
+pub fn parse_enroll_request(bytes: &[u8]) -> Result<EnrollRequest, MessageError> {
+    parse_object(bytes)
+}
+
+pub fn parse_enrollment_response(bytes: &[u8]) -> Result<EnrollmentResponse, MessageError> {
+    parse_object(bytes)
+}
+
+pub fn parse_client_message(bytes: &[u8]) -> Result<ClientMessage, MessageError> {
+    let message: ClientMessage = parse_object(bytes)?;
+    message.validate()?;
+    Ok(message)
+}
+
+pub fn parse_server_message(bytes: &[u8]) -> Result<ServerMessage, MessageError> {
+    let message: ServerMessage = parse_object(bytes)?;
+    message.validate()?;
+    Ok(message)
+}
+
+pub fn canonical_json<T: Serialize>(value: &T) -> Result<String, MessageError> {
+    let value = serde_json::to_value(value)
+        .map_err(|e| MessageError::Serde(format!("serialize rdv json: {e}")))?;
+    Ok(json::canonical_string(&value)?)
+}
+
+pub fn canonical_payload_digest(payload: &Value) -> Result<[u8; 32], MessageError> {
+    let canonical = json::canonical_bytes(payload)?;
+    Ok(Sha256::digest(&canonical).into())
+}
+
+pub fn verify_payload_signature(
+    pinned: &AccountSigningKeyPin,
+    key_id: &str,
+    payload: &Value,
+    sig_hex: &str,
+) -> Result<(), EnvelopeVerificationError> {
+    if key_id != pinned.key_id {
+        return Err(EnvelopeVerificationError::AccountKeyMismatch {
+            expected_key_id: pinned.key_id.clone(),
+            actual_key_id: key_id.to_string(),
+        });
+    }
+    let verifying_key = pinned.verifying_key()?;
+    let digest = canonical_payload_digest(payload).map_err(EnvelopeVerificationError::Message)?;
+    let sig_bytes =
+        decode_hex_vec(sig_hex, "sig_hex").map_err(EnvelopeVerificationError::Message)?;
+    let signature = Signature::from_slice(&sig_bytes).map_err(|e| {
+        EnvelopeVerificationError::Message(MessageError::Crypto(format!(
+            "invalid signature bytes: {e}"
+        )))
+    })?;
+    verifying_key
+        .verify(&digest, &signature)
+        .map_err(|_| EnvelopeVerificationError::BadSignature)
+}
+
+impl ClientMessage {
+    fn validate(&self) -> Result<(), MessageError> {
+        match self {
+            Self::Hello(message) => {
+                if message.seq.as_str() != "1" {
+                    return Err(MessageError::Validation(
+                        "hello seq must be the decimal string '1'".into(),
+                    ));
+                }
+            }
+            Self::RelayHello(_) => {}
+            Self::CandidateUpdate(update) => {
+                for candidate in &update.lan_candidates {
+                    candidate.validate()?;
+                }
+            }
+            Self::ConnectAccept(accept) => validate_candidates(&accept.candidates)?,
+            Self::ConnectRequest(_) | Self::RelayOpen(_) | Self::TombstoneAck(_) => {}
+        }
+        Ok(())
+    }
+}
+
+impl ServerMessage {
+    fn validate(&self) -> Result<(), MessageError> {
+        match self {
+            Self::HelloChallenge(_)
+            | Self::RelayChallenge(_)
+            | Self::RelayGrant(_)
+            | Self::Refusal(_) => Ok(()),
+            Self::Signed(envelope) => {
+                let payload = parse_signed_payload_value(envelope.payload.clone())?;
+                payload.validate()
+            }
+        }
+    }
+}
+
+fn parse_signed_payload_value(value: Value) -> Result<SignedPayload, MessageError> {
+    let payload: SignedPayload = serde_json::from_value(value)
+        .map_err(|e| MessageError::Serde(format!("decode signed payload: {e}")))?;
+    payload.validate()?;
+    Ok(payload)
+}
+
+fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, MessageError> {
+    let value = json::parse(bytes)?;
+    serde_json::from_value(value).map_err(|e| MessageError::Serde(format!("decode rdv json: {e}")))
+}
+
+fn validate_candidates(candidates: &[Candidate]) -> Result<(), MessageError> {
+    for candidate in candidates {
+        candidate.validate()?;
+    }
+    Ok(())
+}
+
+fn parse_socket_addr(addr: &str) -> Result<SocketAddr, MessageError> {
+    SocketAddr::from_str(addr)
+        .map_err(|e| MessageError::Validation(format!("invalid socket address '{addr}': {e}")))
+}
+
+fn decode_hex<const N: usize>(raw: &str, field: &str) -> Result<[u8; N], MessageError> {
+    let bytes = decode_hex_vec(raw, field)?;
+    bytes.try_into().map_err(|_| {
+        MessageError::Validation(format!("field '{field}' must decode to exactly {N} bytes"))
+    })
+}
+
+fn decode_hex_vec(raw: &str, field: &str) -> Result<Vec<u8>, MessageError> {
+    hex::decode(raw)
+        .map_err(|_| MessageError::Validation(format!("field '{field}' is not valid hex")))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopProof {
+    pub canonical_context: String,
+    pub context_hash_hex: String,
+    pub ed25519_sig_hex: String,
+    pub x25519_proof_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnrollPopContext {
+    pub domain: String,
+    pub account_id: String,
+    pub challenge_id: String,
+    pub nonce: String,
+    pub server_eph_x25519_pubkey: String,
+    pub x25519_pubkey_hex: String,
+    pub ed25519_pubkey_hex: String,
+    pub device_name: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HelloPopContext {
+    pub domain: String,
+    pub account_id: String,
+    pub token_id: String,
+    pub token_version: String,
+    pub challenge_id: String,
+    pub nonce: String,
+    pub server_eph_x25519_pubkey: String,
+    pub x25519_pubkey_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RelayPopContext {
+    pub domain: String,
+    pub account_id: String,
+    pub pipe_id: String,
+    pub side: PipeSide,
+    pub pipe_token_hash: String,
+    pub challenge_id: String,
+    pub nonce: String,
+    pub server_eph_x25519_pubkey: String,
+    pub x25519_pubkey_hex: String,
+}
+
+impl EnrollPopContext {
+    pub fn new(
+        device: &DeviceKeypair,
+        account_id: impl Into<String>,
+        challenge: &ChallengeBody,
+        device_name: impl Into<String>,
+        platform: impl Into<String>,
+    ) -> Result<Self, MessageError> {
+        Ok(Self {
+            domain: "rdv-v1/enroll".into(),
+            account_id: account_id.into(),
+            challenge_id: challenge.challenge_id.clone(),
+            nonce: challenge.nonce.clone(),
+            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
+            x25519_pubkey_hex: device.public().to_hex(),
+            ed25519_pubkey_hex: device
+                .require_cloud_signing_key()
+                .map_err(MessageError::Identity)?
+                .public_key_hex(),
+            device_name: device_name.into(),
+            platform: platform.into(),
+        })
+    }
+}
+
+impl HelloPopContext {
+    pub fn new(
+        device: &DeviceKeypair,
+        account_id: impl Into<String>,
+        token_id: impl Into<String>,
+        token_version: impl Into<String>,
+        challenge: &ChallengeBody,
+    ) -> Self {
+        Self {
+            domain: "rdv-v1/hello".into(),
+            account_id: account_id.into(),
+            token_id: token_id.into(),
+            token_version: token_version.into(),
+            challenge_id: challenge.challenge_id.clone(),
+            nonce: challenge.nonce.clone(),
+            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
+            x25519_pubkey_hex: device.public().to_hex(),
+        }
+    }
+}
+
+impl RelayPopContext {
+    pub fn new(
+        device: &DeviceKeypair,
+        account_id: impl Into<String>,
+        pipe_id: impl Into<String>,
+        side: PipeSide,
+        pipe_token: &[u8],
+        challenge: &ChallengeBody,
+    ) -> Self {
+        Self {
+            domain: "rdv-v1/relay".into(),
+            account_id: account_id.into(),
+            pipe_id: pipe_id.into(),
+            side,
+            pipe_token_hash: hex::encode(Sha256::digest(pipe_token)),
+            challenge_id: challenge.challenge_id.clone(),
+            nonce: challenge.nonce.clone(),
+            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
+            x25519_pubkey_hex: device.public().to_hex(),
+        }
+    }
+}
+
+pub fn prove_enroll_context(
+    device: &DeviceKeypair,
+    context: &EnrollPopContext,
+) -> Result<PopProof, MessageError> {
+    prove_context(device, context, &context.server_eph_x25519_pubkey)
+}
+
+pub fn prove_hello_context(
+    device: &DeviceKeypair,
+    context: &HelloPopContext,
+) -> Result<PopProof, MessageError> {
+    prove_context(device, context, &context.server_eph_x25519_pubkey)
+}
+
+pub fn prove_relay_context(
+    device: &DeviceKeypair,
+    context: &RelayPopContext,
+) -> Result<PopProof, MessageError> {
+    prove_context(device, context, &context.server_eph_x25519_pubkey)
+}
+
+fn prove_context<T: Serialize>(
+    device: &DeviceKeypair,
+    context: &T,
+    server_eph_x25519_pubkey_hex: &str,
+) -> Result<PopProof, MessageError> {
+    let canonical_context = canonical_json(context)?;
+    let context_hash = Sha256::digest(canonical_context.as_bytes());
+    let context_hash_hex = hex::encode(context_hash);
+    let signing = device
+        .require_cloud_signing_key()
+        .map_err(MessageError::Identity)?;
+    let signature = signing.signing_key().sign(&context_hash);
+    let shared = x25519_shared_secret(device.private_bytes(), server_eph_x25519_pubkey_hex)?;
+    let pop_key = Sha256::digest([POP_HMAC_DOMAIN, shared.as_slice()].concat());
+    let mut mac = HmacSha256::new_from_slice(&pop_key)
+        .map_err(|e| MessageError::Crypto(format!("invalid pop HMAC key: {e}")))?;
+    mac.update(&context_hash);
+    let proof = mac.finalize().into_bytes();
+    Ok(PopProof {
+        canonical_context,
+        context_hash_hex,
+        ed25519_sig_hex: hex::encode(signature.to_bytes()),
+        x25519_proof_hex: hex::encode(proof),
+    })
+}
+
+fn x25519_shared_secret(
+    private_key: &[u8; KEY_LEN],
+    server_eph_x25519_pubkey_hex: &str,
+) -> Result<[u8; KEY_LEN], MessageError> {
+    let server_pub =
+        decode_hex::<KEY_LEN>(server_eph_x25519_pubkey_hex, "server_eph_x25519_pubkey")?;
+    Ok(MontgomeryPoint(server_pub)
+        .mul_clamped(*private_key)
+        .to_bytes())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeToken {
+    pub pipe_id: String,
+    pub side: PipeSide,
+    pub device_x25519_pubkey: PublicKey,
+    pub token_version: u64,
+    pub exp_ms: u64,
+    pub nonce: [u8; 16],
+}
+
+impl PipeToken {
+    pub fn encode(&self, relay_key: &[u8]) -> Result<String, PipeTokenError> {
+        let mut body = Vec::with_capacity(PIPE_TOKEN_BODY_LEN);
+        body.push(PIPE_TOKEN_LAYOUT_VERSION);
+        if self.pipe_id.len() != 26 || !self.pipe_id.is_ascii() {
+            return Err(PipeTokenError::Malformed(
+                "pipe_id must be 26 ASCII bytes".into(),
+            ));
+        }
+        body.extend_from_slice(self.pipe_id.as_bytes());
+        body.push(self.side.as_u8());
+        body.extend_from_slice(&self.device_x25519_pubkey.0);
+        body.extend_from_slice(&self.token_version.to_be_bytes());
+        body.extend_from_slice(&self.exp_ms.to_be_bytes());
+        body.extend_from_slice(&self.nonce);
+        let mac = pipe_token_mac(relay_key, &body)?;
+        body.extend_from_slice(&mac);
+        Ok(URL_SAFE_NO_PAD.encode(body))
+    }
+
+    pub fn decode(token: &str, relay_key: &[u8]) -> Result<Self, PipeTokenError> {
+        let raw = URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|e| PipeTokenError::Malformed(format!("base64url decode failed: {e}")))?;
+        if raw.len() != PIPE_TOKEN_TOTAL_LEN {
+            return Err(PipeTokenError::Truncated);
+        }
+        let (body, mac) = raw.split_at(PIPE_TOKEN_BODY_LEN);
+        let expected_mac = pipe_token_mac(relay_key, body)?;
+        if mac != expected_mac {
+            return Err(PipeTokenError::BadMac);
+        }
+        if body[0] != PIPE_TOKEN_LAYOUT_VERSION {
+            return Err(PipeTokenError::UnknownVersion(body[0]));
+        }
+        let pipe_id = std::str::from_utf8(&body[1..27])
+            .map_err(|e| PipeTokenError::Malformed(e.to_string()))?
+            .to_string();
+        let side = PipeSide::from_u8(body[27])?;
+        let device_x25519_pubkey = PublicKey(body[28..60].try_into().expect("slice width"));
+        let token_version = u64::from_be_bytes(body[60..68].try_into().expect("slice width"));
+        let exp_ms = u64::from_be_bytes(body[68..76].try_into().expect("slice width"));
+        let nonce = body[76..92].try_into().expect("slice width");
+        Ok(Self {
+            pipe_id,
+            side,
+            device_x25519_pubkey,
+            token_version,
+            exp_ms,
+            nonce,
+        })
+    }
+
+    pub fn verify_for(
+        token: &str,
+        relay_key: &[u8],
+        expected_device: PublicKey,
+        expected_side: PipeSide,
+        now_ms: u64,
+    ) -> Result<Self, PipeTokenError> {
+        let decoded = Self::decode(token, relay_key)?;
+        if decoded.device_x25519_pubkey != expected_device {
+            return Err(PipeTokenError::WrongDevice);
+        }
+        if decoded.side != expected_side {
+            return Err(PipeTokenError::WrongSide);
+        }
+        if decoded.exp_ms < now_ms {
+            return Err(PipeTokenError::Expired);
+        }
+        Ok(decoded)
+    }
+
+    pub fn nonce_hex(&self) -> String {
+        hex::encode(self.nonce)
+    }
+}
+
+fn pipe_token_mac(relay_key: &[u8], body: &[u8]) -> Result<[u8; 32], PipeTokenError> {
+    let mut mac = HmacSha256::new_from_slice(relay_key)
+        .map_err(|e| PipeTokenError::Malformed(format!("invalid relay key: {e}")))?;
+    mac.update(PIPE_TOKEN_DOMAIN);
+    mac.update(body);
+    Ok(mac.finalize().into_bytes().into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipeTokenError {
+    Malformed(String),
+    Truncated,
+    UnknownVersion(u8),
+    BadMac,
+    WrongDevice,
+    WrongSide,
+    Expired,
+}
+
+impl fmt::Display for PipeTokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(msg) => write!(f, "malformed pipe token: {msg}"),
+            Self::Truncated => write!(f, "truncated pipe token"),
+            Self::UnknownVersion(version) => {
+                write!(f, "unknown pipe token version 0x{version:02x}")
+            }
+            Self::BadMac => write!(f, "pipe token MAC verification failed"),
+            Self::WrongDevice => write!(f, "pipe token names a different device"),
+            Self::WrongSide => write!(f, "pipe token names the wrong pipe side"),
+            Self::Expired => write!(f, "pipe token has expired"),
+        }
+    }
+}
+
+impl Error for PipeTokenError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageError {
+    Json(json::JsonError),
+    Serde(String),
+    Validation(String),
+    Identity(crate::identity::IdentityError),
+    Crypto(String),
+}
+
+impl fmt::Display for MessageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(f, "rdv json: {error}"),
+            Self::Serde(error) => write!(f, "rdv shape: {error}"),
+            Self::Validation(error) => write!(f, "rdv validation: {error}"),
+            Self::Identity(error) => write!(f, "rdv identity: {error}"),
+            Self::Crypto(error) => write!(f, "rdv crypto: {error}"),
+        }
+    }
+}
+
+impl Error for MessageError {}
+
+impl From<json::JsonError> for MessageError {
+    fn from(value: json::JsonError) -> Self {
+        Self::Json(value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvelopeVerificationError {
+    AccountKeyMismatch {
+        expected_key_id: String,
+        actual_key_id: String,
+    },
+    BadSignature,
+    Message(MessageError),
+}
+
+impl fmt::Display for EnvelopeVerificationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AccountKeyMismatch {
+                expected_key_id,
+                actual_key_id,
+            } => write!(
+                f,
+                "account_key_mismatch: expected key_id '{expected_key_id}', got '{actual_key_id}'"
+            ),
+            Self::BadSignature => write!(f, "signed payload signature verification failed"),
+            Self::Message(error) => write!(f, "signed payload parse failed: {error}"),
+        }
+    }
+}
+
+impl Error for EnvelopeVerificationError {}

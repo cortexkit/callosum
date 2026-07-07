@@ -5,3 +5,4 @@
 {"name":"escaped-solidus","raw":"{\"s\":\"a\\/b\"}","reason":"non-minimal escape: solidus must be literal"}
 {"name":"uppercase-hex-escape","raw":"{\"s\":\"a\\u000Ab\"}","reason":"control escape hex must be lowercase"}
 {"name":"escaped-printable","raw":"{\"s\":\"\\u0061\"}","reason":"printable character must be literal, not \\u escaped"}
+{"name":"non-nfc-string","raw":"{\"name\":\"é\"}","reason":"string is not NFC-normalized"}
