@@ -14,7 +14,7 @@ modules it will expose. Build from the pinned commits:
 # in subconscious/
 cargo build --release --bin subc-core            # both machines
 # in subc-federation/
-cargo build --release -p fed-module              # both machines
+cargo build --release -p fed-module --bin fed-module --bin fed-cli  # both machines
 ```
 
 The workspaces path-dep each other as siblings (`../subconscious`,
@@ -25,65 +25,94 @@ The workspaces path-dep each other as siblings (`../subconscious`,
 One keypair per machine, generated where it will live and never copied:
 
 ```sh
-fed-module init /etc/fed/device.key
+fed-cli keygen /etc/fed/device.key
 # prints:
 #   public_key_hex: <64 hex>   ← paste into the OTHER machine's profile
 #   fingerprint:    <32 hex>   ← appears in fed:<fp>:<module> ids
 ```
 
 The key file is written `0600`. Losing it is identity loss: peers pin the
-public key, so a new key means re-exchanging profiles.
+public key, so a new key means re-exchanging profiles. `fed-module init` is a
+one-release alias for `fed-cli keygen` and prints a deprecation warning.
 
-## 3. Profiles
+## 3. Profiles + manual verification
 
-One JSON file per machine (path handed to the module via `FED_PROFILE`).
-Serving side (listens, exposes):
+`fed-cli` mutates plain JSON profiles on disk, then validates the result by
+parsing it back through the real profile loader before replacing the file.
 
-```json
-{
-  "device_key_path": "/etc/fed/device.key",
-  "listen_addr": "0.0.0.0:7841",
-  "peers": [{
-    "name": "laptop",
-    "public_key_hex": "<laptop public_key_hex>",
-    "expose": [ { "module": "stub", "tool": "stub_echo" } ],
-    "keepalive_interval_ms": 5000,
-    "bind_identity": {
-      "project_root": "/srv/fed/peer-roots/laptop",
-      "harness": "fed",
-      "session": "fed-peer-laptop"
-    }
-  }]
-}
+1. Create the serving profile on the serving machine. The first `add-peer` on a
+   missing profile needs `--device-key`; when `--address` is omitted, the CLI
+   seeds `listen_addr: 0.0.0.0:7841` so this side can accept inbound sessions.
+
+```sh
+fed-cli add-peer /etc/fed/serving-profile.json \
+  --device-key /etc/fed/device.key \
+  --name laptop \
+  --pubkey <laptop public_key_hex>
 ```
 
-Origin side (dials, consumes — `address` present means "dial this peer"):
+2. Create the origin profile on the dialing machine. Supplying `--address`
+   makes this profile dial the serving side.
 
-```json
-{
-  "device_key_path": "~/.config/fed/device.key",
-  "peers": [{
-    "name": "box",
-    "public_key_hex": "<box public_key_hex>",
-    "address": "192.0.2.67:7841",
-    "keepalive_interval_ms": 5000,
-    "bind_identity": {
-      "project_root": "/home/me/fed/peer-roots/box",
-      "harness": "fed",
-      "session": "fed-peer-box"
-    }
-  }]
-}
+```sh
+fed-cli add-peer ~/.config/fed/origin-profile.json \
+  --device-key ~/.config/fed/device.key \
+  --name box \
+  --pubkey <box public_key_hex> \
+  --address 192.0.2.67:7841
 ```
 
-Rules that bite:
-- `bind_identity.project_root` must EXIST on the machine that uses it —
-  subc validates it at route.open, so a missing directory fails calls, not
-  registration.
-- `expose` is deny-all by default; an empty list is a valid consumer-only
-  profile.
-- Exposure is per (module, tool). A tool absent from the list is invisible
-  in the peer's catalog, not merely refused.
+3. Compare the verification code out of band on BOTH machines. The two commands
+   must print the same 6×5-digit code.
+
+```sh
+fed-cli verify-code /etc/fed/serving-profile.json --peer laptop
+fed-cli verify-code ~/.config/fed/origin-profile.json --peer box
+```
+
+A swapped-key simulation is the MITM drill: if either profile pins the wrong
+public key, the codes differ. Do not confirm or expose anything until the
+operators resolve the mismatch.
+
+4. After the humans compare matching codes, mark the peer verified on both
+   machines:
+
+```sh
+fed-cli verify-code /etc/fed/serving-profile.json --peer laptop --confirm
+fed-cli verify-code ~/.config/fed/origin-profile.json --peer box --confirm
+```
+
+5. Add exposure only after both peers are verified. Before confirmation,
+   `fed-cli expose add` exits 2 and refuses the mutation.
+
+```sh
+fed-cli expose add /etc/fed/serving-profile.json \
+  --peer laptop \
+  --module stub \
+  --tool stub_echo
+```
+
+Management exposure uses the same command with `--operation usage.get` instead
+of `--tool ...`.
+
+`bind_identity.project_root` must EXIST on the machine that uses it — subc
+validates it at `route.open`, so a missing directory fails calls, not
+registration. CLI-created peers seed `bind_identity` with the current working
+directory, harness `fed`, and session `fed-peer-<name>`; edit the JSON before
+starting the daemon if a served module needs a different project root or an
+accepted harness value.
+
+The current fed-module reads the profile at startup only. Every `add-peer`,
+`verify-code --confirm`, or `expose add/remove` updates JSON on disk
+immediately, but you must restart the supervised fed-module before the new
+routing state takes effect.
+
+### Appendix — profiles are still plain JSON
+
+Profiles remain plain JSON files. `fed-cli` is a convenience + validation layer,
+not a second config format. If you need to inspect or hand-edit `listen_addr`,
+`bind_identity`, or an exposure list directly, do it in JSON and keep the file
+valid under `fed_core::profile::Profile::parse`.
 
 ## 4. Daemon config
 

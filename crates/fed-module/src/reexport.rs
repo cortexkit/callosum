@@ -15,10 +15,11 @@ use crate::subc::{to_subc_concurrency, to_subc_execution_mode, to_subc_operation
 /// True when this build can re-export the remote module through a loopback
 /// provider connection.
 ///
-/// Modules that expose tools remain re-exportable, and this build also allows
-/// modules that expose only management operations.
-pub fn reexportable(module: &RemoteModule) -> bool {
-    !module.tools.is_empty() || module.management.is_some()
+/// Unverified peers stay non-routable in both directions, so their translated
+/// snapshots never grow a local provider connection. Verified peers may
+/// re-export modules that expose tools or only management operations.
+pub fn reexportable(peer_verified: bool, module: &RemoteModule) -> bool {
+    peer_verified && (!module.tools.is_empty() || module.management.is_some())
 }
 
 /// Build the full manifest for one `fed:<peer-fingerprint>:<module>` re-export.
@@ -109,8 +110,8 @@ fn management_provider_role(management: &fed_core::catalog::ManagementSurface) -
 mod tests {
     use super::*;
     use fed_core::catalog::{
-        ManagementOp, ManagementSurface, RemoteModule, RemoteTool, WireConcurrency,
-        WireExecutionMode, WireOpKind,
+        translate_snapshot, ManagementOp, ManagementSurface, RemoteModule, RemoteTool,
+        WireConcurrency, WireExecutionMode, WireOpKind,
     };
     use serde_json::json;
     use subc_protocol::manifest::ManagementOperationKind;
@@ -149,7 +150,7 @@ mod tests {
     #[test]
     fn tools_only_module_reexports_as_tool_provider_only() {
         let module = tool_module();
-        assert!(reexportable(&module));
+        assert!(reexportable(true, &module));
 
         let manifest = reexport_manifest("peer-fp", &module);
         assert_eq!(manifest.module_id, "fed:peer-fp:aft");
@@ -169,7 +170,7 @@ mod tests {
     #[test]
     fn management_only_module_reexports_as_management_surface() {
         let module = management_only_module();
-        assert!(reexportable(&module));
+        assert!(reexportable(true, &module));
 
         let manifest = reexport_manifest("peer-fp", &module);
         assert_eq!(manifest.provides.len(), 1);
@@ -193,6 +194,7 @@ mod tests {
     fn mixed_module_reexports_only_the_tool_surface_for_now() {
         let mut module = tool_module();
         module.management = management_only_module().management;
+        assert!(reexportable(true, &module));
 
         let manifest = reexport_manifest("peer-fp", &module);
         assert_eq!(manifest.provides.len(), 1);
@@ -200,5 +202,26 @@ mod tests {
             &manifest.provides[0],
             ProviderRole::ToolProvider { tools, .. } if tools[0].name == "read"
         ));
+    }
+
+    #[test]
+    fn unverified_peer_skips_provider_builds_for_translated_modules() {
+        let body = serde_json::to_vec(&json!({
+            "modules": [{
+                "module_id": "aft",
+                "module_version": "1.2.3",
+                "concurrency": "stateless_parallel",
+                "tools": [{
+                    "name": "read",
+                    "execution_mode": "pure",
+                    "schema": { "type": "object" }
+                }]
+            }]
+        }))
+        .unwrap();
+
+        let translated = translate_snapshot(&body).unwrap();
+        assert_eq!(translated.len(), 1);
+        assert!(translated.iter().all(|module| !reexportable(false, module)));
     }
 }

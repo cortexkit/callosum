@@ -1,12 +1,12 @@
 //! The InterSUBC federation module binary.
 //!
-//! Two modes:
-//! - `fed-module init <device-key-path>`: keygen (fed-wire §13; prints the
-//!   public half + fingerprint for the operator to paste into peers).
-//! - supervised module mode (default, `--subc <connection-file>` from the
-//!   daemon): registers as `subc-federation`, opens the managed store from
-//!   HELLO_ACK, loads the profile from `FED_PROFILE` (path to profile v0
-//!   JSON), and runs the WAN endpoint + peer runtimes.
+//! Supervised module mode (default, `--subc <connection-file>` from the
+//! daemon): registers as `subc-federation`, opens the managed store from
+//! HELLO_ACK, loads the profile from `FED_PROFILE`, and runs the WAN endpoint
+//! + peer runtimes.
+//!
+//! `fed-module init <device-key-path>` remains as a one-release alias for
+//! `fed-cli keygen <device-key-path>` and prints a deprecation warning.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +17,7 @@ use std::sync::Arc;
 use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
+use fed_module::cli;
 use fed_module::runtime::{build_runtimes, run_listener, HealthState, Shared};
 use fed_module::store::FedStore;
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
@@ -37,7 +38,7 @@ const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.first().and_then(|a| a.to_str()) == Some("init") {
-        return run_init(args.get(1).map(PathBuf::from));
+        return cli::run_init_alias(args.get(1).map(PathBuf::from));
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -51,29 +52,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn run_init(path: Option<PathBuf>) -> ExitCode {
-    let Some(path) = path else {
-        eprintln!("usage: fed-module init <device-key-path>");
-        return ExitCode::FAILURE;
-    };
-    let keypair = match DeviceKeypair::generate() {
-        Ok(kp) => kp,
-        Err(e) => {
-            eprintln!("keygen failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Err(e) = keypair.save(&path) {
-        eprintln!("could not write key file: {e}");
-        return ExitCode::FAILURE;
-    }
-    // Public half + fingerprint are what the operator pastes into the OTHER
-    // machine's profile; print exactly those.
-    println!("public_key_hex: {}", keypair.public().to_hex());
-    println!("fingerprint:    {}", keypair.public().fingerprint());
-    ExitCode::SUCCESS
 }
 
 /// The supervised module: HELLO as `subc-federation`, then run federation.

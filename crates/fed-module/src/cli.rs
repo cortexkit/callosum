@@ -1,0 +1,749 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use fed_core::identity::{verification_code, DeviceKeypair, PublicKey};
+use fed_core::profile::Profile;
+use serde_json::{Map, Value};
+
+const EXIT_FAILURE: u8 = 1;
+const EXIT_UNVERIFIED: u8 = 2;
+const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:7841";
+const DEFAULT_HARNESS: &str = "fed";
+
+pub fn run_from_env() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("fed-cli: {}", err.message);
+            ExitCode::from(err.exit_code)
+        }
+    }
+}
+
+pub fn run_init_alias(path: Option<PathBuf>) -> ExitCode {
+    eprintln!("fed-module init is deprecated; use: fed-cli keygen <device-key-path>");
+    let Some(path) = path else {
+        eprintln!("usage: fed-module init <device-key-path>");
+        return ExitCode::from(EXIT_FAILURE);
+    };
+    match keygen(&path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("fed-module init: {}", err.message);
+            ExitCode::from(err.exit_code)
+        }
+    }
+}
+
+fn run(args: Vec<OsString>) -> Result<(), CliError> {
+    let Some(command) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli <keygen|fingerprint|add-peer|expose|verify-code> ...",
+        ));
+    };
+    match string_arg(command, "command")?.as_str() {
+        "keygen" => cmd_keygen(&args[1..]),
+        "fingerprint" => cmd_fingerprint(&args[1..]),
+        "add-peer" => cmd_add_peer(&args[1..]),
+        "expose" => cmd_expose(&args[1..]),
+        "verify-code" => cmd_verify_code(&args[1..]),
+        other => Err(CliError::usage(format!(
+            "unknown command '{other}' (expected keygen, fingerprint, add-peer, expose, or verify-code)"
+        ))),
+    }
+}
+
+fn cmd_keygen(args: &[OsString]) -> Result<(), CliError> {
+    if args.len() != 1 {
+        return Err(CliError::usage("usage: fed-cli keygen <device-key-path>"));
+    }
+    keygen(Path::new(&args[0]))
+}
+
+fn keygen(path: &Path) -> Result<(), CliError> {
+    let keypair = DeviceKeypair::generate()
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("keygen failed: {e}")))?;
+    keypair
+        .save(path)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not write key file: {e}")))?;
+    print_key_summary(keypair.public());
+    Ok(())
+}
+
+fn print_key_summary(public_key: PublicKey) {
+    println!("public_key_hex: {}", public_key.to_hex());
+    println!("fingerprint:    {}", public_key.fingerprint());
+}
+
+fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
+    if args.len() != 1 {
+        return Err(CliError::usage(
+            "usage: fed-cli fingerprint <key-or-profile-path>",
+        ));
+    }
+    let path = Path::new(&args[0]);
+    let fingerprint = fingerprint_for_path(path)?;
+    println!("{fingerprint}");
+    Ok(())
+}
+
+fn fingerprint_for_path(path: &Path) -> Result<String, CliError> {
+    let doc = read_json_object(path, "key or profile")?;
+    if doc.contains_key("device_key_path") {
+        return Ok(load_profile_public_key(path, &Value::Object(doc))?.fingerprint());
+    }
+    if doc.contains_key("private_key_hex") && doc.contains_key("public_key_hex") {
+        return Ok(DeviceKeypair::load(path)
+            .map_err(|e| {
+                CliError::new(
+                    EXIT_FAILURE,
+                    format!("could not load key file '{}': {e}", path.display()),
+                )
+            })?
+            .public()
+            .fingerprint());
+    }
+    Err(CliError::new(
+        EXIT_FAILURE,
+        format!(
+            "'{}' is neither a device key file nor a federation profile",
+            path.display()
+        ),
+    ))
+}
+
+fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
+    let Some(profile_path) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>]",
+        ));
+    };
+    let mut name = None;
+    let mut pubkey = None;
+    let mut address = None;
+    let mut device_key = None;
+    let mut i = 1;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--name" => {
+                name = Some(parse_string_flag(args, &mut i, "--name")?);
+            }
+            "--pubkey" => {
+                pubkey = Some(parse_string_flag(args, &mut i, "--pubkey")?);
+            }
+            "--address" => {
+                address = Some(parse_string_flag(args, &mut i, "--address")?);
+            }
+            "--device-key" => {
+                device_key = Some(parse_path_flag(args, &mut i, "--device-key")?);
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' (usage: fed-cli add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>])"
+                )));
+            }
+        }
+    }
+
+    let name = require_flag(name, "--name")?;
+    let public_key = PublicKey::from_hex(&require_flag(pubkey, "--pubkey")?).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("peer public key must be a real X25519 public key: {e}"),
+        )
+    })?;
+
+    let profile_path = Path::new(profile_path);
+    if profile_path.exists() {
+        let mut loaded = load_profile(profile_path)?;
+        normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+
+        if loaded.profile.peers.iter().any(|peer| peer.name == name) {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                format!("profile already has a peer named '{name}'"),
+            ));
+        }
+        if loaded
+            .profile
+            .peers
+            .iter()
+            .any(|peer| peer.public_key == public_key)
+        {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                format!(
+                    "profile already has a peer pinned to public key {}",
+                    public_key.to_hex()
+                ),
+            ));
+        }
+
+        let peers = peers_array_mut(&mut loaded.document)?;
+        peers.push(new_peer_value(&name, public_key, address.as_deref())?);
+        write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)
+    } else {
+        let device_key_path = device_key.ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!(
+                    "profile '{}' does not exist; pass --device-key <path> to create it",
+                    profile_path.display()
+                ),
+            )
+        })?;
+        let own_public_key = DeviceKeypair::load(&device_key_path)
+            .map_err(|e| {
+                CliError::new(
+                    EXIT_FAILURE,
+                    format!(
+                        "could not load device key '{}': {e}",
+                        device_key_path.display()
+                    ),
+                )
+            })?
+            .public();
+        let mut document = Value::Object(new_profile_document(&device_key_path));
+        if address.is_none() {
+            document
+                .as_object_mut()
+                .expect("new profile is an object")
+                .insert(
+                    "listen_addr".to_string(),
+                    Value::String(DEFAULT_LISTEN_ADDR.to_string()),
+                );
+        }
+        let peers = peers_array_mut(&mut document)?;
+        peers.push(new_peer_value(&name, public_key, address.as_deref())?);
+        write_validated_profile(profile_path, &document, own_public_key)
+    }
+}
+
+fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
+    let Some(action) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>]",
+        ));
+    };
+    let Some(profile_path) = args.get(1) else {
+        return Err(CliError::usage(
+            "usage: fed-cli expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>]",
+        ));
+    };
+    let action = string_arg(action, "action")?;
+    let profile_path = Path::new(profile_path);
+
+    let mut peer_name = None;
+    let mut module = None;
+    let mut tool = None;
+    let mut operation = None;
+    let mut i = 2;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
+            "--module" => module = Some(parse_string_flag(args, &mut i, "--module")?),
+            "--tool" => tool = Some(parse_string_flag(args, &mut i, "--tool")?),
+            "--operation" => operation = Some(parse_string_flag(args, &mut i, "--operation")?),
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' (usage: fed-cli expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>])"
+                )));
+            }
+        }
+    }
+
+    let peer_name = require_flag(peer_name, "--peer")?;
+    let module = require_flag(module, "--module")?;
+    let axis = parse_axis(tool, operation)?;
+
+    let mut loaded = load_profile(profile_path)?;
+    normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+    let peer = find_parsed_peer(&loaded.profile, &peer_name)?;
+    if !peer.verified {
+        return Err(CliError::new(
+            EXIT_UNVERIFIED,
+            format!(
+                "peer '{peer_name}' is unverified; compare fed-cli verify-code on both machines and rerun with --confirm before changing exposure"
+            ),
+        ));
+    }
+
+    let peer_obj = find_peer_object_mut(&mut loaded.document, &peer_name)?;
+    let expose = expose_array_mut(peer_obj)?;
+    match action.as_str() {
+        "add" => expose.push(axis.to_value(&module)),
+        "remove" => {
+            let before = expose.len();
+            expose.retain(|entry| !axis.matches(entry, &module));
+            if expose.len() == before {
+                return Err(CliError::new(
+                    EXIT_FAILURE,
+                    format!(
+                        "peer '{peer_name}' does not expose the requested {} on module '{module}'",
+                        axis.axis_name()
+                    ),
+                ));
+            }
+        }
+        other => {
+            return Err(CliError::usage(format!(
+                "unknown expose action '{other}' (expected add or remove)"
+            )));
+        }
+    }
+
+    write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)
+}
+
+fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
+    let Some(profile_path) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli verify-code <profile> --peer <name> [--confirm]",
+        ));
+    };
+    let profile_path = Path::new(profile_path);
+    let mut peer_name = None;
+    let mut confirm = false;
+    let mut i = 1;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
+            "--confirm" => {
+                confirm = true;
+                i += 1;
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' (usage: fed-cli verify-code <profile> --peer <name> [--confirm])"
+                )));
+            }
+        }
+    }
+
+    let mut loaded = load_profile(profile_path)?;
+    normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+    let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
+    let code = verification_code(loaded.own_public_key, peer.public_key);
+
+    if confirm {
+        let peer_obj = find_peer_object_mut(&mut loaded.document, &peer.name)?;
+        peer_obj.insert("verified".to_string(), Value::Bool(true));
+        write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)?;
+    }
+
+    println!("{code}");
+    Ok(())
+}
+
+fn new_profile_document(device_key_path: &Path) -> Map<String, Value> {
+    let mut profile = Map::new();
+    profile.insert(
+        "device_key_path".to_string(),
+        Value::String(device_key_path.to_string_lossy().into_owned()),
+    );
+    profile.insert("peers".to_string(), Value::Array(Vec::new()));
+    profile
+}
+
+fn new_peer_value(
+    name: &str,
+    public_key: PublicKey,
+    address: Option<&str>,
+) -> Result<Value, CliError> {
+    let project_root = std::env::current_dir().map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "could not determine the current directory for bind_identity.project_root: {e}"
+            ),
+        )
+    })?;
+
+    let mut peer = Map::new();
+    peer.insert("name".to_string(), Value::String(name.to_string()));
+    peer.insert(
+        "public_key_hex".to_string(),
+        Value::String(public_key.to_hex()),
+    );
+    peer.insert("verified".to_string(), Value::Bool(false));
+    if let Some(address) = address {
+        peer.insert("address".to_string(), Value::String(address.to_string()));
+    }
+    peer.insert(
+        "bind_identity".to_string(),
+        Value::Object(Map::from_iter([
+            (
+                "project_root".to_string(),
+                Value::String(project_root.to_string_lossy().into_owned()),
+            ),
+            (
+                "harness".to_string(),
+                Value::String(DEFAULT_HARNESS.to_string()),
+            ),
+            (
+                "session".to_string(),
+                Value::String(format!("fed-peer-{name}")),
+            ),
+        ])),
+    );
+    Ok(Value::Object(peer))
+}
+
+fn load_profile(path: &Path) -> Result<LoadedProfile, CliError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not read profile '{}': {e}", path.display()),
+        )
+    })?;
+    let document = Value::Object(read_json_object(path, "profile")?);
+    let own_public_key = load_profile_public_key(path, &document)?;
+    let profile = Profile::parse(&raw, own_public_key).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("profile '{}' is invalid: {e}", path.display()),
+        )
+    })?;
+    Ok(LoadedProfile {
+        document,
+        profile,
+        own_public_key,
+    })
+}
+
+fn load_profile_public_key(path: &Path, document: &Value) -> Result<PublicKey, CliError> {
+    let device_key_path = profile_device_key_path(document)?;
+    Ok(DeviceKeypair::load(&device_key_path)
+        .map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!(
+                    "could not load device key '{}' referenced by '{}': {e}",
+                    device_key_path.display(),
+                    path.display()
+                ),
+            )
+        })?
+        .public())
+}
+
+fn normalize_verified_fields(document: &mut Value, profile: &Profile) -> Result<(), CliError> {
+    let peers = peers_array_mut(document)?;
+    if peers.len() != profile.peers.len() {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "profile changed shape during parsing; refusing to rewrite it".to_string(),
+        ));
+    }
+    for (raw_peer, parsed_peer) in peers.iter_mut().zip(profile.peers.iter()) {
+        let peer_obj = raw_peer.as_object_mut().ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                "profile peers must stay JSON objects".to_string(),
+            )
+        })?;
+        peer_obj
+            .entry("verified".to_string())
+            .or_insert(Value::Bool(parsed_peer.verified));
+    }
+    Ok(())
+}
+
+fn write_validated_profile(
+    path: &Path,
+    document: &Value,
+    own_public_key: PublicKey,
+) -> Result<(), CliError> {
+    let rendered = serde_json::to_string_pretty(document)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("profile serialization failed: {e}")))?
+        + "\n";
+    Profile::parse(&rendered, own_public_key).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "refusing to write '{}': mutation failed profile validation: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    atomic_replace(path, rendered.as_bytes())
+}
+
+fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                CliError::new(
+                    EXIT_FAILURE,
+                    format!(
+                        "could not create parent directory '{}' for '{}': {e}",
+                        parent.display(),
+                        path.display()
+                    ),
+                )
+            })?;
+        }
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "profile.json".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let temp_path = parent.join(format!(".{file_name}.fed-cli-{stamp}.tmp"));
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not create temp file '{}': {e}", temp_path.display()),
+            )
+        })?;
+    if let Err(e) = file.write_all(contents).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!("could not write temp file '{}': {e}", temp_path.display()),
+        ));
+    }
+    fs::rename(&temp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "could not atomically replace '{}' with '{}': {e}",
+                path.display(),
+                temp_path.display()
+            ),
+        )
+    })
+}
+
+fn read_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not read {label} '{}': {e}", path.display()),
+        )
+    })?;
+    let value: Value = serde_json::from_str(&raw).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("{} '{}' is not valid JSON: {e}", label, path.display()),
+        )
+    })?;
+    value.as_object().cloned().ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("{} '{}' must be a JSON object", label, path.display()),
+        )
+    })
+}
+
+fn profile_device_key_path(document: &Value) -> Result<PathBuf, CliError> {
+    let device_key_path = document
+        .get("device_key_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                "profile is missing string field 'device_key_path'".to_string(),
+            )
+        })?;
+    Ok(PathBuf::from(device_key_path))
+}
+
+fn peers_array_mut(document: &mut Value) -> Result<&mut Vec<Value>, CliError> {
+    document
+        .get_mut("peers")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                "profile is missing array field 'peers'".to_string(),
+            )
+        })
+}
+
+fn expose_array_mut(peer: &mut Map<String, Value>) -> Result<&mut Vec<Value>, CliError> {
+    let entry = peer
+        .entry("expose".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    entry.as_array_mut().ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            "peer field 'expose' must be an array".to_string(),
+        )
+    })
+}
+
+fn find_parsed_peer<'a>(
+    profile: &'a Profile,
+    name: &str,
+) -> Result<&'a fed_core::profile::Peer, CliError> {
+    let mut matches = profile.peers.iter().filter(|peer| peer.name == name);
+    let Some(first) = matches.next() else {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!("profile has no peer named '{name}'"),
+        ));
+    };
+    if matches.next().is_some() {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "profile has multiple peers named '{name}'; repair the profile before using --peer"
+            ),
+        ));
+    }
+    Ok(first)
+}
+
+fn find_peer_object_mut<'a>(
+    document: &'a mut Value,
+    name: &str,
+) -> Result<&'a mut Map<String, Value>, CliError> {
+    let peers = peers_array_mut(document)?;
+    let matches: Vec<usize> = peers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, peer)| {
+            peer.get("name")
+                .and_then(Value::as_str)
+                .filter(|candidate| *candidate == name)
+                .map(|_| idx)
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Err(CliError::new(
+            EXIT_FAILURE,
+            format!("profile has no peer named '{name}'"),
+        )),
+        [idx] => peers[*idx].as_object_mut().ok_or_else(|| {
+            CliError::new(EXIT_FAILURE, format!("peer '{name}' must be a JSON object"))
+        }),
+        _ => Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "profile has multiple peers named '{name}'; repair the profile before using --peer"
+            ),
+        )),
+    }
+}
+
+fn parse_axis(tool: Option<String>, operation: Option<String>) -> Result<ExposureAxis, CliError> {
+    match (tool, operation) {
+        (Some(tool), None) => Ok(ExposureAxis::Tool(tool)),
+        (None, Some(operation)) => Ok(ExposureAxis::Operation(operation)),
+        (Some(_), Some(_)) => Err(CliError::usage("pass exactly one of --tool or --operation")),
+        (None, None) => Err(CliError::usage(
+            "missing exposure target; pass exactly one of --tool or --operation",
+        )),
+    }
+}
+
+fn parse_string_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, CliError> {
+    if *index + 1 >= args.len() {
+        return Err(CliError::usage(format!("missing value for {flag}")));
+    }
+    let value = string_arg(&args[*index + 1], flag)?;
+    *index += 2;
+    Ok(value)
+}
+
+fn parse_path_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<PathBuf, CliError> {
+    if *index + 1 >= args.len() {
+        return Err(CliError::usage(format!("missing value for {flag}")));
+    }
+    let value = PathBuf::from(&args[*index + 1]);
+    *index += 2;
+    Ok(value)
+}
+
+fn require_flag<T>(value: Option<T>, flag: &str) -> Result<T, CliError> {
+    value.ok_or_else(|| CliError::usage(format!("missing required flag {flag}")))
+}
+
+fn string_arg(arg: &OsString, label: &str) -> Result<String, CliError> {
+    arg.clone()
+        .into_string()
+        .map_err(|_| CliError::new(EXIT_FAILURE, format!("{label} must be valid UTF-8")))
+}
+
+struct LoadedProfile {
+    document: Value,
+    profile: Profile,
+    own_public_key: PublicKey,
+}
+
+#[derive(Debug)]
+struct CliError {
+    exit_code: u8,
+    message: String,
+}
+
+impl CliError {
+    fn new(exit_code: u8, message: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            message: message.into(),
+        }
+    }
+
+    fn usage(message: impl Into<String>) -> Self {
+        Self::new(EXIT_FAILURE, message)
+    }
+}
+
+enum ExposureAxis {
+    Tool(String),
+    Operation(String),
+}
+
+impl ExposureAxis {
+    fn axis_name(&self) -> &'static str {
+        match self {
+            Self::Tool(_) => "tool",
+            Self::Operation(_) => "operation",
+        }
+    }
+
+    fn to_value(&self, module: &str) -> Value {
+        match self {
+            Self::Tool(tool) => Value::Object(Map::from_iter([
+                ("module".to_string(), Value::String(module.to_string())),
+                ("tool".to_string(), Value::String(tool.clone())),
+            ])),
+            Self::Operation(operation) => Value::Object(Map::from_iter([
+                ("module".to_string(), Value::String(module.to_string())),
+                ("operation".to_string(), Value::String(operation.clone())),
+            ])),
+        }
+    }
+
+    fn matches(&self, entry: &Value, module: &str) -> bool {
+        let Some(obj) = entry.as_object() else {
+            return false;
+        };
+        if obj.get("module").and_then(Value::as_str) != Some(module) {
+            return false;
+        }
+        match self {
+            Self::Tool(tool) => obj.get("tool").and_then(Value::as_str) == Some(tool.as_str()),
+            Self::Operation(operation) => {
+                obj.get("operation").and_then(Value::as_str) == Some(operation.as_str())
+            }
+        }
+    }
+}

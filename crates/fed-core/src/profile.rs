@@ -1,4 +1,5 @@
-//! Profile v0: the deny-all-default federation config (fed-wire §13).
+//! Profile v1.5: the federation config with explicit peer verification
+//! gating (fed-wire §13).
 
 use std::{collections::HashSet, error::Error, fmt, path::PathBuf};
 
@@ -62,8 +63,13 @@ pub struct Peer {
     pub public_key: PublicKey,
     /// Absent when this peer dials us.
     pub address: Option<String>,
-    /// Deny-all default: empty = the peer may connect and call nothing.
+    /// Exposure entries as authored in the profile. Accessors apply the
+    /// verified gate on top, so an unverified peer behaves as though this list
+    /// were empty in both directions.
     pub expose: Vec<ExposeEntry>,
+    /// False until the operator compares the verification code out of band.
+    /// While false, sessions may establish but the peer is non-routable.
+    pub verified: bool,
     pub bind_identity: BindIdentityConfig,
     pub max_body_bytes: u64,
     pub max_in_flight: u64,
@@ -78,26 +84,37 @@ pub struct Peer {
 impl Peer {
     /// True iff the (module, tool) pair is exposed to this peer.
     pub fn exposes_tool(&self, module: &str, tool: &str) -> bool {
-        self.expose.iter().any(|entry| {
-            matches!(entry, ExposeEntry::Tool { module: m, tool: t } if m == module && t == tool)
-        })
+        self.verified
+            && self.expose.iter().any(|entry| {
+                matches!(entry, ExposeEntry::Tool { module: m, tool: t } if m == module && t == tool)
+            })
     }
 
     /// True iff the (module, operation) pair is exposed to this peer.
     pub fn exposes_operation(&self, module: &str, operation: &str) -> bool {
-        self.expose.iter().any(|entry| {
-            matches!(
-                entry,
-                ExposeEntry::Operation {
-                    module: m,
-                    operation: o,
-                } if m == module && o == operation
-            )
-        })
+        self.verified
+            && self.expose.iter().any(|entry| {
+                matches!(
+                    entry,
+                    ExposeEntry::Operation {
+                        module: m,
+                        operation: o,
+                    } if m == module && o == operation
+                )
+            })
     }
 
-    /// Modules with at least one exposed entry on either axis.
+    /// True when the profile names this module on either exposure axis, even if
+    /// the verified gate currently makes the peer non-routable.
+    pub fn configured_module(&self, module: &str) -> bool {
+        self.expose.iter().any(|entry| entry.module() == module)
+    }
+
+    /// Modules with at least one active exposed entry on either axis.
     pub fn exposed_modules(&self) -> HashSet<&str> {
+        if !self.verified {
+            return HashSet::new();
+        }
         self.expose.iter().map(ExposeEntry::module).collect()
     }
 }
@@ -145,6 +162,8 @@ struct RawPeer {
     address: Option<String>,
     #[serde(default)]
     expose: Vec<RawExposeEntry>,
+    #[serde(default)]
+    verified: Option<bool>,
     bind_identity: RawBindIdentity,
     #[serde(default)]
     max_body_bytes: Option<u64>,
@@ -184,6 +203,10 @@ impl Profile {
     /// Parse and validate a profile document (fed-wire §13 load validation).
     /// `own_public_key` enables the self-peering rejection; pass the loaded
     /// device key's public half.
+    ///
+    /// Compatibility rule: hand-written phase-1/phase-2 profiles that name
+    /// exposures but omit `verified` are treated as verified, with a warning, so
+    /// existing rigs remain routable until the field is written explicitly.
     pub fn parse(raw: &str, own_public_key: PublicKey) -> Result<Self, ProfileError> {
         let raw: RawProfile =
             serde_json::from_str(raw).map_err(|e| ProfileError::Parse(e.to_string()))?;
@@ -279,6 +302,18 @@ impl Profile {
                 }
             }
 
+            let verified = match peer.verified {
+                Some(verified) => verified,
+                None if !expose.is_empty() => {
+                    log::warn!(
+                        "peer '{}' has expose entries but no verified flag; treating it as verified for compatibility with hand-written phase-1/2 profiles",
+                        name
+                    );
+                    true
+                }
+                None => false,
+            };
+
             if peer.bind_identity.project_root.is_empty()
                 || peer.bind_identity.harness.is_empty()
                 || peer.bind_identity.session.is_empty()
@@ -355,6 +390,7 @@ impl Profile {
                 public_key,
                 address: peer.address,
                 expose,
+                verified,
                 bind_identity: BindIdentityConfig {
                     project_root: PathBuf::from(peer.bind_identity.project_root),
                     harness: peer.bind_identity.harness,
@@ -500,6 +536,7 @@ mod tests {
                   "name": "vps",
                   "public_key_hex": "{peer_hex}",
                   "address": "203.0.113.7:7841",
+                  "verified": true,
                   "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
                   "bind_identity": {{
                     "project_root": "/srv/fed",
@@ -538,6 +575,7 @@ mod tests {
             peer.ledger_dispatch_max_ms,
             DEFAULT_DEADLINE_MS.saturating_mul(2)
         );
+        assert!(peer.verified);
         assert!(peer.exposes_tool("stub", "stub_echo"));
         assert!(!peer.exposes_tool("stub", "stub_hidden"));
         assert!(!peer.exposes_tool("aft", "stub_echo"));
@@ -565,10 +603,66 @@ mod tests {
         let profile = Profile::parse(&json, own_key()).unwrap();
         let peer = &profile.peers[0];
         assert!(peer.expose.is_empty());
+        assert!(!peer.verified);
         assert!(!peer.exposes_tool("anything", "at_all"));
         assert!(!peer.exposes_operation("anything", "at_all"));
+        assert!(peer.exposed_modules().is_empty());
         assert!(profile.listen_addr.is_none());
         assert!(peer.address.is_none());
+    }
+
+    #[test]
+    fn missing_verified_with_expose_is_treated_as_verified_for_compatibility() {
+        let hex = peer_key_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{
+                  "name": "compat",
+                  "public_key_hex": "{hex}",
+                  "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                  "bind_identity": {{
+                    "project_root": "/srv/fed", "harness": "h", "session": "s"
+                  }}
+                }}
+              ]
+            }}"#
+        );
+
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        let peer = &profile.peers[0];
+        assert!(peer.verified);
+        assert!(peer.exposes_tool("stub", "stub_echo"));
+        assert!(peer.exposed_modules().contains("stub"));
+    }
+
+    #[test]
+    fn verified_false_peer_stays_non_routable_even_with_expose_entries() {
+        let hex = peer_key_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{
+                  "name": "locked",
+                  "public_key_hex": "{hex}",
+                  "verified": false,
+                  "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                  "bind_identity": {{
+                    "project_root": "/srv/fed", "harness": "h", "session": "s"
+                  }}
+                }}
+              ]
+            }}"#
+        );
+
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        let peer = &profile.peers[0];
+        assert!(!peer.verified);
+        assert!(peer.configured_module("stub"));
+        assert!(!peer.exposes_tool("stub", "stub_echo"));
+        assert!(peer.exposed_modules().is_empty());
     }
 
     #[test]

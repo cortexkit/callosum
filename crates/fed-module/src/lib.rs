@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cli;
 pub mod forwarder;
 pub mod ledger;
 pub mod recovery;

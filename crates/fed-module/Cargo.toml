@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "fed-module"
 path = "src/main.rs"
 
+[[bin]]
+name = "fed-cli"
+path = "src/bin/fed_cli.rs"
+
 [features]
 default = []
 fault-hooks = []

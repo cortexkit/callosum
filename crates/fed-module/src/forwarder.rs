@@ -404,7 +404,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         };
 
-        if !peer.exposed_modules().contains(call.module.as_str()) {
+        if !peer.configured_module(&call.module) {
             self.settle_refused(
                 &effect,
                 &call,
@@ -1075,7 +1075,7 @@ mod tests {
         )
     }
 
-    fn profile_with_expose(entries: &str) -> Profile {
+    fn profile_with_verified_expose(entries: &str, verified: bool) -> Profile {
         let own = fed_core::identity::DeviceKeypair::generate()
             .unwrap()
             .public();
@@ -1088,12 +1088,17 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
+                   "verified": {verified},
                    "expose": [ {entries} ],
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#
         );
         Profile::parse(&json, own).unwrap()
+    }
+
+    fn profile_with_expose(entries: &str) -> Profile {
+        profile_with_verified_expose(entries, true)
     }
 
     fn test_peer() -> Profile {
@@ -1231,6 +1236,23 @@ mod tests {
             0,
             "refused call must never touch local dispatch"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unverified_peer_with_authored_expose_is_still_refused_before_dispatch() {
+        let profile =
+            profile_with_verified_expose(r#"{ "module": "stub", "tool": "stub_echo" }"#, false);
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("unverified-refuse");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        assert!(peer.exposed_modules().is_empty());
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

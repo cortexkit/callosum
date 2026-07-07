@@ -530,6 +530,7 @@ impl PeerSession {
             peer_max_body: self.negotiated.peer_max_body_bytes,
             default_deadline_ms: peer.default_deadline_ms,
             peer_effects_v1: self.negotiated.peer_supports_effects(),
+            peer_verified: peer.verified,
             mutating_lane: Arc::clone(&self.mutating_lane),
             last_applied_generation: None,
             providers: HashMap::new(),
@@ -919,6 +920,7 @@ struct ProviderSet {
     peer_max_body: u64,
     default_deadline_ms: u64,
     peer_effects_v1: bool,
+    peer_verified: bool,
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
@@ -943,7 +945,7 @@ impl ProviderSet {
 
         let incoming: HashMap<String, &RemoteModule> = modules
             .iter()
-            .filter(|module| reexportable(module))
+            .filter(|module| reexportable(self.peer_verified, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
 

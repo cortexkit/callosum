@@ -10,6 +10,12 @@ pub const KEY_LEN: usize = 32;
 /// Hex chars in a fingerprint: first 16 bytes (128 bits) of SHA-256(pubkey).
 pub const FINGERPRINT_HEX_LEN: usize = 32;
 
+const VERIFY_CODE_GROUPS: usize = 6;
+const VERIFY_CODE_DIGITS_PER_GROUP: usize = 5;
+const VERIFY_CODE_DIGITS: usize = VERIFY_CODE_GROUPS * VERIFY_CODE_DIGITS_PER_GROUP;
+const VERIFY_CODE_MODULUS: u128 = 1_000_000_000_000_000_000_000_000_000_000;
+const VERIFY_CODE_DOMAIN: &[u8] = b"fed-verify-v1";
+
 /// A peer's authoritative identity: its 32-byte X25519 static public key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PublicKey(pub [u8; KEY_LEN]);
@@ -109,6 +115,35 @@ impl fmt::Debug for PublicKey {
     }
 }
 
+/// Short manual verification code for a pair of pinned device static keys.
+///
+/// fed-wire r4.1 hashes `fed-verify-v1 || min(pubkey_a, pubkey_b) ||
+/// max(pubkey_a, pubkey_b)`, then renders the first 20 digest bytes as a
+/// zero-padded 30-digit decimal string in 6 groups of 5 digits. Sorting makes
+/// both machines print the same code for the same pair.
+pub fn verification_code(a: PublicKey, b: PublicKey) -> String {
+    let (first, second) = if a <= b { (a, b) } else { (b, a) };
+
+    let mut hasher = Sha256::new();
+    hasher.update(VERIFY_CODE_DOMAIN);
+    hasher.update(first.0);
+    hasher.update(second.0);
+    let digest = hasher.finalize();
+
+    let value = digest[..20].iter().fold(0u128, |acc, byte| {
+        ((acc << 8) + u128::from(*byte)) % VERIFY_CODE_MODULUS
+    });
+    let digits = format!("{value:0width$}", width = VERIFY_CODE_DIGITS);
+
+    (0..VERIFY_CODE_GROUPS)
+        .map(|i| {
+            digits[i * VERIFY_CODE_DIGITS_PER_GROUP..(i + 1) * VERIFY_CODE_DIGITS_PER_GROUP]
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// This device's static keypair. The private key stays in this struct and the
 /// key file; it is never logged, serialized into errors, or sent anywhere
 /// (fed-wire I4) — Noise consumes it by reference at handshake build time.
@@ -118,7 +153,7 @@ pub struct DeviceKeypair {
 }
 
 impl DeviceKeypair {
-    /// Generate a fresh keypair using snow's key generator (used by `fed init`).
+    /// Generate a fresh keypair using snow's key generator (used by `fed-cli keygen` and the `fed-module init` compatibility alias).
     pub fn generate() -> Result<Self, IdentityError> {
         let keypair = snow::Builder::new(
             crate::transport::NOISE_PATTERN
@@ -317,6 +352,23 @@ mod tests {
             PublicKey::from_hex(&hex::encode(&pm1_alias)),
             Err(IdentityError::SmallOrderKey)
         );
+    }
+
+    #[test]
+    fn verification_code_matches_spec_test_vector() {
+        let a = PublicKey(core::array::from_fn(|i| (i + 1) as u8));
+        let b = PublicKey(core::array::from_fn(|i| 0x80u8.wrapping_add(i as u8)));
+        assert_eq!(
+            verification_code(a, b),
+            "96328 80093 81453 53119 85971 44568"
+        );
+    }
+
+    #[test]
+    fn verification_code_is_order_independent() {
+        let a = PublicKey(core::array::from_fn(|i| (i + 1) as u8));
+        let b = PublicKey(core::array::from_fn(|i| 0x80u8.wrapping_add(i as u8)));
+        assert_eq!(verification_code(a, b), verification_code(b, a));
     }
 
     #[test]

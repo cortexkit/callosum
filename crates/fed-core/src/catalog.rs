@@ -470,6 +470,7 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
+                   "verified": true,
                    "expose": [ {} ],
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
@@ -563,6 +564,32 @@ mod tests {
     fn deny_all_peer_gets_empty_snapshot() {
         let peer = peer_with_expose(&[]);
         let snapshot = build_snapshot(&local_catalog(), &peer, true);
+        assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn unverified_peer_with_authored_expose_still_gets_an_empty_snapshot() {
+        let own = DeviceKeypair::generate().unwrap().public();
+        let peer_hex = DeviceKeypair::generate().unwrap().public().to_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{
+                  "name": "p",
+                  "public_key_hex": "{peer_hex}",
+                  "verified": false,
+                  "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                  "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }}
+                }}
+              ]
+            }}"#
+        );
+
+        let mut profile = Profile::parse(&json, own).unwrap();
+        let peer = profile.peers.remove(0);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true);
+        assert!(peer.exposed_modules().is_empty());
         assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
     }
 

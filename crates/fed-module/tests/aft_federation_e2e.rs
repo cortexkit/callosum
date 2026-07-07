@@ -355,6 +355,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
             "peers": [{
                 "name": "origin",
                 "public_key_hex": origin_pub,
+                "verified": true,
                 "expose": [ { "module": "aft", "tool": "read" } ],
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
@@ -371,6 +372,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
     let mut origin_peer = json!({
         "name": "serving",
         "public_key_hex": serving_pub,
+        "verified": true,
         "address": format!("127.0.0.1:{fed_port}"),
         "keepalive_interval_ms": 1000,
         "bind_identity": {

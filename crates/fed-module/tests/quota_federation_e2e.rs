@@ -548,6 +548,7 @@ async fn start_quota_rig() -> QuotaRig {
             "peers": [{
                 "name": "origin",
                 "public_key_hex": origin_pub,
+                "verified": true,
                 "expose": [
                     { "module": QUOTA_MODULE_ID, "operation": "usage.get" }
                 ],
@@ -571,6 +572,7 @@ async fn start_quota_rig() -> QuotaRig {
             "peers": [{
                 "name": "serving",
                 "public_key_hex": serving_pub,
+                "verified": true,
                 "address": format!("127.0.0.1:{fed_port}"),
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {

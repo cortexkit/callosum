@@ -1,6 +1,6 @@
 # fed-wire — the InterSUBC peer protocol (v1 draft)
 
-**Status:** r4 — DRAFT (extends the gated r3 with the phase-2 vocabulary: ManagementSurface catalog entries + `surface` call discriminator behind `mgmt-v1`, and the design-§6.1 effect ledger — `mutating` marker, `effect_status`/`effect_status_result`, `confirmed_watermark`, §8.8 — behind `effects-v1`). r3 semantics are unchanged: an r4 peer speaking to an r3 peer emits exactly the r3 wire.
+**Status:** r4.1 — DRAFT (r4 plus the documented profile v1.5, the per-peer verified gate, and the manual verification-code derivation. r3 semantics are unchanged: an r4.1 peer speaking to an r3 peer emits exactly the r3 wire, and r4 peers remain wire-compatible with r4.1 because the new material is profile-side rather than on-wire.)
 **Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), `docs/charter.md`, `docs/phase-2-plan.md` (slice A).
 **Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding (tool + management surfaces), the at-most-once effect ledger, keepalive/partition.
 
@@ -194,13 +194,13 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 
 ### 7.2 Exposure filtering — both directions
 
-- **Before send (serving side of the future calls):** the snapshot contains **only** surfaces present in the profile's exposure allowlist for that peer — tools on the `tool` axis, management operations on the `operation` axis (r4) — and only modules with ≥ 1 exposed surface entry. The unexposed surface is not merely refused at call time; it is **invisible**.
+- **Before send (serving side of the future calls):** the snapshot contains **only** surfaces present in the profile's exposure allowlist for that peer — tools on the `tool` axis, management operations on the `operation` axis (r4) — and only modules with ≥ 1 exposed surface entry. An unverified peer's allowlist is defined as empty, so it receives an empty snapshot until the operator confirms it. The unexposed surface is not merely refused at call time; it is **invisible**.
 - **Role fidelity (r4):** the re-exported subc manifest advertises exactly the surface kinds that survived filtering — ToolProvider iff any tools, ManagementSurface iff any operations. It never advertises a role the filter emptied, and never advertises capabilities the relay cannot honor (`emits_push` is always `false` in v1: the relay drops non-terminal push frames, §8.5).
 - **Before typed decode (receiving side):** the body is handled as a **raw JSON document** (design §6.5). The receiver filters and translates — drops unknown fields, unknown `execution_mode`/`concurrency` values (dropping the whole tool / module respectively), tools with non-string names, module ids containing `:` — and only then constructs the typed local `ModuleManifest` it HELLOs into its subc. A newer peer's vocabulary cannot fail a closed-enum decode because the closed enums are only ever built from the filtered document.
 
 ### 7.3 Local re-export (behavioral requirements on the receiver)
 
-- One loopback provider connection per (peer, remote module), module id `fed:<fp>:<module_id>`, one HELLO each, under the P2 `fed:` prefix reservation (owner nonce = the fed-module's own launch nonce).
+- One loopback provider connection per (peer, remote module), module id `fed:<fp>:<module_id>`, one HELLO each, under the P2 `fed:` prefix reservation (owner nonce = the fed-module's own launch nonce). Unverified peers build **no** loopback providers even if they advertise a non-empty catalog.
 - `concurrency` is copied through (role fidelity). `trust_tier` on the re-exported manifest is **locally decided**: v0 stamps `untrusted` (conservative; a phase-2 profile knob may raise it). The remote's own trust claims are never copied.
 - Snapshot diff against current state: new module → connect + HELLO; removed module → GOODBYE + close that connection (consumers get connection-granular GOODBYE); provides-list change → P1 `catalog.update` on that module's connection; a change to a P1-frozen field (`concurrency`) → drain + re-HELLO that connection (P1 would reject it, by design).
 
@@ -242,7 +242,7 @@ Body: the request body from the origin's loopback provider route, forwarded per 
 The tool name lives **inside** the body (the v1 provider tool-call contract: `{ "name", "arguments", "progress_token"? }`). A separate tool field in the fed header would create a check-vs-use split (header says `read`, body says `bash`). Therefore:
 
 1. The serving side parses the body under the §5.0 strict-JSON rules into the typed v1 tool-call contract — `name` (string), `arguments` (object), optional `progress_token`, plus a flatten-map that preserves unknown fields. A body that fails strict parsing (including duplicate keys at any level) → `fed_bad_call` error frame, nothing forwarded.
-2. The exposure check runs against the **parsed** `name` + the profile allowlist for the session's peer (checked per call, against the *current* profile — a catalog snapshot the peer holds is never an authority for what is exposed now).
+2. The exposure check runs against the **parsed** `name` + the profile allowlist for the session's peer (checked per call, against the *current* profile — a catalog snapshot the peer holds is never an authority for what is exposed now). An unverified peer's allowlist is defined as empty here too.
 3. Not allowed → `fed_not_exposed` error frame. **The call must not touch local subc in any way** (no route open, no frame) — the charter's refusal acceptance is asserted at this boundary.
 4. Allowed → the serving side **re-serializes the parsed object** and forwards those canonical bytes on the loopback route. The checked object and the executed object are the same value by construction. Defense in depth with §5.0: strict parsing already rejects duplicate keys outright, and re-serialization guarantees that even a parser bug that let a divergent document through cannot ship bytes that differ from what was checked.
 5. `module` not in the current exposed set for that peer → `fed_unknown_module`. A tool that was exposed but has since vanished from the local module's provides-list is **not** the fed layer's problem: the call forwards and the module's own typed error passes through verbatim (P1 semantics, same as local behavior).
@@ -387,40 +387,72 @@ Post-auth resource protection is per-peer and typed (`fed_busy`, `fed_body_too_l
 
 A violation from an **authenticated** peer (oversize declared lengths, non-hello first frame, frames before negotiation, nonzero body on a bodyless type, §5.0 strict-JSON or header-schema failure, duplicate module/tool ids in a catalog, traffic outside a draining session's allowance, frame-assembly budget/buffer-cap breach) is handled fail-loud: best-effort `bye {code:"fed_protocol_violation", message:<what>}`, close session, log (within I4 limits). In-flight effects fail as session loss (§9). Violations are never silently tolerated — an authenticated peer sending garbage is a bug or a compromise, and both must surface. (A duplicate `effect` on a `call` is the one deliberate exception: it gets the typed per-call refusal `fed_duplicate_effect` (§8.2) rather than a session close, because the session's other in-flight effects are innocent.)
 
-## 13. Profile v0 (the config this protocol reads)
+## 13. Profile v1.5 (the config this protocol reads)
 
-```jsonc
-{
-  "device_key_path": "~/.config/subc/fed-device.key",   // JSON {private_key_hex, public_key_hex}, MUST be 0600 (refused otherwise)
-  "listen_addr": "0.0.0.0:7841",                         // omit on a dial-only node
-  "peers": [
-    {
-      "name": "vps-madrid",                              // display only
-      "public_key_hex": "…64 hex chars…",                // pinned static key (identity)
-      "address": "203.0.113.7:7841",                     // omit if that peer dials us
-      "expose": [ { "module": "stub", "tool": "stub_echo" },            // tool axis
-                  { "module": "quota", "operation": "usage.get" } ],     // operation axis (r4)
-                  // exactly ONE of tool/operation per entry — both or neither is a load-time validation error;
-                  // duplicate (module, axis, name) entries are validation errors; ABSENT/EMPTY list = deny-all
-      "bind_identity": {                                  // stamped on every call this peer makes here
-        "project_root": "/home/alex/fed-scratch",
-        "harness": "fed:ae216c2ef5247a3782c135efa279a3e4",
-        "session": "fed-peer"
-      },
-      "max_body_bytes": 16777216,                        // optional overrides
-      "max_in_flight": 64,
-      "keepalive_interval_ms": 15000,
-      "default_deadline_ms": 300000                      // minted on every outbound call (§8.1); range [1, 3600000]
-    }
-  ]
-}
+Profiles are plain JSON files. `fed-cli` is a convenience + validation layer,
+not a second config format; hand-authored files remain valid if they satisfy
+this section.
+
+Top-level fields:
+
+| field | type | default | constraint / meaning |
+|---|---|---|---|
+| `device_key_path` | string | required | JSON key file `{private_key_hex, public_key_hex}`; MUST be mode `0600` and the private key never leaves it |
+| `listen_addr` | string | absent | omit on a dial-only node |
+| `peers` | array<peer> | `[]` | zero or more pinned peers |
+
+Per-peer fields:
+
+| field | type | default | constraint / meaning |
+|---|---|---|---|
+| `name` | string | required | display only; never identity |
+| `public_key_hex` | string | required | 64 hex chars, decodes to 32 bytes, MUST identify a non-small-order X25519 public key |
+| `address` | string | absent | omit if that peer dials us |
+| `expose` | array<object> | `[]` | each entry is `{module, tool}` or `{module, operation}`; exactly ONE axis per entry; duplicate `(module, axis, name)` entries are invalid; absent/empty = deny-all |
+| `verified` | bool | `false` when absent | **Compatibility exception:** if `expose` is non-empty and `verified` is absent, loaders MUST treat the peer as `verified: true` and WARN so hand-written phase-1/phase-2 profiles remain routable until the field is written explicitly |
+| `bind_identity` | object | required | `project_root`, `harness`, and `session` are all required, non-empty strings; stamped onto every call that peer makes here (§8.4) |
+| `max_body_bytes` | integer | `16777216` | range `[4096, 4294967295]` |
+| `max_in_flight` | integer | `64` | range `[1, 4096]` |
+| `keepalive_interval_ms` | integer | `15000` | range `[1000, 60000]` |
+| `default_deadline_ms` | integer | `300000` | range `[1, 3600000]`; minted onto every outbound call (§8.1) |
+| `ledger_retention_grace_ms` | integer | `86400000` | optional retention grace after a peer-confirmed watermark (§8.8) |
+| `max_ledger_rows_per_peer` | integer | `4096` | minimum `1` |
+| `max_ledger_bytes_per_peer` | integer | `268435456` | minimum `4096` |
+| `ledger_dispatch_max_ms` | integer | `min(default_deadline_ms × 2, 7200000)` | range `[default_deadline_ms, 7200000]` |
+
+Validation and semantics:
+
+- **Profile load validation (fail-loud at startup):** a peer `public_key_hex` MUST decode to 32 bytes; the profile is REJECTED if any peer key equals this device's own public key (self-peering), duplicates another peer's key, or collides with another peer's **fingerprint**; X25519 low-order/small-subgroup points are rejected (the all-zero shared-secret check `snow` performs is required, not optional).
+- Deny-all default: a peer with no `expose` list can connect, exchange catalogs (receiving an **empty** snapshot from us), and call nothing. `expose` entries are structured objects, not delimited strings — no split-character ambiguity, and both fields are validated against the §7.1 identifier rules at load.
+- **Verified gate (both directions):** `verified: false` does NOT block Noise session establishment or keepalive. It only makes the exposure set behave as empty in both directions: (1) the serving side advertises no tools or management operations to that peer and refuses every forwarded call at the exposure boundary, and (2) the receiving side builds no `fed:<fp>:*` loopback providers from that peer's advertised snapshot.
+- The device private key never leaves `device_key_path` (I4); keygen is explicit (`fed-cli keygen`, with `fed-module init` as a compatibility alias), never implicit.
+- Profile reload semantics (hot vs restart) are implementation-specific, not wire; on any exposure or verification change the serving side MUST enforce the new profile on the next catalog snapshot and the next call taken under that profile (§8.3's per-call check makes stale-catalog exploitation structurally impossible).
+- **Peer removal / key change is immediate revocation:** when a reload removes a peer or changes its pinned key, the fed-module MUST immediately close all sessions for the old key (no `bye` owed — the peer is no longer trusted), tear down every `fed:<fp>:*` loopback provider connection (consumers get GOODBYE), cancel serving-side in-flight effects from that peer, and forget its catalog/generation state. The old key never completes another handshake.
+
+### 13.1 Verification code derivation (r4.1)
+
+Given the two long-term device static public keys, both operators compute the
+same short manual verification code as follows:
+
+1. Sort the two 32-byte public keys byte-wise ascending.
+2. Compute `SHA-256("fed-verify-v1" || lower_key || higher_key)`.
+3. Take the first 20 digest bytes, interpret them as a big-endian integer, and
+   reduce it modulo `10^30`.
+4. Render the result as a zero-padded 30-digit decimal string, grouped as `6 ×
+   5` digits.
+
+Test vector:
+
+```
+pubkey A (hex): 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
+pubkey B (hex): 808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
+sha256:         a66f6c12ca873029c17723848479d3f32e649ff8ce1c6bd0bc1ec4ce88f2e0a2
+verify_code:    96328 80093 81453 53119 85971 44568
 ```
 
-- Deny-all default: a peer with no `expose` list can connect, exchange catalogs (receiving an **empty** snapshot from us), and call nothing. `expose` entries are structured objects, not delimited strings — no split-character ambiguity, and both fields are validated against the §7.1 identifier rules at load.
-- **Profile load validation (fail-loud at startup):** a peer `public_key_hex` MUST be 64 hex chars decoding to 32 bytes; the profile is REJECTED if any peer key equals this device's own public key (self-peering), duplicates another peer's key, or collides with another peer's **fingerprint**; X25519 low-order/small-subgroup points are rejected (the all-zero shared-secret check `snow` performs is required, not optional). `bind_identity` is required per peer, all three fields non-empty.
-- The device private key never leaves `device_key_path` (I4); keygen happens at init (`fed init`), never implicitly.
-- Profile reload semantics (hot vs restart) are an implementation decision, not wire; on any exposure change the serving side MUST re-send its catalog snapshot and enforce the new profile on the next call (§8.3's per-call check makes stale-catalog exploitation structurally impossible).
-- **Peer removal / key change is immediate revocation:** when a reload removes a peer or changes its pinned key, the fed-module MUST immediately close all sessions for the old key (no `bye` owed — the peer is no longer trusted), tear down every `fed:<fp>:*` loopback provider connection (consumers get GOODBYE), cancel serving-side in-flight effects from that peer, and forget its catalog/generation state. The old key never completes another handshake.
+Sorting makes the code order-independent by construction: both machines print
+the same value for the same pinned-key pair. Swapping either pinned key changes
+the code.
 
 ## 14. Conformance checklist (phase-1 gate)
 

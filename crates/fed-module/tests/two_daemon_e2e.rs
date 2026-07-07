@@ -365,6 +365,7 @@ async fn start_fed_rig() -> FedRig {
             "peers": [{
                 "name": "origin",
                 "public_key_hex": origin_pub,
+                "verified": true,
                 "expose": [ { "module": "stub", "tool": "stub_echo" } ],
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
@@ -387,6 +388,7 @@ async fn start_fed_rig() -> FedRig {
             "peers": [{
                 "name": "serving",
                 "public_key_hex": serving_pub,
+                "verified": true,
                 "address": format!("127.0.0.1:{fed_port}"),
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
