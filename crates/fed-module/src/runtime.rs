@@ -205,6 +205,12 @@ impl PeerControlHandle {
 #[derive(Debug)]
 enum PeerControl {
     LiveCandidates(Vec<Candidate>),
+    /// Newly discovered candidates were persisted to the store for an already
+    /// registered peer (a static profile peer, or one discovered earlier).
+    /// Carries no payload: the ConnectionManager re-reads persisted candidates
+    /// from the store on its next loop turn; this only wakes a parked dial loop
+    /// that would otherwise sit in `awaiting_dial` until a keepalive or offer.
+    CandidatesRefreshed,
     Tombstone,
 }
 
@@ -348,12 +354,18 @@ impl RendezvousRuntime {
                 pubkey.fingerprint()
             );
         }
-        if self
+        let existing_control = self
             .peers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains_key(&pubkey)
-        {
+            .get(&pubkey)
+            .map(|entry| entry.control.clone());
+        if let Some(control) = existing_control {
+            // The peer already has a runtime (a static profile peer, or one
+            // discovered earlier). Wake it so it re-reads the candidates we just
+            // persisted — otherwise a peer that started with no dialable
+            // candidate stays parked in `awaiting_dial` forever.
+            control.send(PeerControl::CandidatesRefreshed).await;
             return;
         }
         let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
@@ -1139,6 +1151,11 @@ impl ConnectionManager {
         match command {
             PeerControl::LiveCandidates(candidates) => {
                 self.live_offers = candidates;
+                self.backoff = DIAL_BACKOFF_INITIAL;
+            }
+            PeerControl::CandidatesRefreshed => {
+                // Persisted candidates changed; reset backoff so the next loop
+                // turn re-reads them and dials without waiting out the backoff.
                 self.backoff = DIAL_BACKOFF_INITIAL;
             }
             PeerControl::Tombstone => {

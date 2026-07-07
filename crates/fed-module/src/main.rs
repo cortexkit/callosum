@@ -39,6 +39,19 @@ const MODULE_ID: &str = "subc-federation";
 const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
 
 fn main() -> ExitCode {
+    // Connection-lifecycle observability: the runtime logs control-WS,
+    // discovery, dial, and session events via the `log` facade. Without a
+    // backend these vanish, leaving an operator blind to why a peer will not
+    // connect. Default to `info` so a supervised daemon is observable out of
+    // the box; `RUST_LOG` overrides (e.g. `fed_module=debug`). CLI subcommands
+    // print to stdout directly and do not need it, but initializing once here
+    // is harmless for them.
+    let _ = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,fed_module=debug"),
+    )
+    .format_timestamp_millis()
+    .try_init();
+
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.first().and_then(|a| a.to_str()) == Some("init") {
         return cli::run_init_alias(args.get(1).map(PathBuf::from));

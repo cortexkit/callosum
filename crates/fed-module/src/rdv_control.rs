@@ -242,6 +242,11 @@ async fn run_control_session(
     send_client_message(&mut ws, &hello).await?;
     send_candidate_update(&mut ws, &shared, &mut state).await?;
     shared.health.set_rendezvous(RendezvousHealth::Connected);
+    log::info!(
+        "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
+        claims.account_id,
+        state.local_candidates.len()
+    );
 
     while let Some(message) = ws.next().await {
         let message =
@@ -367,6 +372,11 @@ where
         state.local_candidates = row.candidates;
         return Ok(());
     }
+    log::info!(
+        "rendezvous discovered peer {} with {} candidate(s)",
+        pubkey.fingerprint(),
+        row.candidates.len()
+    );
     runtime.apply_registry_row(&row).await;
     if lower_pubkey_initiates(shared.keypair.public(), pubkey) && state.requested.insert(pubkey) {
         let request = ClientMessage::ConnectRequest(ConnectRequest {
