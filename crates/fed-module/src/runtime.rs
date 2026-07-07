@@ -16,7 +16,7 @@
 //! session to the owning peer's runtime.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -32,6 +32,7 @@ use fed_core::{
         BindIdentityConfig, ExposeEntry, Peer, Profile, DEFAULT_DEADLINE_MS, DEFAULT_KEEPALIVE_MS,
         DEFAULT_LEDGER_RETENTION_GRACE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT,
         DEFAULT_MAX_LEDGER_BYTES_PER_PEER, DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+        DEFAULT_RECONNECT_GRACE_MS,
     },
     rdv::{
         choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind,
@@ -50,7 +51,7 @@ use subc_client_rs::{serve_with_handle, ModuleHandle};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot, Mutex},
+    sync::{mpsc, oneshot, Mutex, Notify, Semaphore},
     time::sleep,
 };
 use tokio_util::sync::CancellationToken;
@@ -61,7 +62,8 @@ use crate::{
     },
     ledger::{LedgerAdmission, LedgerRetention},
     recovery::{
-        pending_status_queries, spawn_reconciliation, PendingStatusQueries, StatusQueryAnswer,
+        pending_status_queries, reconcile_peer, spawn_reconciliation, PendingStatusQueries,
+        StatusQueryAnswer,
     },
     reexport::{reexport_manifest, reexportable},
     store::{FedStore, LedgerAnswer},
@@ -142,23 +144,45 @@ pub enum RendezvousHealth {
 
 #[derive(Clone, serde::Serialize)]
 pub struct PeerHealthEntry {
-    /// `dialing` | `awaiting_dial` | `established` | `closed:<reason>`
+    /// `dialing` | `awaiting_dial` | `established` | `dormant` | `closed:<reason>`
     pub tunnel: String,
     /// Unix ms of the last state transition.
     pub since_unix_ms: u64,
+    /// Unix ms of the dormant reconnect deadline, present only while dormant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_unix_ms: Option<u64>,
 }
 
 impl HealthState {
     pub fn set(&self, peer_name: &str, tunnel: impl Into<String>) {
+        self.set_with_deadline(peer_name, tunnel, None);
+    }
+
+    pub fn set_dormant(&self, peer_name: &str, deadline: Instant) {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let now_ms = unix_now_ms();
+        self.set_with_deadline(
+            peer_name,
+            "dormant",
+            Some(now_ms.saturating_add(remaining_ms)),
+        );
+    }
+
+    fn set_with_deadline(
+        &self,
+        peer_name: &str,
+        tunnel: impl Into<String>,
+        deadline_unix_ms: Option<u64>,
+    ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         peers.insert(
             peer_name.to_string(),
             PeerHealthEntry {
                 tunnel: tunnel.into(),
-                since_unix_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
+                since_unix_ms: unix_now_ms(),
+                deadline_unix_ms,
             },
         );
     }
@@ -179,9 +203,20 @@ impl HealthState {
     pub fn status(&self) -> (bool, bool) {
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
-        let up = peers.values().filter(|p| p.tunnel == "established").count();
-        (total > 0 && up == 0, up < total)
+        let available = peers
+            .values()
+            .filter(|p| p.tunnel == "established" || p.tunnel == "dormant")
+            .count();
+        let degraded = peers.values().any(|p| p.tunnel != "established");
+        (total > 0 && available == 0, degraded)
     }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Per-peer state machine handle.
@@ -454,6 +489,7 @@ fn clone_profile_peer(peer: &Peer) -> Peer {
         max_ledger_rows_per_peer: peer.max_ledger_rows_per_peer,
         max_ledger_bytes_per_peer: peer.max_ledger_bytes_per_peer,
         ledger_dispatch_max_ms: peer.ledger_dispatch_max_ms,
+        reconnect_grace_ms: peer.reconnect_grace_ms,
     }
 }
 
@@ -483,6 +519,7 @@ fn synthetic_peer_from_registry(shared: &Shared, pubkey: PublicKey, row: &Regist
         max_ledger_rows_per_peer: DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
         max_ledger_bytes_per_peer: DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
         ledger_dispatch_max_ms: DEFAULT_DEADLINE_MS.saturating_mul(2).min(7_200_000),
+        reconnect_grace_ms: DEFAULT_RECONNECT_GRACE_MS,
     }
 }
 
@@ -670,6 +707,29 @@ struct ActivePeerSession {
     handle: SessionHandle,
     task: tokio::task::JoinHandle<CloseReason>,
     carrier: CarrierKind,
+    negotiated: NegotiatedSession,
+}
+
+struct DormantPeerState {
+    since: Instant,
+    deadline: Instant,
+    negotiated: NegotiatedSession,
+    peer_incarnation: String,
+    demand_gate: Arc<DormantDemandGate>,
+}
+
+enum DormantTransition {
+    Remain(DormantPeerState),
+    Promoted(ActivePeerSession),
+    Cleared,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivationRecovery {
+    Background,
+    SynchronousDormant,
+    Skip,
 }
 
 enum ActiveEvent {
@@ -726,13 +786,57 @@ enum CarrierKind {
 
 #[derive(Clone)]
 struct PeerLinkHandle {
-    current: Arc<StdMutex<Option<SessionHandle>>>,
+    state: Arc<StdMutex<PeerLinkState>>,
+    changed: Arc<Notify>,
+}
+
+enum PeerLinkState {
+    Down,
+    Active(SessionHandle),
+    Dormant(Arc<DormantDemandGate>),
+}
+
+struct DormantDemandGate {
+    deadline: Instant,
+    permits: Arc<Semaphore>,
+    demand: Notify,
+    #[cfg(test)]
+    capacity: usize,
+}
+
+impl DormantDemandGate {
+    fn new(deadline: Instant, capacity: usize) -> Self {
+        Self {
+            deadline,
+            permits: Arc::new(Semaphore::new(capacity)),
+            demand: Notify::new(),
+            #[cfg(test)]
+            capacity,
+        }
+    }
+
+    async fn notified(&self) {
+        self.demand.notified().await;
+    }
+
+    #[cfg(test)]
+    fn parked_len(&self) -> usize {
+        self.capacity
+            .saturating_sub(self.permits.available_permits())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerLinkSendError {
+    Closed,
+    Busy,
 }
 
 impl PeerLinkHandle {
     fn new() -> Self {
         Self {
-            current: Arc::new(StdMutex::new(None)),
+            state: Arc::new(StdMutex::new(PeerLinkState::Down)),
+            changed: Arc::new(Notify::new()),
         }
     }
 
@@ -744,30 +848,93 @@ impl PeerLinkHandle {
     }
 
     fn install(&self, handle: SessionHandle) {
-        *self
-            .current
-            .lock()
-            .expect("peer link session slot poisoned") = Some(handle);
+        *self.state.lock().expect("peer link session slot poisoned") =
+            PeerLinkState::Active(handle);
+        self.changed.notify_waiters();
     }
 
     fn clear(&self) {
-        *self
-            .current
-            .lock()
-            .expect("peer link session slot poisoned") = None;
+        *self.state.lock().expect("peer link session slot poisoned") = PeerLinkState::Down;
+        self.changed.notify_waiters();
+    }
+
+    fn enter_dormant(&self, deadline: Instant, queue_capacity: usize) -> Arc<DormantDemandGate> {
+        let gate = Arc::new(DormantDemandGate::new(deadline, queue_capacity.max(1)));
+        *self.state.lock().expect("peer link session slot poisoned") =
+            PeerLinkState::Dormant(Arc::clone(&gate));
+        self.changed.notify_waiters();
+        gate
     }
 
     fn current(&self) -> Option<SessionHandle> {
-        self.current
-            .lock()
-            .expect("peer link session slot poisoned")
-            .clone()
+        match &*self.state.lock().expect("peer link session slot poisoned") {
+            PeerLinkState::Active(handle) => Some(handle.clone()),
+            PeerLinkState::Down | PeerLinkState::Dormant(_) => None,
+        }
     }
 
     async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
-        match self.current() {
-            Some(handle) => handle.send(frame).await,
-            None => Err(SessionClosed),
+        self.send_with_deadline(frame, Duration::ZERO)
+            .await
+            .map_err(|_| SessionClosed)
+    }
+
+    async fn send_with_deadline(
+        &self,
+        frame: OutboundFrame,
+        wait_budget: Duration,
+    ) -> Result<(), PeerLinkSendError> {
+        let wait_deadline = Instant::now() + wait_budget;
+        let mut parked_permit = None;
+        loop {
+            let snapshot = {
+                let state = self.state.lock().expect("peer link session slot poisoned");
+                match &*state {
+                    PeerLinkState::Down => PeerLinkSnapshot::Down,
+                    PeerLinkState::Active(handle) => PeerLinkSnapshot::Active(handle.clone()),
+                    PeerLinkState::Dormant(gate) => PeerLinkSnapshot::Dormant(Arc::clone(gate)),
+                }
+            };
+
+            match snapshot {
+                PeerLinkSnapshot::Active(handle) => {
+                    return handle
+                        .send(frame)
+                        .await
+                        .map_err(|_| PeerLinkSendError::Closed);
+                }
+                PeerLinkSnapshot::Down => return Err(PeerLinkSendError::Closed),
+                PeerLinkSnapshot::Dormant(gate) => {
+                    if parked_permit.is_none() {
+                        parked_permit = Some(
+                            Arc::clone(&gate.permits)
+                                .try_acquire_owned()
+                                .map_err(|_| PeerLinkSendError::Busy)?,
+                        );
+                    }
+                    gate.demand.notify_one();
+                    let effective_deadline = std::cmp::min(wait_deadline, gate.deadline);
+                    let now = Instant::now();
+                    if now >= effective_deadline {
+                        return if gate.deadline <= wait_deadline {
+                            Err(PeerLinkSendError::Closed)
+                        } else {
+                            Err(PeerLinkSendError::Busy)
+                        };
+                    }
+                    let changed = Arc::clone(&self.changed);
+                    tokio::select! {
+                        () = changed.notified() => {},
+                        () = sleep(effective_deadline.saturating_duration_since(now)) => {
+                            return if gate.deadline <= wait_deadline {
+                                Err(PeerLinkSendError::Closed)
+                            } else {
+                                Err(PeerLinkSendError::Busy)
+                            };
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -777,6 +944,12 @@ impl PeerLinkHandle {
             None => Err(SessionClosed),
         }
     }
+}
+
+enum PeerLinkSnapshot {
+    Down,
+    Active(SessionHandle),
+    Dormant(Arc<DormantDemandGate>),
 }
 
 struct PeerLink {
@@ -811,6 +984,10 @@ impl PeerLink {
     async fn activate_session(&self, handle: SessionHandle, negotiated: &NegotiatedSession) {
         self.providers.lock().await.configure_session(negotiated);
         self.session.install(handle);
+    }
+
+    fn enter_dormant(&self, deadline: Instant, queue_capacity: usize) -> Arc<DormantDemandGate> {
+        self.session.enter_dormant(deadline, queue_capacity)
     }
 
     async fn teardown_reachable_close(&self) {
@@ -858,17 +1035,19 @@ impl ConnectionManager {
 
     async fn run(mut self) {
         let mut active: Option<ActivePeerSession> = None;
+        let mut dormant: Option<DormantPeerState> = None;
         loop {
-            self.drain_control(&mut active).await;
+            self.drain_control(&mut active, &mut dormant).await;
             if self.runtime.shared.shutdown.is_cancelled() {
-                self.close_active_for_shutdown(active).await;
+                self.close_active_for_shutdown(active, dormant).await;
                 return;
             }
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
             if self.is_tombstoned(peer) {
-                self.close_active_for_tombstone(&mut active).await;
+                self.close_active_for_tombstone(&mut active, &mut dormant)
+                    .await;
                 self.runtime
                     .shared
                     .health
@@ -876,9 +1055,19 @@ impl ConnectionManager {
                 tokio::select! {
                     () = sleep(TOMBSTONED_BACKOFF) => {},
                     () = self.runtime.shared.shutdown.cancelled() => {
-                        self.close_active_for_shutdown(active).await;
+                        self.close_active_for_shutdown(active, dormant).await;
                         return;
                     }
+                }
+                continue;
+            }
+
+            if let Some(state) = dormant.take() {
+                match self.run_dormant_turn(state).await {
+                    DormantTransition::Remain(state) => dormant = Some(state),
+                    DormantTransition::Promoted(session) => active = Some(session),
+                    DormantTransition::Cleared => {}
+                    DormantTransition::Shutdown => return,
                 }
                 continue;
             }
@@ -899,6 +1088,7 @@ impl ConnectionManager {
 
             let current = active.as_mut().expect("active checked above");
             let current_carrier = current.carrier;
+            let current_negotiated = current.negotiated.clone();
             match wait_active_event(
                 current,
                 &mut self.runtime.accepted_rx,
@@ -908,8 +1098,12 @@ impl ConnectionManager {
             .await
             {
                 ActiveEvent::SessionClosed(reason) => {
-                    self.after_session_close(&reason, current_carrier).await;
                     active = None;
+                    if self.after_session_close(&reason, current_carrier).await
+                        == SessionCloseClass::Dormant
+                    {
+                        dormant = Some(self.enter_dormant(current_negotiated));
+                    }
                 }
                 ActiveEvent::Accepted(stream, noise) => {
                     if let Some(prepared) = self
@@ -929,11 +1123,11 @@ impl ConnectionManager {
                     active = None;
                 }
                 ActiveEvent::Control(command) => {
-                    self.apply_control(command, &mut active).await;
+                    self.apply_control(command, &mut active, &mut dormant).await;
                 }
                 ActiveEvent::ControlClosed => {}
                 ActiveEvent::Shutdown => {
-                    self.close_active_for_shutdown(active).await;
+                    self.close_active_for_shutdown(active, dormant).await;
                     return;
                 }
             }
@@ -952,6 +1146,248 @@ impl ConnectionManager {
                 false
             }
         }
+    }
+
+    fn enter_dormant(&self, negotiated: NegotiatedSession) -> DormantPeerState {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(self.peer().reconnect_grace_ms);
+        let queue_capacity = usize::try_from(negotiated.peer_max_in_flight)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let demand_gate = self.link.enter_dormant(deadline, queue_capacity);
+        self.runtime
+            .shared
+            .health
+            .set_dormant(&self.peer().name, deadline);
+        DormantPeerState {
+            since: now,
+            deadline,
+            peer_incarnation: negotiated.peer_incarnation.clone(),
+            negotiated,
+            demand_gate,
+        }
+    }
+
+    async fn run_dormant_turn(&mut self, dormant: DormantPeerState) -> DormantTransition {
+        log::trace!(
+            "peer {} has been dormant for {:?} on incarnation {}",
+            self.peer().name,
+            dormant.since.elapsed(),
+            dormant.negotiated.peer_incarnation
+        );
+        self.runtime
+            .shared
+            .health
+            .set_dormant(&self.peer().name, dormant.deadline);
+        if Instant::now() >= dormant.deadline {
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return DormantTransition::Cleared;
+        }
+
+        let candidates =
+            CandidateSet::refresh(&self.runtime.shared, self.peer(), &self.live_offers);
+        if candidates.direct.is_empty() {
+            return self.wait_dormant_without_candidates(dormant).await;
+        }
+
+        let peer = self.peer();
+        let peer_name = peer.name.clone();
+        let peer_key = peer.public_key;
+        let keypair = Arc::clone(&self.runtime.shared.keypair);
+        let raw = tokio::select! {
+            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name, &candidates.direct) => {
+                match dialed {
+                    Some(raw) => raw,
+                    None => return self.sleep_dormant_after_failed_dial(dormant).await,
+                }
+            }
+            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                match accepted {
+                    Some((stream, noise)) => RawConnection {
+                        stream,
+                        noise,
+                        local_attempt_id: None,
+                        source: CandidateSource::StaticProfile,
+                        carrier: CarrierKind::Tcp,
+                    },
+                    None => return DormantTransition::Remain(dormant),
+                }
+            }
+            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                return match command {
+                    Some(command) => self.apply_control_to_dormant(command, dormant).await,
+                    None => DormantTransition::Remain(dormant),
+                };
+            }
+            () = dormant.demand_gate.notified() => {
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                return DormantTransition::Remain(dormant);
+            }
+            () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
+                self.partition_dormant("dormant reconnect grace elapsed").await;
+                return DormantTransition::Cleared;
+            }
+            () = self.runtime.shared.shutdown.cancelled() => {
+                self.link.teardown_reachable_close().await;
+                return DormantTransition::Shutdown;
+            }
+        };
+
+        self.prepare_and_promote_dormant(dormant, raw).await
+    }
+
+    async fn wait_dormant_without_candidates(
+        &mut self,
+        dormant: DormantPeerState,
+    ) -> DormantTransition {
+        tokio::select! {
+            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                match accepted {
+                    Some((stream, noise)) => {
+                        let raw = RawConnection {
+                            stream,
+                            noise,
+                            local_attempt_id: None,
+                            source: CandidateSource::StaticProfile,
+                            carrier: CarrierKind::Tcp,
+                        };
+                        self.prepare_and_promote_dormant(dormant, raw).await
+                    }
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                match command {
+                    Some(command) => self.apply_control_to_dormant(command, dormant).await,
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            () = dormant.demand_gate.notified() => {
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                DormantTransition::Remain(dormant)
+            }
+            () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
+                self.partition_dormant("dormant reconnect grace elapsed").await;
+                DormantTransition::Cleared
+            }
+            () = self.runtime.shared.shutdown.cancelled() => {
+                self.link.teardown_reachable_close().await;
+                DormantTransition::Shutdown
+            }
+        }
+    }
+
+    async fn sleep_dormant_after_failed_dial(
+        &mut self,
+        dormant: DormantPeerState,
+    ) -> DormantTransition {
+        let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
+        let wait = self.backoff.mul_f64(jitter);
+        self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
+        let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
+        tokio::select! {
+            () = sleep(wait) => DormantTransition::Remain(dormant),
+            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                match accepted {
+                    Some((stream, noise)) => {
+                        let raw = RawConnection {
+                            stream,
+                            noise,
+                            local_attempt_id: None,
+                            source: CandidateSource::StaticProfile,
+                            carrier: CarrierKind::Tcp,
+                        };
+                        self.prepare_and_promote_dormant(dormant, raw).await
+                    }
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                match command {
+                    Some(command) => self.apply_control_to_dormant(command, dormant).await,
+                    None => DormantTransition::Remain(dormant),
+                }
+            }
+            () = dormant.demand_gate.notified() => {
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                DormantTransition::Remain(dormant)
+            }
+            () = self.runtime.shared.shutdown.cancelled() => {
+                self.link.teardown_reachable_close().await;
+                DormantTransition::Shutdown
+            }
+        }
+    }
+
+    async fn prepare_and_promote_dormant(
+        &mut self,
+        dormant: DormantPeerState,
+        raw: RawConnection,
+    ) -> DormantTransition {
+        let Some(prepared) = self.prepare_session(raw).await else {
+            return DormantTransition::Remain(dormant);
+        };
+        self.promote_dormant(dormant, prepared).await
+    }
+
+    async fn promote_dormant(
+        &mut self,
+        dormant: DormantPeerState,
+        prepared: PreparedSession,
+    ) -> DormantTransition {
+        match dormant_reconnect_recovery_mode(&dormant.peer_incarnation, &prepared.negotiated) {
+            ActivationRecovery::Skip => {
+                log::warn!(
+                    "peer {} changed incarnation during dormant reconnect; treating it as a fresh partition recovery",
+                    self.peer().name
+                );
+                self.link.teardown_reachable_close().await;
+                match self
+                    .activate_prepared_with_recovery(prepared, ActivationRecovery::Skip)
+                    .await
+                {
+                    Some(active) => DormantTransition::Promoted(active),
+                    None => DormantTransition::Cleared,
+                }
+            }
+            ActivationRecovery::SynchronousDormant => match self
+                .activate_prepared_with_recovery(prepared, ActivationRecovery::SynchronousDormant)
+                .await
+            {
+                Some(active) => DormantTransition::Promoted(active),
+                None => DormantTransition::Remain(dormant),
+            },
+            ActivationRecovery::Background => unreachable!(
+                "dormant reconnects use either synchronous recovery or skip on incarnation change"
+            ),
+        }
+    }
+
+    async fn apply_control_to_dormant(
+        &mut self,
+        command: PeerControl,
+        dormant: DormantPeerState,
+    ) -> DormantTransition {
+        let mut active = None;
+        let mut dormant = Some(dormant);
+        self.apply_control(command, &mut active, &mut dormant).await;
+        if let Some(active) = active {
+            DormantTransition::Promoted(active)
+        } else if let Some(dormant) = dormant {
+            DormantTransition::Remain(dormant)
+        } else {
+            DormantTransition::Cleared
+        }
+    }
+
+    async fn partition_dormant(&self, detail: &str) {
+        log::warn!("peer {} left dormant: {detail}", self.peer().name);
+        self.link.teardown_reachable_close().await;
+        self.runtime
+            .shared
+            .health
+            .set(&self.peer().name, "closed:dormant_grace_elapsed");
     }
 
     /// True when this device is the lower-pubkey (preferred) initiator, which is
@@ -1009,7 +1445,8 @@ impl ConnectionManager {
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                     if let Some(command) = command {
                         let mut active = None;
-                        self.apply_control(command, &mut active).await;
+                        let mut dormant = None;
+                        self.apply_control(command, &mut active, &mut dormant).await;
                     }
                     None
                 }
@@ -1031,7 +1468,8 @@ impl ConnectionManager {
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 if let Some(command) = command {
                     let mut active = None;
-                    self.apply_control(command, &mut active).await;
+                    let mut dormant = None;
+                    self.apply_control(command, &mut active, &mut dormant).await;
                 }
                 None
             }
@@ -1207,13 +1645,25 @@ impl ConnectionManager {
     }
 
     async fn activate_prepared(&mut self, prepared: PreparedSession) -> Option<ActivePeerSession> {
+        self.activate_prepared_with_recovery(prepared, ActivationRecovery::Background)
+            .await
+    }
+
+    async fn activate_prepared_with_recovery(
+        &mut self,
+        prepared: PreparedSession,
+        recovery: ActivationRecovery,
+    ) -> Option<ActivePeerSession> {
         let peer = self.peer();
-        self.runtime.shared.health.set(&peer.name, "established");
         let peer_fp = peer.public_key.fingerprint();
+        let negotiated = prepared.negotiated.clone();
+        let carrier = prepared.carrier;
+        let candidate = prepared.candidate.clone();
+        let source = prepared.source;
         let (driver, handle, events) = SessionDriver::new(
             prepared.stream,
             prepared.noise,
-            prepared.negotiated.clone(),
+            negotiated.clone(),
             prepared.ours,
         );
         let driver_task = tokio::spawn(driver.run());
@@ -1230,29 +1680,39 @@ impl ConnectionManager {
             Err(e) => log::error!("send-log session watermark load failed: {e}"),
         }
 
-        self.recovery_barrier(&peer_fp, &prepared.negotiated).await;
-        self.link
-            .activate_session(handle.clone(), &prepared.negotiated)
-            .await;
-
         let pending_status = Arc::clone(&self.link.pending_status);
-        let recovery_task = if prepared.negotiated.peer_supports_effects() {
-            Some(spawn_reconciliation(
-                Arc::clone(&self.runtime.shared.store),
-                peer_fp,
-                handle.clone(),
-                Arc::clone(&pending_status),
-            ))
+        let (barrier_tx, startup_barrier) = if recovery == ActivationRecovery::SynchronousDormant {
+            let (tx, rx) = oneshot::channel();
+            (
+                Some(tx),
+                Some(StartupBarrier {
+                    done: rx,
+                    pending_status: Arc::clone(&pending_status),
+                }),
+            )
         } else {
-            None
+            (None, None)
         };
+
+        let recovery_task =
+            if recovery == ActivationRecovery::Background && negotiated.peer_supports_effects() {
+                Some(spawn_reconciliation(
+                    Arc::clone(&self.runtime.shared.store),
+                    peer_fp.clone(),
+                    handle.clone(),
+                    Arc::clone(&pending_status),
+                ))
+            } else {
+                None
+            };
 
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
             peer: Arc::clone(&self.runtime.peer),
-            negotiated: prepared.negotiated,
+            negotiated: negotiated.clone(),
             handle: handle.clone(),
             link: Arc::clone(&self.link),
+            startup_barrier,
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
         };
         let task = tokio::spawn(async move {
@@ -1263,38 +1723,80 @@ impl ConnectionManager {
             driver_task.abort();
             reason
         });
+
+        match recovery {
+            ActivationRecovery::SynchronousDormant => {
+                self.recovery_barrier(&peer_fp, &negotiated, Some(handle.clone()))
+                    .await;
+            }
+            ActivationRecovery::Background | ActivationRecovery::Skip => {
+                self.recovery_barrier(&peer_fp, &negotiated, None).await;
+            }
+        }
+        self.link
+            .activate_session(handle.clone(), &negotiated)
+            .await;
+        if let Some(tx) = barrier_tx {
+            let _ = tx.send(());
+        }
+        self.runtime.shared.health.set(&peer.name, "established");
+
         self.backoff = DIAL_BACKOFF_INITIAL;
-        self.winning_transport = Some(prepared.source);
+        self.winning_transport = Some(source);
         Some(ActivePeerSession {
-            candidate: prepared.candidate,
+            candidate,
             handle,
             task,
-            carrier: prepared.carrier,
+            carrier,
+            negotiated,
         })
     }
 
-    async fn recovery_barrier(&self, _peer_fp: &str, _negotiated: &NegotiatedSession) {
+    async fn recovery_barrier(
+        &self,
+        peer_fp: &str,
+        negotiated: &NegotiatedSession,
+        handle: Option<SessionHandle>,
+    ) {
         let _guard = self.link.recovery_lock.lock().await;
-        // Keep this lock as the ordering point for future reconnect
-        // reconciliation. It is empty for now, but it must run before a
-        // reconnected PeerSession sends the initial catalog snapshot or any
-        // other traffic.
+        if negotiated.peer_supports_effects() {
+            if let Some(handle) = handle {
+                reconcile_peer(
+                    Arc::clone(&self.runtime.shared.store),
+                    peer_fp.to_string(),
+                    handle,
+                    Arc::clone(&self.link.pending_status),
+                )
+                .await;
+            }
+        }
+        // Future reconnect reconciliation work extends this ordering point. It
+        // must remain before a dormant re-export can send catalog or call
+        // traffic on the newly installed session.
     }
 
-    async fn after_session_close(&self, reason: &CloseReason, carrier: CarrierKind) {
-        match classify_close(reason, carrier) {
+    async fn after_session_close(
+        &self,
+        reason: &CloseReason,
+        carrier: CarrierKind,
+    ) -> SessionCloseClass {
+        let class = classify_close(reason, carrier);
+        match class {
             SessionCloseClass::Partition | SessionCloseClass::Graceful => {
                 self.link.teardown_reachable_close().await;
             }
-            SessionCloseClass::Dormant => {
-                unreachable!("dormant close classification is reserved for the relay carrier slice")
-            }
+            SessionCloseClass::Dormant => {}
         }
+        class
     }
 
-    async fn drain_control(&mut self, active: &mut Option<ActivePeerSession>) {
+    async fn drain_control(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
         while let Ok(command) = self.runtime.control_rx.try_recv() {
-            self.apply_control(command, active).await;
+            self.apply_control(command, active, dormant).await;
         }
     }
 
@@ -1302,6 +1804,7 @@ impl ConnectionManager {
         &mut self,
         command: PeerControl,
         active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
     ) {
         match command {
             PeerControl::LiveCandidates(candidates) => {
@@ -1314,14 +1817,21 @@ impl ConnectionManager {
                 self.backoff = DIAL_BACKOFF_INITIAL;
             }
             PeerControl::Tombstone => {
-                self.close_active_for_tombstone(active).await;
+                self.close_active_for_tombstone(active, dormant).await;
                 let name = self.peer().name.clone();
                 self.runtime.shared.health.set(&name, "closed:tombstoned");
             }
         }
     }
 
-    async fn close_active_for_tombstone(&mut self, active: &mut Option<ActivePeerSession>) {
+    async fn close_active_for_tombstone(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        if dormant.take().is_some() {
+            self.link.teardown_reachable_close().await;
+        }
         if let Some(active) = active.take() {
             let carrier = active.carrier;
             let _ = active.handle.bye(TOMBSTONE_BYE).await;
@@ -1335,7 +1845,14 @@ impl ConnectionManager {
         }
     }
 
-    async fn close_active_for_shutdown(self, active: Option<ActivePeerSession>) {
+    async fn close_active_for_shutdown(
+        self,
+        active: Option<ActivePeerSession>,
+        dormant: Option<DormantPeerState>,
+    ) {
+        if dormant.is_some() {
+            self.link.teardown_reachable_close().await;
+        }
         if let Some(active) = active {
             let carrier = active.carrier;
             let _ = active.handle.bye(SHUTDOWN_BYE).await;
@@ -1358,7 +1875,8 @@ impl ConnectionManager {
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 if let Some(command) = command {
                     let mut active = None;
-                    self.apply_control(command, &mut active).await;
+                    let mut dormant = None;
+                    self.apply_control(command, &mut active, &mut dormant).await;
                 }
             }
             () = self.runtime.shared.shutdown.cancelled() => {}
@@ -1377,13 +1895,29 @@ fn mint_connection_attempt_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-fn classify_close(reason: &CloseReason, _carrier: CarrierKind) -> SessionCloseClass {
+fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseClass {
     match reason {
         CloseReason::LocalBye { code } | CloseReason::PeerBye { code } if code == SHUTDOWN_BYE => {
             SessionCloseClass::Graceful
         }
-        CloseReason::TransportClosed { .. } => SessionCloseClass::Partition,
+        CloseReason::TransportClosed { code: Some(4000) } => match carrier {
+            CarrierKind::RelayWs => SessionCloseClass::Dormant,
+            CarrierKind::Tcp => {
+                unreachable!("TCP sessions cannot carry WebSocket dormant close code 4000")
+            }
+        },
         _ => SessionCloseClass::Partition,
+    }
+}
+
+fn dormant_reconnect_recovery_mode(
+    previous_incarnation: &str,
+    negotiated: &NegotiatedSession,
+) -> ActivationRecovery {
+    if negotiated.peer_incarnation == previous_incarnation {
+        ActivationRecovery::SynchronousDormant
+    } else {
+        ActivationRecovery::Skip
     }
 }
 
@@ -1404,12 +1938,18 @@ async fn send_bye_frame(
 }
 
 /// One established, negotiated session's composition state.
+struct StartupBarrier {
+    done: oneshot::Receiver<()>,
+    pending_status: PendingStatusQueries,
+}
+
 struct PeerSession {
     shared: Arc<Shared>,
     peer: Arc<Peer>,
     negotiated: NegotiatedSession,
     handle: SessionHandle,
     link: Arc<PeerLink>,
+    startup_barrier: Option<StartupBarrier>,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
 }
 
@@ -1492,7 +2032,8 @@ impl PeerSession {
         &self.peer
     }
 
-    async fn run(&self, mut events: mpsc::Receiver<SessionEvent>) -> CloseReason {
+    async fn run(mut self, mut events: mpsc::Receiver<SessionEvent>) -> CloseReason {
+        let startup_barrier = self.startup_barrier.take();
         let peer = self.peer();
         let fingerprint = peer.public_key.fingerprint();
         let close_reason: CloseReason;
@@ -1531,6 +2072,17 @@ impl PeerSession {
             fwd_out_tx,
         ));
 
+        let mut buffered_events = VecDeque::new();
+        if let Some(barrier) = startup_barrier {
+            if let Some(reason) = self
+                .wait_for_startup_barrier(&mut events, &mut buffered_events, barrier)
+                .await
+            {
+                forwarder.shutdown();
+                return reason;
+            }
+        }
+
         // Initial exposed-catalog snapshot (§7.1).
         let mut last_sent_generation: Option<u64> = None;
         self.send_snapshot(&mut last_sent_generation).await;
@@ -1539,29 +2091,24 @@ impl PeerSession {
         catalog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
+            if let Some(event) = buffered_events.pop_front() {
+                if let Some(reason) = self
+                    .handle_session_event(Some(event), &forwarder, &retention)
+                    .await
+                {
+                    close_reason = reason;
+                    break;
+                }
+                continue;
+            }
             tokio::select! {
                 event = events.recv() => {
-                    match event {
-                        Some(SessionEvent::Frame(frame)) => {
-                            self.on_frame(frame, &forwarder, &retention).await;
-                        }
-                        Some(SessionEvent::Watermark(watermark)) => {
-                            retention.note_watermark(&watermark);
-                        }
-                        Some(SessionEvent::Closed(reason)) => {
-                            log::info!("session with {} closed: {reason:?}", self.peer().name);
-                            self.shared
-                                .health
-                                .set(&self.peer().name, format!("closed:{reason:?}"));
-                            close_reason = reason;
-                            break;
-                        }
-                        None => {
-                            close_reason = CloseReason::LocalBye {
-                                code: SHUTDOWN_BYE.to_string(),
-                            };
-                            break;
-                        }
+                    if let Some(reason) = self
+                        .handle_session_event(event, &forwarder, &retention)
+                        .await
+                    {
+                        close_reason = reason;
+                        break;
                     }
                 }
                 // Serving side → wire: forwarder terminals.
@@ -1610,6 +2157,105 @@ impl PeerSession {
         // is torn down by ConnectionManager after it classifies the close.
         forwarder.shutdown();
         close_reason
+    }
+
+    async fn wait_for_startup_barrier(
+        &self,
+        events: &mut mpsc::Receiver<SessionEvent>,
+        buffered_events: &mut VecDeque<SessionEvent>,
+        mut barrier: StartupBarrier,
+    ) -> Option<CloseReason> {
+        loop {
+            tokio::select! {
+                _ = &mut barrier.done => return None,
+                event = events.recv() => match event {
+                    Some(SessionEvent::Frame(frame)) => {
+                        if let Some(frame) = self.route_startup_frame(frame, &barrier.pending_status).await {
+                            buffered_events.push_back(SessionEvent::Frame(frame));
+                        }
+                    }
+                    Some(SessionEvent::Watermark(watermark)) => {
+                        buffered_events.push_back(SessionEvent::Watermark(watermark));
+                    }
+                    Some(SessionEvent::Closed(reason)) => {
+                        log::info!("session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
+                        self.shared
+                            .health
+                            .set(&self.peer().name, format!("closed:{reason:?}"));
+                        return Some(reason);
+                    }
+                    None => {
+                        return Some(CloseReason::LocalBye {
+                            code: SHUTDOWN_BYE.to_string(),
+                        });
+                    }
+                },
+                () = self.shared.shutdown.cancelled() => {
+                    let _ = self.handle.bye(SHUTDOWN_BYE).await;
+                    return Some(CloseReason::LocalBye {
+                        code: SHUTDOWN_BYE.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    async fn route_startup_frame(
+        &self,
+        frame: FedFrame,
+        pending_status: &PendingStatusQueries,
+    ) -> Option<FedFrame> {
+        if let FedHeader::EffectStatusResult {
+            effect,
+            status,
+            k,
+            body_omitted,
+            ledger_complete,
+        } = &frame.header
+        {
+            if let Some(answer) = StatusQueryAnswer::from_wire(
+                *status,
+                *k,
+                *body_omitted,
+                *ledger_complete,
+                frame.body.clone(),
+            ) {
+                if let Some(reply) = pending_status.lock().await.remove(effect) {
+                    let _ = reply.send(answer);
+                }
+            }
+            None
+        } else {
+            Some(frame)
+        }
+    }
+
+    async fn handle_session_event(
+        &self,
+        event: Option<SessionEvent>,
+        forwarder: &Arc<Forwarder<PeerDispatch>>,
+        retention: &Arc<LedgerRetention>,
+    ) -> Option<CloseReason> {
+        match event {
+            Some(SessionEvent::Frame(frame)) => {
+                self.on_frame(frame, forwarder, retention).await;
+                None
+            }
+            Some(SessionEvent::Watermark(watermark)) => {
+                retention.note_watermark(&watermark);
+                None
+            }
+            Some(SessionEvent::Closed(reason)) => {
+                log::info!("session with {} closed: {reason:?}", self.peer().name);
+                self.shared
+                    .health
+                    .set(&self.peer().name, format!("closed:{reason:?}"));
+                Some(reason)
+            }
+            None => Some(CloseReason::LocalBye {
+                code: SHUTDOWN_BYE.to_string(),
+            }),
+        }
     }
 
     /// Build + send the exposed snapshot if the local catalog moved (or
@@ -2260,22 +2906,25 @@ impl ReexportHandler {
             watermark.as_ref(),
             self.deadline_ms,
         );
-        if self
+        if let Err(error) = self
             .session
-            .send(OutboundFrame {
-                header_json: header,
-                body,
-            })
+            .send_with_deadline(
+                OutboundFrame {
+                    header_json: header,
+                    body,
+                },
+                Duration::from_millis(self.deadline_ms),
+            )
             .await
-            .is_err()
         {
             self.outbound.lock().await.remove(&effect);
-            return self.ambiguous_error(
-                mutating,
-                &effect,
-                "fed_partition",
-                "session to peer is down",
-            );
+            let (code, message) = match error {
+                PeerLinkSendError::Closed => ("fed_partition", "session to peer is down"),
+                PeerLinkSendError::Busy => {
+                    ("fed_busy", "peer reconnect queue is full or timed out")
+                }
+            };
+            return self.ambiguous_error(mutating, &effect, code, message);
         }
         #[cfg(any(test, feature = "fault-hooks"))]
         if mutating {
@@ -3007,7 +3656,7 @@ mod tests {
                     right_params,
                 );
                 (
-                    Box::new(left_stream),
+                    Box::new(left_stream) as BoxedSessionStream,
                     left_noise,
                     left_negotiated,
                     left_params,
@@ -3040,7 +3689,7 @@ mod tests {
                     right_params,
                 );
                 (
-                    Box::new(left_stream),
+                    Box::new(left_stream) as BoxedSessionStream,
                     left_noise,
                     left_negotiated.unwrap(),
                     left_params,
@@ -3122,7 +3771,8 @@ mod tests {
         params: HelloParams,
         initiator_pubkey: PublicKey,
     ) -> ActivePeerSession {
-        let (driver, handle, events) = SessionDriver::new(stream, noise, negotiated, params);
+        let (driver, handle, events) =
+            SessionDriver::new(stream, noise, negotiated.clone(), params);
         let candidate = SessionCandidate {
             is_rekey_replacement: false,
             connection_attempt_id_hex: None,
@@ -3133,6 +3783,7 @@ mod tests {
             handle,
             task: close_task(driver, events),
             carrier: CarrierKind::Tcp,
+            negotiated,
         }
     }
 
@@ -3303,11 +3954,165 @@ mod tests {
         );
         assert_eq!(
             classify_close(
-                &CloseReason::TransportClosed { code: Some(4000) },
+                &CloseReason::Transport {
+                    what: "io reset".to_string()
+                },
                 CarrierKind::RelayWs,
             ),
             SessionCloseClass::Partition
         );
+        for code in [None, Some(1000), Some(4001), Some(4008)] {
+            assert_eq!(
+                classify_close(&CloseReason::TransportClosed { code }, CarrierKind::RelayWs),
+                SessionCloseClass::Partition,
+                "relay close code {code:?} must fail closed"
+            );
+        }
+        assert_eq!(
+            classify_close(
+                &CloseReason::TransportClosed { code: Some(4000) },
+                CarrierKind::RelayWs,
+            ),
+            SessionCloseClass::Dormant
+        );
+        assert!(
+            std::panic::catch_unwind(|| classify_close(
+                &CloseReason::TransportClosed { code: Some(4000) },
+                CarrierKind::Tcp,
+            ))
+            .is_err(),
+            "a forged TCP close code 4000 must fail loud"
+        );
+    }
+
+    fn negotiated_for_incarnation(incarnation: &str) -> NegotiatedSession {
+        NegotiatedSession {
+            version: 1,
+            peer_max_body_bytes: 16 * 1024 * 1024,
+            peer_max_in_flight: 64,
+            peer_keepalive_interval_ms: 1_000,
+            peer_incarnation: incarnation.to_string(),
+            peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
+            peer_connection_attempt_id: None,
+        }
+    }
+
+    fn outbound_catalog(generation: u64) -> OutboundFrame {
+        OutboundFrame {
+            header_json: catalog_header(generation),
+            body: Vec::new(),
+        }
+    }
+
+    async fn wait_for_parked(gate: &DormantDemandGate, expected: usize) {
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if gate.parked_len() == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("parked demand count did not reach expected value");
+    }
+
+    #[test]
+    fn dormant_health_is_degraded_not_failing() {
+        let health = HealthState::default();
+        health.set_dormant("peer-a", Instant::now() + Duration::from_secs(30));
+        assert_eq!(health.status(), (false, true));
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot["peers"]["peer-a"]["tunnel"], "dormant");
+        assert!(snapshot["peers"]["peer-a"]["deadline_unix_ms"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn dormant_peer_link_parks_demand_and_caps_queue() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let link = PeerLinkHandle::new();
+        let gate = link.enter_dormant(Instant::now() + Duration::from_secs(5), 2);
+
+        let first = tokio::spawn({
+            let link = link.clone();
+            async move {
+                link.send_with_deadline(outbound_catalog(101), Duration::from_secs(2))
+                    .await
+            }
+        });
+        let second = tokio::spawn({
+            let link = link.clone();
+            async move {
+                link.send_with_deadline(outbound_catalog(102), Duration::from_secs(2))
+                    .await
+            }
+        });
+        wait_for_parked(&gate, 2).await;
+
+        let overflow = link
+            .send_with_deadline(outbound_catalog(103), Duration::from_secs(2))
+            .await;
+        assert_eq!(overflow, Err(PeerLinkSendError::Busy));
+        assert_eq!(gate.parked_len(), 2, "overflow must not grow the queue");
+
+        link.install(harness.handle.clone());
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let one = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let two = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let mut generations = [one, two]
+            .into_iter()
+            .map(|frame| match frame.header {
+                FedHeader::Catalog { generation } => generation,
+                other => panic!("expected catalog frame after dormant replay, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        generations.sort_unstable();
+        assert_eq!(generations, vec![101, 102]);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn dormant_clear_fails_parked_demand() {
+        let link = PeerLinkHandle::new();
+        let gate = link.enter_dormant(Instant::now() + Duration::from_secs(5), 1);
+        let parked = tokio::spawn({
+            let link = link.clone();
+            async move {
+                link.send_with_deadline(outbound_catalog(201), Duration::from_secs(2))
+                    .await
+            }
+        });
+        wait_for_parked(&gate, 1).await;
+        link.clear();
+        assert_eq!(parked.await.unwrap(), Err(PeerLinkSendError::Closed));
+    }
+
+    #[test]
+    fn bumped_incarnation_skips_dormant_recovery_and_leaves_sent_effect_unsettled() {
+        let same = negotiated_for_incarnation(INC_B);
+        assert_eq!(
+            dormant_reconnect_recovery_mode(INC_B, &same),
+            ActivationRecovery::SynchronousDormant
+        );
+        let bumped = negotiated_for_incarnation("bumped-incarnation");
+        assert_eq!(
+            dormant_reconnect_recovery_mode(INC_B, &bumped),
+            ActivationRecovery::Skip
+        );
+
+        let dir = temp_dir("incarnation-skip");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        store
+            .send_log_intent("peer-incarnation", &effect, "remote", "mutate")
+            .unwrap();
+        store.send_log_mark_sent(&effect).unwrap();
+        assert_eq!(store.send_log_get(&effect).unwrap().unwrap().state, "sent");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn call_body(name: &str) -> Vec<u8> {

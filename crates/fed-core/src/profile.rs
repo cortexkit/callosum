@@ -19,6 +19,8 @@ pub const MAX_DEADLINE_MS: u64 = 3_600_000;
 pub const MIN_LEDGER_ROWS_PER_PEER: u64 = 1;
 pub const MIN_LEDGER_BYTES_PER_PEER: u64 = 4096;
 pub const MAX_LEDGER_DISPATCH_MAX_MS: u64 = 7_200_000;
+pub const MIN_RECONNECT_GRACE_MS: u64 = 1_000;
+pub const MAX_RECONNECT_GRACE_MS: u64 = 300_000;
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_IN_FLIGHT: u64 = 64;
@@ -27,6 +29,7 @@ pub const DEFAULT_DEADLINE_MS: u64 = 300_000;
 pub const DEFAULT_LEDGER_RETENTION_GRACE_MS: u64 = 86_400_000;
 pub const DEFAULT_MAX_LEDGER_ROWS_PER_PEER: u64 = 4096;
 pub const DEFAULT_MAX_LEDGER_BYTES_PER_PEER: u64 = 268_435_456;
+pub const DEFAULT_RECONNECT_GRACE_MS: u64 = 90_000;
 
 /// Identifier rules from fed-wire §7.1, applied to module ids and tool names:
 /// 1–128 bytes of printable ASCII, no `:`, `.`, or whitespace.
@@ -89,6 +92,7 @@ pub struct Peer {
     pub max_ledger_rows_per_peer: u64,
     pub max_ledger_bytes_per_peer: u64,
     pub ledger_dispatch_max_ms: u64,
+    pub reconnect_grace_ms: u64,
 }
 
 impl Peer {
@@ -201,6 +205,8 @@ struct RawPeer {
     max_ledger_bytes_per_peer: Option<u64>,
     #[serde(default)]
     ledger_dispatch_max_ms: Option<u64>,
+    #[serde(default)]
+    reconnect_grace_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -404,6 +410,13 @@ impl Profile {
                 default_deadline_ms,
                 MAX_LEDGER_DISPATCH_MAX_MS,
             )?;
+            let reconnect_grace_ms = range(
+                "reconnect_grace_ms",
+                peer.reconnect_grace_ms
+                    .unwrap_or(DEFAULT_RECONNECT_GRACE_MS),
+                MIN_RECONNECT_GRACE_MS,
+                MAX_RECONNECT_GRACE_MS,
+            )?;
 
             peers.push(Peer {
                 name: peer.name,
@@ -424,6 +437,7 @@ impl Profile {
                 max_ledger_rows_per_peer,
                 max_ledger_bytes_per_peer,
                 ledger_dispatch_max_ms,
+                reconnect_grace_ms,
             });
         }
 
@@ -624,6 +638,7 @@ mod tests {
             peer.ledger_dispatch_max_ms,
             DEFAULT_DEADLINE_MS.saturating_mul(2)
         );
+        assert_eq!(peer.reconnect_grace_ms, DEFAULT_RECONNECT_GRACE_MS);
         assert!(peer.verified);
         assert!(peer.exposes_tool("stub", "stub_echo"));
         assert!(!peer.exposes_tool("stub", "stub_hidden"));
@@ -982,6 +997,8 @@ mod tests {
                 "ledger_dispatch_max_ms",
                 r#""default_deadline_ms": 2000, "ledger_dispatch_max_ms": 1999"#,
             ),
+            ("reconnect_grace_ms", r#""reconnect_grace_ms": 999"#),
+            ("reconnect_grace_ms", r#""reconnect_grace_ms": 300001"#),
         ] {
             let hex = peer_key_hex();
             let json = format!(

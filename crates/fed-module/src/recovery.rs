@@ -81,7 +81,7 @@ pub(crate) fn spawn_reconciliation(
     })
 }
 
-async fn reconcile_peer(
+pub(crate) async fn reconcile_peer(
     store: Arc<FedStore>,
     peer_fp: String,
     handle: SessionHandle,
