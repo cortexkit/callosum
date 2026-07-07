@@ -391,10 +391,15 @@ receives its own row's delta too — that is how a device learns its
 server-observed public candidate).
 
 **Candidate provenance (dual-stack fix).** Every stamped candidate
-carries `provenance`: `"observed"` (the DO stamped it from the WS source
-IP — the authoritative anti-spoof anchor) or `"self_reported"` (from the
+carries `provenance` (a MANDATORY field on every candidate kind,
+including `relay`): `"observed"` (DO-authoritative — the DO stamped it
+from the WS source IP, or synthesized it, as with the always-present
+`relay` candidate; the anti-spoof anchor) or `"self_reported"` (from the
 device's `public_candidates`/`lan_candidates`, recorded with syntactic
-hygiene ONLY — no reachability validation). Self-reporting is safe by
+hygiene ONLY — no reachability validation). The `relay` candidate is
+DO-synthesized and therefore `"observed"`; provenance never affects the
+`lan → public → relay` dial ORDER (§6.5), only the `observed`-before-
+`self_reported` ordering WITHIN the public class. Self-reporting is safe by
 construction: the dialer's §6.5.1 hygiene bounds WHERE a dial goes, the
 ~2 s per-candidate timeout bounds cost, and the Noise handshake pins WHO
 must answer — a wrong or malicious self-reported address times out or
