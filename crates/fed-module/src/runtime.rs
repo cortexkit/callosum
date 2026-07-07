@@ -41,7 +41,8 @@ use fed_core::{
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
         effect_status_result_header, exchange_hello, CloseReason, HelloParams, NegotiatedSession,
-        OutboundFrame, SessionDriver, SessionEvent, SessionHandle, SUPPORTED_FEATURES,
+        OutboundFrame, SessionClosed, SessionDriver, SessionEvent, SessionHandle,
+        SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -651,6 +652,7 @@ struct RawConnection {
     noise: NoiseSession,
     local_attempt_id: Option<String>,
     source: CandidateSource,
+    carrier: CarrierKind,
 }
 
 struct PreparedSession {
@@ -660,12 +662,14 @@ struct PreparedSession {
     ours: HelloParams,
     candidate: SessionCandidate,
     source: CandidateSource,
+    carrier: CarrierKind,
 }
 
 struct ActivePeerSession {
     candidate: SessionCandidate,
     handle: SessionHandle,
     task: tokio::task::JoinHandle<CloseReason>,
+    carrier: CarrierKind,
 }
 
 enum ActiveEvent {
@@ -713,8 +717,122 @@ enum SessionCloseClass {
     Graceful,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarrierKind {
+    Tcp,
+    #[allow(dead_code)]
+    RelayWs,
+}
+
+#[derive(Clone)]
+struct PeerLinkHandle {
+    current: Arc<StdMutex<Option<SessionHandle>>>,
+}
+
+impl PeerLinkHandle {
+    fn new() -> Self {
+        Self {
+            current: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_session(handle: SessionHandle) -> Self {
+        let link = Self::new();
+        link.install(handle);
+        link
+    }
+
+    fn install(&self, handle: SessionHandle) {
+        *self
+            .current
+            .lock()
+            .expect("peer link session slot poisoned") = Some(handle);
+    }
+
+    fn clear(&self) {
+        *self
+            .current
+            .lock()
+            .expect("peer link session slot poisoned") = None;
+    }
+
+    fn current(&self) -> Option<SessionHandle> {
+        self.current
+            .lock()
+            .expect("peer link session slot poisoned")
+            .clone()
+    }
+
+    async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
+        match self.current() {
+            Some(handle) => handle.send(frame).await,
+            None => Err(SessionClosed),
+        }
+    }
+
+    async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
+        match self.current() {
+            Some(handle) => handle.set_watermark(watermark).await,
+            None => Err(SessionClosed),
+        }
+    }
+}
+
+struct PeerLink {
+    session: PeerLinkHandle,
+    outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+    pending_status: PendingStatusQueries,
+    providers: Mutex<ProviderSet>,
+    recovery_lock: Mutex<()>,
+}
+
+impl PeerLink {
+    fn new(runtime: &PeerRuntime) -> Self {
+        let session = PeerLinkHandle::new();
+        let outbound = Arc::new(Mutex::new(HashMap::new()));
+        let providers = ProviderSet::new(
+            Arc::clone(&runtime.shared),
+            runtime.peer.public_key.fingerprint(),
+            session.clone(),
+            Arc::clone(&outbound),
+            Arc::clone(&runtime.mutating_lane),
+            runtime.peer.as_ref(),
+        );
+        Self {
+            session,
+            outbound,
+            pending_status: pending_status_queries(),
+            providers: Mutex::new(providers),
+            recovery_lock: Mutex::new(()),
+        }
+    }
+
+    async fn activate_session(&self, handle: SessionHandle, negotiated: &NegotiatedSession) {
+        self.providers.lock().await.configure_session(negotiated);
+        self.session.install(handle);
+    }
+
+    async fn teardown_reachable_close(&self) {
+        self.session.clear();
+        let mut pending = self.outbound.lock().await;
+        for (_, effect) in pending.drain() {
+            let _ = effect
+                .reply
+                .send(OutboundReply::LocalError(subc_protocol::ErrorBody {
+                    code: "fed_partition".to_string(),
+                    message: "session to origin peer lost before terminal".to_string(),
+                }));
+        }
+        drop(pending);
+        self.pending_status.lock().await.clear();
+        self.providers.lock().await.teardown_all().await;
+    }
+}
+
 struct ConnectionManager {
     runtime: PeerRuntime,
+    link: Arc<PeerLink>,
     backoff: Duration,
     live_offers: Vec<Candidate>,
     winning_transport: Option<CandidateSource>,
@@ -728,8 +846,10 @@ const TOMBSTONE_BYE: &str = "fed_tombstoned";
 
 impl ConnectionManager {
     fn new(runtime: PeerRuntime) -> Self {
+        let link = Arc::new(PeerLink::new(&runtime));
         Self {
             runtime,
+            link,
             backoff: DIAL_BACKOFF_INITIAL,
             live_offers: Vec::new(),
             winning_transport: None,
@@ -778,6 +898,7 @@ impl ConnectionManager {
             }
 
             let current = active.as_mut().expect("active checked above");
+            let current_carrier = current.carrier;
             match wait_active_event(
                 current,
                 &mut self.runtime.accepted_rx,
@@ -787,7 +908,7 @@ impl ConnectionManager {
             .await
             {
                 ActiveEvent::SessionClosed(reason) => {
-                    self.after_session_close(&reason).await;
+                    self.after_session_close(&reason, current_carrier).await;
                     active = None;
                 }
                 ActiveEvent::Accepted(stream, noise) => {
@@ -797,6 +918,7 @@ impl ConnectionManager {
                             noise,
                             local_attempt_id: None,
                             source: CandidateSource::StaticProfile,
+                            carrier: CarrierKind::Tcp,
                         })
                         .await
                     {
@@ -882,6 +1004,7 @@ impl ConnectionManager {
                     noise,
                     local_attempt_id: None,
                     source: CandidateSource::StaticProfile,
+                    carrier: CarrierKind::Tcp,
                 }),
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                     if let Some(command) = command {
@@ -903,6 +1026,7 @@ impl ConnectionManager {
                 noise,
                 local_attempt_id: None,
                 source: CandidateSource::StaticProfile,
+                carrier: CarrierKind::Tcp,
             }),
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 if let Some(command) = command {
@@ -948,6 +1072,7 @@ impl ConnectionManager {
                         noise,
                         local_attempt_id: Some(attempt_id),
                         source: candidate.source,
+                        carrier: CarrierKind::Tcp,
                     });
                 }
                 Ok(Err(e)) => {
@@ -1040,6 +1165,7 @@ impl ConnectionManager {
             ours,
             candidate,
             source: raw.source,
+            carrier: raw.carrier,
         })
     }
 
@@ -1073,7 +1199,8 @@ impl ConnectionManager {
                     .unwrap_or_else(|e| CloseReason::Transport {
                         what: format!("session task failed: {e}"),
                     });
-                self.after_session_close(&reason).await;
+                self.after_session_close(&reason, active_session.carrier)
+                    .await;
                 self.activate_prepared(prepared).await
             }
         }
@@ -1104,8 +1231,11 @@ impl ConnectionManager {
         }
 
         self.recovery_barrier(&peer_fp, &prepared.negotiated).await;
+        self.link
+            .activate_session(handle.clone(), &prepared.negotiated)
+            .await;
 
-        let pending_status = pending_status_queries();
+        let pending_status = Arc::clone(&self.link.pending_status);
         let recovery_task = if prepared.negotiated.peer_supports_effects() {
             Some(spawn_reconciliation(
                 Arc::clone(&self.runtime.shared.store),
@@ -1122,8 +1252,7 @@ impl ConnectionManager {
             peer: Arc::clone(&self.runtime.peer),
             negotiated: prepared.negotiated,
             handle: handle.clone(),
-            mutating_lane: Arc::clone(&self.runtime.mutating_lane),
-            pending_status,
+            link: Arc::clone(&self.link),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
         };
         let task = tokio::spawn(async move {
@@ -1140,19 +1269,23 @@ impl ConnectionManager {
             candidate: prepared.candidate,
             handle,
             task,
+            carrier: prepared.carrier,
         })
     }
 
     async fn recovery_barrier(&self, _peer_fp: &str, _negotiated: &NegotiatedSession) {
-        // Future reconnect reconciliation runs here before any catalog or call
-        // traffic is exported on a newly reconnected session. The current direct
-        // TCP path only needs the existing send-log reconciliation task above.
+        let _guard = self.link.recovery_lock.lock().await;
+        // Keep this lock as the ordering point for future reconnect
+        // reconciliation. It is empty for now, but it must run before a
+        // reconnected PeerSession sends the initial catalog snapshot or any
+        // other traffic.
     }
 
-    async fn after_session_close(&self, reason: &CloseReason) {
-        match classify_close(reason) {
-            SessionCloseClass::Partition => {}
-            SessionCloseClass::Graceful => {}
+    async fn after_session_close(&self, reason: &CloseReason, carrier: CarrierKind) {
+        match classify_close(reason, carrier) {
+            SessionCloseClass::Partition | SessionCloseClass::Graceful => {
+                self.link.teardown_reachable_close().await;
+            }
             SessionCloseClass::Dormant => {
                 unreachable!("dormant close classification is reserved for the relay carrier slice")
             }
@@ -1190,15 +1323,29 @@ impl ConnectionManager {
 
     async fn close_active_for_tombstone(&mut self, active: &mut Option<ActivePeerSession>) {
         if let Some(active) = active.take() {
+            let carrier = active.carrier;
             let _ = active.handle.bye(TOMBSTONE_BYE).await;
-            let _ = active.task.await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.after_session_close(&reason, carrier).await;
         }
     }
 
     async fn close_active_for_shutdown(self, active: Option<ActivePeerSession>) {
         if let Some(active) = active {
+            let carrier = active.carrier;
             let _ = active.handle.bye(SHUTDOWN_BYE).await;
-            let _ = active.task.await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.after_session_close(&reason, carrier).await;
         }
     }
 
@@ -1230,11 +1377,12 @@ fn mint_connection_attempt_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-fn classify_close(reason: &CloseReason) -> SessionCloseClass {
+fn classify_close(reason: &CloseReason, _carrier: CarrierKind) -> SessionCloseClass {
     match reason {
         CloseReason::LocalBye { code } | CloseReason::PeerBye { code } if code == SHUTDOWN_BYE => {
             SessionCloseClass::Graceful
         }
+        CloseReason::TransportClosed { .. } => SessionCloseClass::Partition,
         _ => SessionCloseClass::Partition,
     }
 }
@@ -1261,8 +1409,7 @@ struct PeerSession {
     peer: Arc<Peer>,
     negotiated: NegotiatedSession,
     handle: SessionHandle,
-    mutating_lane: Arc<Mutex<()>>,
-    pending_status: PendingStatusQueries,
+    link: Arc<PeerLink>,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
 }
 
@@ -1384,23 +1531,6 @@ impl PeerSession {
             fwd_out_tx,
         ));
 
-        // Origin side: in-flight outbound effects + the re-export provider set.
-        let outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let mut providers = ProviderSet {
-            shared: Arc::clone(&self.shared),
-            fingerprint: fingerprint.clone(),
-            session: self.handle.clone(),
-            outbound: Arc::clone(&outbound),
-            peer_max_body: self.negotiated.peer_max_body_bytes,
-            default_deadline_ms: peer.default_deadline_ms,
-            peer_effects_v1: self.negotiated.peer_supports_effects(),
-            peer_verified: peer.verified,
-            mutating_lane: Arc::clone(&self.mutating_lane),
-            last_applied_generation: None,
-            providers: HashMap::new(),
-        };
-
         // Initial exposed-catalog snapshot (§7.1).
         let mut last_sent_generation: Option<u64> = None;
         self.send_snapshot(&mut last_sent_generation).await;
@@ -1413,7 +1543,7 @@ impl PeerSession {
                 event = events.recv() => {
                     match event {
                         Some(SessionEvent::Frame(frame)) => {
-                            self.on_frame(frame, &forwarder, &retention, &outbound, &self.pending_status, &mut providers).await;
+                            self.on_frame(frame, &forwarder, &retention).await;
                         }
                         Some(SessionEvent::Watermark(watermark)) => {
                             retention.note_watermark(&watermark);
@@ -1476,22 +1606,9 @@ impl PeerSession {
             }
         }
 
-        // §9 teardown: serving duties (cancel in-flight inbound), origin
-        // duties (fail in-flight outbound as outcome-unknown, close provider
-        // connections → consumers get GOODBYE).
+        // §9 serving-side teardown remains per-session; peer-link origin state
+        // is torn down by ConnectionManager after it classifies the close.
         forwarder.shutdown();
-        let mut pending = outbound.lock().await;
-        for (_, effect) in pending.drain() {
-            let _ = effect
-                .reply
-                .send(OutboundReply::LocalError(subc_protocol::ErrorBody {
-                    code: "fed_partition".to_string(),
-                    message: "session to origin peer lost before terminal".to_string(),
-                }));
-        }
-        drop(pending);
-        self.pending_status.lock().await.clear();
-        providers.teardown_all().await;
         close_reason
     }
 
@@ -1549,9 +1666,6 @@ impl PeerSession {
         frame: FedFrame,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
-        outbound: &Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
-        pending_status: &PendingStatusQueries,
-        providers: &mut ProviderSet,
     ) {
         match frame.header {
             FedHeader::Call {
@@ -1600,7 +1714,7 @@ impl PeerSession {
                 if !kind.is_terminal() {
                     return;
                 }
-                let mut pending = outbound.lock().await;
+                let mut pending = self.link.outbound.lock().await;
                 let Some(entry) = pending.remove(&effect) else {
                     return; // late frame after settle: dropped (§8.4/§8.5)
                 };
@@ -1612,7 +1726,12 @@ impl PeerSession {
             }
             FedHeader::Catalog { generation } => match translate_snapshot(&frame.body) {
                 Ok(modules) => {
-                    providers.reconcile(generation, modules).await;
+                    self.link
+                        .providers
+                        .lock()
+                        .await
+                        .reconcile(generation, modules)
+                        .await;
                 }
                 Err(e) => {
                     log::warn!("peer snapshot rejected: {e}");
@@ -1636,7 +1755,7 @@ impl PeerSession {
                     ledger_complete,
                     frame.body,
                 ) {
-                    if let Some(reply) = pending_status.lock().await.remove(&effect) {
+                    if let Some(reply) = self.link.pending_status.lock().await.remove(&effect) {
                         let _ = reply.send(answer);
                     }
                 }
@@ -1790,7 +1909,7 @@ fn terminal_kind_from_store(kind: &str) -> Option<CallFrameKind> {
 struct ProviderSet {
     shared: Arc<Shared>,
     fingerprint: String,
-    session: SessionHandle,
+    session: PeerLinkHandle,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     peer_max_body: u64,
     default_deadline_ms: u64,
@@ -1809,6 +1928,34 @@ struct ProviderEntry {
 }
 
 impl ProviderSet {
+    fn new(
+        shared: Arc<Shared>,
+        fingerprint: String,
+        session: PeerLinkHandle,
+        outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+        mutating_lane: Arc<Mutex<()>>,
+        peer: &Peer,
+    ) -> Self {
+        Self {
+            shared,
+            fingerprint,
+            session,
+            outbound,
+            peer_max_body: peer.max_body_bytes,
+            default_deadline_ms: peer.default_deadline_ms,
+            peer_effects_v1: false,
+            peer_verified: peer.verified,
+            mutating_lane,
+            last_applied_generation: None,
+            providers: HashMap::new(),
+        }
+    }
+
+    fn configure_session(&mut self, negotiated: &NegotiatedSession) {
+        self.peer_max_body = negotiated.peer_max_body_bytes;
+        self.peer_effects_v1 = negotiated.peer_supports_effects();
+    }
+
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
     async fn reconcile(&mut self, generation: u64, modules: Vec<RemoteModule>) {
         if let Some(last) = self.last_applied_generation {
@@ -1956,6 +2103,7 @@ impl ProviderSet {
                 self.fingerprint
             );
         }
+        self.last_applied_generation = None;
     }
 }
 
@@ -1985,7 +2133,7 @@ fn module_hash(module: &RemoteModule) -> u64 {
 /// The ModuleHandler for one re-export provider: a local consumer's request
 /// on `fed:<fp>:<module>` becomes an outbound `call` (§8.1).
 struct ReexportHandler {
-    session: SessionHandle,
+    session: PeerLinkHandle,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     store: Arc<FedStore>,
     peer_fp: String,
@@ -2383,6 +2531,7 @@ mod tests {
         root: PathBuf,
         store: Arc<FedStore>,
         handle: SessionHandle,
+        link_handle: PeerLinkHandle,
         events: Option<mpsc::Receiver<SessionEvent>>,
         outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         lane: Arc<Mutex<()>>,
@@ -2423,12 +2572,14 @@ mod tests {
                 origin_params,
             );
             let driver_task = tokio::spawn(driver.run());
+            let link_handle = PeerLinkHandle::with_session(handle.clone());
             let peer_negotiated = peer_negotiated.unwrap();
 
             Self {
                 root,
                 store,
                 handle,
+                link_handle,
                 events: Some(events),
                 outbound: Arc::new(Mutex::new(HashMap::new())),
                 lane: Arc::new(Mutex::new(())),
@@ -2448,7 +2599,7 @@ mod tests {
                 ("unfenceable".to_string(), WireExecutionMode::Unfenceable),
             ]);
             Arc::new(ReexportHandler {
-                session: self.handle.clone(),
+                session: self.link_handle.clone(),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
@@ -2469,7 +2620,7 @@ mod tests {
             deadline_ms: u64,
         ) -> Arc<ReexportHandler> {
             Arc::new(ReexportHandler {
-                session: self.handle.clone(),
+                session: self.link_handle.clone(),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
@@ -2571,6 +2722,38 @@ mod tests {
                     false
                 }
                 Ok(Err(_)) => false,
+            }
+        }
+
+        async fn no_call_for(&mut self, duration: Duration) -> bool {
+            let deadline = tokio::time::Instant::now() + duration;
+            loop {
+                while let Some(frame) = self.peer_pending.pop_front() {
+                    if matches!(frame.header, FedHeader::Call { .. }) {
+                        return false;
+                    }
+                }
+
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return true;
+                }
+
+                let mut plaintext = Vec::new();
+                match timeout(
+                    remaining,
+                    self.peer_noise
+                        .recv_chunk(&mut self.peer_stream, &mut plaintext),
+                )
+                .await
+                {
+                    Err(_) => return true,
+                    Ok(Ok(_)) => {
+                        let frames = self.peer_assembler.feed(&plaintext).unwrap();
+                        self.peer_pending.extend(frames);
+                    }
+                    Ok(Err(_)) => return false,
+                }
             }
         }
 
@@ -2949,6 +3132,7 @@ mod tests {
             candidate,
             handle,
             task: close_task(driver, events),
+            carrier: CarrierKind::Tcp,
         }
     }
 
@@ -3096,19 +3280,32 @@ mod tests {
     #[test]
     fn close_classification_keeps_dormant_fail_loud_separate() {
         assert_eq!(
-            classify_close(&CloseReason::LocalBye {
-                code: SHUTDOWN_BYE.to_string()
-            }),
+            classify_close(
+                &CloseReason::LocalBye {
+                    code: SHUTDOWN_BYE.to_string()
+                },
+                CarrierKind::Tcp,
+            ),
             SessionCloseClass::Graceful
         );
         assert_eq!(
-            classify_close(&CloseReason::PeerBye {
-                code: "fed_duplicate_session".to_string()
-            }),
+            classify_close(
+                &CloseReason::PeerBye {
+                    code: "fed_duplicate_session".to_string()
+                },
+                CarrierKind::Tcp,
+            ),
             SessionCloseClass::Partition
         );
         assert_eq!(
-            classify_close(&CloseReason::Stale),
+            classify_close(&CloseReason::Stale, CarrierKind::Tcp),
+            SessionCloseClass::Partition
+        );
+        assert_eq!(
+            classify_close(
+                &CloseReason::TransportClosed { code: Some(4000) },
+                CarrierKind::RelayWs,
+            ),
             SessionCloseClass::Partition
         );
     }
@@ -3252,6 +3449,65 @@ mod tests {
         limiter.rate_limited_once = false;
         limiter.outstanding = EFFECT_STATUS_CONCURRENT_LIMIT;
         assert!(matches!(limiter.admit(), EffectStatusAdmission::Busy));
+    }
+
+    #[tokio::test]
+    async fn peer_link_handle_dispatch_swaps_live_session() {
+        let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = first.handler(true, 300_000);
+
+        let first_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+        let first_frame = first.next_peer_frame(Duration::from_secs(1)).await;
+        let (first_effect, _, _) = take_call(first_frame);
+        assert!(
+            second.no_call_for(Duration::from_millis(100)).await,
+            "the second session must not receive traffic before the slot is swapped"
+        );
+        first_task.abort();
+        let _ = first_task.await;
+        first.outbound.lock().await.remove(&first_effect);
+
+        first.link_handle.install(second.handle.clone());
+        let second_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+        let second_frame = second.next_peer_frame(Duration::from_secs(1)).await;
+        let (second_effect, _, _) = take_call(second_frame);
+        assert!(
+            first.no_call_for(Duration::from_millis(100)).await,
+            "the old session must not receive traffic after the slot is swapped"
+        );
+        second_task.abort();
+        let _ = second_task.await;
+        first.outbound.lock().await.remove(&second_effect);
+
+        first.link_handle.clear();
+        let outcome = handler
+            .handle_request(CancellationToken::new(), call_body("pure"))
+            .await;
+        match outcome {
+            subc_client_rs::HandlerOutcome::Error { code, message } => {
+                assert_eq!(code, "fed_partition");
+                assert_eq!(message, "session to peer is down");
+            }
+            other => panic!("cleared peer-link slot must fail as a partition, got {other:?}"),
+        }
+
+        first.cleanup();
+        second.cleanup();
     }
 
     #[tokio::test]

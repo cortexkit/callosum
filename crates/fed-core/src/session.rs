@@ -130,6 +130,8 @@ pub enum CloseReason {
     Stale,
     /// Peer committed a protocol violation; we sent bye and closed.
     Violation { what: String },
+    /// Transport reported an orderly WebSocket close.
+    TransportClosed { code: Option<u16> },
     /// Transport failed (TCP loss, decrypt failure, nonce exhaustion).
     Transport { what: String },
     /// The composition layer asked us to close (we sent `bye` with the code).
@@ -361,7 +363,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 record = read_outer_record(&mut self.stream) => {
                     let ciphertext = match record {
                         Ok(c) => c,
-                        Err(e) => return CloseReason::Transport { what: e.to_string() },
+                        Err(e) => return close_reason_from_transport(e),
                     };
                     let plaintext = match self.noise.decrypt_message(&ciphertext) {
                         Ok(p) => p,
@@ -399,7 +401,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             }
                             let bytes = encode_frame(&frame.header_json, &frame.body);
                             if let Err(e) = self.send_bytes(&bytes).await {
-                                return CloseReason::Transport { what: e.to_string() };
+                                return close_reason_from_transport(e);
                             }
                             next_keepalive = Instant::now() + keepalive_every;
                             if self.noise.needs_rekey() {
@@ -427,7 +429,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     let header = keepalive_header(self.confirmed_watermark.as_ref());
                     let bytes = encode_frame(&header, &[]);
                     if let Err(e) = self.send_bytes(&bytes).await {
-                        return CloseReason::Transport { what: e.to_string() };
+                        return close_reason_from_transport(e);
                     }
                     next_keepalive = Instant::now() + keepalive_every;
                     if self.noise.needs_rekey() {
@@ -535,6 +537,15 @@ enum Dispatch {
 
 fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(86_400 * 365)
+}
+
+fn close_reason_from_transport(error: TransportError) -> CloseReason {
+    match error {
+        TransportError::WsClosed { code } => CloseReason::TransportClosed { code },
+        other => CloseReason::Transport {
+            what: other.to_string(),
+        },
+    }
 }
 
 fn frame_error_label(e: &FrameError) -> &'static str {

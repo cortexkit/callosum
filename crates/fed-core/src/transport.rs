@@ -84,6 +84,22 @@ impl fmt::Display for WsFramingError {
 
 impl Error for WsFramingError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WsClosed {
+    code: Option<u16>,
+}
+
+impl fmt::Display for WsClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "websocket closed with code {code}"),
+            None => write!(f, "websocket closed without a close code"),
+        }
+    }
+}
+
+impl Error for WsClosed {}
+
 /// Message-aware WebSocket outer carrier.
 ///
 /// One fed outer record MUST occupy exactly one binary WebSocket message.
@@ -97,6 +113,7 @@ pub struct WsCarrier<S> {
     read_pos: usize,
     write_buf: Vec<u8>,
     eof: bool,
+    close_code: Option<u16>,
 }
 
 impl<S> WsCarrier<S> {
@@ -107,6 +124,7 @@ impl<S> WsCarrier<S> {
             read_pos: 0,
             write_buf: Vec::new(),
             eof: false,
+            close_code: None,
         }
     }
 
@@ -122,8 +140,9 @@ impl<S> WsCarrier<S> {
                 self.read_pos = 0;
                 Ok(())
             }
-            Message::Close(_) => {
+            Message::Close(frame) => {
                 self.eof = true;
+                self.close_code = frame.map(|frame| u16::from(frame.code));
                 Ok(())
             }
             Message::Ping(_) => Ok(()),
@@ -161,14 +180,22 @@ where
             }
 
             if self.eof {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    WsClosed {
+                        code: self.close_code,
+                    },
+                )));
             }
 
             match Pin::new(&mut self.stream).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     self.eof = true;
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        WsClosed { code: None },
+                    )));
                 }
                 Poll::Ready(Some(Ok(message))) => {
                     if let Err(error) = self.take_message(message) {
@@ -562,6 +589,11 @@ pub enum TransportError {
     /// Send-nonce hard backstop hit (rekey failed to happen).
     NonceExhausted,
     MissingRemoteStatic,
+    /// WebSocket peer closed the outer carrier; code is present when the close
+    /// frame carried one.
+    WsClosed {
+        code: Option<u16>,
+    },
     /// WebSocket outer-carrier framing invariant failed before decrypt.
     WsFraming(WsFramingError),
     /// Noise-level failure: bad MAC, wrong key, malformed message. The inner
@@ -576,11 +608,13 @@ impl TransportError {
     }
 
     fn io(e: std::io::Error) -> Self {
-        if let Some(inner) = e
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<WsFramingError>())
-        {
-            return Self::WsFraming(inner.clone());
+        if let Some(inner) = e.get_ref() {
+            if let Some(closed) = inner.downcast_ref::<WsClosed>() {
+                return Self::WsClosed { code: closed.code };
+            }
+            if let Some(framing) = inner.downcast_ref::<WsFramingError>() {
+                return Self::WsFraming(framing.clone());
+            }
         }
         Self::Io(e)
     }
@@ -600,6 +634,8 @@ impl fmt::Display for TransportError {
             }
             Self::NonceExhausted => write!(f, "send nonce hard limit reached without rekey"),
             Self::MissingRemoteStatic => write!(f, "handshake exposed no remote static key"),
+            Self::WsClosed { code: Some(code) } => write!(f, "websocket closed with code {code}"),
+            Self::WsClosed { code: None } => write!(f, "websocket closed without a close code"),
             Self::WsFraming(error) => write!(f, "websocket framing: {error}"),
             Self::Noise(e) => write!(f, "noise: {e}"),
             Self::Io(e) => write!(f, "io: {e}"),
