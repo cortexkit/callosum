@@ -286,6 +286,23 @@ mod tests {
     const CLIENT_INCARNATION: &str = "1777d7c4-4245-476a-b5b0-658f375c8df6";
     const PEER_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
+    // In-crate INTEGRATION proof of the relay dial sequence (grant → WS →
+    // relay_challenge → dual-PoP relay_hello → Noise → hello) and the typed
+    // refusal path. This is NOT the live-workerd floor: the local server is a
+    // spec-derived stand-in, so it can only prove the client drives the sequence
+    // correctly, not that real workerd accepts it. The Rust↔TS relay-PoP contract
+    // is closed transitively (RelayPopContext is KAT-pinned to exact bytes in
+    // fed-core dual_pop_known_answer_vectors_match_expected_bytes, and the workerd
+    // RelayDO is asserted to accept/reject exactly those constructions in the
+    // TS suite; canonical JSON is golden both ways). The genuine live dial —
+    // Rust dialer against the DEPLOYED RelayDO over the real network — is the
+    // named H first-drill acceptance item (docs/phase-3-plan.md §H).
+    //
+    // The stand-in server's framing is SPEC-DERIVED: it emits RelayChallenge and
+    // parses relay_hello through fed-core's own ServerMessage/ClientMessage
+    // canonical_json, so it cannot silently drift from rdv-wire §7.2. Any §7.2
+    // upgrade/challenge/hello framing change MUST be reflected through those
+    // types (and will break this test if it is not) — keep it that way.
     #[tokio::test]
     async fn relay_grant_connects_redeems_pop_and_carries_noise() {
         let client = DeviceKeypair::generate().unwrap();
