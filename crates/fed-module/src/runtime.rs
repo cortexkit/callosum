@@ -18,7 +18,7 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
@@ -28,10 +28,14 @@ use fed_core::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
     },
     identity::{DeviceKeypair, PublicKey},
-    profile::{Peer, Profile},
+    profile::{
+        BindIdentityConfig, ExposeEntry, Peer, Profile, DEFAULT_DEADLINE_MS, DEFAULT_KEEPALIVE_MS,
+        DEFAULT_LEDGER_RETENTION_GRACE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT,
+        DEFAULT_MAX_LEDGER_BYTES_PER_PEER, DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+    },
     rdv::{
         choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind, DialPlan,
-        SessionCandidate, SessionWinner,
+        LocalTombstoneRecord, RegistryRow, SessionCandidate, SessionWinner,
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
@@ -123,6 +127,8 @@ pub enum RendezvousHealth {
     Connected,
     Unreachable,
     Disabled,
+    #[serde(rename = "account_key_mismatch")]
+    AccountKeyMismatch,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -172,26 +178,91 @@ impl HealthState {
 /// Per-peer state machine handle.
 pub struct PeerRuntime {
     shared: Arc<Shared>,
-    peer_index: usize,
+    peer: Arc<Peer>,
     /// One mutating network-admission lane per peer. The current runtime has at
     /// most one live session per peer, so this single lane is the cross-session
     /// drain rule in fed-wire §8.8; future overlap/rekey support can batch here
     /// as long as it preserves seq order.
     mutating_lane: Arc<Mutex<()>>,
     /// Sessions hand inbound accepted streams to the owning peer runtime.
-    accepted_rx: Mutex<mpsc::Receiver<(TcpStream, NoiseSession)>>,
+    accepted_rx: mpsc::Receiver<(TcpStream, NoiseSession)>,
+    /// Account-scoped rendezvous control messages wake the peer loop without
+    /// going through the data-plane SessionDriver or its staleness timers.
+    control_rx: mpsc::Receiver<PeerControl>,
+}
+
+#[derive(Clone)]
+pub struct PeerControlHandle {
+    tx: mpsc::Sender<PeerControl>,
+}
+
+impl PeerControlHandle {
+    async fn send(&self, command: PeerControl) {
+        let _ = self.tx.send(command).await;
+    }
+}
+
+#[derive(Debug)]
+enum PeerControl {
+    LiveCandidates(Vec<Candidate>),
+    Tombstone,
+}
+
+#[derive(Clone)]
+pub struct RendezvousRuntime {
+    shared: Arc<Shared>,
+    router: AcceptRouter,
+    peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+}
+
+#[derive(Clone)]
+struct RendezvousPeerEntry {
+    peer: Arc<Peer>,
+    control: PeerControlHandle,
 }
 
 /// Route an accepted connection to its peer runtime by authenticated key.
+#[derive(Clone)]
 pub struct AcceptRouter {
-    senders: HashMap<PublicKey, mpsc::Sender<(TcpStream, NoiseSession)>>,
+    inner: Arc<AcceptRouterInner>,
+}
+
+struct AcceptRouterInner {
+    senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(TcpStream, NoiseSession)>>>,
     store: Arc<FedStore>,
 }
 
 impl AcceptRouter {
+    fn new(store: Arc<FedStore>) -> Self {
+        Self {
+            inner: Arc::new(AcceptRouterInner {
+                senders: StdMutex::new(HashMap::new()),
+                store,
+            }),
+        }
+    }
+
+    fn register(&self, pubkey: PublicKey, tx: mpsc::Sender<(TcpStream, NoiseSession)>) {
+        self.inner
+            .senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pubkey, tx);
+    }
+
+    pub fn pinned_keys(&self) -> Vec<PublicKey> {
+        self.inner
+            .senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
         let peer_static = session.peer_static();
-        match self.store.rdv_is_tombstoned(peer_static) {
+        match self.inner.store.rdv_is_tombstoned(peer_static) {
             Ok(true) => return,
             Ok(false) => {}
             Err(e) => log::error!(
@@ -199,7 +270,14 @@ impl AcceptRouter {
                 peer_static.fingerprint()
             ),
         }
-        if let Some(tx) = self.senders.get(&peer_static) {
+        let sender = self
+            .inner
+            .senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer_static)
+            .cloned();
+        if let Some(tx) = sender {
             // try_send: a peer runtime mid-session refuses extra accepts by
             // dropping them (bounded at 2 queued, §3.5 tolerance).
             let _ = tx.try_send((stream, session));
@@ -207,27 +285,192 @@ impl AcceptRouter {
     }
 }
 
+impl RendezvousRuntime {
+    fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
+        Self {
+            shared,
+            router,
+            peers: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    fn add_peer_runtime(&self, peer: Peer) -> PeerRuntime {
+        let peer = Arc::new(peer);
+        let (accepted_tx, accepted_rx) = mpsc::channel(2);
+        let (control_tx, control_rx) = mpsc::channel(16);
+        self.router.register(peer.public_key, accepted_tx);
+        self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            peer.public_key,
+            RendezvousPeerEntry {
+                peer: Arc::clone(&peer),
+                control: PeerControlHandle { tx: control_tx },
+            },
+        );
+        PeerRuntime {
+            shared: Arc::clone(&self.shared),
+            peer,
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        }
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.peers.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn peer_verified(&self, pubkey: PublicKey) -> Option<bool> {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| entry.peer.verified)
+    }
+
+    pub async fn apply_registry_row(&self, row: &RegistryRow) {
+        let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
+            log::warn!(
+                "rendezvous registry row with invalid X25519 key ignored: {}",
+                row.x25519_pubkey_hex
+            );
+            return;
+        };
+        if pubkey == self.shared.keypair.public() {
+            return;
+        }
+        if let Err(e) = self
+            .shared
+            .store
+            .rdv_upsert_candidates(pubkey, &row.candidates)
+        {
+            log::warn!(
+                "could not persist rendezvous candidates for {}: {e}",
+                pubkey.fingerprint()
+            );
+        }
+        if self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&pubkey)
+        {
+            return;
+        }
+        let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
+        let runtime = self.add_peer_runtime(peer);
+        tokio::spawn(runtime.run());
+    }
+
+    pub async fn apply_live_candidates(&self, pubkey: PublicKey, candidates: Vec<Candidate>) {
+        let control = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| entry.control.clone());
+        if let Some(control) = control {
+            control.send(PeerControl::LiveCandidates(candidates)).await;
+        }
+    }
+
+    pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) {
+        let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
+            log::warn!(
+                "rendezvous tombstone with invalid X25519 key ignored: {}",
+                record.x25519_pubkey_hex
+            );
+            return;
+        };
+        if let Err(e) = self.shared.store.rdv_append_tombstone(record) {
+            log::error!(
+                "could not persist rendezvous tombstone for {}: {e}",
+                pubkey.fingerprint()
+            );
+        }
+        let control = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| entry.control.clone());
+        if let Some(control) = control {
+            control.send(PeerControl::Tombstone).await;
+        }
+    }
+}
+
 /// Build one runtime per profile peer plus the accept router.
 pub fn build_runtimes(shared: Arc<Shared>) -> (Vec<PeerRuntime>, AcceptRouter) {
+    let (runtimes, router, _) = build_runtimes_with_control(shared);
+    (runtimes, router)
+}
+
+pub fn build_runtimes_with_control(
+    shared: Arc<Shared>,
+) -> (Vec<PeerRuntime>, AcceptRouter, Arc<RendezvousRuntime>) {
+    let router = AcceptRouter::new(Arc::clone(&shared.store));
+    let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
     let mut runtimes = Vec::new();
-    let mut senders = HashMap::new();
-    for (i, peer) in shared.profile.peers.iter().enumerate() {
-        let (tx, rx) = mpsc::channel(2);
-        senders.insert(peer.public_key, tx);
-        runtimes.push(PeerRuntime {
-            shared: Arc::clone(&shared),
-            peer_index: i,
-            mutating_lane: Arc::new(Mutex::new(())),
-            accepted_rx: Mutex::new(rx),
-        });
+    for peer in &shared.profile.peers {
+        runtimes.push(control.add_peer_runtime(clone_profile_peer(peer)));
     }
-    (
-        runtimes,
-        AcceptRouter {
-            senders,
-            store: Arc::clone(&shared.store),
+    (runtimes, router, control)
+}
+
+fn clone_profile_peer(peer: &Peer) -> Peer {
+    Peer {
+        name: peer.name.clone(),
+        public_key: peer.public_key,
+        address: peer.address.clone(),
+        expose: peer.expose.clone(),
+        verified: peer.verified,
+        bind_identity: peer.bind_identity.clone(),
+        max_body_bytes: peer.max_body_bytes,
+        max_in_flight: peer.max_in_flight,
+        keepalive_interval_ms: peer.keepalive_interval_ms,
+        default_deadline_ms: peer.default_deadline_ms,
+        ledger_retention_grace_ms: peer.ledger_retention_grace_ms,
+        max_ledger_rows_per_peer: peer.max_ledger_rows_per_peer,
+        max_ledger_bytes_per_peer: peer.max_ledger_bytes_per_peer,
+        ledger_dispatch_max_ms: peer.ledger_dispatch_max_ms,
+    }
+}
+
+fn synthetic_peer_from_registry(shared: &Shared, pubkey: PublicKey, row: &RegistryRow) -> Peer {
+    let bind_identity = shared
+        .profile
+        .peers
+        .first()
+        .map(|peer| peer.bind_identity.clone())
+        .unwrap_or_else(default_synthetic_bind_identity);
+    Peer {
+        name: if row.name.is_empty() {
+            format!("rdv-{}", pubkey.fingerprint())
+        } else {
+            format!("rdv-{}", row.name)
         },
-    )
+        public_key: pubkey,
+        address: None,
+        expose: Vec::<ExposeEntry>::new(),
+        verified: false,
+        bind_identity,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+        keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
+        default_deadline_ms: DEFAULT_DEADLINE_MS,
+        ledger_retention_grace_ms: DEFAULT_LEDGER_RETENTION_GRACE_MS,
+        max_ledger_rows_per_peer: DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+        max_ledger_bytes_per_peer: DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+        ledger_dispatch_max_ms: DEFAULT_DEADLINE_MS.saturating_mul(2).min(7_200_000),
+    }
+}
+
+fn default_synthetic_bind_identity() -> BindIdentityConfig {
+    BindIdentityConfig {
+        project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        harness: "fed".to_string(),
+        session: "fed-rendezvous-synthetic".to_string(),
+    }
 }
 
 /// The WAN listener: accept → handshake (pinned keys) → route to peer.
@@ -258,13 +501,19 @@ pub async fn run_listener(
             continue;
         };
         let keypair = Arc::clone(&keypair);
-        let pinned = pinned.clone();
+        let static_pins = pinned.clone();
         let router = Arc::clone(&router);
         tokio::spawn(async move {
             let _permit = permit;
             let mut stream = stream;
+            let mut all_pins = static_pins;
+            for key in router.pinned_keys() {
+                if !all_pins.contains(&key) {
+                    all_pins.push(key);
+                }
+            }
             let result =
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, respond(&mut stream, &keypair, &pinned))
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, respond(&mut stream, &keypair, &all_pins))
                     .await;
             // Timeout or refusal: the connection drops silently (I2).
             if let Ok(Ok(session)) = result {
@@ -382,6 +631,43 @@ struct ActivePeerSession {
     task: tokio::task::JoinHandle<CloseReason>,
 }
 
+enum ActiveEvent {
+    SessionClosed(CloseReason),
+    Accepted(TcpStream, NoiseSession),
+    AcceptedClosed,
+    Control(PeerControl),
+    ControlClosed,
+    Shutdown,
+}
+
+async fn wait_active_event(
+    active: &mut ActivePeerSession,
+    accepted_rx: &mut mpsc::Receiver<(TcpStream, NoiseSession)>,
+    control_rx: &mut mpsc::Receiver<PeerControl>,
+    shutdown: &CancellationToken,
+) -> ActiveEvent {
+    tokio::select! {
+        joined = &mut active.task => {
+            ActiveEvent::SessionClosed(joined.unwrap_or_else(|e| CloseReason::Transport {
+                what: format!("session task failed: {e}"),
+            }))
+        }
+        accepted = accepted_rx.recv(), if !accepted_rx.is_closed() => {
+            match accepted {
+                Some((stream, noise)) => ActiveEvent::Accepted(stream, noise),
+                None => ActiveEvent::AcceptedClosed,
+            }
+        }
+        command = control_rx.recv(), if !control_rx.is_closed() => {
+            match command {
+                Some(command) => ActiveEvent::Control(command),
+                None => ActiveEvent::ControlClosed,
+            }
+        }
+        () = shutdown.cancelled() => ActiveEvent::Shutdown,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionCloseClass {
     Partition,
@@ -401,6 +687,7 @@ const DIRECT_CANDIDATE_BUDGET: Duration = Duration::from_secs(2);
 const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
 const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
 const SHUTDOWN_BYE: &str = "fed_shutdown";
+const TOMBSTONE_BYE: &str = "fed_tombstoned";
 
 impl ConnectionManager {
     fn new(runtime: PeerRuntime) -> Self {
@@ -415,17 +702,20 @@ impl ConnectionManager {
     async fn run(mut self) {
         let mut active: Option<ActivePeerSession> = None;
         loop {
+            self.drain_control(&mut active).await;
             if self.runtime.shared.shutdown.is_cancelled() {
                 self.close_active_for_shutdown(active).await;
                 return;
             }
 
             let peer = self.peer();
+            let peer_name = peer.name.clone();
             if self.is_tombstoned(peer) {
+                self.close_active_for_tombstone(&mut active).await;
                 self.runtime
                     .shared
                     .health
-                    .set(&peer.name, "closed:tombstoned");
+                    .set(&peer_name, "closed:tombstoned");
                 tokio::select! {
                     () = sleep(TOMBSTONED_BACKOFF) => {},
                     () = self.runtime.shared.shutdown.cancelled() => {
@@ -450,34 +740,40 @@ impl ConnectionManager {
                 continue;
             }
 
-            let mut rx = self.runtime.accepted_rx.lock().await;
             let current = active.as_mut().expect("active checked above");
-            tokio::select! {
-                joined = &mut current.task => {
-                    drop(rx);
-                    let reason = joined.unwrap_or_else(|e| CloseReason::Transport {
-                        what: format!("session task failed: {e}"),
-                    });
+            match wait_active_event(
+                current,
+                &mut self.runtime.accepted_rx,
+                &mut self.runtime.control_rx,
+                &self.runtime.shared.shutdown,
+            )
+            .await
+            {
+                ActiveEvent::SessionClosed(reason) => {
                     self.after_session_close(&reason).await;
                     active = None;
                 }
-                accepted = rx.recv(), if !rx.is_closed() => {
-                    drop(rx);
-                    if let Some((stream, noise)) = accepted {
-                        if let Some(prepared) = self.prepare_session(RawConnection {
+                ActiveEvent::Accepted(stream, noise) => {
+                    if let Some(prepared) = self
+                        .prepare_session(RawConnection {
                             stream,
                             noise,
                             local_attempt_id: None,
                             source: CandidateSource::StaticProfile,
-                        }).await {
-                            active = self.admit_prepared(active, prepared).await;
-                        }
-                    } else {
-                        active = None;
+                        })
+                        .await
+                    {
+                        active = self.admit_prepared(active, prepared).await;
                     }
                 }
-                () = self.runtime.shared.shutdown.cancelled() => {
-                    drop(rx);
+                ActiveEvent::AcceptedClosed => {
+                    active = None;
+                }
+                ActiveEvent::Control(command) => {
+                    self.apply_control(command, &mut active).await;
+                }
+                ActiveEvent::ControlClosed => {}
+                ActiveEvent::Shutdown => {
                     self.close_active_for_shutdown(active).await;
                     return;
                 }
@@ -486,7 +782,7 @@ impl ConnectionManager {
     }
 
     fn peer(&self) -> &Peer {
-        &self.runtime.shared.profile.peers[self.runtime.peer_index]
+        &self.runtime.peer
     }
 
     fn is_tombstoned(&self, peer: &Peer) -> bool {
@@ -520,41 +816,61 @@ impl ConnectionManager {
         candidates
     }
 
-    async fn next_connection(&self, set: &CandidateSet) -> Option<RawConnection> {
+    async fn next_connection(&mut self, set: &CandidateSet) -> Option<RawConnection> {
         let candidates = self.dialable_candidates(set);
-        let peer_name = self.peer().name.clone();
-        let mut rx = self.runtime.accepted_rx.lock().await;
+        let peer = self.peer();
+        let peer_name = peer.name.clone();
+        let peer_key = peer.public_key;
         if candidates.is_empty() {
             self.runtime.shared.health.set(&peer_name, "awaiting_dial");
-            if rx.is_closed() {
+            if self.runtime.accepted_rx.is_closed() {
                 return None;
             }
             return tokio::select! {
-                accepted = rx.recv() => accepted.map(|(stream, noise)| RawConnection {
+                accepted = self.runtime.accepted_rx.recv() => accepted.map(|(stream, noise)| RawConnection {
                     stream,
                     noise,
                     local_attempt_id: None,
                     source: CandidateSource::StaticProfile,
                 }),
+                command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                    if let Some(command) = command {
+                        let mut active = None;
+                        self.apply_control(command, &mut active).await;
+                    }
+                    None
+                }
                 () = self.runtime.shared.shutdown.cancelled() => None,
             };
         }
 
         self.runtime.shared.health.set(&peer_name, "dialing");
+        let keypair = Arc::clone(&self.runtime.shared.keypair);
         tokio::select! {
-            dialed = self.dial_candidates(&candidates) => dialed,
-            accepted = rx.recv(), if !rx.is_closed() => accepted.map(|(stream, noise)| RawConnection {
+            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name.clone(), &candidates) => dialed,
+            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => accepted.map(|(stream, noise)| RawConnection {
                 stream,
                 noise,
                 local_attempt_id: None,
                 source: CandidateSource::StaticProfile,
             }),
+            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                if let Some(command) = command {
+                    let mut active = None;
+                    self.apply_control(command, &mut active).await;
+                }
+                None
+            }
             () = self.runtime.shared.shutdown.cancelled() => None,
         }
     }
 
-    async fn dial_candidates(&self, candidates: &[DirectCandidate]) -> Option<RawConnection> {
-        let peer = self.peer();
+    async fn dial_candidates_with(
+        keypair: Arc<DeviceKeypair>,
+        peer_key: PublicKey,
+        peer_name: String,
+        candidates: &[DirectCandidate],
+    ) -> Option<RawConnection> {
         for candidate in candidates {
             let attempt_id = mint_connection_attempt_id();
             let connect =
@@ -566,14 +882,14 @@ impl ConnectionManager {
             let _ = stream.set_nodelay(true);
             let handshake = tokio::time::timeout(
                 DIRECT_CANDIDATE_BUDGET,
-                initiate(&mut stream, &self.runtime.shared.keypair, peer.public_key),
+                initiate(&mut stream, &keypair, peer_key),
             )
             .await;
             match handshake {
                 Ok(Ok(noise)) => {
                     log::info!(
                         "connected to {} via {:?} candidate {}",
-                        peer.name,
+                        peer_name,
                         candidate.kind,
                         candidate.addr
                     );
@@ -587,7 +903,7 @@ impl ConnectionManager {
                 Ok(Err(e)) => {
                     log::warn!(
                         "Noise handshake to {} via {} failed: {e}; stopping candidate plan",
-                        peer.name,
+                        peer_name,
                         candidate.addr
                     );
                     return None;
@@ -753,7 +1069,7 @@ impl ConnectionManager {
 
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
-            peer_index: self.runtime.peer_index,
+            peer: Arc::clone(&self.runtime.peer),
             negotiated: prepared.negotiated,
             handle: handle.clone(),
             mutating_lane: Arc::clone(&self.runtime.mutating_lane),
@@ -793,6 +1109,37 @@ impl ConnectionManager {
         }
     }
 
+    async fn drain_control(&mut self, active: &mut Option<ActivePeerSession>) {
+        while let Ok(command) = self.runtime.control_rx.try_recv() {
+            self.apply_control(command, active).await;
+        }
+    }
+
+    async fn apply_control(
+        &mut self,
+        command: PeerControl,
+        active: &mut Option<ActivePeerSession>,
+    ) {
+        match command {
+            PeerControl::LiveCandidates(candidates) => {
+                self.live_offers = candidates;
+                self.backoff = DIAL_BACKOFF_INITIAL;
+            }
+            PeerControl::Tombstone => {
+                self.close_active_for_tombstone(active).await;
+                let name = self.peer().name.clone();
+                self.runtime.shared.health.set(&name, "closed:tombstoned");
+            }
+        }
+    }
+
+    async fn close_active_for_tombstone(&mut self, active: &mut Option<ActivePeerSession>) {
+        if let Some(active) = active.take() {
+            let _ = active.handle.bye(TOMBSTONE_BYE).await;
+            let _ = active.task.await;
+        }
+    }
+
     async fn close_active_for_shutdown(self, active: Option<ActivePeerSession>) {
         if let Some(active) = active {
             let _ = active.handle.bye(SHUTDOWN_BYE).await;
@@ -806,6 +1153,12 @@ impl ConnectionManager {
         self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
         tokio::select! {
             () = sleep(wait) => {}
+            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                if let Some(command) = command {
+                    let mut active = None;
+                    self.apply_control(command, &mut active).await;
+                }
+            }
             () = self.runtime.shared.shutdown.cancelled() => {}
         }
     }
@@ -850,7 +1203,7 @@ async fn send_bye_frame(
 /// One established, negotiated session's composition state.
 struct PeerSession {
     shared: Arc<Shared>,
-    peer_index: usize,
+    peer: Arc<Peer>,
     negotiated: NegotiatedSession,
     handle: SessionHandle,
     mutating_lane: Arc<Mutex<()>>,
@@ -934,7 +1287,7 @@ enum OutboundReply {
 
 impl PeerSession {
     fn peer(&self) -> &Peer {
-        &self.shared.profile.peers[self.peer_index]
+        &self.peer
     }
 
     async fn run(&self, mut events: mpsc::Receiver<SessionEvent>) -> CloseReason {
@@ -1960,7 +2313,7 @@ mod tests {
 
     use crate::store::LedgerMeta;
     use std::{collections::VecDeque, path::PathBuf};
-    use tokio::{io::DuplexStream, time::timeout};
+    use tokio::{io::DuplexStream, net::TcpListener, time::timeout};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
@@ -2218,6 +2571,201 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // This test stays in this in-crate module because it must construct the
+    // private ActivePeerSession and close the private PeerControlHandle channel
+    // that ConnectionManager selects on. Moving it to tests/ would lose access
+    // to that real control_rx edge and would risk replacing it with an unrelated
+    // task-abort stand-in.
+    #[tokio::test]
+    async fn closed_peer_control_channel_does_not_trip_active_session_reaper() {
+        const KEEPALIVE_MS: u64 = 1_000;
+        const STALENESS_WINDOW: Duration = Duration::from_millis(KEEPALIVE_MS * 3);
+        const ASSERTION_WINDOW: Duration = Duration::from_millis(KEEPALIVE_MS * 6);
+        assert!(ASSERTION_WINDOW > STALENESS_WINDOW);
+
+        let (mut active, right_task) = active_tcp_session(KEEPALIVE_MS).await;
+        let (_accepted_tx, mut accepted_rx) = mpsc::channel(1);
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let control_handle = PeerControlHandle { tx: control_tx };
+        let shutdown = CancellationToken::new();
+
+        assert!(
+            timeout(
+                ASSERTION_WINDOW,
+                wait_active_event(&mut active, &mut accepted_rx, &mut control_rx, &shutdown),
+            )
+            .await
+            .is_err(),
+            "the managed session closed before the control channel was dropped"
+        );
+
+        drop(control_handle);
+        assert!(
+            control_rx.is_closed(),
+            "dropping the handle closes control_rx"
+        );
+
+        assert!(
+            timeout(
+                ASSERTION_WINDOW,
+                wait_active_event(&mut active, &mut accepted_rx, &mut control_rx, &shutdown),
+            )
+            .await
+            .is_err(),
+            "closed control_rx must not make ConnectionManager leave the established session"
+        );
+
+        active.handle.bye(SHUTDOWN_BYE).await.unwrap();
+        let close = match wait_active_event(
+            &mut active,
+            &mut accepted_rx,
+            &mut control_rx,
+            &shutdown,
+        )
+        .await
+        {
+            ActiveEvent::SessionClosed(reason) => reason,
+            ActiveEvent::Accepted(_, _) => panic!("accepted duplicate session after bye"),
+            ActiveEvent::AcceptedClosed => panic!("accepted channel closed after bye"),
+            ActiveEvent::Control(_) => panic!("control command received after bye"),
+            ActiveEvent::ControlClosed => panic!("control channel closed after bye"),
+            ActiveEvent::Shutdown => panic!("shutdown won after bye"),
+        };
+        assert!(
+            matches!(close, CloseReason::LocalBye { ref code } if code == SHUTDOWN_BYE),
+            "managed side must close only from explicit teardown, got {close:?}"
+        );
+        let right_close = right_task.await.unwrap();
+        assert!(
+            matches!(right_close, CloseReason::PeerBye { ref code } if code == SHUTDOWN_BYE),
+            "peer side must see only explicit teardown, got {right_close:?}"
+        );
+    }
+
+    async fn active_tcp_session(
+        keepalive_ms: u64,
+    ) -> (ActivePeerSession, tokio::task::JoinHandle<CloseReason>) {
+        let left_key = DeviceKeypair::generate().unwrap();
+        let right_key = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let left_pub = left_key.public();
+        let right_pub = right_key.public();
+
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.set_nodelay(true);
+            let pinned = [left_pub];
+            let mut noise = respond(&mut stream, &right_key, &pinned).await.unwrap();
+            let ours = params("right", INC_B, &[FEATURE_EFFECTS_V1], keepalive_ms);
+            let negotiated = exchange_hello(&mut stream, &mut noise, &ours)
+                .await
+                .unwrap();
+            (stream, noise, negotiated, ours)
+        };
+
+        let dial = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let _ = stream.set_nodelay(true);
+            let mut noise = initiate(&mut stream, &left_key, right_pub).await.unwrap();
+            let ours = params(
+                "left",
+                "1777d7c4-4245-476a-b5b0-658f375c8df6",
+                &[FEATURE_EFFECTS_V1],
+                keepalive_ms,
+            );
+            let negotiated = exchange_hello(&mut stream, &mut noise, &ours)
+                .await
+                .unwrap();
+            (stream, noise, negotiated, ours)
+        };
+
+        let ((left_stream, left_noise, left_negotiated, left_params), right) =
+            tokio::join!(dial, accept);
+        let (right_stream, right_noise, right_negotiated, right_params) = right;
+        let left = active_from_driver(
+            left_stream,
+            left_noise,
+            left_negotiated,
+            left_params,
+            left_pub,
+        );
+        let right =
+            close_task_from_driver(right_stream, right_noise, right_negotiated, right_params);
+        (left, right)
+    }
+
+    fn active_from_driver(
+        stream: tokio::net::TcpStream,
+        noise: NoiseSession,
+        negotiated: NegotiatedSession,
+        params: HelloParams,
+        initiator_pubkey: PublicKey,
+    ) -> ActivePeerSession {
+        let (driver, handle, events) = SessionDriver::new(stream, noise, negotiated, params);
+        let candidate = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: None,
+            initiator_pubkey,
+        };
+        ActivePeerSession {
+            candidate,
+            handle,
+            task: close_task(driver, events),
+        }
+    }
+
+    fn close_task_from_driver(
+        stream: tokio::net::TcpStream,
+        noise: NoiseSession,
+        negotiated: NegotiatedSession,
+        params: HelloParams,
+    ) -> tokio::task::JoinHandle<CloseReason> {
+        let (driver, handle, events) = SessionDriver::new(stream, noise, negotiated, params);
+        close_task_holding_handle(driver, events, handle)
+    }
+
+    fn close_task(
+        driver: SessionDriver<tokio::net::TcpStream>,
+        events: mpsc::Receiver<SessionEvent>,
+    ) -> tokio::task::JoinHandle<CloseReason> {
+        close_task_inner(driver, events, None)
+    }
+
+    fn close_task_holding_handle(
+        driver: SessionDriver<tokio::net::TcpStream>,
+        events: mpsc::Receiver<SessionEvent>,
+        handle: SessionHandle,
+    ) -> tokio::task::JoinHandle<CloseReason> {
+        close_task_inner(driver, events, Some(handle))
+    }
+
+    fn close_task_inner(
+        driver: SessionDriver<tokio::net::TcpStream>,
+        mut events: mpsc::Receiver<SessionEvent>,
+        keepalive_handle: Option<SessionHandle>,
+    ) -> tokio::task::JoinHandle<CloseReason> {
+        let driver_task = tokio::spawn(driver.run());
+        tokio::spawn(async move {
+            let _keepalive_handle = keepalive_handle;
+            loop {
+                match events.recv().await {
+                    Some(SessionEvent::Closed(reason)) => {
+                        driver_task.await.unwrap();
+                        return reason;
+                    }
+                    Some(SessionEvent::Frame(_)) | Some(SessionEvent::Watermark(_)) => {}
+                    None => {
+                        driver_task.await.unwrap();
+                        return CloseReason::Transport {
+                            what: "session event stream ended before close".to_string(),
+                        };
+                    }
+                }
+            }
+        })
     }
 
     #[test]

@@ -18,7 +18,10 @@ use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_module::cli;
-use fed_module::runtime::{build_runtimes, run_listener, HealthState, RendezvousHealth, Shared};
+use fed_module::rdv_control::spawn_control_client;
+use fed_module::runtime::{
+    build_runtimes_with_control, run_listener, HealthState, RendezvousHealth, Shared,
+};
 use fed_module::store::FedStore;
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
@@ -161,13 +164,13 @@ async fn run_module() -> Result<(), String> {
     // The WAN listener: the only non-loopback socket in the whole subc
     // deployment (fed-wire invariant I1), started only when the profile
     // provides a listen address.
+    let (runtimes, router, rendezvous_runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let router = Arc::new(router);
     if let Some(listen_addr) = shared.profile.listen_addr.clone() {
         let listener = tokio::net::TcpListener::bind(&listen_addr)
             .await
             .map_err(|e| format!("listen on {listen_addr}: {e}"))?;
         log::info!("fed listener on {listen_addr}");
-        let (runtimes, router) = build_runtimes(Arc::clone(&shared));
-        let router = Arc::new(router);
         tokio::spawn(run_listener(
             listener,
             Arc::clone(&keypair),
@@ -175,15 +178,12 @@ async fn run_module() -> Result<(), String> {
             Arc::clone(&router),
             shutdown.clone(),
         ));
-        for runtime in runtimes {
-            tokio::spawn(runtime.run());
-        }
-    } else {
-        let (runtimes, _router) = build_runtimes(Arc::clone(&shared));
-        for runtime in runtimes {
-            tokio::spawn(runtime.run());
-        }
     }
+    for runtime in runtimes {
+        tokio::spawn(runtime.run());
+    }
+    let _rdv_task = spawn_control_client(Arc::clone(&shared), Arc::clone(&rendezvous_runtime));
+    let _rendezvous_runtime = rendezvous_runtime;
 
     // The module lives until the daemon closes the registration connection.
     match serve_task.await {

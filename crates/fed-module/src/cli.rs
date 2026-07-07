@@ -6,6 +6,11 @@ use std::process::ExitCode;
 
 use fed_core::identity::{verification_code, DeviceKeypair, PublicKey};
 use fed_core::profile::Profile;
+use fed_core::rdv::AccountSigningKeyPin;
+
+use crate::rdv_control::{
+    load_credential, write_credential, DeviceJoinedNotice, RendezvousCredential,
+};
 use serde_json::{Map, Value};
 
 const EXIT_FAILURE: u8 = 1;
@@ -42,7 +47,7 @@ pub fn run_init_alias(path: Option<PathBuf>) -> ExitCode {
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     let Some(command) = args.first() else {
         return Err(CliError::usage(
-            "usage: fed-cli <keygen|key upgrade|fingerprint|add-peer|expose|verify-code> ...",
+            "usage: fed-cli <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|login|devices|pair> ...",
         ));
     };
     match string_arg(command, "command")?.as_str() {
@@ -52,8 +57,11 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "add-peer" => cmd_add_peer(&args[1..]),
         "expose" => cmd_expose(&args[1..]),
         "verify-code" => cmd_verify_code(&args[1..]),
+        "login" => cmd_login(&args[1..]),
+        "devices" => cmd_devices(&args[1..]),
+        "pair" => cmd_pair(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, or verify-code)"
+            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, verify-code, login, devices, or pair)"
         ))),
     }
 }
@@ -364,6 +372,171 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     }
 
     println!("{code}");
+    Ok(())
+}
+
+fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
+    let Some(credential_path) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex> [--dev-operator-secret <path>]",
+        ));
+    };
+    let credential_path = Path::new(credential_path);
+    let mut token = None;
+    let mut key_id = None;
+    let mut account_pubkey = None;
+    let mut dev_secret = None;
+    let mut i = 1;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--token" => token = Some(parse_string_flag(args, &mut i, "--token")?),
+            "--account-key-id" => {
+                key_id = Some(parse_string_flag(args, &mut i, "--account-key-id")?)
+            }
+            "--account-key-pubkey" => {
+                account_pubkey = Some(parse_string_flag(args, &mut i, "--account-key-pubkey")?)
+            }
+            "--dev-operator-secret" => {
+                dev_secret = Some(parse_path_flag(args, &mut i, "--dev-operator-secret")?)
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' (usage: fed-cli login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex> [--dev-operator-secret <path>])"
+                )));
+            }
+        }
+    }
+    if let Some(path) = dev_secret {
+        if !path.exists() {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                format!("dev operator secret '{}' does not exist", path.display()),
+            ));
+        }
+    }
+    let credential = RendezvousCredential {
+        device_token: require_flag(token, "--token")?,
+        account_signing_key: AccountSigningKeyPin {
+            key_id: require_flag(key_id, "--account-key-id")?,
+            ed25519_pubkey_hex: require_flag(account_pubkey, "--account-key-pubkey")?,
+        },
+        device_joined: Vec::<DeviceJoinedNotice>::new(),
+        acked_device_fingerprints: Vec::new(),
+        tombstones: Vec::new(),
+    };
+    write_credential(credential_path, &credential)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("login failed: {e}")))?;
+    println!("wrote rendezvous credential: {}", credential_path.display());
+    Ok(())
+}
+
+fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
+    let Some(first) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli devices <credential-path> | fed-cli devices ack <credential-path> <fingerprint>",
+        ));
+    };
+    if string_arg(first, "devices subcommand")? == "ack" {
+        if args.len() != 3 {
+            return Err(CliError::usage(
+                "usage: fed-cli devices ack <credential-path> <fingerprint>",
+            ));
+        }
+        let path = Path::new(&args[1]);
+        let fp = string_arg(&args[2], "fingerprint")?;
+        let mut credential = load_credential(path)
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices ack failed: {e}")))?;
+        if !credential.acked_device_fingerprints.contains(&fp) {
+            credential.acked_device_fingerprints.push(fp.clone());
+        }
+        write_credential(path, &credential)
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices ack failed: {e}")))?;
+        println!("acked device banner: {fp}");
+        return Ok(());
+    }
+
+    if args.len() != 1 {
+        return Err(CliError::usage(
+            "usage: fed-cli devices <credential-path> | fed-cli devices ack <credential-path> <fingerprint>",
+        ));
+    }
+    let credential = load_credential(Path::new(first))
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
+    for joined in &credential.device_joined {
+        let status = if credential
+            .acked_device_fingerprints
+            .contains(&joined.fingerprint)
+        {
+            "acked"
+        } else {
+            "pending"
+        };
+        println!(
+            "device_joined {status} {} {} {} {}",
+            joined.fingerprint,
+            joined.name,
+            joined.platform,
+            joined.issued_at_ms.as_str()
+        );
+    }
+    for tombstone in &credential.tombstones {
+        println!(
+            "tombstone {} generation {} issued {}",
+            tombstone.x25519_pubkey_hex,
+            tombstone.generation.as_str(),
+            tombstone.issued_at_ms.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
+    let Some(profile_path) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>]",
+        ));
+    };
+    let profile_path = Path::new(profile_path);
+    let mut peer_name = None;
+    let mut window = None;
+    let mut confirm_code = None;
+    let mut i = 1;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
+            "--window" => window = Some(parse_string_flag(args, &mut i, "--window")?),
+            "--confirm-code" => {
+                confirm_code = Some(parse_string_flag(args, &mut i, "--confirm-code")?)
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' (usage: fed-cli pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>])"
+                )));
+            }
+        }
+    }
+    let _window_secs = require_flag(window, "--window")?
+        .parse::<u64>()
+        .map_err(|_| CliError::usage("--window must be a decimal number of seconds"))?;
+    let mut loaded = load_profile(profile_path)?;
+    normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+    let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
+    let code = verification_code(loaded.own_public_key, peer.public_key);
+    let Some(confirm_code) = confirm_code else {
+        println!("{code}");
+        println!("rerun with --confirm-code <verify-code>; bare yes/no is refused");
+        return Ok(());
+    };
+    if confirm_code != code {
+        return Err(CliError::new(
+            EXIT_UNVERIFIED,
+            "verify-code mismatch; pairing window remains unaccepted".to_string(),
+        ));
+    }
+    let peer_obj = find_peer_object_mut(&mut loaded.document, &peer.name)?;
+    peer_obj.insert("verified".to_string(), Value::Bool(true));
+    write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)?;
+    println!("paired {} for {code}", peer.name);
     Ok(())
 }
 

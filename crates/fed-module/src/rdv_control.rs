@@ -1,0 +1,559 @@
+//! Account-scoped rdv-wire control WebSocket client.
+//!
+//! This task is deliberately outside every peer session: cloud discovery can
+//! add candidates or tombstone a peer, but a control-plane failure must not
+//! touch the data-plane SessionDriver or its staleness reaper.
+
+use std::{
+    collections::HashSet,
+    fmt, fs,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use fed_core::{
+    identity::PublicKey,
+    rdv::{
+        canonical_json, parse_server_message, prove_hello_context, verify_payload_signature,
+        AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody, ClientMessage,
+        ConnectAccept, ConnectRequest, DecimalString, EnvelopeVerificationError, Hello,
+        HelloPopContext, LanCandidate, LocalTombstoneRecord, RegistryRow, ServerMessage,
+        SignedPayload, TombstoneAck,
+    },
+};
+use futures_util::{Sink, SinkExt, StreamExt};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tokio::time::sleep;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL},
+        Message,
+    },
+};
+
+use crate::runtime::{RendezvousHealth, RendezvousRuntime, Shared};
+
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONTROL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
+const RDV_SUBPROTOCOL: &str = "rdv-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RendezvousCredential {
+    pub device_token: String,
+    pub account_signing_key: AccountSigningKeyPin,
+    #[serde(default)]
+    pub device_joined: Vec<DeviceJoinedNotice>,
+    #[serde(default)]
+    pub acked_device_fingerprints: Vec<String>,
+    #[serde(default)]
+    pub tombstones: Vec<LocalTombstoneRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceJoinedNotice {
+    pub fingerprint: String,
+    pub x25519_pubkey_hex: String,
+    pub name: String,
+    pub platform: String,
+    pub issued_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DeviceTokenClaims {
+    account_id: String,
+    x25519_pubkey_hex: String,
+    token_id: String,
+    token_version: String,
+    expires_at_ms: DecimalString,
+}
+
+struct SessionState {
+    seq: u64,
+    local_candidates: Vec<Candidate>,
+    requested: HashSet<PublicKey>,
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            local_candidates: Vec::new(),
+            requested: HashSet::new(),
+        }
+    }
+
+    fn next_seq(&mut self) -> Result<DecimalString, ControlError> {
+        self.seq += 1;
+        DecimalString::new(self.seq.to_string()).map_err(ControlError::Message)
+    }
+}
+
+#[derive(Debug)]
+enum ControlError {
+    Io(String),
+    Protocol(String),
+    Message(fed_core::rdv::MessageError),
+    AccountKeyMismatch,
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Protocol(e) => write!(f, "{e}"),
+            Self::Message(e) => write!(f, "{e}"),
+            Self::AccountKeyMismatch => write!(f, "account signing key mismatch"),
+        }
+    }
+}
+
+pub fn spawn_control_client(
+    shared: Arc<Shared>,
+    runtime: Arc<RendezvousRuntime>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let config = shared.profile.rendezvous.clone()?;
+    Some(tokio::spawn(async move {
+        let mut backoff = CONTROL_BACKOFF_INITIAL;
+        loop {
+            if shared.shutdown.is_cancelled() {
+                return;
+            }
+            match run_control_session(Arc::clone(&shared), Arc::clone(&runtime), &config).await {
+                Ok(()) => {
+                    shared.health.set_rendezvous(RendezvousHealth::Unreachable);
+                    backoff = CONTROL_BACKOFF_INITIAL;
+                }
+                Err(ControlError::AccountKeyMismatch) => {
+                    log::error!(
+                        "rendezvous account signing key mismatch; cloud state is locked out until interactive reset"
+                    );
+                    shared
+                        .health
+                        .set_rendezvous(RendezvousHealth::AccountKeyMismatch);
+                    return;
+                }
+                Err(e) => {
+                    log::warn!("rendezvous control websocket unavailable: {e}");
+                    shared.health.set_rendezvous(RendezvousHealth::Unreachable);
+                }
+            }
+
+            let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
+            let wait = backoff.mul_f64(jitter);
+            backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
+            tokio::select! {
+                () = sleep(wait) => {}
+                () = shared.shutdown.cancelled() => return,
+            }
+        }
+    }))
+}
+
+async fn run_control_session(
+    shared: Arc<Shared>,
+    runtime: Arc<RendezvousRuntime>,
+    config: &fed_core::profile::RendezvousConfig,
+) -> Result<(), ControlError> {
+    let credential = load_credential(&config.device_token_path).map_err(ControlError::Io)?;
+    let claims = decode_device_token_claims(&credential.device_token)?;
+    let local_pubkey = shared.keypair.public();
+    if claims.x25519_pubkey_hex != local_pubkey.to_hex() {
+        return Err(ControlError::Protocol(
+            "device token is bound to a different X25519 public key".to_string(),
+        ));
+    }
+
+    let mut request = config
+        .control_url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| ControlError::Protocol(format!("bad rendezvous URL: {e}")))?;
+    request.headers_mut().insert(
+        AUTHORIZATION,
+        format!("Bearer {}", credential.device_token)
+            .parse()
+            .map_err(|e| ControlError::Protocol(format!("bad Authorization header: {e}")))?,
+    );
+    request.headers_mut().insert(
+        SEC_WEBSOCKET_PROTOCOL,
+        RDV_SUBPROTOCOL
+            .parse()
+            .map_err(|e| ControlError::Protocol(format!("bad websocket protocol header: {e}")))?,
+    );
+
+    let (mut ws, response) = tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, connect_async(request))
+        .await
+        .map_err(|_| ControlError::Protocol("connect timeout".to_string()))?
+        .map_err(|e| ControlError::Protocol(format!("websocket connect: {e}")))?;
+    let protocol_ok = response
+        .headers()
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').any(|p| p.trim() == RDV_SUBPROTOCOL))
+        .unwrap_or(false);
+    if !protocol_ok {
+        return Err(ControlError::Protocol(
+            "rendezvous server did not negotiate rdv-v1".to_string(),
+        ));
+    }
+
+    let first = ws
+        .next()
+        .await
+        .ok_or_else(|| ControlError::Protocol("websocket closed before hello challenge".into()))?
+        .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+    let bytes = message_bytes(first)?;
+    let challenge = match parse_server_message(&bytes).map_err(ControlError::Message)? {
+        ServerMessage::HelloChallenge(challenge) => ChallengeBody {
+            challenge_id: challenge.challenge_id,
+            nonce: challenge.nonce,
+            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey,
+            expires_at_ms: challenge.expires_at_ms,
+        },
+        other => {
+            return Err(ControlError::Protocol(format!(
+                "expected hello_challenge, got {other:?}"
+            )))
+        }
+    };
+
+    let mut state = SessionState::new();
+    let context = HelloPopContext::new(
+        &shared.keypair,
+        claims.account_id.clone(),
+        claims.token_id.clone(),
+        claims.token_version.clone(),
+        &challenge,
+    );
+    let proof = prove_hello_context(&shared.keypair, &context).map_err(ControlError::Message)?;
+    let hello = ClientMessage::Hello(Hello {
+        seq: state.next_seq()?,
+        challenge_id: challenge.challenge_id,
+        ed25519_sig_hex: proof.ed25519_sig_hex,
+        x25519_proof_hex: proof.x25519_proof_hex,
+    });
+    send_client_message(&mut ws, &hello).await?;
+    send_candidate_update(&mut ws, &shared, &mut state).await?;
+    shared.health.set_rendezvous(RendezvousHealth::Connected);
+
+    while let Some(message) = ws.next().await {
+        let message =
+            message.map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+        let bytes = message_bytes(message)?;
+        let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
+        match server {
+            ServerMessage::Signed(raw) => {
+                verify_signed_payload(
+                    &credential.account_signing_key,
+                    &raw.key_id,
+                    &raw.payload,
+                    &raw.sig_hex,
+                )?;
+                let payload: SignedPayload = serde_json::from_value(raw.payload)
+                    .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
+                handle_signed_payload(&mut ws, &shared, &runtime, &mut state, payload).await?;
+            }
+            ServerMessage::Refusal(refusal) => {
+                log::warn!(
+                    "rendezvous refused {} seq {} with {}: {}",
+                    refusal.of_type,
+                    refusal.of_seq.as_str(),
+                    refusal.code,
+                    refusal.message
+                );
+                if refusal.code == "rendezvous_unreachable" {
+                    shared.health.set_rendezvous(RendezvousHealth::Unreachable);
+                }
+            }
+            ServerMessage::RelayGrant(_) | ServerMessage::RelayChallenge(_) => {}
+            ServerMessage::HelloChallenge(_) => {
+                return Err(ControlError::Protocol(
+                    "unexpected hello_challenge after hello".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_signed_payload<W>(
+    ws: &mut W,
+    shared: &Arc<Shared>,
+    runtime: &Arc<RendezvousRuntime>,
+    state: &mut SessionState,
+    payload: SignedPayload,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    match payload {
+        SignedPayload::RegistrySnapshot(snapshot) => {
+            for row in snapshot.devices {
+                apply_registry_row(ws, shared, runtime, state, row).await?;
+            }
+        }
+        SignedPayload::RegistryDelta(delta) => {
+            apply_registry_row(ws, shared, runtime, state, delta.device).await?;
+        }
+        SignedPayload::ConnectOffer(offer) => {
+            let pubkey = PublicKey::from_hex(&offer.from).map_err(|e| {
+                ControlError::Protocol(format!("connect_offer.from is not a public key: {e}"))
+            })?;
+            runtime
+                .apply_live_candidates(pubkey, offer.candidates.clone())
+                .await;
+            let accept = ClientMessage::ConnectAccept(ConnectAccept {
+                seq: state.next_seq()?,
+                offer_nonce: offer.offer_nonce,
+                candidates: state.local_candidates.clone(),
+            });
+            send_client_message(ws, &accept).await?;
+        }
+        SignedPayload::ConnectAccepted(accepted) => {
+            let pubkey = PublicKey::from_hex(&accepted.from).map_err(|e| {
+                ControlError::Protocol(format!("connect_accepted.from is not a public key: {e}"))
+            })?;
+            runtime
+                .apply_live_candidates(pubkey, accepted.candidates)
+                .await;
+        }
+        SignedPayload::DeviceJoined(joined) => {
+            apply_registry_row(ws, shared, runtime, state, joined.device).await?;
+        }
+        SignedPayload::Tombstone(tombstone) => {
+            let record = LocalTombstoneRecord {
+                x25519_pubkey_hex: tombstone.x25519_pubkey_hex.clone(),
+                enrollment_id: tombstone.enrollment_id,
+                generation: tombstone.generation.clone(),
+                issued_at_ms: tombstone.issued_at_ms,
+            };
+            runtime.apply_tombstone(&record).await;
+            let ack = ClientMessage::TombstoneAck(TombstoneAck {
+                seq: state.next_seq()?,
+                x25519_pubkey_hex: tombstone.x25519_pubkey_hex,
+                generation: tombstone.generation,
+            });
+            send_client_message(ws, &ack).await?;
+        }
+        SignedPayload::ResyncRequired(_) => {
+            log::warn!("rendezvous requested resync; waiting for the next snapshot");
+        }
+    }
+    Ok(())
+}
+
+async fn apply_registry_row<W>(
+    ws: &mut W,
+    shared: &Arc<Shared>,
+    runtime: &Arc<RendezvousRuntime>,
+    state: &mut SessionState,
+    row: RegistryRow,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let pubkey = PublicKey::from_hex(&row.x25519_pubkey_hex)
+        .map_err(|e| ControlError::Protocol(format!("registry row has invalid public key: {e}")))?;
+    if pubkey == shared.keypair.public() {
+        state.local_candidates = row.candidates;
+        return Ok(());
+    }
+    runtime.apply_registry_row(&row).await;
+    if lower_pubkey_initiates(shared.keypair.public(), pubkey) && state.requested.insert(pubkey) {
+        let request = ClientMessage::ConnectRequest(ConnectRequest {
+            seq: state.next_seq()?,
+            to: row.x25519_pubkey_hex,
+            offer_nonce: mint_offer_nonce(),
+        });
+        send_client_message(ws, &request).await?;
+    }
+    Ok(())
+}
+
+async fn send_candidate_update<W>(
+    ws: &mut W,
+    shared: &Arc<Shared>,
+    state: &mut SessionState,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let (listen_port, lan_candidates) = local_candidate_advertisement(shared);
+    let update = ClientMessage::CandidateUpdate(CandidateUpdate {
+        seq: state.next_seq()?,
+        listen_port: DecimalString::new(listen_port.to_string()).map_err(ControlError::Message)?,
+        lan_candidates,
+    });
+    send_client_message(ws, &update).await
+}
+
+fn local_candidate_advertisement(shared: &Shared) -> (u16, Vec<LanCandidate>) {
+    let Some(addr) = shared.profile.listen_addr.as_deref() else {
+        return (0, Vec::new());
+    };
+    let Ok(socket) = addr.parse::<SocketAddr>() else {
+        return (0, Vec::new());
+    };
+    let mut lan = Vec::new();
+    if is_lan_advertisable(socket.ip()) {
+        lan.push(LanCandidate {
+            addr: socket.to_string(),
+        });
+    }
+    (socket.port(), lan)
+}
+
+fn is_lan_advertisable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_unspecified() && (v4.is_private() || v4.is_link_local()),
+        IpAddr::V6(v6) => !v6.is_unspecified() && v6.is_unicast_link_local(),
+    }
+}
+
+fn verify_signed_payload(
+    pin: &AccountSigningKeyPin,
+    key_id: &str,
+    payload: &serde_json::Value,
+    sig_hex: &str,
+) -> Result<(), ControlError> {
+    verify_payload_signature(pin, key_id, payload, sig_hex).map_err(|e| match e {
+        EnvelopeVerificationError::AccountKeyMismatch { .. } => ControlError::AccountKeyMismatch,
+        other => ControlError::Protocol(format!("bad signed rendezvous message: {other}")),
+    })
+}
+
+async fn send_client_message<W>(ws: &mut W, message: &ClientMessage) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let text = canonical_json(message).map_err(ControlError::Message)?;
+    ws.send(Message::Text(text.into()))
+        .await
+        .map_err(|e| ControlError::Protocol(format!("websocket write: {e}")))
+}
+
+fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
+    match message {
+        Message::Text(text) => Ok(text.to_string().into_bytes()),
+        Message::Binary(bytes) => Ok(bytes.to_vec()),
+        Message::Ping(_) | Message::Pong(_) => Ok(Vec::new()),
+        Message::Close(_) => Err(ControlError::Protocol("websocket closed".to_string())),
+        Message::Frame(_) => Ok(Vec::new()),
+    }
+}
+
+pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
+    check_secret_file_permissions(path)?;
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("could not read rendezvous token '{}': {e}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "rendezvous credential '{}' is invalid JSON: {e}",
+                path.display()
+            )
+        })
+    } else {
+        Err(format!(
+            "rendezvous token '{}' is missing account_signing_key; rerun fed-cli login",
+            path.display()
+        ))
+    }
+}
+
+pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
+    let rendered = serde_json::to_vec_pretty(credential)
+        .map_err(|e| format!("rendezvous credential serialization failed: {e}"))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create '{}': {e}", parent.display()))?;
+        }
+    }
+    let temp = path.with_extension("tmp-fed-rdv");
+    {
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        use std::io::Write as _;
+        let mut file = options
+            .open(&temp)
+            .map_err(|e| format!("could not create '{}': {e}", temp.display()))?;
+        file.write_all(&rendered)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("could not write '{}': {e}", temp.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("could not chmod '{}': {e}", temp.display()))?;
+    }
+    fs::rename(&temp, path).map_err(|e| {
+        format!(
+            "could not replace '{}' with '{}': {e}",
+            path.display(),
+            temp.display()
+        )
+    })
+}
+
+fn check_secret_file_permissions(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::metadata(path)
+            .map_err(|e| format!("could not stat rendezvous token '{}': {e}", path.display()))?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "rendezvous token '{}' must have 0600 permissions (found {mode:o})",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
+    let (body, _) = token
+        .split_once('.')
+        .ok_or_else(|| ControlError::Protocol("invalid device token shape".to_string()))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(body.as_bytes())
+        .map_err(|e| ControlError::Protocol(format!("invalid device token body: {e}")))?;
+    let claims: DeviceTokenClaims = serde_json::from_slice(&bytes)
+        .map_err(|e| ControlError::Protocol(format!("invalid device token claims: {e}")))?;
+    let _ = claims.expires_at_ms.as_str();
+    Ok(claims)
+}
+
+fn mint_offer_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rng().fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn rand_f64() -> f64 {
+    rand::rng().random()
+}
+
+fn lower_pubkey_initiates(local: PublicKey, peer: PublicKey) -> bool {
+    fed_core::rdv::lower_pubkey_initiates(local, peer)
+}
