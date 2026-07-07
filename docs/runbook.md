@@ -195,3 +195,48 @@ dirs. The managed store keeps the device incarnation + effect counters —
 delete it only if you intend to reset the device's federation identity
 state (a fresh incarnation is minted on the next start; peers treat it as
 a new effect scope, which is safe but discards duplicate-refusal memory).
+
+## 9. WAN-mutating drill (phase 2, slice G)
+
+Proves exactly-once for a mutating tool (`aft edit`) across a real
+partition. Driver: `crates/fed-module/tests/wan_mutating.rs` (four
+`#[ignore]` tests, run in this order). Rig setup is §2–4 with two
+changes: the serving daemon supervises real `aft` (not the stub) and the
+serving profile exposes `{"module":"aft","tool":"read"}` and
+`{"module":"aft","tool":"edit"}`. The serving profile's
+`bind_identity.harness` must be `fed:<origin-fingerprint>` (aft admits
+`fed:`-class harnesses with an untrusted-tier posture). Seed the serving
+project root: `wan-counter.txt` containing `wan-counter: 0` and a
+sentinel file for the partition step.
+
+1. **Latency ledger** (`wan_mutating_latency`): 20 pure reads then 20
+   sequential edits through the re-exported module. The mutating lane
+   pays two extra fsyncs (origin intent + serving outcome) and the
+   ledger admission on top of one RTT; expect single-digit ms over the
+   pure median on the same link.
+2. **Partition mid-effect** (`wan_partition_edit`): arm
+   `iptables -I OUTPUT 1 -p tcp --sport 7841 -j DROP` on the box, then
+   run. The serving side receives the call and applies the edit, but the
+   terminal cannot come back: the origin fails the local call with
+   `fed_partition` and prints the effect id. Keep it for steps 3–4.
+3. **Reconciliation** (`wan_effect_status`): remove the DROP rule, wait
+   for redial + reconnect (backoff starts at 1 s), then query the local
+   `fed.effect_status` op with the printed effect id. Expected:
+   `status:"recorded"` carrying the real aft outcome — the origin's
+   send-log settled from the serving ledger during recovery
+   reconciliation.
+4. **Dedup retry** (`wan_raw_retry`): re-send the SAME effect id through
+   a raw fed session (the test speaks fed-wire directly). Expected: the
+   recorded terminal replays byte-identical, and on the box the file
+   hash and mtime are unchanged while the audit chain shows
+   `replayed` (not a second `allowed`+`settled`) for that seq. Stop the
+   origin daemon first if it holds the peer slot: the serving side
+   admits one session per peer key, and a competing live session makes
+   the raw hello lose the tie-break (`early eof` at hello).
+
+Evidence to collect: the two `[wan-latency]` lines, the
+`[wan-partition]` effect id, the `[wan-status]` recorded JSON, the
+`[wan-retry]` replay body, plus on the box `md5sum` + `stat` of the
+edited file before/after the retry and
+`SELECT decision, outcome FROM fed_audit WHERE seq=<seq>` showing
+exactly one `allowed`/`settled` pair and one `replayed`.
