@@ -449,8 +449,32 @@ For any two devices on one account — verified or not — the
 lexicographically lower X25519 pubkey is the sole `connect_request`
 initiator, enforced server-side (§6.1) and client-side. The pairing
 window gates willingness to ANSWER unverified offers, never initiator
-selection. Dial order on accept: lan → public → relay, with design
-§5.4's candidate hygiene (fed-module slices C/D own enforcement).
+selection. Dial order on accept: lan → public → relay, with the §6.5.1
+candidate hygiene (fed-module slices C/D own enforcement).
+
+### 6.5.1 Candidate hygiene (normative address rules)
+
+The dialer classifies each candidate's address by class, structurally,
+never by an ad-hoc vendor denylist:
+
+- **`public`** — accept ONLY global unicast. A dialer MUST reject any
+  address in the IANA Special-Purpose Address Registry, which subsumes
+  every cloud-metadata endpoint (169.254.169.254 ⊂ link-local,
+  100.100.100.200 ⊂ 100.64.0.0/10, 192.0.0.192 ⊂ 192.0.0.0/24,
+  fd00:ec2::254 ⊂ fc00::/7) without naming any vendor. Rejected IPv4:
+  `0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+  172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24,
+  192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24,
+  224.0.0.0/4, 240.0.0.0/4`. Rejected IPv6: `::/128, ::1/128,
+  ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/23,
+  2001:db8::/32, fc00::/7, fe80::/10, ff00::/8`.
+- **`lan`** — accept only RFC1918/ULA (`10.0.0.0/8, 172.16.0.0/12,
+  192.168.0.0/16, fc00::/7`) that is ALSO within the dialer's own
+  observed private subnet; loopback/link-local/multicast are rejected
+  even here.
+- **Unverified peer:** the `lan` class is not dialed at all — public +
+  relay only. This is the SSRF/port-scan closure (design [#9]): a
+  malicious sibling cannot make the dialer probe internal addresses.
 
 ### 6.6 `relay_open` → `relay_grant`
 
