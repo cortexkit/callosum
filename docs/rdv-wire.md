@@ -667,6 +667,51 @@ upgrade; see §2.2.]
 | WS carrier framing invariant | §6 [#11] | slice F1 |
 | Single-session arbitration (attempt-id) | §5.4 [C#2] | slice D (dual-TCP) + F1 (TCP+WS) |
 
+## 13a. Message schema reference (normative)
+
+Field sets for every rdv-v1 message. All numerics are decimal strings
+(§1.2). Every device→DO message carries `seq` (monotonic per WS
+session, §4); every DO→device message carries `server_seq` (§4), inside
+the signed bytes for enveloped types.
+
+Shared **registry row**: `{x25519_pubkey_hex, ed25519_pubkey_hex, name,
+platform, candidates:[<candidate>], last_seen_ms, online,
+reenrolled_after_tombstone}`. **Candidate**: `{kind, addr?, generation,
+observed_at_ms, expires_at_ms}` — `addr` absent for `kind:"relay"`.
+
+Device→DO:
+
+| message | fields |
+|---|---|
+| `hello` | `{type, seq:"1", challenge_id, ed25519_sig_hex, x25519_proof_hex}` |
+| `relay_hello` (→RelayDO) | `{type, challenge_id, ed25519_sig_hex, x25519_proof_hex}` (no seq — post-PoP binary pipe) |
+| `candidate_update` | `{type, seq, listen_port, lan_candidates:[{addr}]}` |
+| `connect_request` | `{type, seq, to, offer_nonce}` |
+| `connect_accept` | `{type, seq, offer_nonce, candidates:[<candidate>]}` (no `to`; offer resolved by (offer_nonce, proven sender)) |
+| `relay_open` | `{type, seq, to, nonce}` |
+| `tombstone_ack` | `{type, seq, x25519_pubkey_hex, generation}` |
+
+DO→device, plain (no envelope):
+
+| message | fields |
+|---|---|
+| `hello_challenge` / relay challenge | `{type, challenge_id, nonce, server_eph_x25519_pubkey, expires_at_ms}` |
+| `relay_grant` | `{type, server_seq, pipe_id, relay_url, pipe_token, side, peer, issued_at_ms, expires_at_ms}` |
+| `refusal` | `{type, server_seq, of_type, of_seq, code, message, retry_after_ms?}` |
+
+DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
+`server_seq` inside the signed `payload`):
+
+| payload type | fields |
+|---|---|
+| `registry_snapshot` | `{type, server_seq, devices:[<row>]}` |
+| `registry_delta` | `{type, server_seq, device:<row>, change:"added"|"removed"|"updated"|"online"|"offline"}` |
+| `connect_offer` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, snapshot_hash, issued_at_ms, expires_at_ms}` |
+| `connect_accepted` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, issued_at_ms}` |
+| `device_joined` | `{type, server_seq, device:<row>, issued_at_ms}` |
+| `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, issued_at_ms}` |
+| `resync_required` | `{type, server_seq}` |
+
 ## 14. Conformance checklist (v1)
 
 Canonicalization: golden valid/reject vectors pass in BOTH TS and Rust
