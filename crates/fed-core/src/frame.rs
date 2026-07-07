@@ -208,6 +208,8 @@ pub struct HelloHeader {
     pub keepalive_interval_ms: u64,
     pub incarnation: String,
     pub device_name: Option<String>,
+    /// fed-wire r5 duplicate-session arbitration token: 16 bytes as lowercase hex.
+    pub connection_attempt_id: Option<String>,
 }
 
 /// The inner protocol version this implementation speaks.
@@ -339,6 +341,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             keepalive_interval_ms: require_safe_int(obj, "keepalive_interval_ms")?,
             incarnation: require_str(obj, "incarnation")?.to_string(),
             device_name: optional_str(obj, "device_name")?.map(str::to_string),
+            connection_attempt_id: optional_connection_attempt_id(obj)?,
         }),
         "bye" => FedHeader::Bye {
             code: require_str(obj, "code")?.to_string(),
@@ -431,6 +434,19 @@ fn optional_str<'a>(obj: &'a Obj, field: &'static str) -> Result<Option<&'a str>
     match obj.get(field) {
         None => Ok(None),
         Some(v) => v.as_str().map(Some).ok_or(HeaderError::FieldType { field }),
+    }
+}
+
+fn optional_connection_attempt_id(obj: &Obj) -> Result<Option<String>, HeaderError> {
+    let Some(raw) = optional_str(obj, "connection_attempt_id")? else {
+        return Ok(None);
+    };
+    if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(raw.to_ascii_lowercase()))
+    } else {
+        Err(HeaderError::FieldRange {
+            field: "connection_attempt_id",
+        })
     }
 }
 
@@ -1094,6 +1110,44 @@ mod tests {
     }
 
     #[test]
+    fn hello_accepts_optional_connection_attempt_id() {
+        let bytes = br#"{
+            "type":"hello",
+            "versions":[1],
+            "features":[],
+            "max_body_bytes":16777216,
+            "max_in_flight":64,
+            "keepalive_interval_ms":15000,
+            "incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+            "connection_attempt_id":"ABCDEF0123456789ABCDEF0123456789"
+        }"#;
+        let FedHeader::Hello(hello) = parse_header(bytes).expect("hello parses") else {
+            panic!("expected hello");
+        };
+        assert_eq!(
+            hello.connection_attempt_id.as_deref(),
+            Some("abcdef0123456789abcdef0123456789")
+        );
+
+        let bad = br#"{
+            "type":"hello",
+            "versions":[1],
+            "features":[],
+            "max_body_bytes":16777216,
+            "max_in_flight":64,
+            "keepalive_interval_ms":15000,
+            "incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+            "connection_attempt_id":"not-16-bytes"
+        }"#;
+        assert!(matches!(
+            parse_header(bad),
+            Err(HeaderError::FieldRange {
+                field: "connection_attempt_id"
+            })
+        ));
+    }
+
+    #[test]
     fn hello_range_violations_are_rejected() {
         let mut hello = HelloHeader {
             versions: vec![1],
@@ -1103,6 +1157,7 @@ mod tests {
             keepalive_interval_ms: 15_000,
             incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
             device_name: None,
+            connection_attempt_id: None,
         };
         hello.validate_ranges().expect("baseline valid");
 

@@ -29,10 +29,14 @@ use fed_core::{
     },
     identity::{DeviceKeypair, PublicKey},
     profile::{Peer, Profile},
+    rdv::{
+        choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind, DialPlan,
+        SessionCandidate, SessionWinner,
+    },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionDriver, SessionEvent, SessionHandle, SUPPORTED_FEATURES,
+        effect_status_result_header, exchange_hello, CloseReason, HelloParams, NegotiatedSession,
+        OutboundFrame, SessionDriver, SessionEvent, SessionHandle, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -99,9 +103,26 @@ pub struct Shared {
 
 /// Per-peer tunnel state for the health.check domain report (charter:
 /// health from day one — per-peer tunnel state, keepalive freshness proxy).
-#[derive(Default)]
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
+    rendezvous: std::sync::Mutex<RendezvousHealth>,
+}
+
+impl Default for HealthState {
+    fn default() -> Self {
+        Self {
+            peers: std::sync::Mutex::new(HashMap::new()),
+            rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RendezvousHealth {
+    Connected,
+    Unreachable,
+    Disabled,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -127,10 +148,15 @@ impl HealthState {
         );
     }
 
+    pub fn set_rendezvous(&self, status: RendezvousHealth) {
+        *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner()) = status;
+    }
+
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        serde_json::json!({ "peers": peers.clone() })
+        let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
+        serde_json::json!({ "peers": peers.clone(), "rendezvous": rendezvous })
     }
 
     /// Overall status: failing when every configured peer tunnel is down,
@@ -159,11 +185,21 @@ pub struct PeerRuntime {
 /// Route an accepted connection to its peer runtime by authenticated key.
 pub struct AcceptRouter {
     senders: HashMap<PublicKey, mpsc::Sender<(TcpStream, NoiseSession)>>,
+    store: Arc<FedStore>,
 }
 
 impl AcceptRouter {
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
-        if let Some(tx) = self.senders.get(&session.peer_static()) {
+        let peer_static = session.peer_static();
+        match self.store.rdv_is_tombstoned(peer_static) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => log::error!(
+                "tombstone lookup for accepted peer {} failed: {e}",
+                peer_static.fingerprint()
+            ),
+        }
+        if let Some(tx) = self.senders.get(&peer_static) {
             // try_send: a peer runtime mid-session refuses extra accepts by
             // dropping them (bounded at 2 queued, §3.5 tolerance).
             let _ = tx.try_send((stream, session));
@@ -185,7 +221,13 @@ pub fn build_runtimes(shared: Arc<Shared>) -> (Vec<PeerRuntime>, AcceptRouter) {
             accepted_rx: Mutex::new(rx),
         });
     }
-    (runtimes, AcceptRouter { senders })
+    (
+        runtimes,
+        AcceptRouter {
+            senders,
+            store: Arc::clone(&shared.store),
+        },
+    )
 }
 
 /// The WAN listener: accept → handshake (pinned keys) → route to peer.
@@ -232,128 +274,462 @@ pub async fn run_listener(
     }
 }
 
-impl PeerRuntime {
-    /// Run this peer's connection lifecycle until shutdown.
-    pub async fn run(self) {
-        let peer = &self.shared.profile.peers[self.peer_index];
-        let dialer = self.is_dialer(peer);
-        let mut backoff = DIAL_BACKOFF_INITIAL;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateSource {
+    StaticProfile,
+    PersistedDiscovery,
+    LiveOffer,
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectCandidateKind {
+    StaticProfile,
+    Rendezvous(CandidateKind),
+}
+
+#[derive(Debug, Clone)]
+struct DirectCandidate {
+    source: CandidateSource,
+    kind: DirectCandidateKind,
+    addr: String,
+}
+
+#[derive(Debug, Default)]
+struct CandidateSet {
+    direct: Vec<DirectCandidate>,
+    has_rendezvous_overlay: bool,
+}
+
+impl CandidateSet {
+    fn refresh(shared: &Shared, peer: &Peer, live_offers: &[Candidate]) -> Self {
+        let mut set = Self::default();
+        if let Some(address) = &peer.address {
+            set.direct.push(DirectCandidate {
+                source: CandidateSource::StaticProfile,
+                kind: DirectCandidateKind::StaticProfile,
+                addr: address.clone(),
+            });
+        }
+
+        match shared.store.rdv_candidates(peer.public_key) {
+            Ok(candidates) => {
+                set.has_rendezvous_overlay |= !candidates.is_empty();
+                set.direct.extend(rendezvous_direct_candidates(
+                    &candidates,
+                    peer.verified,
+                    CandidateSource::PersistedDiscovery,
+                ));
+            }
+            Err(e) => log::warn!(
+                "could not load persisted rendezvous candidates for {}: {e}",
+                peer.name
+            ),
+        }
+
+        set.has_rendezvous_overlay |= !live_offers.is_empty();
+        set.direct.extend(rendezvous_direct_candidates(
+            live_offers,
+            peer.verified,
+            CandidateSource::LiveOffer,
+        ));
+        set
+    }
+}
+
+fn rendezvous_direct_candidates(
+    candidates: &[Candidate],
+    peer_verified: bool,
+    source: CandidateSource,
+) -> Vec<DirectCandidate> {
+    let plan = DialPlan::new(
+        candidates,
+        peer_verified,
+        None,
+        DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
+    );
+    plan.attempts()
+        .iter()
+        .filter_map(|attempt| {
+            attempt.addr.map(|addr| DirectCandidate {
+                source,
+                kind: DirectCandidateKind::Rendezvous(attempt.kind),
+                addr: addr.to_string(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct RawConnection {
+    stream: TcpStream,
+    noise: NoiseSession,
+    local_attempt_id: Option<String>,
+    source: CandidateSource,
+}
+
+struct PreparedSession {
+    stream: TcpStream,
+    noise: NoiseSession,
+    negotiated: NegotiatedSession,
+    ours: HelloParams,
+    candidate: SessionCandidate,
+    source: CandidateSource,
+}
+
+struct ActivePeerSession {
+    candidate: SessionCandidate,
+    handle: SessionHandle,
+    task: tokio::task::JoinHandle<CloseReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionCloseClass {
+    Partition,
+    #[allow(dead_code)]
+    Dormant,
+    Graceful,
+}
+
+struct ConnectionManager {
+    runtime: PeerRuntime,
+    backoff: Duration,
+    live_offers: Vec<Candidate>,
+    winning_transport: Option<CandidateSource>,
+}
+
+const DIRECT_CANDIDATE_BUDGET: Duration = Duration::from_secs(2);
+const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
+const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
+const SHUTDOWN_BYE: &str = "fed_shutdown";
+
+impl ConnectionManager {
+    fn new(runtime: PeerRuntime) -> Self {
+        Self {
+            runtime,
+            backoff: DIAL_BACKOFF_INITIAL,
+            live_offers: Vec::new(),
+            winning_transport: None,
+        }
+    }
+
+    async fn run(mut self) {
+        let mut active: Option<ActivePeerSession> = None;
         loop {
-            if self.shared.shutdown.is_cancelled() {
+            if self.runtime.shared.shutdown.is_cancelled() {
+                self.close_active_for_shutdown(active).await;
                 return;
             }
 
-            let established = if dialer {
-                self.shared.health.set(&peer.name, "dialing");
-                match self.dial(peer).await {
-                    Some(pair) => {
-                        backoff = DIAL_BACKOFF_INITIAL;
-                        Some(pair)
-                    }
-                    None => {
-                        let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
-                        let wait = backoff.mul_f64(jitter);
-                        backoff = (backoff * 2).min(DIAL_BACKOFF_CAP);
-                        tokio::select! {
-                            () = sleep(wait) => {}
-                            () = self.shared.shutdown.cancelled() => return,
-                        }
-                        None
-                    }
-                }
-            } else {
-                self.shared.health.set(&peer.name, "awaiting_dial");
-                let mut rx = self.accepted_rx.lock().await;
+            let peer = self.peer();
+            if self.is_tombstoned(peer) {
+                self.runtime
+                    .shared
+                    .health
+                    .set(&peer.name, "closed:tombstoned");
                 tokio::select! {
-                    accepted = rx.recv() => accepted,
-                    () = self.shared.shutdown.cancelled() => return,
+                    () = sleep(TOMBSTONED_BACKOFF) => {},
+                    () = self.runtime.shared.shutdown.cancelled() => {
+                        self.close_active_for_shutdown(active).await;
+                        return;
+                    }
                 }
-            };
+                continue;
+            }
 
-            let Some((stream, noise)) = established else {
+            if active.is_none() {
+                let candidates =
+                    CandidateSet::refresh(&self.runtime.shared, peer, &self.live_offers);
+                let Some(raw) = self.next_connection(&candidates).await else {
+                    self.sleep_after_failed_dial().await;
+                    continue;
+                };
+                let Some(prepared) = self.prepare_session(raw).await else {
+                    continue;
+                };
+                active = self.admit_prepared(active, prepared).await;
+                continue;
+            }
+
+            let mut rx = self.runtime.accepted_rx.lock().await;
+            let current = active.as_mut().expect("active checked above");
+            tokio::select! {
+                joined = &mut current.task => {
+                    drop(rx);
+                    let reason = joined.unwrap_or_else(|e| CloseReason::Transport {
+                        what: format!("session task failed: {e}"),
+                    });
+                    self.after_session_close(&reason).await;
+                    active = None;
+                }
+                accepted = rx.recv(), if !rx.is_closed() => {
+                    drop(rx);
+                    if let Some((stream, noise)) = accepted {
+                        if let Some(prepared) = self.prepare_session(RawConnection {
+                            stream,
+                            noise,
+                            local_attempt_id: None,
+                            source: CandidateSource::StaticProfile,
+                        }).await {
+                            active = self.admit_prepared(active, prepared).await;
+                        }
+                    } else {
+                        active = None;
+                    }
+                }
+                () = self.runtime.shared.shutdown.cancelled() => {
+                    drop(rx);
+                    self.close_active_for_shutdown(active).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn peer(&self) -> &Peer {
+        &self.runtime.shared.profile.peers[self.runtime.peer_index]
+    }
+
+    fn is_tombstoned(&self, peer: &Peer) -> bool {
+        match self.runtime.shared.store.rdv_is_tombstoned(peer.public_key) {
+            Ok(tombstoned) => tombstoned,
+            Err(e) => {
+                log::error!("tombstone lookup for {} failed: {e}", peer.name);
+                false
+            }
+        }
+    }
+
+    fn may_initiate_rendezvous(&self, peer: &Peer) -> bool {
+        lower_pubkey_initiates(self.runtime.shared.keypair.public(), peer.public_key)
+    }
+
+    fn dialable_candidates(&self, set: &CandidateSet) -> Vec<DirectCandidate> {
+        let peer = self.peer();
+        let mut candidates = set
+            .direct
+            .iter()
+            .filter(|candidate| {
+                matches!(candidate.source, CandidateSource::StaticProfile)
+                    || (set.has_rendezvous_overlay && self.may_initiate_rendezvous(peer))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(winner) = self.winning_transport {
+            candidates.sort_by_key(|candidate| candidate.source != winner);
+        }
+        candidates
+    }
+
+    async fn next_connection(&self, set: &CandidateSet) -> Option<RawConnection> {
+        let candidates = self.dialable_candidates(set);
+        let peer_name = self.peer().name.clone();
+        let mut rx = self.runtime.accepted_rx.lock().await;
+        if candidates.is_empty() {
+            self.runtime.shared.health.set(&peer_name, "awaiting_dial");
+            if rx.is_closed() {
+                return None;
+            }
+            return tokio::select! {
+                accepted = rx.recv() => accepted.map(|(stream, noise)| RawConnection {
+                    stream,
+                    noise,
+                    local_attempt_id: None,
+                    source: CandidateSource::StaticProfile,
+                }),
+                () = self.runtime.shared.shutdown.cancelled() => None,
+            };
+        }
+
+        self.runtime.shared.health.set(&peer_name, "dialing");
+        tokio::select! {
+            dialed = self.dial_candidates(&candidates) => dialed,
+            accepted = rx.recv(), if !rx.is_closed() => accepted.map(|(stream, noise)| RawConnection {
+                stream,
+                noise,
+                local_attempt_id: None,
+                source: CandidateSource::StaticProfile,
+            }),
+            () = self.runtime.shared.shutdown.cancelled() => None,
+        }
+    }
+
+    async fn dial_candidates(&self, candidates: &[DirectCandidate]) -> Option<RawConnection> {
+        let peer = self.peer();
+        for candidate in candidates {
+            let attempt_id = mint_connection_attempt_id();
+            let connect =
+                tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(&candidate.addr))
+                    .await;
+            let Ok(Ok(mut stream)) = connect else {
                 continue;
             };
-
-            // Session established: run the composition loop until it ends,
-            // then loop back to redial/re-accept.
-            self.run_session(peer, stream, noise).await;
+            let _ = stream.set_nodelay(true);
+            let handshake = tokio::time::timeout(
+                DIRECT_CANDIDATE_BUDGET,
+                initiate(&mut stream, &self.runtime.shared.keypair, peer.public_key),
+            )
+            .await;
+            match handshake {
+                Ok(Ok(noise)) => {
+                    log::info!(
+                        "connected to {} via {:?} candidate {}",
+                        peer.name,
+                        candidate.kind,
+                        candidate.addr
+                    );
+                    return Some(RawConnection {
+                        stream,
+                        noise,
+                        local_attempt_id: Some(attempt_id),
+                        source: candidate.source,
+                    });
+                }
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "Noise handshake to {} via {} failed: {e}; stopping candidate plan",
+                        peer.name,
+                        candidate.addr
+                    );
+                    return None;
+                }
+                Err(_) => continue,
+            }
         }
+        None
     }
 
-    /// §2.1: a peer entry with an address is dialed; one without is awaited.
-    /// (When both sides configure each other's address, both dial and the
-    /// simultaneous-dial convergence rule collapses the duplicate — phase 1
-    /// keeps dialing decisions purely local.)
-    fn is_dialer(&self, peer: &Peer) -> bool {
-        peer.address.is_some()
-    }
-
-    async fn dial(&self, peer: &Peer) -> Option<(TcpStream, NoiseSession)> {
-        let address = peer.address.as_deref()?;
-        let mut stream = TcpStream::connect(address).await.ok()?;
-        // Interactive data plane: never trade latency for coalescing.
-        let _ = stream.set_nodelay(true);
-        let result = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            initiate(&mut stream, &self.shared.keypair, peer.public_key),
-        )
-        .await;
-        match result {
-            Ok(Ok(session)) => Some((stream, session)),
-            _ => None,
+    async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
+        let peer = self.peer();
+        if self.is_tombstoned(peer) {
+            return None;
         }
-    }
-
-    async fn run_session(&self, peer: &Peer, mut stream: TcpStream, mut noise: NoiseSession) {
         let ours = HelloParams {
             max_body_bytes: peer.max_body_bytes,
             max_in_flight: peer.max_in_flight,
             keepalive_interval_ms: peer.keepalive_interval_ms,
-            incarnation: self.shared.store.incarnation().to_string(),
+            incarnation: self.runtime.shared.store.incarnation().to_string(),
             device_name: hostname(),
             features: SUPPORTED_FEATURES
                 .iter()
                 .map(|feature| (*feature).to_string())
                 .collect(),
+            connection_attempt_id: raw.local_attempt_id.clone(),
         };
 
-        let negotiated = match exchange_hello(&mut stream, &mut noise, &ours).await {
+        let negotiated = match exchange_hello(&mut raw.stream, &mut raw.noise, &ours).await {
             Ok(n) => n,
             Err(e) => {
                 log::warn!("hello with {} failed: {e}", peer.name);
-                return;
+                return None;
             }
         };
 
         let peer_fp = peer.public_key.fingerprint();
-        match self.shared.store.send_log_has_unsettled_for_peer(&peer_fp) {
+        match self
+            .runtime
+            .shared
+            .store
+            .send_log_has_unsettled_for_peer(&peer_fp)
+        {
             Ok(true) if !negotiated.peer_supports_effects() => {
                 log::warn!(
                     "peer {} omitted effects-v1 while unsettled mutating effects exist",
                     peer.name
                 );
-                let header = serde_json::to_vec(&serde_json::json!({
-                    "type": "bye",
-                    "code": "fed_feature_downgrade",
-                    "message": "effects-v1 is required while mutating effects are unsettled",
-                }))
-                .expect("bye serialization cannot fail");
-                let frame = encode_frame(&header, &[]);
-                let _ = noise.send_all(&mut stream, &frame).await;
-                return;
+                send_bye_frame(
+                    &mut raw.stream,
+                    &mut raw.noise,
+                    "fed_feature_downgrade",
+                    "effects-v1 is required while mutating effects are unsettled",
+                )
+                .await;
+                return None;
             }
             Ok(_) => {}
             Err(e) => {
                 log::error!("send-log feature-stability check failed: {e}");
-                return;
+                return None;
             }
         }
 
-        self.shared.health.set(&peer.name, "established");
-        let (driver, handle, events) = SessionDriver::new(stream, noise, negotiated.clone(), ours);
+        let local_is_initiator = raw.noise.is_initiator();
+        let candidate = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: if local_is_initiator {
+                raw.local_attempt_id.clone()
+            } else {
+                negotiated.peer_connection_attempt_id.clone()
+            },
+            initiator_pubkey: if local_is_initiator {
+                self.runtime.shared.keypair.public()
+            } else {
+                peer.public_key
+            },
+        };
+
+        Some(PreparedSession {
+            stream: raw.stream,
+            noise: raw.noise,
+            negotiated,
+            ours,
+            candidate,
+            source: raw.source,
+        })
+    }
+
+    async fn admit_prepared(
+        &mut self,
+        active: Option<ActivePeerSession>,
+        mut prepared: PreparedSession,
+    ) -> Option<ActivePeerSession> {
+        let Some(active_session) = active else {
+            return self.activate_prepared(prepared).await;
+        };
+
+        let winner = choose_session_winner(&active_session.candidate, &prepared.candidate)
+            .unwrap_or(SessionWinner::First);
+        match winner {
+            SessionWinner::First => {
+                send_bye_frame(
+                    &mut prepared.stream,
+                    &mut prepared.noise,
+                    DUPLICATE_SESSION_BYE,
+                    "duplicate session lost deterministic arbitration",
+                )
+                .await;
+                Some(active_session)
+            }
+            SessionWinner::Second => {
+                let _ = active_session.handle.bye(DUPLICATE_SESSION_BYE).await;
+                let reason = active_session
+                    .task
+                    .await
+                    .unwrap_or_else(|e| CloseReason::Transport {
+                        what: format!("session task failed: {e}"),
+                    });
+                self.after_session_close(&reason).await;
+                self.activate_prepared(prepared).await
+            }
+        }
+    }
+
+    async fn activate_prepared(&mut self, prepared: PreparedSession) -> Option<ActivePeerSession> {
+        let peer = self.peer();
+        self.runtime.shared.health.set(&peer.name, "established");
+        let peer_fp = peer.public_key.fingerprint();
+        let (driver, handle, events) = SessionDriver::new(
+            prepared.stream,
+            prepared.noise,
+            prepared.negotiated.clone(),
+            prepared.ours,
+        );
         let driver_task = tokio::spawn(driver.run());
-        match self.shared.store.send_log_settled_watermark(&peer_fp) {
+        match self
+            .runtime
+            .shared
+            .store
+            .send_log_settled_watermark(&peer_fp)
+        {
             Ok(Some(watermark)) => {
                 let _ = handle.set_watermark(watermark).await;
             }
@@ -361,11 +737,13 @@ impl PeerRuntime {
             Err(e) => log::error!("send-log session watermark load failed: {e}"),
         }
 
+        self.recovery_barrier(&peer_fp, &prepared.negotiated).await;
+
         let pending_status = pending_status_queries();
-        let recovery_task = if negotiated.peer_supports_effects() {
+        let recovery_task = if prepared.negotiated.peer_supports_effects() {
             Some(spawn_reconciliation(
-                Arc::clone(&self.shared.store),
-                peer_fp.clone(),
+                Arc::clone(&self.runtime.shared.store),
+                peer_fp,
                 handle.clone(),
                 Arc::clone(&pending_status),
             ))
@@ -374,21 +752,99 @@ impl PeerRuntime {
         };
 
         let session = PeerSession {
-            shared: Arc::clone(&self.shared),
-            peer_index: self.peer_index,
-            negotiated,
+            shared: Arc::clone(&self.runtime.shared),
+            peer_index: self.runtime.peer_index,
+            negotiated: prepared.negotiated,
             handle: handle.clone(),
-            mutating_lane: Arc::clone(&self.mutating_lane),
+            mutating_lane: Arc::clone(&self.runtime.mutating_lane),
             pending_status,
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
         };
-        session.run(events).await;
-
-        if let Some(task) = recovery_task {
-            task.abort();
-        }
-        driver_task.abort();
+        let task = tokio::spawn(async move {
+            let reason = session.run(events).await;
+            if let Some(task) = recovery_task {
+                task.abort();
+            }
+            driver_task.abort();
+            reason
+        });
+        self.backoff = DIAL_BACKOFF_INITIAL;
+        self.winning_transport = Some(prepared.source);
+        Some(ActivePeerSession {
+            candidate: prepared.candidate,
+            handle,
+            task,
+        })
     }
+
+    async fn recovery_barrier(&self, _peer_fp: &str, _negotiated: &NegotiatedSession) {
+        // Future reconnect reconciliation runs here before any catalog or call
+        // traffic is exported on a newly reconnected session. The current direct
+        // TCP path only needs the existing send-log reconciliation task above.
+    }
+
+    async fn after_session_close(&self, reason: &CloseReason) {
+        match classify_close(reason) {
+            SessionCloseClass::Partition => {}
+            SessionCloseClass::Graceful => {}
+            SessionCloseClass::Dormant => {
+                unreachable!("dormant close classification is reserved for the relay carrier slice")
+            }
+        }
+    }
+
+    async fn close_active_for_shutdown(self, active: Option<ActivePeerSession>) {
+        if let Some(active) = active {
+            let _ = active.handle.bye(SHUTDOWN_BYE).await;
+            let _ = active.task.await;
+        }
+    }
+
+    async fn sleep_after_failed_dial(&mut self) {
+        let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
+        let wait = self.backoff.mul_f64(jitter);
+        self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
+        tokio::select! {
+            () = sleep(wait) => {}
+            () = self.runtime.shared.shutdown.cancelled() => {}
+        }
+    }
+}
+
+impl PeerRuntime {
+    /// Run this peer's connection lifecycle until shutdown.
+    pub async fn run(self) {
+        ConnectionManager::new(self).run().await;
+    }
+}
+
+fn mint_connection_attempt_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn classify_close(reason: &CloseReason) -> SessionCloseClass {
+    match reason {
+        CloseReason::LocalBye { code } | CloseReason::PeerBye { code } if code == SHUTDOWN_BYE => {
+            SessionCloseClass::Graceful
+        }
+        _ => SessionCloseClass::Partition,
+    }
+}
+
+async fn send_bye_frame(
+    stream: &mut TcpStream,
+    noise: &mut NoiseSession,
+    code: &str,
+    message: &str,
+) {
+    let header = serde_json::to_vec(&serde_json::json!({
+        "type": "bye",
+        "code": code,
+        "message": message,
+    }))
+    .expect("bye serialization cannot fail");
+    let frame = encode_frame(&header, &[]);
+    let _ = noise.send_all(stream, &frame).await;
 }
 
 /// One established, negotiated session's composition state.
@@ -481,9 +937,10 @@ impl PeerSession {
         &self.shared.profile.peers[self.peer_index]
     }
 
-    async fn run(&self, mut events: mpsc::Receiver<SessionEvent>) {
+    async fn run(&self, mut events: mpsc::Receiver<SessionEvent>) -> CloseReason {
         let peer = self.peer();
         let fingerprint = peer.public_key.fingerprint();
+        let close_reason: CloseReason;
 
         // Serving side: the forwarder for this peer's inbound calls.
         let (fwd_out_tx, mut fwd_out_rx) = mpsc::channel::<OutboundCallFrame>(64);
@@ -558,9 +1015,15 @@ impl PeerSession {
                             self.shared
                                 .health
                                 .set(&self.peer().name, format!("closed:{reason:?}"));
+                            close_reason = reason;
                             break;
                         }
-                        None => break,
+                        None => {
+                            close_reason = CloseReason::LocalBye {
+                                code: SHUTDOWN_BYE.to_string(),
+                            };
+                            break;
+                        }
                     }
                 }
                 // Serving side → wire: forwarder terminals.
@@ -596,7 +1059,10 @@ impl PeerSession {
                     retention.prune_due();
                 }
                 () = self.shared.shutdown.cancelled() => {
-                    let _ = self.handle.bye("fed_shutdown").await;
+                    let _ = self.handle.bye(SHUTDOWN_BYE).await;
+                    close_reason = CloseReason::LocalBye {
+                        code: SHUTDOWN_BYE.to_string(),
+                    };
                     break;
                 }
             }
@@ -618,6 +1084,7 @@ impl PeerSession {
         drop(pending);
         self.pending_status.lock().await.clear();
         providers.teardown_all().await;
+        close_reason
     }
 
     /// Build + send the exposed snapshot if the local catalog moved (or
@@ -1723,6 +2190,7 @@ mod tests {
                 .iter()
                 .map(|feature| (*feature).to_string())
                 .collect(),
+            connection_attempt_id: None,
         }
     }
 
@@ -1750,6 +2218,26 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn close_classification_keeps_dormant_fail_loud_separate() {
+        assert_eq!(
+            classify_close(&CloseReason::LocalBye {
+                code: SHUTDOWN_BYE.to_string()
+            }),
+            SessionCloseClass::Graceful
+        );
+        assert_eq!(
+            classify_close(&CloseReason::PeerBye {
+                code: "fed_duplicate_session".to_string()
+            }),
+            SessionCloseClass::Partition
+        );
+        assert_eq!(
+            classify_close(&CloseReason::Stale),
+            SessionCloseClass::Partition
+        );
     }
 
     fn call_body(name: &str) -> Vec<u8> {

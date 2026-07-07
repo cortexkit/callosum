@@ -50,6 +50,8 @@ pub struct NegotiatedSession {
     pub peer_keepalive_interval_ms: u64,
     pub peer_incarnation: String,
     pub peer_features: Vec<String>,
+    /// Optional fed-wire r5 attempt id advertised by the peer's hello.
+    pub peer_connection_attempt_id: Option<String>,
 }
 
 impl NegotiatedSession {
@@ -75,13 +77,14 @@ pub struct HelloParams {
     pub incarnation: String,
     pub device_name: String,
     pub features: Vec<String>,
+    pub connection_attempt_id: Option<String>,
 }
 
 impl HelloParams {
     fn encode(&self) -> Vec<u8> {
         // serde_json object construction preserves single-key semantics; the
         // strict parser is for INBOUND documents.
-        serde_json::to_vec(&serde_json::json!({
+        let mut hello = serde_json::json!({
             "type": "hello",
             "versions": SUPPORTED_VERSIONS,
             "features": self.features,
@@ -90,8 +93,11 @@ impl HelloParams {
             "keepalive_interval_ms": self.keepalive_interval_ms,
             "incarnation": self.incarnation,
             "device_name": self.device_name,
-        }))
-        .expect("hello serialization cannot fail")
+        });
+        if let Some(attempt_id) = &self.connection_attempt_id {
+            hello["connection_attempt_id"] = serde_json::Value::String(attempt_id.clone());
+        }
+        serde_json::to_vec(&hello).expect("hello serialization cannot fail")
     }
 }
 
@@ -250,6 +256,7 @@ pub async fn exchange_hello<S: AsyncRead + AsyncWrite + Unpin>(
             peer_keepalive_interval_ms: theirs.keepalive_interval_ms,
             peer_incarnation: theirs.incarnation,
             peer_features: theirs.features,
+            peer_connection_attempt_id: theirs.connection_attempt_id,
         });
     }
 }
@@ -742,6 +749,7 @@ mod tests {
                 .iter()
                 .map(|feature| (*feature).to_string())
                 .collect(),
+            connection_attempt_id: None,
         }
     }
 
@@ -789,6 +797,24 @@ mod tests {
         assert_eq!(ra.peer_incarnation, INC_B);
         assert_eq!(rb.peer_incarnation, INC_A);
         assert_eq!(ra.peer_max_body_bytes, 16 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn hello_exchanges_connection_attempt_ids() {
+        let mut alice = params("alice", INC_A);
+        alice.connection_attempt_id = Some("0000000000000000000000000000000a".to_string());
+        let mut bob = params("bob", INC_B);
+        bob.connection_attempt_id = Some("0000000000000000000000000000000b".to_string());
+
+        let ((_, _, alice_view), (_, _, bob_view)) = establish_pair_with_params(alice, bob).await;
+        assert_eq!(
+            alice_view.peer_connection_attempt_id.as_deref(),
+            Some("0000000000000000000000000000000b")
+        );
+        assert_eq!(
+            bob_view.peer_connection_attempt_id.as_deref(),
+            Some("0000000000000000000000000000000a")
+        );
     }
 
     #[tokio::test]

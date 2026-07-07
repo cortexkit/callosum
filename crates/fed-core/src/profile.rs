@@ -53,7 +53,17 @@ pub struct Profile {
     pub device_key_path: PathBuf,
     /// Absent on a dial-only node.
     pub listen_addr: Option<String>,
+    /// Cloud rendezvous configuration. If absent, only profile-pinned peers and
+    /// static addresses are used; no cloud discovery or control WebSocket starts.
+    pub rendezvous: Option<RendezvousConfig>,
     pub peers: Vec<Peer>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RendezvousConfig {
+    pub account: bool,
+    pub control_url: String,
+    pub device_token_path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -151,7 +161,17 @@ struct RawProfile {
     #[serde(default)]
     listen_addr: Option<String>,
     #[serde(default)]
+    rendezvous: Option<RawRendezvousConfig>,
+    #[serde(default)]
     peers: Vec<RawPeer>,
+}
+
+#[derive(Deserialize)]
+struct RawRendezvousConfig {
+    #[serde(default)]
+    account: bool,
+    control_url: String,
+    device_token_path: String,
 }
 
 #[derive(Deserialize)]
@@ -407,9 +427,36 @@ impl Profile {
             });
         }
 
+        let rendezvous = match raw.rendezvous {
+            Some(config) => {
+                if !config.account {
+                    return Err(ProfileError::Rendezvous(
+                        "rendezvous.account must be true when the rendezvous section is present",
+                    ));
+                }
+                if config.control_url.is_empty() {
+                    return Err(ProfileError::Rendezvous(
+                        "rendezvous.control_url must be non-empty",
+                    ));
+                }
+                if config.device_token_path.is_empty() {
+                    return Err(ProfileError::Rendezvous(
+                        "rendezvous.device_token_path must be non-empty",
+                    ));
+                }
+                Some(RendezvousConfig {
+                    account: config.account,
+                    control_url: config.control_url,
+                    device_token_path: PathBuf::from(config.device_token_path),
+                })
+            }
+            None => None,
+        };
+
         Ok(Self {
             device_key_path: PathBuf::from(raw.device_key_path),
             listen_addr: raw.listen_addr,
+            rendezvous,
             peers,
         })
     }
@@ -424,6 +471,7 @@ impl Profile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileError {
     Parse(String),
+    Rendezvous(&'static str),
     Peer { peer: String, kind: PeerErrorKind },
 }
 
@@ -464,6 +512,7 @@ impl fmt::Display for ProfileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parse(e) => write!(f, "profile parse: {e}"),
+            Self::Rendezvous(e) => write!(f, "rendezvous: {e}"),
             Self::Peer { peer, kind } => write!(f, "peer '{peer}': {kind}"),
         }
     }
@@ -581,6 +630,28 @@ mod tests {
         assert!(!peer.exposes_tool("aft", "stub_echo"));
         assert!(!peer.exposes_operation("stub", "stub_echo"));
         assert_eq!(profile.peer_by_key(&peer.public_key).unwrap().name, "vps");
+        assert!(profile.rendezvous.is_none());
+    }
+
+    #[test]
+    fn parses_rendezvous_section_without_changing_peers() {
+        let hex = peer_key_hex();
+        let json = minimal_profile_json(&hex).replace(
+            r#""listen_addr": "0.0.0.0:7841","#,
+            r#""listen_addr": "0.0.0.0:7841",
+              "rendezvous": {
+                "account": true,
+                "control_url": "wss://rdv.example/v1/ws",
+                "device_token_path": "/tmp/fed.token"
+              },"#,
+        );
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        let rdv = profile.rendezvous.as_ref().unwrap();
+        assert!(rdv.account);
+        assert_eq!(rdv.control_url, "wss://rdv.example/v1/ws");
+        assert_eq!(rdv.device_token_path, PathBuf::from("/tmp/fed.token"));
+        assert_eq!(profile.peers.len(), 1);
+        assert!(profile.peers[0].verified);
     }
 
     #[test]

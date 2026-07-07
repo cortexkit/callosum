@@ -459,6 +459,7 @@ async fn wan_raw_retry() {
             .iter()
             .map(|feature| (*feature).to_string())
             .collect(),
+        connection_attempt_id: None,
     };
     let negotiated = exchange_hello(&mut stream, &mut noise, &ours)
         .await

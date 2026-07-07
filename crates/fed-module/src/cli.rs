@@ -42,17 +42,18 @@ pub fn run_init_alias(path: Option<PathBuf>) -> ExitCode {
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     let Some(command) = args.first() else {
         return Err(CliError::usage(
-            "usage: fed-cli <keygen|fingerprint|add-peer|expose|verify-code> ...",
+            "usage: fed-cli <keygen|key upgrade|fingerprint|add-peer|expose|verify-code> ...",
         ));
     };
     match string_arg(command, "command")?.as_str() {
         "keygen" => cmd_keygen(&args[1..]),
+        "key" => cmd_key(&args[1..]),
         "fingerprint" => cmd_fingerprint(&args[1..]),
         "add-peer" => cmd_add_peer(&args[1..]),
         "expose" => cmd_expose(&args[1..]),
         "verify-code" => cmd_verify_code(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected keygen, fingerprint, add-peer, expose, or verify-code)"
+            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, or verify-code)"
         ))),
     }
 }
@@ -62,6 +63,33 @@ fn cmd_keygen(args: &[OsString]) -> Result<(), CliError> {
         return Err(CliError::usage("usage: fed-cli keygen <device-key-path>"));
     }
     keygen(Path::new(&args[0]))
+}
+
+fn cmd_key(args: &[OsString]) -> Result<(), CliError> {
+    let Some(subcommand) = args.first() else {
+        return Err(CliError::usage(
+            "usage: fed-cli key upgrade <device-key-path>",
+        ));
+    };
+    match string_arg(subcommand, "key subcommand")?.as_str() {
+        "upgrade" => {
+            if args.len() != 2 {
+                return Err(CliError::usage(
+                    "usage: fed-cli key upgrade <device-key-path>",
+                ));
+            }
+            let keypair = DeviceKeypair::upgrade_with_signing_key(Path::new(&args[1]))
+                .map_err(|e| CliError::new(EXIT_FAILURE, format!("key upgrade failed: {e}")))?;
+            print_key_summary(keypair.public());
+            if let Some(ed25519) = keypair.cloud_signing_public_hex() {
+                println!("ed25519_public_key_hex: {ed25519}");
+            }
+            Ok(())
+        }
+        other => Err(CliError::usage(format!(
+            "unknown key subcommand '{other}' (expected upgrade)"
+        ))),
+    }
 }
 
 fn keygen(path: &Path) -> Result<(), CliError> {

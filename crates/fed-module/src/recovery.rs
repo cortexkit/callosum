@@ -429,6 +429,7 @@ mod tests {
             incarnation: incarnation.to_string(),
             device_name: name.to_string(),
             features: vec![FEATURE_EFFECTS_V1.to_string()],
+            connection_attempt_id: None,
         }
     }
 

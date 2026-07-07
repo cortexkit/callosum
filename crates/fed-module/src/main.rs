@@ -18,7 +18,7 @@ use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_module::cli;
-use fed_module::runtime::{build_runtimes, run_listener, HealthState, Shared};
+use fed_module::runtime::{build_runtimes, run_listener, HealthState, RendezvousHealth, Shared};
 use fed_module::store::FedStore;
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
@@ -137,6 +137,11 @@ async fn run_module() -> Result<(), String> {
         Arc::new(DeviceKeypair::load(&device_key_path).map_err(|e| format!("device key: {e}"))?);
     let profile =
         Profile::parse(&profile_raw, keypair.public()).map_err(|e| format!("profile: {e}"))?;
+    health.set_rendezvous(if profile.rendezvous.is_some() {
+        RendezvousHealth::Unreachable
+    } else {
+        RendezvousHealth::Disabled
+    });
 
     let shutdown = CancellationToken::new();
     let shared = Arc::new(Shared {

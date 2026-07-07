@@ -20,7 +20,11 @@
 use std::{collections::BTreeSet, sync::Mutex};
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
-use fed_core::frame::EffectRef;
+use fed_core::{
+    frame::EffectRef,
+    identity::PublicKey,
+    rdv::{Candidate, LocalTombstoneRecord},
+};
 
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
@@ -99,6 +103,33 @@ const MIGRATIONS: &[Migration] = &[
                 confirmed_watermark_seq INTEGER NOT NULL,
                 PRIMARY KEY (peer_fp, incarnation)
             );
+        ",
+    },
+    Migration {
+        version: 4,
+        statements: "
+            CREATE TABLE rdv_candidates (
+                peer_pubkey_hex TEXT NOT NULL,
+                candidate_key TEXT NOT NULL,
+                candidate_json TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL,
+                PRIMARY KEY (peer_pubkey_hex, candidate_key)
+            );
+            CREATE INDEX rdv_candidates_peer
+                ON rdv_candidates (peer_pubkey_hex, updated_ms DESC);
+            CREATE TABLE rdv_tombstones (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                x25519_pubkey_hex TEXT NOT NULL,
+                enrollment_id TEXT NOT NULL,
+                generation TEXT NOT NULL,
+                issued_at_ms TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                created_ms INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX rdv_tombstones_unique_generation
+                ON rdv_tombstones (x25519_pubkey_hex, generation);
+            CREATE INDEX rdv_tombstones_pubkey
+                ON rdv_tombstones (x25519_pubkey_hex, row_id DESC);
         ",
     },
 ];
@@ -252,6 +283,120 @@ impl FedStore {
     /// caller must treat it as a proof boundary for any miss across restarts.
     pub fn ledger_epoch(&self) -> &str {
         &self.ledger_epoch
+    }
+
+    /// Persist the latest rendezvous-discovered candidates for a peer.
+    ///
+    /// Rows are keyed by the candidate's stable wire identity so a snapshot or
+    /// delta refresh replaces expired addresses without creating duplicates.
+    pub fn rdv_upsert_candidates(
+        &self,
+        peer_pubkey: PublicKey,
+        candidates: &[Candidate],
+    ) -> Result<(), StoreError> {
+        let peer_hex = peer_pubkey.to_hex();
+        let updated_ms = now_unix_ms();
+        let rows = candidates
+            .iter()
+            .map(|candidate| {
+                let candidate_json = serde_json::to_string(candidate)
+                    .map_err(|e| StoreError::Backend(format!("candidate serialization: {e}")))?;
+                Ok((candidate_key(candidate), candidate_json))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        self.store.with_conn(|conn| {
+            for (candidate_key, candidate_json) in &rows {
+                conn.execute(
+                    "INSERT INTO rdv_candidates
+                     (peer_pubkey_hex, candidate_key, candidate_json, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(peer_pubkey_hex, candidate_key) DO UPDATE SET
+                        candidate_json = excluded.candidate_json,
+                        updated_ms = excluded.updated_ms",
+                    rusqlite::params![peer_hex, candidate_key, candidate_json, updated_ms as i64],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Load the locally persisted rendezvous candidate overlay for one peer.
+    pub fn rdv_candidates(&self, peer_pubkey: PublicKey) -> Result<Vec<Candidate>, StoreError> {
+        let peer_hex = peer_pubkey.to_hex();
+        let json_rows = self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT candidate_json FROM rdv_candidates
+                 WHERE peer_pubkey_hex = ?1
+                 ORDER BY updated_ms DESC, candidate_key ASC",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![peer_hex], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })?;
+        json_rows
+            .into_iter()
+            .map(|raw| {
+                serde_json::from_str(&raw)
+                    .map_err(|e| StoreError::Backend(format!("candidate deserialization: {e}")))
+            })
+            .collect()
+    }
+
+    /// Append a locally enforced tombstone fact. The table is append-only except
+    /// for idempotent replay of the same pubkey+generation from the cloud.
+    pub fn rdv_append_tombstone(&self, record: &LocalTombstoneRecord) -> Result<(), StoreError> {
+        let record_json = serde_json::to_string(record)
+            .map_err(|e| StoreError::Backend(format!("tombstone serialization: {e}")))?;
+        let created_ms = now_unix_ms();
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO rdv_tombstones
+                 (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms, record_json, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    record.x25519_pubkey_hex,
+                    record.enrollment_id,
+                    record.generation.as_str(),
+                    record.issued_at_ms.as_str(),
+                    record_json,
+                    created_ms as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Latest local tombstone for a pubkey, if any.
+    pub fn rdv_tombstone_for(
+        &self,
+        pubkey: PublicKey,
+    ) -> Result<Option<LocalTombstoneRecord>, StoreError> {
+        let pubkey_hex = pubkey.to_hex();
+        let raw = self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT record_json FROM rdv_tombstones
+                 WHERE x25519_pubkey_hex = ?1
+                 ORDER BY row_id DESC LIMIT 1",
+                rusqlite::params![pubkey_hex],
+                |row| row.get::<_, String>(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|e| StoreError::Backend(format!("tombstone deserialization: {e}")))
+        })
+        .transpose()
+    }
+
+    pub fn rdv_is_tombstoned(&self, pubkey: PublicKey) -> Result<bool, StoreError> {
+        self.rdv_tombstone_for(pubkey)
+            .map(|record| record.is_some())
     }
 
     #[cfg(any(test, feature = "fault-hooks"))]
@@ -940,6 +1085,15 @@ fn row_to_ledger_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerMeta> {
     })
 }
 
+fn candidate_key(candidate: &Candidate) -> String {
+    format!(
+        "{:?}|{}|{}",
+        candidate.kind,
+        candidate.addr.as_deref().unwrap_or(""),
+        candidate.generation.as_str()
+    )
+}
+
 fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
     Ok(SendLogRow {
         incarnation: row.get(0)?,
@@ -1502,6 +1656,43 @@ mod tests {
             2,
             "each origin incarnation tracks its own watermark state"
         );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rdv_candidates_and_tombstones_survive_reopen() {
+        let dir = temp_dir("rdv-overlay");
+        let desc = descriptor(&dir);
+        let peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let candidate = Candidate {
+            kind: fed_core::rdv::CandidateKind::Public,
+            addr: Some("8.8.8.8:7841".to_string()),
+            generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            observed_at_ms: fed_core::rdv::DecimalString::new("1000").unwrap(),
+            expires_at_ms: fed_core::rdv::DecimalString::new("2000").unwrap(),
+        };
+        let tombstone = LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: "enroll-a".to_string(),
+            generation: fed_core::rdv::DecimalString::new("7").unwrap(),
+            issued_at_ms: fed_core::rdv::DecimalString::new("3000").unwrap(),
+        };
+
+        {
+            let store = FedStore::open(&desc).unwrap();
+            store
+                .rdv_upsert_candidates(peer, std::slice::from_ref(&candidate))
+                .unwrap();
+            store.rdv_append_tombstone(&tombstone).unwrap();
+        }
+
+        let store = FedStore::open(&desc).unwrap();
+        assert_eq!(store.rdv_candidates(peer).unwrap(), vec![candidate]);
+        assert_eq!(store.rdv_tombstone_for(peer).unwrap(), Some(tombstone));
+        assert!(store.rdv_is_tombstoned(peer).unwrap());
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
