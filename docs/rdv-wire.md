@@ -1,6 +1,8 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r1 — DRAFT (for Oracle pass, then broker gate)
+**Status:** r2 — DRAFT (r1 + Oracle pass folded: 6 blockers, 10 majors,
+2 minors; two [UPSTREAM] items escalated to broker — §12 reset path,
+§7.5 revocation push)
 **Owner:** FED (subc-federation). **Normative parents:**
 `subconscious/docs/subc-federation-phase3-design.md` v2.1 (locked
 decisions), `docs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
@@ -12,14 +14,17 @@ carries fed-frames except as opaque relay ciphertext.
 
 Conventions: MUST/SHOULD/MAY per RFC 2119. "DO" = the AccountDO unless
 qualified. "Device static" = the X25519 Noise static keypair (fed-wire
-§4). All JSON on this protocol follows the strict-JSON discipline
-(§1.2). All security-relevant timestamps are **server wall-clock,
+§4). All security-relevant timestamps are **server wall-clock,
 milliseconds since epoch**; devices never make TTL or trust decisions on
 local wall-clock (design [#16]).
 
 Versioning: this document versions independently of fed-wire. The
 control-WS subprotocol string is `rdv-v1`; breaking changes bump it.
-HTTP endpoints are versioned by path (`/v1/…`).
+**Negotiation:** the WS upgrade MUST select exactly one subprotocol the
+client offered; if the server supports none of them, it rejects the
+upgrade with HTTP 426 + a JSON body naming its supported versions — it
+never accepts the socket and speaks a different version. HTTP endpoints
+are versioned by path (`/v1/…`) and remain stable while supported.
 
 ---
 
@@ -40,19 +45,22 @@ HTTP endpoints are versioned by path (`/v1/…`).
   cloud or device code path may treat "signed by the enrolled Ed25519
   key" as sufficient evidence of device identity without the record's
   X25519 static being the identity in play (broker pin).
-- **R4 — proof-of-possession everywhere.** Every authenticated surface
-  (enroll, control-WS hello, relay upgrade) requires a fresh
-  server-issued challenge answered with device key material. Tokens
-  name a device; they never authenticate one. A stolen token file is
-  inert (design [C-Q1]).
+- **R4 — proof-of-possession everywhere, transcript-bound.** Every
+  authenticated surface (enroll, control-WS hello, relay upgrade)
+  requires a fresh server-issued challenge answered with device key
+  material over a **purpose-tagged context** (§2.3) that binds the
+  account, the challenge, and the surface. Tokens name a device; they
+  never authenticate one. A stolen token file is inert (design [C-Q1]).
 - **R5 — server-authoritative state, signed on the way out.** Account
-  state (registry, tombstones, offers) is asserted only by the DO, and
-  every DO→device message that asserts it is signed by the account
-  signing key (§5). Devices verify before acting; an unsigned or
-  badly-signed assertion is dropped and counted, never acted on.
-- **R6 — identity from the proven session, never the message.**
-  Post-hello, the DO attributes every WS message to the device proven
-  at hello. A message field claiming a different device is a protocol
+  state (registry, tombstones, offers, accepts) is asserted only by the
+  DO, and every DO→device message that asserts it is signed by the
+  account signing key (§5). Devices verify before acting; an unsigned
+  or badly-signed assertion is dropped and counted, never acted on.
+- **R6 — identity from the proven session, never the message; authority
+  per message type.** Post-hello, the DO attributes every WS message to
+  the device proven at hello, and validates the sender's AUTHORITY for
+  each message per the §8.2 table. A message field claiming a different
+  sender, or a message the sender lacks authority for, is a protocol
   violation (close `4008`).
 - **R7 — fail-closed deployment.** A production rendezvous build
   contains no FakeVerifier and no bypass. Dev deployments gate
@@ -66,15 +74,32 @@ All rdv-wire JSON (HTTP bodies, WS text messages, signed payloads):
 - UTF-8, no BOM. Duplicate keys anywhere → reject the whole message.
 - Unknown top-level fields → reject for device→server messages
   (anti-smuggling); server→device messages tolerate unknown fields
-  (forward compatibility) EXCEPT inside the signature envelope's signed
-  payload, which is verified byte-exact.
-- **Canonical form** (for signing only): object keys sorted
-  byte-lexicographically at every depth, no insignificant whitespace,
-  numbers as shortest round-trip decimal without exponent, strings
-  NFC-normalized as sent (no re-normalization — the signer's bytes are
-  the canon). Signatures are computed over the canonical serialization;
-  verifiers MUST re-canonicalize the received payload object and
-  compare/verify against exactly those bytes.
+  (forward compatibility) EXCEPT inside a signature envelope's payload,
+  which is verified against the canonical re-serialization (§5.1).
+- **Canonical form** (for signing/MAC only), chosen for byte-identical
+  implementability in both JS and Rust:
+  - Object keys sorted byte-lexicographically at every depth; no
+    insignificant whitespace.
+  - **No floating-point numbers anywhere in signed payloads.** Every
+    numeric quantity (timestamps, seq, generation, expiry, counters)
+    is a **decimal string** (`"1783419580000"`), avoiding IEEE-754 vs
+    arbitrary-precision divergence entirely. JSON number literals in a
+    signed payload → reject.
+  - Strings MUST be valid UTF-8 in NFC; a signer MUST NOT emit non-NFC
+    strings and a verifier MUST reject payloads containing non-NFC
+    strings (both sides use an NFC check, not normalization — bytes on
+    the wire are the canon and non-NFC is invalid rather than
+    re-normalized).
+  - String escaping: only the two mandatory escapes `\"` and `\\` plus
+    `\u00XX` for control characters U+0000–U+001F (lowercase hex);
+    every other character is emitted literally. A payload using any
+    other escape (including `\/`, `\uXXXX` for printable characters,
+    or uppercase hex) → reject.
+  - `true`/`false`/`null` literal; arrays preserve order.
+- Golden canonicalization vectors (valid + reject cases including
+  reordered keys, duplicate keys, number literals, non-NFC, gratuitous
+  escapes) are committed once and consumed by BOTH the TS and Rust
+  test suites (the cross-language conformance loop).
 
 ## 2. Identity material
 
@@ -105,15 +130,68 @@ Minted per account inside the AccountDO at first enrollment: Ed25519.
 The public half plus a `key_id` (8-byte random hex, stable for the key's
 lifetime) is delivered to every device in the enrollment response and
 `registry_snapshot`; devices pin `(account_id → key_id, pubkey)` at
-enrollment time and update the pin only through a signed
-`registry_snapshot` delivered over a PoP-authenticated hello.
+enrollment time.
 
-**v1 lifecycle (locked):** the key is non-rotatable. Envelope carries
-`key_id` from day 1 so rotation can ship later without a wire break.
-Compromise/loss recovery in v1 is **account reset**: all devices
-tombstoned, registry cleared, every device re-enrolls and re-runs the
-pairing ceremony. Documented as the §12 runbook procedure; seamless
-rotation (old key signs new key) is explicitly deferred.
+**v1 lifecycle (locked):** the key is non-rotatable. The envelope
+carries `key_id` from day 1 so rotation can ship later without a wire
+break. **Unknown-key_id handling (v1, fail-locked — Oracle 12):** a
+device receiving a signed message whose `key_id` differs from its pin
+enters `account_key_mismatch` lockout: it drops the message, stops
+acting on ALL cloud-delivered state for that account (existing local
+peers, candidates, and verification state keep working — R1 cuts both
+ways), surfaces the condition loudly, and exits lockout only through a
+fresh interactive login plus an explicit local `fed-cli account reset
+--confirm`. The cloud can therefore force a device OFFLINE from
+discovery (it always could — DoS is in its power) but can never use a
+key swap to steer a device into silently re-pairing against substituted
+records. [UPSTREAM: a CKCRED-signed reset certificate (old account
+authority signs the new key) would upgrade this to authenticated
+rotation; escalated to broker as a CKCRED-scoped decision — v1 ships
+the lockout.]
+
+### 2.3 PoP contexts (transcript binding)
+
+Every PoP surface signs and MACs a **purpose-tagged canonical context**
+— never bare nonces (Oracle 1, 2). The two proofs of a dual PoP cover
+the SAME context bytes:
+
+```
+context_hash = SHA-256( canonical(context) )
+ed25519_sig  = Ed25519-sign( device_ed25519_priv, context_hash )
+x25519_proof = HMAC-SHA256(
+    key = SHA-256( "rdv-v1 pop" ‖ X25519-DH(device_static_priv, server_eph_pub) ),
+    msg = context_hash )
+```
+
+Contexts per surface (all fields required, all strings):
+
+- `enroll` — `{domain:"rdv-v1/enroll", account_id, challenge_id, nonce,
+  server_eph_x25519_pubkey, x25519_pubkey_hex, ed25519_pubkey_hex,
+  device_name, platform}`
+- `hello` — `{domain:"rdv-v1/hello", account_id, token_id,
+  token_version, challenge_id, nonce, server_eph_x25519_pubkey,
+  x25519_pubkey_hex}`
+- `relay` — `{domain:"rdv-v1/relay", account_id, pipe_id, side,
+  pipe_token_hash (SHA-256 hex of the full token bytes), challenge_id,
+  nonce, server_eph_x25519_pubkey, x25519_pubkey_hex}`
+
+A proof minted for one surface, account, challenge, or pipe cannot be
+spliced into another: the domain tag, account_id, and challenge_id are
+inside both proofs. The DO reconstructs the expected context from its
+own challenge row and the proven token/pipe state — never from
+device-supplied context fields.
+
+### 2.4 Challenge lifecycle (all surfaces — Oracle 5)
+
+Challenges are rows keyed `(purpose, account_id, challenge_id)` with
+`{nonce, server_eph_priv, expires_at_ms, consumed}`:
+
+- TTL: 60 s (enroll), 30 s (hello, relay). Expired → reject.
+- **Consumed atomically on the first proof attempt, success or
+  failure.** A second attempt against the same challenge → reject.
+- Challenge rows live in DO storage; a row missing after DO
+  restart/hibernation fails closed (the device re-requests a
+  challenge). `server_eph_priv` is deleted with the row.
 
 ## 3. Enrollment
 
@@ -128,49 +206,24 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
    `{x25519_pubkey_hex, ed25519_pubkey_hex, device_name, platform}`.
    The Worker verifies the JWT via the AccountVerifier (CKCRED JWKS in
    production; §1 R7 governs dev), resolves `account_id`, and forwards
-   to that account's DO. The DO responds:
+   to that account's DO, which stores a challenge row (§2.4) binding
+   THESE pubkeys and metadata, and responds:
 
 ```jsonc
 {
   "challenge_id": "<ULID>",
-  "nonce": "<32B hex>",                  // random
+  "nonce": "<32B hex>",
   "server_eph_x25519_pubkey": "<32B hex>",
-  "expires_at_ms": 0                     // now + 60s, server clock
+  "expires_at_ms": "…"
 }
 ```
 
-2. `enroll` request carries the **dual PoP** (broker-pinned
-   construction):
-
-```jsonc
-{
-  "challenge_id": "…",
-  "enrollment": {                        // the SIGNED payload, canonical form
-    "account_id": "…",
-    "x25519_pubkey_hex": "…",
-    "ed25519_pubkey_hex": "…",
-    "device_name": "…",
-    "platform": "…",
-    "nonce": "<the challenge nonce>"
-  },
-  "ed25519_sig_hex": "…",               // Ed25519 over canonical(enrollment)
-  "x25519_proof_hex": "…"               // see below
-}
-```
-
-```
-x25519_proof = HMAC-SHA256(
-    key = SHA-256( X25519-DH(device_static_priv, server_eph_pub) ),
-    msg = nonce ‖ server_eph_x25519_pubkey )
-```
-
-The raw DH output is hashed before use as the MAC key, and the MAC
-covers the server ephemeral as well as the nonce, binding the proof to
-this exact challenge exchange (broker pins). The DO verifies BOTH
-proofs against the challenge row and rejects if either fails, the
-challenge is expired/consumed, or the pubkeys differ from the
-challenge request. Challenges are single-use: consumed atomically on
-first enroll attempt, success or failure.
+2. `enroll` request: `{challenge_id, ed25519_sig_hex,
+   x25519_proof_hex}` — both proofs over the `enroll` context of §2.3.
+   The DO reconstructs the context from its challenge row (the pubkeys
+   and metadata bound at challenge time; a mismatch is impossible by
+   construction — the row IS the authority), verifies BOTH proofs,
+   and rejects if either fails or the row is expired/consumed/missing.
 
 ### 3.2 Uniqueness, rotation, tombstone re-enrollment
 
@@ -178,32 +231,32 @@ first enroll attempt, success or failure.
   inside the DO (design [C#6]). Concurrent enrolls of one pubkey: one
   wins, the loser gets `enroll_conflict`.
 - Re-enrolling a live pubkey requires a **rotation proof**: the OLD
-  Ed25519 key signs the new enrollment payload (field
+  Ed25519 key signs the new enrollment's `context_hash` (field
   `rotation_sig_hex`); absent/invalid → `enroll_conflict`.
 - Re-enrolling a **tombstoned** pubkey is allowed and lands as
-  first-contact (design [C#7]): the DO clears nothing — the tombstone
-  history is retained — and the new record carries
-  `"reenrolled_after_tombstone": true`, which clients MUST surface in
-  pairing UX ("previously removed device re-enrolling") and MUST NOT
-  quiet-re-trust even though the verify-code matches.
+  first-contact (design [C#7]): tombstone history is retained and the
+  new record carries `"reenrolled_after_tombstone": true`, which
+  clients MUST surface in pairing UX ("previously removed device
+  re-enrolling") and MUST NOT quiet-re-trust even though the
+  verify-code matches.
 
 ### 3.3 Enrollment response
 
 ```jsonc
 {
   "device_token": "<opaque base64url>",
-  "token_expires_at_ms": 0,             // ≤ 90 days out
+  "token_expires_at_ms": "…",           // ≤ 90 days out
   "account_signing_key": {"key_id": "…", "ed25519_pubkey_hex": "…"},
-  "registry_snapshot": { … §5.2 … }     // signed
+  "registry_snapshot": { … §5.2, signed … }
 }
 ```
 
-`device_token` is opaque to devices. Server-side it names
+**Device-token internals are private** (Oracle 17): the token is opaque
+to devices and non-conformant territory — server-side it names
 `{account_id, x25519_pubkey, token_id, token_version, expires_at_ms}`
-(HMAC-sealed by a relay/DO shared secret or stored server-side — an
-implementation choice; the WIRE contract is only opacity + the named
-fields' semantics). Custody: written 0600 at the profile's
-`device_token_path`.
+and how that is sealed or stored is an implementation choice. (Pipe
+tokens are the opposite: §7.1 is normative wire contract.) Custody:
+written 0600 at the profile's `device_token_path`.
 
 ### 3.4 Revoke / rotate effects
 
@@ -211,32 +264,31 @@ On device removal (`fed-cli devices remove`, CK app later) or token
 rotation the DO atomically: bumps `token_version`, invalidates the old
 token, persists the signed tombstone (removal only, §5.4), closes that
 device's live control-WS (`4001 revoked`), invalidates unconsumed relay
-grants, and instructs the RelayDO to close live pipes bound to the
-device (§7.4: pipes MUST close within one heartbeat interval). There is
-no two-valid-token window (design [#10]).
+grants, and **pushes a revoke RPC to every RelayDO holding a live pipe
+for the device** (§7.5); pipes MUST close within 5 s of the push.
+There is no two-valid-token window (design [#10]).
 
 ## 4. Control WebSocket
 
 - `GET /v1/ws` with subprotocol `rdv-v1`, `Authorization: Bearer
   <device_token>`. The Worker validates the token shape and routes to
-  the DO; the DO immediately sends a `hello_challenge` (nonce +
-  server ephemeral, same shape as §3.1) and the device answers with the
-  dual PoP (Ed25519 sig over `{nonce, x25519_pubkey_hex}` canonical +
-  the X25519 proof). Wrong/expired proof → close `4003 auth_failed`
-  without further output. Token version stale → `4001 revoked`.
+  the DO; the DO sends a `hello_challenge` (challenge row per §2.4) and
+  the device answers with the dual PoP over the `hello` context (§2.3).
+  Wrong/expired proof → close `4003 auth_failed`. Token version stale →
+  `4001 revoked`.
 - After hello the DO sends `registry_snapshot` plus the backlog:
-  undelivered signed tombstones and join events (retained ≥ 30 days).
-- One control-WS per device: a second successful hello for the same
-  device closes the first (`4002 superseded`) — last-in wins (a device
-  reconnecting through a NAT rebind must not be locked out by its own
-  ghost).
-- **Seq discipline:** every device→DO message carries `seq` (u64,
-  monotonic per WS session, starting 1). `seq ≤ last_seen` → close
-  `4008 protocol_violation`. DO→device messages carry `server_seq`
-  (monotonic per account) so devices can detect gaps and re-snapshot.
-- Heartbeat: WS ping/pong per the platform; the DO may hibernate
-  (Cloudflare WS hibernation API) — signaling budgets (§6.4) absorb
-  cold wake.
+  undelivered signed tombstones and join events (retention per §5.5).
+- One control-WS per device: a second successful hello closes the first
+  (`4002 superseded`) — last-in wins.
+- **Seq discipline:** every device→DO message carries `seq` (decimal
+  string, monotonic **per WS session**, starting "1"; the DO's
+  last-seen resets with each new proven session — replay across
+  sessions is foreclosed by the hello challenge, not the seq).
+  `seq ≤ last_seen` → close `4008`. DO→device messages carry
+  `server_seq` (monotonic per account, persisted) so devices detect
+  gaps and re-snapshot.
+- Heartbeat: WS ping/pong per platform; the DO may hibernate.
+  Signaling budgets (§6.4) absorb cold wake.
 
 ## 5. Signed account state
 
@@ -248,209 +300,289 @@ Every DO→device message asserting account state is wrapped:
 {
   "type": "signed",
   "key_id": "…",
-  "payload": { "type": "registry_delta", … },   // canonical form when signed
-  "sig_hex": "…"                                 // Ed25519(account key, canonical(payload))
+  "payload": { "type": "registry_delta", … },
+  "sig_hex": "…"     // Ed25519(account key, SHA-256(canonical(payload)))
 }
 ```
 
-Devices MUST verify `key_id` matches the pinned account key, then
-verify the signature over the re-canonicalized payload. Failure →
-drop, increment a local counter, never act. Message types requiring
-the envelope: `registry_snapshot`, `registry_delta`, `tombstone`,
-`connect_offer`, `device_joined`. Types that don't (server-local,
-carry no account-state assertion): `hello_challenge`, `connect_accept`
-relay (the accept's CANDIDATES are asserted by the offer/accept
-snapshot-hash rule §6.3), `relay_grant`, rate-limit refusals, pongs.
+Devices MUST verify `key_id` against the pin (§2.2 lockout on
+mismatch), re-canonicalize `payload`, and verify. Failure → drop,
+count, never act. **Enveloped types:** `registry_snapshot`,
+`registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`
+(Oracle 7 — accepts assert candidate state and are signed in v1),
+`device_joined`. **Plain types** (no account-state assertion):
+`hello_challenge`, `relay_grant` (integrity: the grant is only usable
+with the device's own PoP; a forged grant fails at the relay),
+`refusal`, pongs.
 
 ### 5.2 Registry
 
 Entry per design §5.2 (pubkey, name, platform, candidates with
 kind/addr/generation/observed_at_ms/expires_at_ms, last_seen_ms,
-online), plus `ed25519_pubkey_hex` and
-`reenrolled_after_tombstone`. Rules:
+online) plus `ed25519_pubkey_hex` and `reenrolled_after_tombstone`.
+Rules:
 
 - The `public` candidate is server-stamped from the control-WS's
-  observed source IP + the device's advertised listen port; a
+  observed source IP + the device's advertised listen port (§5.6); a
   device-supplied `public` is overwritten unconditionally (design #9).
 - A device's writes touch only its OWN row (R6). Candidate updates are
-  coalesced server-side: at most one `registry_delta` per device per
-  10 s window (later updates within the window supersede in place and
-  flush at window end) — a flapping device cannot churn peers faster
-  (design [#15]).
-- `generation` (u64) increments per accepted candidate-set write;
-  deltas carry the full new candidate set (no incremental candidate
-  diffs — sets are ≤ 3 entries).
-- Device cap: 50 per account (`enroll_limit` refusal). Registry reads
-  come only as signed snapshot/deltas over the WS — there is no
-  unauthenticated read surface.
+  coalesced: at most one `registry_delta` per device per 10 s window
+  (later updates supersede in place, flush at window end) — design
+  [#15].
+- `generation` (decimal string) increments per accepted candidate-set
+  write; deltas carry the full new candidate set.
+- Device cap: 50 per account (`enroll_limit`). Registry reads exist
+  only as signed snapshot/deltas over the WS.
 
 ### 5.3 `registry_delta` / `device_joined`
 
 Delta: `{device (full row), change: "added"|"removed"|"updated"|
 "online"|"offline"}`. Removal deltas accompany (never replace) the
-tombstone. `device_joined` is emitted on every new enrollment,
-retained in the ≥30-day backlog, and MUST be surfaced by clients as an
+tombstone. `device_joined` is emitted on every new enrollment, retained
+in the backlog (§5.5), and MUST be surfaced by clients as an
 un-dismissible notice until acknowledged (fed-cli `devices` banner +
 `devices ack <fp>` — design [#17]).
 
 ### 5.4 Tombstones
 
 `{type:"tombstone", x25519_pubkey_hex, enrollment_id, generation,
-issued_at_ms}` — signed, persisted by the DO indefinitely, delivered
-in every backlog until each device acks (`tombstone_ack {generation}`).
-Device obligations on receipt (design [C#7], enforcement is fed-module
-slice D): persist locally (survives restart, outlives registry state),
-close live Noise sessions to that pubkey, refuse future handshakes,
-honor over any static profile `addr`, invalidate outstanding relay
-grants toward it. Local tombstone persistence is append-only and keyed
-by pubkey + generation.
+issued_at_ms}` — signed. Device obligations on receipt (design [C#7];
+enforcement fed-module slice D): persist locally append-only keyed
+pubkey+generation (survives restart, outlives registry state), close
+live Noise sessions to that pubkey, refuse future handshakes, honor
+over any static profile `addr`, invalidate outstanding relay grants
+toward it. Ack: `tombstone_ack {seq, x25519_pubkey_hex, generation}` —
+scoped to the acking device (Oracle 8).
+
+### 5.5 Backlog retention and compaction (Oracle 16)
+
+Per-recipient delivery state: each backlog item (tombstone,
+device_joined) is retained until the recipient acks it or **90 days**,
+whichever first; the ≥30-day design floor is met with headroom.
+Compaction: acknowledged tombstones compact to the highest generation
+per pubkey (the tombstone FACT is permanent in the device-record table;
+only backlog delivery rows compact). A device offline beyond 90 days
+MUST, on next hello, receive `resync_required` instead of a backlog:
+it re-fetches the full signed snapshot and MUST treat any live session
+to a pubkey absent from it as tombstoned-equivalent (close, refuse)
+until re-discovered. Account backlog quota: 10k rows; hitting it evicts
+oldest-acked first, never unacked tombstones (unacked tombstones are
+evicted only by the 90-day rule, which then forces resync semantics).
+
+### 5.6 `candidate_update` (device→DO — Oracle 14)
+
+```jsonc
+{
+  "type": "candidate_update",
+  "seq": "…",
+  "listen_port": "7841",              // decimal string; "0" = not listening
+  "lan_candidates": [ {"addr": "192.168.1.34:7841"} ]   // ≤ 4 entries
+}
+```
+
+The DO: validates LAN syntax (ip:port, private/link-local ranges only —
+a public IP in `lan_candidates` is rejected `bad_request`), stamps the
+`public` candidate from observed source IP + `listen_port` (omitted
+when `listen_port` is "0"), always includes the `relay` candidate,
+assigns generation/observed_at/expires (candidate expiry: 24 h without
+refresh), coalesces per §5.2, and emits the signed delta (sender
+receives its own row's delta too — that is how a device learns its
+server-observed public candidate).
 
 ## 6. Signaling
 
 ### 6.1 `connect_request` → `connect_offer`
 
-Device A (initiator per §6.5) sends
-`{type:"connect_request", seq, to:"<pubkey hex>", offer_nonce:"<16B hex>"}`.
-The DO validates rate limits (token bucket: 10/min per source device,
-30/min per target device), target exists + not tombstoned, then emits
-to B a **signed** offer:
+Initiator A (per §6.5 — **the DO enforces the initiator rule**: a
+`connect_request` from the lexicographically higher pubkey of the pair
+is refused `not_initiator`, Oracle 8) sends `{type:"connect_request",
+seq, to:"<pubkey hex>", offer_nonce:"<16B hex>"}`. The DO validates
+rate limits (10/min source, 30/min target), target exists, not
+tombstoned; then emits to B a **signed** offer:
 
 ```jsonc
 {
   "type": "connect_offer",
   "from": "<A pubkey>",
-  "candidates": [ …A's current candidate set… ],
+  "candidates": [ …A's current candidate set, DO-stamped… ],
   "offer_nonce": "…",
-  "snapshot_hash": "<SHA-256 of canonical(A's registry row)>",
-  "issued_at_ms": 0,
-  "expires_at_ms": 0                    // issued + 30s
+  "snapshot_hash": "<SHA-256 hex of canonical(A's registry row)>",
+  "issued_at_ms": "…",
+  "expires_at_ms": "…"                  // issued + 30s
 }
 ```
 
-The DO stamps candidates and snapshot_hash from ITS current row for A —
-the offer never carries device-authored candidates (R5).
+**Offline targets (Oracle 6):** if B is offline, the offer is queued
+EPHEMERALLY — delivered only if B's hello arrives before
+`expires_at_ms`, else purged server-side. Offers are never part of the
+§5.5 durable backlog. The DO enforces expiry at delivery AND at accept
+time; devices may display expiry but are never the authority.
 
 ### 6.2 Offer handling at the target
 
-- Expired offer (`expires_at_ms` past, server clock reference is the
-  message itself) → drop.
 - From an unverified pubkey outside the local pairing window
-  (design §5.6) → drop quietly, count locally.
-- Otherwise answer: `{type:"connect_accept", seq, to:"<A>",
-  offer_nonce, candidates:[…]}`.
+  (design §5.6, fed-module slice D) → drop quietly, count locally.
+- Otherwise answer: `{type:"connect_accept", seq, offer_nonce,
+  candidates:[…]}` (no `to` field — the DO resolves the offer by
+  `(offer_nonce, proven sender)`; a claimed addressee would violate R6).
 
 ### 6.3 Accept validation (anti-poisoning, design [#15])
 
-The DO validates the accept: `offer_nonce` matches a live offer it
-issued (single-use, consumed), and `candidates` ⊆ B's CURRENT registry
-row's candidate set (byte-equal entries, compared against the row at
-accept time). Violations → typed refusal to B, nothing to A. Valid →
-relayed to A wrapped `{type:"connect_accepted", from:"<B>",
-candidates, offer_nonce}` (unsigned; integrity comes from the DO
-having validated subset-of-signed-state, and A dials Noise-pinned
-candidates — a wrong address can only fail the handshake, R1/R2).
+The DO validates: `offer_nonce` matches a live, unexpired offer issued
+TO the proven sender (single-use, consumed on first accept attempt);
+`candidates` ⊆ B's CURRENT registry row (byte-equal canonical entries,
+at accept time); sender and original initiator both still enrolled and
+un-tombstoned. Violations → typed refusal to B, nothing to A. Valid →
+A receives a **signed** `connect_accepted {from:"<B>", candidates,
+offer_nonce, issued_at_ms}` (Oracle 7).
 
 ### 6.4 Budgets
 
-Signaling has its own deadline budget ≥ 5 s decoupled from dialing;
-the per-candidate dial timer (~2 s) starts only on `connect_accepted`
-(design [#13]). Cold-wake p99 is measured in slice B and the budget
-re-tuned from data; the number lands in this section at slice-B merge.
+Signaling deadline budget ≥ 5 s, decoupled from dialing; the
+per-candidate dial timer (~2 s) starts on `connect_accepted` (design
+[#13]). Cold-wake p99 measured in slice B; the number lands here at
+slice-B merge.
 
 ### 6.5 Initiator rule (restated from design §5.4, normative here)
 
-For any two devices that can see each other via one account —
-verified or not — the lexicographically lower X25519 pubkey is the
-sole `connect_request` initiator. The §5.6 pairing window gates
-willingness to ANSWER unverified offers, never initiator selection.
-Dial order on accept: lan → public → relay, with the candidate-hygiene
-rules of design §5.4 (fed-module slice C/D owns enforcement).
+For any two devices on one account — verified or not — the
+lexicographically lower X25519 pubkey is the sole `connect_request`
+initiator, enforced server-side (§6.1) and client-side. The pairing
+window gates willingness to ANSWER unverified offers, never initiator
+selection. Dial order on accept: lan → public → relay, with design
+§5.4's candidate hygiene (fed-module slices C/D own enforcement).
 
 ### 6.6 `relay_open` → `relay_grant`
 
-`{type:"relay_open", seq, to:"<pubkey>", nonce:"<16B hex>"}` →
-rate-limited like connect_request. The DO mints a pipe and TWO grants,
-delivering one to each side:
+`{type:"relay_open", seq, to:"<pubkey>", nonce:"<16B hex>"}` —
+rate-limited like connect_request; the DO enforces sender initiator
+authority (same rule), target enrolled + not tombstoned + online
+(offline → `target_offline`; relay pipes need both sides live). The DO
+**initializes the RelayDO pipe record first** (§7.5), then delivers a
+grant to each side:
 
 ```jsonc
 {
   "type": "relay_grant",
   "pipe_id": "<ULID>",
   "relay_url": "wss://…/v1/pipe/<pipe_id>",
-  "pipe_token": "<opaque>",
+  "pipe_token": "<base64url, §7.1>",
   "side": "a" | "b",
   "peer": "<other pubkey>",
-  "issued_at_ms": 0,
-  "expires_at_ms": 0                    // issued + 60s (redemption TTL)
+  "issued_at_ms": "…",
+  "expires_at_ms": "…"                  // issued + 60s (redemption TTL)
 }
 ```
 
-A replayed `relay_open` (same nonce within retention) mints nothing and
-returns `duplicate_rejected`. Grants are single-redemption (§7.2).
+A replayed `relay_open` (same nonce within retention) →
+`duplicate_rejected`. Grants are single-redemption (§7.2).
 
 ## 7. Relay
 
-### 7.1 Pipe token
+### 7.1 Pipe token (normative binary layout — Oracle 3)
 
 ```
-pipe_token = base64url( pipe_id ‖ side ‖ device_pubkey ‖ token_version ‖ exp_ms ‖ nonce ‖
-                        HMAC-SHA256(relay_key, all-preceding-bytes) )
+body  = 0x01                               // layout version
+      ‖ pipe_id_ulid26 (26 ASCII bytes)
+      ‖ side_u8 (0x00 = a, 0x01 = b)
+      ‖ device_x25519_pubkey (32 bytes)
+      ‖ token_version_u64be
+      ‖ exp_ms_u64be
+      ‖ nonce (16 bytes)
+mac   = HMAC-SHA256( relay_key, "rdv-v1 pipe-token" ‖ body )
+token = base64url( body ‖ mac )
 ```
 
-`relay_key` is shared between AccountDO and RelayDO (Worker secret).
-The token binds device, side, pipe, token_version, and expiry; the
-RelayDO can validate it stateless-first, then enforce single-use.
+All fields fixed-width — no concat ambiguity. `relay_key` is a Worker
+secret shared by AccountDO and RelayDO. Golden vectors (valid,
+wrong-device, wrong-side, expired, bad-MAC, truncated, version-byte
+unknown) are committed for both TS and Rust suites.
 
 ### 7.2 Upgrade and redemption
 
-`GET /v1/pipe/<pipe_id>` WS upgrade with the token + a PoP exchange
-(the RelayDO issues its challenge in the first WS message post-upgrade;
-the device answers with the dual PoP; failure → close `4003`, slot NOT
-consumed until PoP passes — a thief who can't answer PoP cannot burn
-the legitimate side's slot). Then:
+`GET /v1/pipe/<pipe_id>` WS upgrade with the token. Post-upgrade the
+RelayDO issues its challenge (§2.4, purpose `relay`) as the first WS
+message; the device answers with the dual PoP over the `relay` context
+(§2.3). Then:
 
+- **PoP deadline 5 s** (Oracle 9): no valid PoP within it → close
+  `4003`, slot NOT consumed. Pending (pre-PoP) sockets are
+  non-exclusive — they never block redemption by the legitimate
+  device; when one socket completes PoP for `(pipe_id, side)`, all
+  other pending sockets for that side close `4004`. Per-account
+  pending cap: 8 sockets across pipes; per-IP cap 16 (over-cap →
+  close before challenge).
+- Token expiry is re-checked at PoP success (a token valid at upgrade
+  but expired by PoP → `4003`).
 - Atomic check-and-consume per side inside the DO (single-threaded —
   no TOCTOU, design [C#1]). Second redemption of a consumed side →
-  close `4004 consumed`.
-- Wrong device for the side / wrong side / expired / bad HMAC → `4003`.
-- Both sides redeemed → the pipe is live: verbatim binary bridging,
-  16 MiB max message (oversize → `4009 frame_too_large`, pipe closes
-  both ways), WS backpressure propagated end-to-end (a slow reader
-  throttles the writer; no unbounded buffering).
+  `4004 consumed`. Wrong device/side/bad MAC → `4003`.
+- Both sides redeemed → live: verbatim binary bridging, 16 MiB max
+  message (`4009` both ways on violation), WS backpressure propagated
+  end-to-end (slow reader throttles writer; no unbounded buffering).
 
 ### 7.3 Pipe lifecycle
 
-- **Idle teardown:** no binary message in `relay_idle_timeout`
-  (≥ max(10× the pair's keepalive cadence, 5 min); the DO learns the
-  cadence from grant metadata) → close BOTH ends `4000 idle`. The
-  fed-module treats `4000` as **dormant, not partition** (design
-  [C#3]; fed-module slice F2 owns the state machine).
-- Any other close (peer gone `4005 peer_closed`, revoked `4001`,
-  violation `4008`, cap `4009`) → surfaced distinctly; `4005` follows
-  fed-wire partition classification.
-- After ANY teardown the pipe_id is retired: future redemptions →
-  `4004`. Reconnect = fresh `relay_open` → new pipe_id + grants.
-- **Ongoing revalidation:** at every heartbeat interval the RelayDO
-  re-checks both sides' token_version against the account state; stale
-  → close `4001` within one interval (design [#10]).
+- **Idle teardown:** no binary message for `relay_idle_timeout` → close
+  BOTH ends `4000 idle`. The timeout is fixed **10 minutes** in v1
+  (the design's `max(10× keepalive, 5 min)` requires cadence knowledge
+  the relay cannot infer from ciphertext — 10 min ≥ 10× the fed-wire
+  default 5 s cadence with 12× margin, and ≥ the 5 min floor;
+  slice-G1 measurement may tune it, the constant lives here).
+  Implemented via the DO alarm API (one alarm per pipe, re-armed on
+  traffic — hibernation-compatible). The fed-module treats `4000` as
+  **dormant, not partition** (design [C#3]; fed-module slice F2).
+- Other closes: `4005 peer_closed` (fed-wire partition
+  classification), `4001 revoked`, `4008 violation`, `4009 cap`.
+- After ANY teardown the pipe_id is retired (`4004` on future
+  redemption). Reconnect = fresh `relay_open` → new pipe_id + grants.
 
 ### 7.4 Metering (recorded from v1, enforcement out of gate)
 
 Per pipe the RelayDO records `{account_id, pipe_id, devices, opened_ms,
 closed_ms, warm_ms, bytes_a_to_b, bytes_b_to_a, close_code}` to its
-SQLite. Aggregation/billing is explicitly outside the phase gate; the
-counters exist so later billing needs no wire or DO change.
+SQLite. Billing aggregation is outside the phase gate; the counters
+exist so later billing needs no wire or DO change.
 
-## 8. Rate limits and refusals
+### 7.5 AccountDO ↔ RelayDO (Oracle 10, 11)
 
-Typed refusal shape (unsigned): `{type:"refusal", of_type, of_seq,
-code, message, retry_after_ms?}`. Codes: `rate_limited`,
-`target_unknown`, `target_tombstoned`, `target_offline` (relay_open
-only; connect_request to an offline target queues the offer in backlog
-instead), `duplicate_rejected`, `enroll_conflict`, `enroll_limit`,
-`bad_request`, `internal`. Refusals never carry account state (R5
-exemption). Token buckets are per-device server-side; devices SHOULD
-apply client-side pacing but the server is authoritative.
+- **Addressing:** one RelayDO instance per pipe:
+  `RelayDO.idFromName(pipe_id)`. Before issuing grants (§6.6) the
+  AccountDO initializes the pipe record via RPC
+  `init_pipe {pipe_id, sides: [{device_pubkey, token_version}, …],
+  account_id, idle_timeout_ms}` — the RelayDO refuses upgrades for
+  uninitialized pipe_ids (`4004`), so grants cannot outrun state.
+- **Revocation is push, not poll** (heartbeat polling is
+  hibernation-incompatible: pings don't wake a DO): the AccountDO
+  keeps `device_pubkey → live pipe_ids` and on revoke/tombstone RPCs
+  `revoke_device {device_pubkey, token_version}` to each RelayDO;
+  pipes close `4001` within 5 s. Safety net: each RelayDO re-validates
+  both sides' token_version against the AccountDO once per **30-min
+  alarm** while a pipe is live (coarse backstop for a lost RPC, not
+  the primary mechanism).
+
+## 8. Authority, rate limits, refusals
+
+### 8.1 Refusals
+
+`{type:"refusal", of_type, of_seq, code, message, retry_after_ms?}`
+(plain, unsigned — carries no account state). Codes: `rate_limited`,
+`target_unknown`, `target_tombstoned`, `target_offline`,
+`not_initiator`, `duplicate_rejected`, `enroll_conflict`,
+`enroll_limit`, `bad_request`, `internal`.
+
+### 8.2 Authority table (R6 made executable — Oracle 8)
+
+| message | sender authority the DO enforces |
+|---|---|
+| `candidate_update` | own row only (implicit — no target field) |
+| `connect_request` | sender is the lower pubkey of (sender, to); target enrolled, not tombstoned |
+| `connect_accept` | an unexpired offer with this `offer_nonce` was issued TO this proven sender |
+| `relay_open` | same as connect_request + target online |
+| `tombstone_ack` | acking device = proven sender; (pubkey, generation) in its backlog |
+| `hello` proofs | §2.3 hello context; token names the proven device |
+
+Everything else from a device is `bad_request`/`4008`.
 
 ## 9. Close codes (control + relay WS)
 
@@ -459,85 +591,115 @@ apply client-side pacing but the server is authoritative.
 | 4000 | idle teardown (relay; dormant, not partition) |
 | 4001 | token revoked / version stale |
 | 4002 | superseded by a newer session (control) |
-| 4003 | auth/PoP failure |
-| 4004 | grant side already consumed / pipe retired |
+| 4003 | auth/PoP failure (incl. PoP deadline, token expiry at PoP) |
+| 4004 | grant side consumed / pipe retired / uninitialized pipe |
 | 4005 | peer side closed (relay) |
-| 4008 | protocol violation (seq replay, identity mismatch, schema) |
+| 4008 | protocol violation (seq replay, authority violation, schema) |
 | 4009 | frame cap exceeded |
+| 426 (HTTP) | no common subprotocol version |
 
 ## 10. fed-wire r5 companion changes (land with fed-module slice F1)
 
 1. `hello` gains optional `connection_attempt_id` (16B hex, minted per
-   dial attempt). When both sides of a completed handshake present
-   attempt-ids and a session to the same peer static is already live,
-   the JOINER (the side whose session is newer by its own bookkeeping)
-   closes the new session with `bye {code:"fed_duplicate_session"}`
-   BEFORE any re-HELLO/re-export effects — extending fed-wire §2.1's
-   simultaneous-dial rule to multi-carrier without wall-clock or
-   thrash. Absent attempt-ids → r4 behavior (the field is additive).
+   dial attempt). **Precedence order for session arbitration (Oracle
+   13), replacing any wall-clock or "newer" notion:** (1) rekey
+   replacement per fed-wire §3.5 always wins; (2) for two live
+   non-rekey sessions to the same peer static where both carried
+   attempt-ids, both sides keep the session whose attempt-id is
+   **lexicographically lower** (deterministic, carrier-independent,
+   computed identically on both ends) and close the other with `bye
+   {code:"fed_duplicate_session"}` BEFORE any re-HELLO/re-export
+   effects; (3) absent attempt-ids, fed-wire §2.1's lower-initiator
+   rule applies unchanged. A joiner MUST NOT emit re-HELLO/re-export
+   side effects for a session it will close under this rule.
 2. New outer-carrier section: fed records over WS binary messages,
    framing invariant normative — exactly one fed record per WS message,
    `ws_message_len == 4 + length_prefix_value`, any mismatch (zero
    records, concatenation, prefix disagreement, cross-message split) →
    typed framing-error close. The length prefix is retained as a
    consistency check, not a length source.
-3. §12 close vocabulary: note that carrier-level close classification
-   (dormant vs partition) is defined by rdv-wire §7.3 when the carrier
-   is a relay pipe.
+3. §12 close vocabulary: carrier-level close classification (dormant vs
+   partition) is defined by rdv-wire §7.3 when the carrier is a relay
+   pipe.
 
 ## 11. Threat model (per surface)
 
 | Surface | Attacker capability | Blocked by |
 |---|---|---|
-| enroll | stolen JWT, no device keys | dual PoP (§3.1) — cannot prove either key |
-| enroll | stolen JWT + attacker's own keys | enrolls a VISIBLE rogue device (signed `device_joined`, un-dismissible banner); ceremony still gates routability (R1) |
+| enroll | stolen JWT, no device keys | dual PoP over the enroll context (§2.3) |
+| enroll | stolen JWT + attacker's own keys | VISIBLE rogue device (signed `device_joined`, un-dismissible); ceremony gates routability (R1) |
+| enroll | proof splicing across accounts/challenges/surfaces | context binding: domain + account_id + challenge_id inside both proofs (§2.3) |
 | enroll race | concurrent double-enroll | DO-atomic upsert (§3.2) |
-| token file theft | replay token | PoP at every use (R4) — inert without private keys |
-| control WS | seq replay, identity spoofing | §4 seq discipline, R6, close 4008 |
-| registry | candidate poisoning (own row only) | server-stamped public, coalescing, R5 signing |
-| offers | fake/stale/replayed offers | signed offers, nonce single-use, expiry, accept-subset validation (§6.3) |
-| offers | spam to unverified targets | pairing window + rate limits (§6.2) |
-| relay | token theft/replay | per-side single-use + PoP-before-consume (§7.2) |
-| relay | revoked device keeps pipe | heartbeat revalidation (§7.3) |
-| relay | plaintext exposure | never present (R2) — Noise ciphertext only |
-| cloud compromise | full metadata, DoS, rogue offers, wrong addresses | R1/R2: no routability, no plaintext, ceremony hard-locked |
-| dev deployment | open enrollment | R7 fail-closed operator secret + compile-excluded FakeVerifier |
+| token file theft | replay token | PoP at every use (R4) — inert |
+| control WS | seq replay, authority spoofing | §4 seq + §8.2 authority table, close 4008 |
+| registry | candidate poisoning (own row only) | server-stamped public, LAN syntax validation, coalescing, R5 |
+| offers | fake/stale/replayed | signed offers, nonce single-use, server-enforced expiry at delivery AND accept |
+| offers | spam to unverified | pairing window + rate limits |
+| relay | token theft/replay/splice | fixed binary layout + per-side single-use + PoP-before-consume with 5s deadline + pending caps |
+| relay | revoked device keeps pipe | revoke push RPC ≤5s + 30-min alarm backstop (§7.5) |
+| relay | plaintext exposure | never present (R2) |
+| cloud compromise | metadata, DoS, rogue offers, wrong addresses, forced discovery-lockout | R1/R2; §2.2 lockout (no silent re-pair); ceremony hard-locked |
+| dev deployment | open enrollment | R7 fail-closed |
 
-## 12. Account reset (v1 signing-key compromise procedure)
+## 12. Account reset (v1)
 
-Operator-initiated (support tooling later; v1 = a documented DO admin
-endpoint behind Cloudflare Access): tombstone every device, clear the
-registry, mint a fresh account signing key + key_id. Every device's
-next hello receives the tombstone backlog (including its own) and a
-`key_id` it does not pin → devices MUST treat an unknown key_id as
-"account reset", surface it loudly, and require re-enrollment +
-re-pairing. Nothing auto-re-trusts.
+Operator-initiated (DO admin endpoint behind Cloudflare Access):
+tombstone every device, clear the registry, mint a fresh account
+signing key + key_id. Devices hit §2.2 `account_key_mismatch` lockout
+by construction and re-enter only via fresh login + explicit local
+reset + re-enrollment + re-pairing. Nothing auto-re-trusts.
+[UPSTREAM: authenticated reset certificates are a CKCRED-scoped
+upgrade; see §2.2.]
 
-## 13. Conformance checklist (v1)
+## 13. Delegated fed-module obligations (explicit split — Oracle 15)
 
-Enrollment: dual-PoP forgery (each half alone) rejected; challenge
-single-use; expired challenge rejected; pubkey-mismatch-vs-challenge
-rejected; double-enroll race → one winner; rotation without old-key
-sig rejected; tombstoned re-enroll flagged first-contact.
-Control WS: hello PoP forgery rejected; token-version staleness closes
-4001; seq replay closes 4008; superseded session closes 4002; backlog
-delivered post-offline (tombstone + join events ≥ 30 days).
-Signing: every signed type verifies against the pinned key; bad sig /
-wrong key_id dropped-not-acted; non-canonical payload (reordered keys,
-duplicate keys, extra fields inside payload) rejected by BOTH the TS
-and Rust verifiers (cross-language conformance loop).
-Registry: device-supplied public candidate overwritten; foreign-row
-write rejected 4008; coalescing window enforced; generation
-monotonic.
-Signaling: offer expiry honored; accept-candidates-subset enforced;
-offer_nonce single-use; rate limits typed; initiator rule (lower
-pubkey) table-tested including the pairing-window-doesn't-flip case.
-Relay: wrong-device/side/expired/replayed token rejected; PoP before
-slot consumption; both-sides-redeemed bridging verbatim (byte-exact
-vector); 16 MiB cap closes 4009; backpressure propagates (slow-reader
-test); idle close is 4000 and pipe_id retired; revoked device's pipe
-closes within one heartbeat; metering row written on every close.
-fed-wire r5: attempt-id double-win → exactly one session survives,
-zero GOODBYEs on survivor; WS framing negative vectors (empty message,
-concatenation, prefix mismatch, cross-message split) each close with
-the typed framing error.
+| Obligation | Design ref | Owner |
+|---|---|---|
+| Candidate hygiene at dial (ranges, own-subnet, unverified⇒no-LAN) | §5.4 [#9] | slice C (policy) + D (enforcement) |
+| Persisted candidates; rendezvous-down degradation; status surface | §5.5 [#14] | slice D (acceptance gate) |
+| Pairing window; code-compare-locked gesture; join-event banners | §5.6 [C-Q4][#17] | slice D (fed-cli) |
+| Tombstone local enforcement (persist/close/refuse/override-static) | §4.3 [C#7] | slice D |
+| Dormant state machine (4000 ⇒ dormant, reaper suspension, grace) | §7.2 [C#3] | slice F2 (Oracle-gated design) |
+| Reconnect-triggered reconciliation before new traffic; reachable-time ledger grace | §7.3 [C#4] | slice G2 (shares F2's Oracle pass) |
+| WS carrier framing invariant | §6 [#11] | slice F1 |
+| Single-session arbitration (attempt-id) | §5.4 [C#2] | slice D (dual-TCP) + F1 (TCP+WS) |
+
+## 14. Conformance checklist (v1)
+
+Canonicalization: golden valid/reject vectors pass in BOTH TS and Rust
+(reordered keys, duplicate keys, number literals in signed payloads,
+non-NFC strings, gratuitous escapes, uppercase hex escapes).
+Enrollment: dual-PoP forgery (each half alone) rejected; spliced
+proofs (wrong domain/account/challenge context) rejected; challenge
+single-use (success AND failure consume); expired challenge rejected;
+challenge row loss fails closed; double-enroll race → one winner;
+rotation without old-key sig rejected; tombstoned re-enroll flagged.
+Control WS: hello PoP forgery/splice rejected; token-version staleness
+→ 4001; seq replay → 4008; per-session seq reset does not admit
+cross-session replay (new session = new hello challenge); superseded →
+4002; backlog delivered post-offline; 90-day overflow → resync_required
+semantics; subprotocol mismatch → HTTP 426.
+Signing: every enveloped type verifies; bad sig / wrong key_id →
+dropped + lockout semantics (no action, loud surface, no auto-re-pair);
+non-canonical payload rejected both languages.
+Registry: device-supplied public overwritten; public-range LAN
+candidate rejected; foreign-row write → 4008; coalescing window;
+generation monotonic; sender learns own public candidate via its own
+delta.
+Signaling: initiator rule enforced server-side (higher-pubkey
+connect_request → not_initiator); offer expiry at delivery AND accept;
+queued offer purged at expiry (never in durable backlog); accept from
+non-addressee rejected; accept-candidates-subset enforced; offer_nonce
+single-use; connect_accepted signature verifies; rate limits typed.
+Relay: token vectors (valid/wrong-device/wrong-side/expired/bad-MAC/
+truncated/unknown-version); PoP deadline closes 4003 without consuming;
+pending socket never blocks legitimate redemption; PoP success closes
+other pending sockets; uninitialized pipe_id → 4004; both-sides
+bridging byte-exact; 16 MiB cap → 4009; backpressure propagates;
+idle → 4000 + pipe retired + alarm-driven (hibernation-compatible);
+revoke push closes ≤5s; 30-min backstop catches a dropped RPC;
+metering row on every close.
+fed-wire r5: arbitration precedence (rekey > lower-attempt-id >
+lower-initiator) table-tested; attempt-id double-win → exactly one
+session, zero GOODBYEs on survivor; WS framing negative vectors close
+typed.
