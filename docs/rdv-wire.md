@@ -440,8 +440,10 @@ offer_nonce, issued_at_ms}` (Oracle 7).
 
 Signaling deadline budget ≥ 5 s, decoupled from dialing; the
 per-candidate dial timer (~2 s) starts on `connect_accepted` (design
-[#13]). Cold-wake p99 measured in slice B; the number lands here at
-slice-B merge.
+[#13]). Cold-wake p99 measured in slice B against workerd WS
+hibernation + eviction: 3 ms p99 (the DO cold-wake is negligible
+against the ≥5 s budget and the WAN RTT that dominates dialing), so the
+≥5 s signaling budget holds with wide margin.
 
 ### 6.5 Initiator rule (restated from design §5.4, normative here)
 
