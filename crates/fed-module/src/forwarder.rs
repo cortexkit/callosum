@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::store::{AuditEvent, FedStore};
 
 #[cfg(any(test, feature = "fault-hooks"))]
-use crate::store::{FaultHooks, FaultPoint};
+use crate::store::FaultPoint;
 
 /// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
 const SETTLED_RING: usize = 4096;
@@ -359,7 +359,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
         #[cfg(any(test, feature = "fault-hooks"))]
         if matches!(call.mutating, Some(true)) {
-            FaultHooks::check(FaultPoint::AfterAdmittedFsyncBeforeDispatch);
+            self.store
+                .fault_hooks()
+                .check(FaultPoint::AfterAdmittedFsyncBeforeDispatch);
         }
 
         let tool_surface = ToolSurface;
@@ -565,7 +567,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                     drop(forwarder_state);
                     #[cfg(any(test, feature = "fault-hooks"))]
-                    FaultHooks::check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
+                    store
+                        .fault_hooks()
+                        .check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
 
                     let duration_ms = started.elapsed().as_millis() as u64;
                     append_settled_audit(
@@ -936,7 +940,7 @@ fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{FaultHooks, FaultPoint, LedgerAnswer, LedgerMeta};
+    use crate::store::{FaultPoint, LedgerAnswer, LedgerMeta};
     use cortexkit_store::{StorageBackend, StorageDescriptor};
     use fed_core::profile::Profile;
     use serde_json::json;
@@ -1185,10 +1189,6 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
-    }
-
-    fn hook_test_lock() -> &'static tokio::sync::Mutex<()> {
-        crate::store::fault_hook_test_lock()
     }
 
     #[tokio::test]
@@ -1722,8 +1722,6 @@ mod tests {
 
     #[tokio::test]
     async fn after_admitted_hook_reopens_as_an_orphan_with_zero_dispatch() {
-        let _guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
             b"ok".to_vec(),
         )));
@@ -1736,7 +1734,9 @@ mod tests {
             u64::MAX,
             Duration::from_secs(1),
         );
-        FaultHooks::arm(FaultPoint::AfterAdmittedFsyncBeforeDispatch);
+        store
+            .fault_hooks()
+            .arm(FaultPoint::AfterAdmittedFsyncBeforeDispatch);
 
         let task = tokio::spawn(async move {
             let profile = test_peer();
@@ -1747,7 +1747,7 @@ mod tests {
         let err = task.await.unwrap_err();
         assert!(err.is_panic());
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        FaultHooks::clear();
+        store.fault_hooks().clear();
         drop(dispatch);
         drop(store);
 
@@ -1768,8 +1768,6 @@ mod tests {
 
     #[tokio::test]
     async fn after_outcome_hook_leaves_a_recorded_row_without_sending_a_terminal() {
-        let _guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let profile = test_peer();
         let peer = &profile.peers[0];
         let recorded_body = br#"{ "spaced" : true }"#.to_vec();
@@ -1785,7 +1783,9 @@ mod tests {
             u64::MAX,
             Duration::from_secs(1),
         );
-        FaultHooks::arm(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
+        store
+            .fault_hooks()
+            .arm(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
@@ -1796,7 +1796,7 @@ mod tests {
                 .is_err(),
             "the panic cut must happen before the terminal is queued"
         );
-        FaultHooks::clear();
+        store.fault_hooks().clear();
         drop(fwd);
         drop(dispatch);
         drop(rx);

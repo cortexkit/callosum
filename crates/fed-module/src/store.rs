@@ -167,6 +167,8 @@ pub struct FedStore {
     ledger_epoch: String,
     seq: Mutex<CounterState>,
     generation: Mutex<CounterState>,
+    #[cfg(any(test, feature = "fault-hooks"))]
+    fault_hooks: FaultHooks,
 }
 
 /// In-memory face of a block-reserved counter.
@@ -236,6 +238,8 @@ impl FedStore {
                 next: generation_reserved,
                 reserved: generation_reserved,
             }),
+            #[cfg(any(test, feature = "fault-hooks"))]
+            fault_hooks: FaultHooks::default(),
         })
     }
 
@@ -248,6 +252,11 @@ impl FedStore {
     /// caller must treat it as a proof boundary for any miss across restarts.
     pub fn ledger_epoch(&self) -> &str {
         &self.ledger_epoch
+    }
+
+    #[cfg(any(test, feature = "fault-hooks"))]
+    pub fn fault_hooks(&self) -> &FaultHooks {
+        &self.fault_hooks
     }
 
     /// Mint the next effect seq (monotonic per incarnation, across all peers).
@@ -993,26 +1002,30 @@ pub enum FaultPoint {
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
-pub struct FaultHooks;
+#[derive(Default)]
+pub struct FaultHooks {
+    registry: Mutex<std::collections::HashSet<FaultPoint>>,
+}
 
 #[cfg(any(test, feature = "fault-hooks"))]
 impl FaultHooks {
-    pub fn arm(point: FaultPoint) {
-        fault_registry()
+    pub fn arm(&self, point: FaultPoint) {
+        self.registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(point);
     }
 
-    pub fn clear() {
-        fault_registry()
+    pub fn clear(&self) {
+        self.registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
     }
 
-    pub fn check(point: FaultPoint) {
-        let armed = fault_registry()
+    pub fn check(&self, point: FaultPoint) {
+        let armed = self
+            .registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&point);
@@ -1020,19 +1033,6 @@ impl FaultHooks {
             panic!("fed-module fault hook fired at {point:?}");
         }
     }
-}
-
-#[cfg(any(test, feature = "fault-hooks"))]
-fn fault_registry() -> &'static Mutex<std::collections::HashSet<FaultPoint>> {
-    static REGISTRY: std::sync::OnceLock<Mutex<std::collections::HashSet<FaultPoint>>> =
-        std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-}
-
-#[cfg(test)]
-pub(crate) fn fault_hook_test_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 #[cfg(test)]

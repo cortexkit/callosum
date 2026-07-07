@@ -56,7 +56,7 @@ use crate::{
 };
 
 #[cfg(any(test, feature = "fault-hooks"))]
-use crate::store::{FaultHooks, FaultPoint};
+use crate::store::FaultPoint;
 
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -1157,7 +1157,9 @@ impl ReexportHandler {
                 };
             }
             #[cfg(any(test, feature = "fault-hooks"))]
-            FaultHooks::check(FaultPoint::AfterIntentFsyncBeforeSend);
+            self.store
+                .fault_hooks()
+                .check(FaultPoint::AfterIntentFsyncBeforeSend);
         }
 
         // Register the reply slot BEFORE sending (no answer-before-register race).
@@ -1211,7 +1213,9 @@ impl ReexportHandler {
         }
         #[cfg(any(test, feature = "fault-hooks"))]
         if mutating {
-            FaultHooks::check(FaultPoint::AfterSendBeforeMarkSent);
+            self.store
+                .fault_hooks()
+                .check(FaultPoint::AfterSendBeforeMarkSent);
         }
         if mutating {
             if let Err(e) = self.store.send_log_mark_sent(&effect) {
@@ -1333,7 +1337,9 @@ impl ReexportHandler {
             return Ok(());
         }
         #[cfg(any(test, feature = "fault-hooks"))]
-        FaultHooks::check(FaultPoint::AfterTerminalBeforeSettle);
+        self.store
+            .fault_hooks()
+            .check(FaultPoint::AfterTerminalBeforeSettle);
         if let Err(e) = self
             .store
             .send_log_settle(effect, terminal.kind.as_str(), &terminal.body)
@@ -1687,10 +1693,6 @@ mod tests {
         }
     }
 
-    fn hook_test_lock() -> &'static tokio::sync::Mutex<()> {
-        crate::store::fault_hook_test_lock()
-    }
-
     #[test]
     fn effect_status_answer_maps_ledger_outcomes_and_body_caps() {
         let dir = temp_dir("effect-status-answer");
@@ -1805,8 +1807,6 @@ mod tests {
 
     #[tokio::test]
     async fn pure_effects_call_skips_send_log_and_marks_wire_non_mutating() {
-        let _hook_guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
@@ -1838,8 +1838,6 @@ mod tests {
 
     #[tokio::test]
     async fn mutating_without_effects_is_local_error_with_zero_wire_and_zero_rows() {
-        let _hook_guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let mut harness = Harness::new(&[]).await;
         let handler = harness.handler(false, 300_000);
         let outcome = handler
@@ -1856,12 +1854,13 @@ mod tests {
 
     #[tokio::test]
     async fn mutating_intent_hook_panics_before_wire_bytes() {
-        let _hook_guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
-        FaultHooks::arm(FaultPoint::AfterIntentFsyncBeforeSend);
+        harness
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::AfterIntentFsyncBeforeSend);
         let task = tokio::spawn({
             let handler = Arc::clone(&handler);
             async move {
@@ -1877,14 +1876,11 @@ mod tests {
         let rows = harness.store.send_log_unsettled().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "intent");
-        FaultHooks::clear();
         harness.cleanup();
     }
 
     #[tokio::test]
     async fn mutating_happy_path_settles_before_reply_and_advances_watermark() {
-        let _hook_guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
@@ -1930,8 +1926,6 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_before_settle_hook_prevents_local_reply() {
-        let _hook_guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
@@ -1946,7 +1940,10 @@ mod tests {
         let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
         let (effect, _, _) = take_call(frame);
 
-        FaultHooks::arm(FaultPoint::AfterTerminalBeforeSettle);
+        harness
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::AfterTerminalBeforeSettle);
         harness
             .send_terminal(&effect, "response", b"mutated".to_vec())
             .await;
@@ -1956,14 +1953,11 @@ mod tests {
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "sent"
         );
-        FaultHooks::clear();
         harness.cleanup();
     }
 
     #[tokio::test]
     async fn mutating_lane_holds_second_send_until_first_terminal() {
-        let _hook_guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
@@ -2028,8 +2022,6 @@ mod tests {
 
     #[tokio::test]
     async fn pure_calls_bypass_mutating_lane_and_can_both_be_in_flight() {
-        let _hook_guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
@@ -2080,8 +2072,6 @@ mod tests {
 
     #[tokio::test]
     async fn ambiguity_deadline_returns_effect_suffix_and_leaves_row_sent() {
-        let _hook_guard = hook_test_lock().lock().await;
-        FaultHooks::clear();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 1);
