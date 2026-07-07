@@ -75,6 +75,37 @@ struct SigningKeyFixture {
     ed25519_pubkey_hex: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct PipeTokenVector {
+    name: String,
+    relay_secret: String,
+    token: String,
+    #[serde(default)]
+    claims: Option<PipeTokenClaimsFixture>,
+    #[serde(default)]
+    verify: Option<PipeTokenVerifyFixture>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PipeTokenClaimsFixture {
+    pipe_id: String,
+    side: String,
+    device_x25519_pubkey_hex: String,
+    token_version: String,
+    expires_at_ms: String,
+    nonce_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PipeTokenVerifyFixture {
+    device_x25519_pubkey_hex: String,
+    side: String,
+    now_ms: u64,
+    pipe_id: String,
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -106,6 +137,22 @@ fn reject_vectors() -> Vec<RejectVector> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn pipe_token_vectors() -> Vec<PipeTokenVector> {
+    fs::read_to_string(vectors_dir().join("pipe-token.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn parse_pipe_side(raw: &str) -> PipeSide {
+    match raw {
+        "a" => PipeSide::A,
+        "b" => PipeSide::B,
+        other => panic!("unexpected pipe side fixture value: {other}"),
+    }
 }
 
 fn expected_signing_key_fixture() -> String {
@@ -664,73 +711,144 @@ fn dual_pop_known_answer_vectors_match_expected_bytes() {
 
 #[test]
 fn pipe_token_vectors_cover_accept_and_reject_paths() {
-    let relay_key = b"test-relay-key-for-rdv-wire";
-    let device = PublicKey([0x42; 32]);
-    let token = PipeToken {
-        pipe_id: "01J4K9Q1T4M6N8P0R2S4V6X8YZ".into(),
-        side: PipeSide::B,
-        device_x25519_pubkey: device,
-        token_version: 7,
-        exp_ms: 1_783_419_640_000,
-        nonce: [0x33; 16],
-    };
-    let encoded = token.encode(relay_key).unwrap();
-    let decoded =
-        PipeToken::verify_for(&encoded, relay_key, device, PipeSide::B, 1_783_419_580_000).unwrap();
-    assert_eq!(decoded, token);
-    assert_eq!(decoded.nonce_hex(), "33".repeat(16));
+    let mut valid_token = None;
+    let mut valid_verify = None;
+    let mut valid_secret = None;
+
+    for vector in pipe_token_vectors() {
+        let relay_key = vector.relay_secret.as_bytes();
+        match vector.name.as_str() {
+            "valid" => {
+                let claims = vector.claims.as_ref().expect("valid vector must include claims");
+                let verify = vector.verify.as_ref().expect("valid vector must include verify input");
+                let decoded = PipeToken::decode(&vector.token, relay_key).unwrap();
+                assert_eq!(decoded.pipe_id, claims.pipe_id);
+                assert_eq!(decoded.side, parse_pipe_side(&claims.side));
+                assert_eq!(decoded.device_x25519_pubkey.to_hex(), claims.device_x25519_pubkey_hex);
+                assert_eq!(decoded.token_version, claims.token_version.parse::<u64>().unwrap());
+                assert_eq!(decoded.exp_ms, claims.expires_at_ms.parse::<u64>().unwrap());
+                assert_eq!(decoded.nonce_hex(), claims.nonce_hex);
+
+                let verified = PipeToken::verify_for(
+                    &vector.token,
+                    relay_key,
+                    PublicKey::from_hex(&verify.device_x25519_pubkey_hex).unwrap(),
+                    parse_pipe_side(&verify.side),
+                    verify.now_ms,
+                )
+                .unwrap();
+                assert_eq!(verified, decoded);
+                assert_eq!(verified.pipe_id, verify.pipe_id);
+                valid_token = Some(vector.token.clone());
+                valid_verify = Some(PipeTokenVerifyFixture {
+                    device_x25519_pubkey_hex: verify.device_x25519_pubkey_hex.clone(),
+                    side: verify.side.clone(),
+                    now_ms: verify.now_ms,
+                    pipe_id: verify.pipe_id.clone(),
+                });
+                valid_secret = Some(vector.relay_secret.clone());
+            }
+            "wrong-device" => {
+                assert_eq!(vector.error.as_deref(), Some("wrong_device"));
+                assert!(matches!(
+                    PipeToken::verify_for(
+                        &vector.token,
+                        relay_key,
+                        PublicKey::from_hex(&vector.verify.as_ref().unwrap().device_x25519_pubkey_hex)
+                            .unwrap(),
+                        parse_pipe_side(&vector.verify.as_ref().unwrap().side),
+                        vector.verify.as_ref().unwrap().now_ms,
+                    ),
+                    Err(fed_core::rdv::PipeTokenError::WrongDevice)
+                ));
+            }
+            "wrong-side" => {
+                assert_eq!(vector.error.as_deref(), Some("wrong_side"));
+                assert!(matches!(
+                    PipeToken::verify_for(
+                        &vector.token,
+                        relay_key,
+                        PublicKey::from_hex(&vector.verify.as_ref().unwrap().device_x25519_pubkey_hex)
+                            .unwrap(),
+                        parse_pipe_side(&vector.verify.as_ref().unwrap().side),
+                        vector.verify.as_ref().unwrap().now_ms,
+                    ),
+                    Err(fed_core::rdv::PipeTokenError::WrongSide)
+                ));
+            }
+            "expired" => {
+                assert_eq!(vector.error.as_deref(), Some("expired"));
+                assert!(matches!(
+                    PipeToken::verify_for(
+                        &vector.token,
+                        relay_key,
+                        PublicKey::from_hex(&vector.verify.as_ref().unwrap().device_x25519_pubkey_hex)
+                            .unwrap(),
+                        parse_pipe_side(&vector.verify.as_ref().unwrap().side),
+                        vector.verify.as_ref().unwrap().now_ms,
+                    ),
+                    Err(fed_core::rdv::PipeTokenError::Expired)
+                ));
+            }
+            "bad-mac" => {
+                assert_eq!(vector.error.as_deref(), Some("bad_mac"));
+                assert!(matches!(
+                    PipeToken::decode(&vector.token, relay_key),
+                    Err(fed_core::rdv::PipeTokenError::BadMac)
+                ));
+            }
+            "truncated" => {
+                assert_eq!(vector.error.as_deref(), Some("truncated"));
+                assert!(matches!(
+                    PipeToken::decode(&vector.token, relay_key),
+                    Err(fed_core::rdv::PipeTokenError::Truncated)
+                ));
+            }
+            "unknown-version-byte" => {
+                assert_eq!(vector.error.as_deref(), Some("unknown_version"));
+                assert!(matches!(
+                    PipeToken::decode(&vector.token, relay_key),
+                    Err(fed_core::rdv::PipeTokenError::UnknownVersion(0x02))
+                ));
+            }
+            other => panic!("unexpected pipe-token vector name: {other}"),
+        }
+    }
+
+    let token = valid_token.expect("valid vector missing");
+    let verify = valid_verify.expect("valid verify missing");
+    let relay_key = valid_secret.expect("valid relay secret missing");
+
+    let mut device_mutation = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.as_bytes())
+        .unwrap();
+    device_mutation[28] ^= 0x01;
+    let device_mutation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(device_mutation);
     assert!(matches!(
         PipeToken::verify_for(
-            &encoded,
-            relay_key,
-            PublicKey([0x43; 32]),
-            PipeSide::B,
-            1_783_419_580_000
+            &device_mutation,
+            relay_key.as_bytes(),
+            PublicKey::from_hex(&verify.device_x25519_pubkey_hex).unwrap(),
+            parse_pipe_side(&verify.side),
+            verify.now_ms,
         ),
-        Err(fed_core::rdv::PipeTokenError::WrongDevice)
-    ));
-    assert!(matches!(
-        PipeToken::verify_for(&encoded, relay_key, device, PipeSide::A, 1_783_419_580_000),
-        Err(fed_core::rdv::PipeTokenError::WrongSide)
-    ));
-    assert!(matches!(
-        PipeToken::verify_for(&encoded, relay_key, device, PipeSide::B, 1_783_419_650_000),
-        Err(fed_core::rdv::PipeTokenError::Expired)
+        Err(fed_core::rdv::PipeTokenError::BadMac | fed_core::rdv::PipeTokenError::WrongDevice)
     ));
 
-    let mut tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded.as_bytes())
+    let mut nonce_mutation = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.as_bytes())
         .unwrap();
-    tampered[10] ^= 0x01;
-    let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tampered);
+    nonce_mutation[76] ^= 0x01;
+    let nonce_mutation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_mutation);
     assert!(matches!(
-        PipeToken::decode(&tampered, relay_key),
+        PipeToken::verify_for(
+            &nonce_mutation,
+            relay_key.as_bytes(),
+            PublicKey::from_hex(&verify.device_x25519_pubkey_hex).unwrap(),
+            parse_pipe_side(&verify.side),
+            verify.now_ms,
+        ),
         Err(fed_core::rdv::PipeTokenError::BadMac)
-    ));
-
-    let truncated = &encoded[..encoded.len() - 2];
-    assert!(matches!(
-        PipeToken::decode(truncated, relay_key),
-        Err(fed_core::rdv::PipeTokenError::Truncated | fed_core::rdv::PipeTokenError::Malformed(_))
-    ));
-
-    let mut wrong_version = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded.as_bytes())
-        .unwrap();
-    wrong_version[0] = 0x02;
-    let mac = {
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-        let mut mac = Hmac::<Sha256>::new_from_slice(relay_key).unwrap();
-        mac.update(b"rdv-v1 pipe-token");
-        mac.update(&wrong_version[..92]);
-        mac.finalize().into_bytes()
-    };
-    wrong_version[92..].copy_from_slice(&mac);
-    let wrong_version = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wrong_version);
-    assert!(matches!(
-        PipeToken::decode(&wrong_version, relay_key),
-        Err(fed_core::rdv::PipeTokenError::UnknownVersion(0x02))
     ));
 }
 
