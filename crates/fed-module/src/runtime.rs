@@ -546,7 +546,6 @@ struct DirectCandidate {
 #[derive(Debug, Default)]
 struct CandidateSet {
     direct: Vec<DirectCandidate>,
-    has_rendezvous_overlay: bool,
 }
 
 impl CandidateSet {
@@ -562,7 +561,6 @@ impl CandidateSet {
 
         match shared.store.rdv_candidates(peer.public_key) {
             Ok(candidates) => {
-                set.has_rendezvous_overlay |= !candidates.is_empty();
                 set.direct.extend(rendezvous_direct_candidates(
                     &candidates,
                     peer.verified,
@@ -575,13 +573,30 @@ impl CandidateSet {
             ),
         }
 
-        set.has_rendezvous_overlay |= !live_offers.is_empty();
         set.direct.extend(rendezvous_direct_candidates(
             live_offers,
             peer.verified,
             CandidateSource::LiveOffer,
         ));
         set
+    }
+}
+
+/// Reachability-scoped dial permission (design v2.1 §5.4). A device may dial a
+/// peer's discovered PUBLIC or LAN candidate regardless of pubkey order; only
+/// relay establishment is reserved for the lower-pubkey (preferred) initiator,
+/// because a relay pipe is a paid resource with exactly one opener. Static
+/// profile addresses stay always-dialable (phase-2 behavior). The no-eviction
+/// safety property on a simultaneous double-win is owned entirely by the
+/// handshake-time single-session arbitration (`choose_session_winner`), so
+/// dial-time self-restraint is unnecessary for correctness — the earlier
+/// sole-initiator gate only forced NAT'd-lower + public-higher pairs onto the
+/// relay path when a direct path was physically available.
+fn dial_permitted(kind: DirectCandidateKind, may_initiate_relay: bool) -> bool {
+    match kind {
+        DirectCandidateKind::StaticProfile => true,
+        DirectCandidateKind::Rendezvous(CandidateKind::Public | CandidateKind::Lan) => true,
+        DirectCandidateKind::Rendezvous(CandidateKind::Relay) => may_initiate_relay,
     }
 }
 
@@ -795,19 +810,20 @@ impl ConnectionManager {
         }
     }
 
-    fn may_initiate_rendezvous(&self, peer: &Peer) -> bool {
+    /// True when this device is the lower-pubkey (preferred) initiator, which is
+    /// the only side allowed to OPEN a relay pipe (design v2.1 §5.4). Direct
+    /// public/LAN dialing is not gated by this — see `dial_permitted`.
+    fn may_initiate_relay(&self, peer: &Peer) -> bool {
         lower_pubkey_initiates(self.runtime.shared.keypair.public(), peer.public_key)
     }
 
     fn dialable_candidates(&self, set: &CandidateSet) -> Vec<DirectCandidate> {
         let peer = self.peer();
+        let may_initiate_relay = self.may_initiate_relay(peer);
         let mut candidates = set
             .direct
             .iter()
-            .filter(|candidate| {
-                matches!(candidate.source, CandidateSource::StaticProfile)
-                    || (set.has_rendezvous_overlay && self.may_initiate_rendezvous(peer))
-            })
+            .filter(|candidate| dial_permitted(candidate.kind, may_initiate_relay))
             .cloned()
             .collect::<Vec<_>>();
         if let Some(winner) = self.winning_transport {
@@ -2766,6 +2782,96 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn e_topology_higher_pubkey_dials_public_but_not_relay() {
+        // The slice-E deadlock: the NAT'd device has the LOWER pubkey and the
+        // public device has the HIGHER pubkey. The higher-pubkey side is NOT the
+        // relay initiator (may_initiate_relay = false), yet under the reachability
+        // -scoped rule (design v2.1 §5.4) it MUST still dial the peer's discovered
+        // PUBLIC candidate — that is the only physically-available direct path.
+        let may_initiate_relay = false; // higher pubkey = not the relay opener
+        assert!(
+            dial_permitted(
+                DirectCandidateKind::Rendezvous(CandidateKind::Public),
+                may_initiate_relay
+            ),
+            "higher-pubkey device must dial a discovered public candidate"
+        );
+        assert!(
+            dial_permitted(
+                DirectCandidateKind::Rendezvous(CandidateKind::Lan),
+                may_initiate_relay
+            ),
+            "lan candidate is reachability-scoped too, not order-gated"
+        );
+        // Relay stays reserved for the lower-pubkey initiator: a paid pipe has
+        // exactly one opener. The higher-pubkey side must NOT open one.
+        assert!(
+            !dial_permitted(
+                DirectCandidateKind::Rendezvous(CandidateKind::Relay),
+                may_initiate_relay
+            ),
+            "relay establishment stays gated to the lower-pubkey initiator"
+        );
+        // The lower-pubkey side may open relay (and everything else).
+        assert!(dial_permitted(
+            DirectCandidateKind::Rendezvous(CandidateKind::Relay),
+            true
+        ));
+        // Static profile addresses are always dialable (phase-2 parity).
+        assert!(dial_permitted(DirectCandidateKind::StaticProfile, false));
+    }
+
+    #[test]
+    fn double_dial_arbitration_picks_one_survivor_on_both_ends() {
+        // Under the reachability-scoped rule both sides may dial each other's
+        // public candidates, so simultaneous completion is MORE likely than under
+        // the old sole-initiator gate. The no-flap safety property is owned by
+        // handshake-time arbitration: for a genuine double-dial each dialer minted
+        // a distinct attempt-id, so the lower attempt-id wins DETERMINISTICALLY and
+        // both ends converge on the SAME physical session.
+        let laptop = PublicKey([0x99; 32]);
+        let box_key = PublicKey([0x68; 32]);
+        let a_laptop = "0000000000000000000000000000000a".to_string();
+        let a_box = "0000000000000000000000000000000b".to_string(); // a_laptop < a_box
+
+        // Laptop's view: active = the session laptop initiated; prepared = the one
+        // box initiated to laptop.
+        let laptop_active = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: Some(a_laptop.clone()),
+            initiator_pubkey: laptop,
+        };
+        let box_to_laptop = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: Some(a_box.clone()),
+            initiator_pubkey: box_key,
+        };
+        // Box's view: active = the session box initiated; prepared = laptop's.
+        let box_active = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: Some(a_box),
+            initiator_pubkey: box_key,
+        };
+        let laptop_to_box = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: Some(a_laptop),
+            initiator_pubkey: laptop,
+        };
+
+        // Laptop keeps its own (First); box keeps the prepared laptop-initiated one
+        // (Second). Both ends therefore retain the SAME physical session (the one
+        // laptop initiated, lower attempt-id) — exactly one survivor, zero flap.
+        assert_eq!(
+            choose_session_winner(&laptop_active, &box_to_laptop).unwrap(),
+            SessionWinner::First
+        );
+        assert_eq!(
+            choose_session_winner(&box_active, &laptop_to_box).unwrap(),
+            SessionWinner::Second
+        );
     }
 
     #[test]
