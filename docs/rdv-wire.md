@@ -376,7 +376,8 @@ evicted only by the 90-day rule, which then forces resync semantics).
   "type": "candidate_update",
   "seq": "…",
   "listen_port": "7841",              // decimal string; "0" = not listening
-  "lan_candidates": [ {"addr": "192.168.1.34:7841"} ]   // ≤ 4 entries
+  "lan_candidates": [ {"addr": "192.168.1.34:7841"} ],  // ≤ 4 entries
+  "public_candidates": [ {"addr": "203.0.113.7:7841"} ] // ≤ 4 entries, self-reported
 }
 ```
 
@@ -388,6 +389,29 @@ assigns generation/observed_at/expires (candidate expiry: 24 h without
 refresh), coalesces per §5.2, and emits the signed delta (sender
 receives its own row's delta too — that is how a device learns its
 server-observed public candidate).
+
+**Candidate provenance (dual-stack fix).** Every stamped candidate
+carries `provenance`: `"observed"` (the DO stamped it from the WS source
+IP — the authoritative anti-spoof anchor) or `"self_reported"` (from the
+device's `public_candidates`/`lan_candidates`, recorded with syntactic
+hygiene ONLY — no reachability validation). Self-reporting is safe by
+construction: the dialer's §6.5.1 hygiene bounds WHERE a dial goes, the
+~2 s per-candidate timeout bounds cost, and the Noise handshake pins WHO
+must answer — a wrong or malicious self-reported address times out or
+fails the handshake and can never yield a session with the wrong peer
+(the same reasoning already admits self-reported LAN). Rules:
+- The DO rejects a `public_candidates` entry that verbatim squats
+  another device's `observed` candidate (same family + addr) — cheap
+  anti-confusion check — and applies §6.5.1 ranges (a private IP in
+  `public_candidates` → `bad_request`).
+- Dial order within the public class is `observed` first, then
+  `self_reported` (§6.5). This closes the single-address-family gap: a
+  server reaching the DO over IPv6 stamps an `observed` IPv6 candidate
+  AND self-reports its IPv4 listen address, so an IPv4-only client has a
+  dialable candidate.
+- Observing BOTH families server-side (making the device hit the control
+  endpoint twice) is explicitly out of scope — self-report covers it for
+  free.
 
 ## 6. Signaling
 
