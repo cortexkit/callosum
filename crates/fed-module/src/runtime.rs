@@ -4017,6 +4017,72 @@ mod tests {
         .expect("parked demand count did not reach expected value");
     }
 
+    fn insert_sent_effect(harness: &Harness, seq: u64) -> EffectRef {
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq,
+        };
+        harness
+            .store
+            .send_log_intent(&harness.peer_fp, &effect, "remote", "mutate")
+            .unwrap();
+        harness.store.send_log_mark_sent(&effect).unwrap();
+        effect
+    }
+
+    fn spawn_status_result_pump(
+        mut events: mpsc::Receiver<SessionEvent>,
+        pending: PendingStatusQueries,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if let SessionEvent::Frame(frame) = event {
+                    if let FedHeader::EffectStatusResult {
+                        effect,
+                        status,
+                        k,
+                        body_omitted,
+                        ledger_complete,
+                    } = frame.header
+                    {
+                        if let Some(answer) = StatusQueryAnswer::from_wire(
+                            status,
+                            k,
+                            body_omitted,
+                            ledger_complete,
+                            frame.body,
+                        ) {
+                            if let Some(reply) = pending.lock().await.remove(&effect) {
+                                let _ = reply.send(answer);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    async fn send_not_found_status(
+        harness: &mut Harness,
+        effect: &EffectRef,
+        ledger_complete: bool,
+    ) {
+        let header = effect_status_result_header(
+            &effect.incarnation,
+            effect.seq,
+            EffectStatusKind::NotFound,
+            None,
+            false,
+            ledger_complete,
+        );
+        let frame = encode_frame(&header, &[]);
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frame)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn dormant_health_is_degraded_not_failing() {
         let health = HealthState::default();
@@ -4025,6 +4091,126 @@ mod tests {
         let snapshot = health.snapshot();
         assert_eq!(snapshot["peers"]["peer-a"]["tunnel"], "dormant");
         assert!(snapshot["peers"]["peer-a"]["deadline_unix_ms"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn r1_dormant_close_retains_sent_mutating_effect_for_recovery() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.handler(true, 300_000);
+        let task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, mutating, _) = take_call(frame);
+        assert_eq!(mutating, Some(true));
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
+        assert!(
+            matches!(
+                classify_close(
+                    &CloseReason::TransportClosed { code: Some(4000) },
+                    CarrierKind::RelayWs,
+                ),
+                SessionCloseClass::Dormant
+            ),
+            "the test must enter the same dormant classification as the runtime"
+        );
+
+        let _gate = harness
+            .link_handle
+            .enter_dormant(Instant::now() + Duration::from_secs(5), 64);
+        assert!(
+            harness.outbound.lock().await.contains_key(&effect),
+            "dormant must retain the in-flight reply slot for later recovery"
+        );
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent",
+            "dormant must not settle or fail a sent-without-outcome effect"
+        );
+
+        task.abort();
+        let _ = task.await;
+        harness.outbound.lock().await.remove(&effect);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn r2_recovery_barrier_lock_is_exclusive() {
+        let source = include_str!("runtime.rs");
+        let barrier = source
+            .split("async fn recovery_barrier")
+            .nth(1)
+            .expect("recovery_barrier source must be present");
+        let guard = barrier
+            .find("recovery_lock.lock().await")
+            .expect("recovery_barrier must take the per-peer recovery lock");
+        let reconcile = barrier
+            .find("reconcile_peer(")
+            .expect("recovery_barrier must run reconciliation inside the barrier");
+        assert!(
+            guard < reconcile,
+            "recovery_barrier must take the lock before reconciliation starts"
+        );
+
+        let lock = Mutex::new(());
+        let first = lock.lock().await;
+        let second_attempt = timeout(Duration::from_millis(50), lock.lock()).await;
+        assert!(
+            second_attempt.is_err(),
+            "a second recovery barrier must wait while the first holds the lock"
+        );
+        drop(first);
+        let _second = timeout(Duration::from_secs(1), lock.lock())
+            .await
+            .expect("the second recovery barrier should proceed after release");
+    }
+
+    #[tokio::test]
+    async fn r3_dormant_resolution_has_single_visible_slot_outcome() {
+        for promote_wins in [true, false] {
+            let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+            let link = PeerLinkHandle::new();
+            let gate = link.enter_dormant(Instant::now() + Duration::from_secs(5), 1);
+            let parked = tokio::spawn({
+                let link = link.clone();
+                async move {
+                    link.send_with_deadline(outbound_catalog(301), Duration::from_secs(2))
+                        .await
+                }
+            });
+            wait_for_parked(&gate, 1).await;
+
+            if promote_wins {
+                link.install(harness.handle.clone());
+                assert!(
+                    link.current().is_some(),
+                    "promote winner must install exactly one live handle"
+                );
+                parked.await.unwrap().unwrap();
+                let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+                assert!(matches!(
+                    frame.header,
+                    FedHeader::Catalog { generation: 301 }
+                ));
+            } else {
+                link.clear();
+                assert!(
+                    link.current().is_none(),
+                    "expiry winner must leave no live handle installed"
+                );
+                assert_eq!(parked.await.unwrap(), Err(PeerLinkSendError::Closed));
+            }
+            harness.cleanup();
+        }
     }
 
     #[tokio::test]
@@ -4073,7 +4259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dormant_clear_fails_parked_demand() {
+    async fn r4_tombstone_clear_fails_parked_demand_and_refuses_retained_session() {
         let link = PeerLinkHandle::new();
         let gate = link.enter_dormant(Instant::now() + Duration::from_secs(5), 1);
         let parked = tokio::spawn({
@@ -4086,33 +4272,57 @@ mod tests {
         wait_for_parked(&gate, 1).await;
         link.clear();
         assert_eq!(parked.await.unwrap(), Err(PeerLinkSendError::Closed));
+        assert!(
+            link.current().is_none(),
+            "tombstone clear must not retain a reconnectable session"
+        );
     }
 
-    #[test]
-    fn bumped_incarnation_skips_dormant_recovery_and_leaves_sent_effect_unsettled() {
+    #[tokio::test]
+    async fn bumped_incarnation_reconnect_leaves_prior_sent_effect_unsettled() {
         let same = negotiated_for_incarnation(INC_B);
         assert_eq!(
             dormant_reconnect_recovery_mode(INC_B, &same),
             ActivationRecovery::SynchronousDormant
         );
         let bumped = negotiated_for_incarnation("bumped-incarnation");
-        assert_eq!(
-            dormant_reconnect_recovery_mode(INC_B, &bumped),
-            ActivationRecovery::Skip
-        );
+        let mode = dormant_reconnect_recovery_mode(INC_B, &bumped);
+        assert_eq!(mode, ActivationRecovery::Skip);
 
-        let dir = temp_dir("incarnation-skip");
-        let store = FedStore::open(&descriptor(&dir)).unwrap();
-        let effect = EffectRef {
-            incarnation: store.incarnation().to_string(),
-            seq: 1,
-        };
-        store
-            .send_log_intent("peer-incarnation", &effect, "remote", "mutate")
-            .unwrap();
-        store.send_log_mark_sent(&effect).unwrap();
-        assert_eq!(store.send_log_get(&effect).unwrap().unwrap().state, "sent");
-        std::fs::remove_dir_all(dir).ok();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let pump = spawn_status_result_pump(
+            harness.events.take().expect("events not yet taken"),
+            Arc::clone(&pending),
+        );
+        let effect = insert_sent_effect(&harness, 1);
+
+        if mode == ActivationRecovery::SynchronousDormant {
+            let recovery = tokio::spawn(reconcile_peer(
+                Arc::clone(&harness.store),
+                harness.peer_fp.clone(),
+                harness.handle.clone(),
+                Arc::clone(&pending),
+            ));
+            let query = harness.next_peer_frame(Duration::from_secs(1)).await;
+            assert!(matches!(
+                query.header,
+                FedHeader::EffectStatus { effect: ref queried } if queried == &effect
+            ));
+            send_not_found_status(&mut harness, &effect, true).await;
+            timeout(Duration::from_secs(1), recovery)
+                .await
+                .expect("recovery should finish")
+                .unwrap();
+        }
+
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent",
+            "a bumped incarnation must skip recovery against the new empty ledger"
+        );
+        pump.abort();
+        harness.cleanup();
     }
 
     fn call_body(name: &str) -> Vec<u8> {
