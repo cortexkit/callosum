@@ -19,6 +19,7 @@ use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_module::cli;
 use fed_module::rdv_control::spawn_control_client;
+use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
     build_runtimes_with_control, run_listener, HealthState, RendezvousHealth, Shared,
 };
@@ -160,6 +161,12 @@ async fn run_module() -> Result<(), String> {
     });
 
     let shutdown = CancellationToken::new();
+    let (relay_control, relay_requests) = relay_control_channel();
+    let relay_control = if profile.rendezvous.is_some() {
+        Some(relay_control)
+    } else {
+        None
+    };
     let shared = Arc::new(Shared {
         keypair: Arc::clone(&keypair),
         catalog: CatalogClient::new(&connection_file),
@@ -170,6 +177,7 @@ async fn run_module() -> Result<(), String> {
         own_module_id: module_id,
         store,
         profile,
+        relay_control,
         health: Arc::clone(&health),
         shutdown: shutdown.clone(),
     });
@@ -195,7 +203,11 @@ async fn run_module() -> Result<(), String> {
     for runtime in runtimes {
         tokio::spawn(runtime.run());
     }
-    let _rdv_task = spawn_control_client(Arc::clone(&shared), Arc::clone(&rendezvous_runtime));
+    let _rdv_task = spawn_control_client(
+        Arc::clone(&shared),
+        Arc::clone(&rendezvous_runtime),
+        relay_requests,
+    );
     let _rendezvous_runtime = rendezvous_runtime;
 
     // The module lives until the daemon closes the registration connection.

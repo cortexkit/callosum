@@ -1,0 +1,435 @@
+//! Client-side relay data-plane helpers for rdv-wire relay pipes.
+
+use std::{fmt, time::Duration};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use fed_core::{
+    identity::{DeviceKeypair, PublicKey},
+    rdv::{
+        canonical_json, parse_server_message, prove_relay_context, ChallengeBody, ClientMessage,
+        PipeSide, RelayChallenge, RelayGrant, RelayHello, RelayPopContext, ServerMessage,
+    },
+    transport::{initiate, respond, NoiseSession, TransportError, WsCarrier},
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, http::header::AUTHORIZATION, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const RELAY_POP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type RelayCarrier = WsCarrier<RelayWebSocket>;
+
+#[derive(Debug, Clone)]
+pub struct RelayGrantTicket {
+    pub account_id: String,
+    pub grant: RelayGrant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayControlError {
+    Unavailable,
+    Disconnected,
+    DuplicatePending,
+    Refused { code: String, message: String },
+    Protocol(String),
+}
+
+impl fmt::Display for RelayControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => write!(f, "rendezvous control websocket is unavailable"),
+            Self::Disconnected => write!(f, "rendezvous control websocket disconnected"),
+            Self::DuplicatePending => write!(f, "relay_open already pending for this peer"),
+            Self::Refused { code, message } => {
+                write!(f, "relay_open refused with {code}: {message}")
+            }
+            Self::Protocol(message) => {
+                write!(f, "rendezvous relay control protocol error: {message}")
+            }
+        }
+    }
+}
+
+pub(crate) struct RelayOpenRequest {
+    pub(crate) peer: PublicKey,
+    pub(crate) response: oneshot::Sender<Result<RelayGrantTicket, RelayControlError>>,
+}
+
+#[derive(Clone)]
+pub struct RelayControlHandle {
+    tx: mpsc::Sender<RelayOpenRequest>,
+}
+
+pub struct RelayControlReceiver {
+    rx: mpsc::Receiver<RelayOpenRequest>,
+}
+
+pub fn relay_control_channel() -> (RelayControlHandle, RelayControlReceiver) {
+    let (tx, rx) = mpsc::channel(16);
+    (RelayControlHandle { tx }, RelayControlReceiver { rx })
+}
+
+impl RelayControlHandle {
+    pub async fn request_grant(
+        &self,
+        peer: PublicKey,
+    ) -> Result<RelayGrantTicket, RelayControlError> {
+        let (response, receive) = oneshot::channel();
+        self.tx
+            .send(RelayOpenRequest { peer, response })
+            .await
+            .map_err(|_| RelayControlError::Unavailable)?;
+        receive.await.map_err(|_| RelayControlError::Disconnected)?
+    }
+}
+
+impl RelayControlReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<RelayOpenRequest> {
+        self.rx.recv().await
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayNoiseRole {
+    Initiator,
+    Responder,
+}
+
+impl RelayNoiseRole {
+    pub fn for_side(side: PipeSide) -> Self {
+        match side {
+            PipeSide::A => Self::Initiator,
+            PipeSide::B => Self::Responder,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayDialError {
+    BadGrant(String),
+    WebSocket(String),
+    Protocol(String),
+    RelayClosed {
+        code: Option<u16>,
+        stage: &'static str,
+    },
+    Pop(String),
+    Noise(String),
+}
+
+impl fmt::Display for RelayDialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadGrant(message) => write!(f, "bad relay grant: {message}"),
+            Self::WebSocket(message) => write!(f, "relay websocket: {message}"),
+            Self::Protocol(message) => write!(f, "relay protocol: {message}"),
+            Self::RelayClosed { code, stage } => match code {
+                Some(code) => write!(f, "relay closed with code {code} during {stage}"),
+                None => write!(f, "relay closed without a close code during {stage}"),
+            },
+            Self::Pop(message) => write!(f, "relay PoP: {message}"),
+            Self::Noise(message) => write!(f, "relay Noise handshake: {message}"),
+        }
+    }
+}
+
+pub async fn connect_relay_noise(
+    keypair: &DeviceKeypair,
+    peer_key: PublicKey,
+    ticket: &RelayGrantTicket,
+    role: RelayNoiseRole,
+) -> Result<(RelayCarrier, NoiseSession), RelayDialError> {
+    let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
+        .map_err(|e| RelayDialError::BadGrant(format!("grant peer is not a public key: {e}")))?;
+    if grant_peer != peer_key {
+        return Err(RelayDialError::BadGrant(
+            "grant peer does not match the requested peer".to_string(),
+        ));
+    }
+
+    let mut carrier = connect_relay_carrier(keypair, ticket).await?;
+    let noise = match role {
+        RelayNoiseRole::Initiator => initiate(&mut carrier, keypair, peer_key)
+            .await
+            .map_err(map_noise_error)?,
+        RelayNoiseRole::Responder => {
+            let pinned = [peer_key];
+            respond(&mut carrier, keypair, &pinned)
+                .await
+                .map_err(map_noise_error)?
+        }
+    };
+    Ok((carrier, noise))
+}
+
+async fn connect_relay_carrier(
+    keypair: &DeviceKeypair,
+    ticket: &RelayGrantTicket,
+) -> Result<RelayCarrier, RelayDialError> {
+    let mut request = ticket
+        .grant
+        .relay_url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| RelayDialError::BadGrant(format!("bad relay_url: {e}")))?;
+    request.headers_mut().insert(
+        AUTHORIZATION,
+        format!("Bearer {}", ticket.grant.pipe_token)
+            .parse()
+            .map_err(|e| RelayDialError::BadGrant(format!("bad pipe token header: {e}")))?,
+    );
+
+    let (mut ws, _) = tokio::time::timeout(RELAY_CONNECT_TIMEOUT, connect_async(request))
+        .await
+        .map_err(|_| RelayDialError::WebSocket("connect timeout".to_string()))?
+        .map_err(|e| RelayDialError::WebSocket(format!("connect: {e}")))?;
+
+    let challenge = tokio::time::timeout(RELAY_POP_TIMEOUT, read_relay_challenge(&mut ws))
+        .await
+        .map_err(|_| RelayDialError::Protocol("relay challenge timeout".to_string()))??;
+    let raw_token = URL_SAFE_NO_PAD
+        .decode(ticket.grant.pipe_token.as_bytes())
+        .map_err(|e| RelayDialError::BadGrant(format!("pipe_token is not base64url: {e}")))?;
+    let challenge_body = ChallengeBody {
+        challenge_id: challenge.challenge_id.clone(),
+        nonce: challenge.nonce.clone(),
+        server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
+        expires_at_ms: challenge.expires_at_ms.clone(),
+    };
+    let context = RelayPopContext::new(
+        keypair,
+        ticket.account_id.clone(),
+        ticket.grant.pipe_id.clone(),
+        ticket.grant.side,
+        &raw_token,
+        &challenge_body,
+    );
+    let proof =
+        prove_relay_context(keypair, &context).map_err(|e| RelayDialError::Pop(e.to_string()))?;
+    let hello = ClientMessage::RelayHello(RelayHello {
+        challenge_id: challenge.challenge_id,
+        ed25519_sig_hex: proof.ed25519_sig_hex,
+        x25519_proof_hex: proof.x25519_proof_hex,
+    });
+    let text = canonical_json(&hello).map_err(|e| RelayDialError::Protocol(e.to_string()))?;
+    tokio::time::timeout(RELAY_POP_TIMEOUT, ws.send(Message::Text(text.into())))
+        .await
+        .map_err(|_| RelayDialError::Protocol("relay_hello send timeout".to_string()))?
+        .map_err(|e| RelayDialError::WebSocket(format!("relay_hello send: {e}")))?;
+
+    Ok(WsCarrier::new(ws))
+}
+
+async fn read_relay_challenge(ws: &mut RelayWebSocket) -> Result<RelayChallenge, RelayDialError> {
+    let message = ws
+        .next()
+        .await
+        .ok_or(RelayDialError::RelayClosed {
+            code: None,
+            stage: "challenge",
+        })?
+        .map_err(|e| RelayDialError::WebSocket(format!("challenge read: {e}")))?;
+    let bytes = match message {
+        Message::Text(text) => text.to_string().into_bytes(),
+        Message::Binary(bytes) => bytes.to_vec(),
+        Message::Close(frame) => {
+            return Err(RelayDialError::RelayClosed {
+                code: frame.map(|frame| u16::from(frame.code)),
+                stage: "challenge",
+            });
+        }
+        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
+            return Err(RelayDialError::Protocol(
+                "relay sent a control frame before relay_challenge".to_string(),
+            ));
+        }
+    };
+    match parse_server_message(&bytes).map_err(|e| RelayDialError::Protocol(e.to_string()))? {
+        ServerMessage::RelayChallenge(challenge) => Ok(challenge),
+        other => Err(RelayDialError::Protocol(format!(
+            "expected relay_challenge, got {other:?}"
+        ))),
+    }
+}
+
+fn map_noise_error(error: TransportError) -> RelayDialError {
+    match error {
+        TransportError::WsClosed { code } => RelayDialError::RelayClosed {
+            code,
+            stage: "noise",
+        },
+        other => RelayDialError::Noise(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fed_core::{
+        profile::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT},
+        rdv::{parse_client_message, DecimalString},
+        session::{exchange_hello, HelloParams, SUPPORTED_FEATURES},
+    };
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    const PIPE_ID: &str = "01JTESTRELAYPIPE0000000000";
+    const CLIENT_INCARNATION: &str = "1777d7c4-4245-476a-b5b0-658f375c8df6";
+    const PEER_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    #[tokio::test]
+    async fn relay_grant_connects_redeems_pop_and_carries_noise() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        let server_ticket = ticket.clone();
+        let peer_pub = peer.public();
+        let client_pub = client.public();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let challenge = RelayChallenge {
+                challenge_id: "01JCHALLENGE000000000000000".to_string(),
+                nonce: "55".repeat(32),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+            };
+            ws.send(Message::Text(
+                canonical_json(&ServerMessage::RelayChallenge(challenge.clone()))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            let bytes = match hello {
+                Message::Text(text) => text.to_string().into_bytes(),
+                other => panic!("expected relay_hello text, got {other:?}"),
+            };
+            match parse_client_message(&bytes).unwrap() {
+                ClientMessage::RelayHello(hello) => {
+                    assert_eq!(hello.challenge_id, challenge.challenge_id);
+                    assert_eq!(hello.ed25519_sig_hex.len(), 128);
+                    assert_eq!(hello.x25519_proof_hex.len(), 64);
+                }
+                other => panic!("expected relay_hello, got {other:?}"),
+            }
+            let mut carrier = WsCarrier::new(ws);
+            let pinned = [client_pub];
+            let mut noise = respond(&mut carrier, &peer, &pinned).await.unwrap();
+            let ours = hello_params("peer");
+            let negotiated = exchange_hello(&mut carrier, &mut noise, &ours)
+                .await
+                .unwrap();
+            assert_eq!(negotiated.peer_incarnation, CLIENT_INCARNATION);
+            (server_ticket, carrier, noise)
+        });
+
+        let (mut carrier, mut noise) =
+            connect_relay_noise(&client, peer_pub, &ticket, RelayNoiseRole::Initiator)
+                .await
+                .unwrap();
+        let ours = hello_params("client");
+        let negotiated = exchange_hello(&mut carrier, &mut noise, &ours)
+            .await
+            .unwrap();
+        assert_eq!(negotiated.peer_incarnation, PEER_INCARNATION);
+
+        let (server_ticket, _, _) = timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server_ticket.grant.pipe_id, PIPE_ID);
+    }
+
+    #[tokio::test]
+    async fn relay_close_before_challenge_is_typed() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(
+                    4003,
+                ),
+                reason: "auth_failed".into(),
+            }))
+            .await
+            .unwrap();
+        });
+
+        let error =
+            match connect_relay_noise(&client, peer.public(), &ticket, RelayNoiseRole::Initiator)
+                .await
+            {
+                Ok(_) => panic!("relay dial unexpectedly succeeded"),
+                Err(error) => error,
+            };
+        assert_eq!(
+            error,
+            RelayDialError::RelayClosed {
+                code: Some(4003),
+                stage: "challenge"
+            }
+        );
+        server.await.unwrap();
+    }
+
+    fn ticket_for(
+        _client: &DeviceKeypair,
+        peer: &DeviceKeypair,
+        relay_url: String,
+    ) -> RelayGrantTicket {
+        let token = URL_SAFE_NO_PAD.encode(b"pipe-token");
+        RelayGrantTicket {
+            account_id: "acct-test".to_string(),
+            grant: RelayGrant {
+                server_seq: DecimalString::new("1").unwrap(),
+                pipe_id: PIPE_ID.to_string(),
+                relay_url,
+                pipe_token: token,
+                side: PipeSide::A,
+                peer: peer.public().to_hex(),
+                issued_at_ms: DecimalString::new("1700000000000").unwrap(),
+                expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+            },
+        }
+    }
+
+    fn hello_params(name: &str) -> HelloParams {
+        HelloParams {
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            keepalive_interval_ms: 1_000,
+            incarnation: match name {
+                "client" => CLIENT_INCARNATION,
+                "peer" => PEER_INCARNATION,
+                _ => "d048fd71-7a35-4569-9b42-7743da6fe1c5",
+            }
+            .to_string(),
+            device_name: name.to_string(),
+            features: SUPPORTED_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
+            connection_attempt_id: None,
+        }
+    }
+}

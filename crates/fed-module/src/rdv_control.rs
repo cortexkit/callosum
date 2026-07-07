@@ -5,7 +5,7 @@
 //! touch the data-plane SessionDriver or its staleness reaper.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt, fs,
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -20,8 +20,8 @@ use fed_core::{
         canonical_json, is_global_unicast, parse_server_message, prove_hello_context,
         verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody,
         ClientMessage, ConnectAccept, ConnectRequest, DecimalString, EnvelopeVerificationError,
-        Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord, PublicCandidate, RegistryRow,
-        ServerMessage, SignedPayload, TombstoneAck,
+        Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord, PublicCandidate, Refusal,
+        RegistryRow, RelayOpen, ServerMessage, SignedPayload, TombstoneAck,
     },
 };
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -37,7 +37,10 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::runtime::{RendezvousHealth, RendezvousRuntime, Shared};
+use crate::{
+    rdv_relay::{RelayControlError, RelayControlReceiver, RelayGrantTicket, RelayOpenRequest},
+    runtime::{RendezvousHealth, RendezvousRuntime, Shared},
+};
 
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -95,6 +98,98 @@ impl SessionState {
     }
 }
 
+struct PendingRelayGrants {
+    by_seq: HashMap<
+        String,
+        (
+            PublicKey,
+            tokio::sync::oneshot::Sender<Result<RelayGrantTicket, RelayControlError>>,
+        ),
+    >,
+    by_peer: HashMap<PublicKey, String>,
+}
+
+impl PendingRelayGrants {
+    fn new() -> Self {
+        Self {
+            by_seq: HashMap::new(),
+            by_peer: HashMap::new(),
+        }
+    }
+
+    fn contains_live_peer(&mut self, peer: PublicKey) -> bool {
+        let Some(seq) = self.by_peer.get(&peer).cloned() else {
+            return false;
+        };
+        let closed = self
+            .by_seq
+            .get(&seq)
+            .map(|(_, response)| response.is_closed())
+            .unwrap_or(true);
+        if closed {
+            self.by_seq.remove(&seq);
+            self.by_peer.remove(&peer);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn insert(
+        &mut self,
+        seq: DecimalString,
+        request: RelayOpenRequest,
+    ) -> Result<(), RelayOpenRequest> {
+        if self.by_peer.contains_key(&request.peer) {
+            return Err(request);
+        }
+        let seq = seq.as_str().to_string();
+        self.by_peer.insert(request.peer, seq.clone());
+        self.by_seq.insert(seq, (request.peer, request.response));
+        Ok(())
+    }
+
+    fn grant(&mut self, ticket: RelayGrantTicket) -> Option<RelayGrantTicket> {
+        let Ok(peer) = PublicKey::from_hex(&ticket.grant.peer) else {
+            return Some(ticket);
+        };
+        let Some(seq) = self.by_peer.remove(&peer) else {
+            return Some(ticket);
+        };
+        if let Some((_, response)) = self.by_seq.remove(&seq) {
+            let _ = response.send(Ok(ticket));
+            None
+        } else {
+            Some(ticket)
+        }
+    }
+
+    fn refusal(&mut self, refusal: &Refusal) -> bool {
+        if refusal.of_type != "relay_open" {
+            return false;
+        }
+        let seq = refusal.of_seq.as_str();
+        let Some((peer, response)) = self.by_seq.remove(seq) else {
+            return false;
+        };
+        self.by_peer.remove(&peer);
+        let _ = response.send(Err(RelayControlError::Refused {
+            code: refusal.code.clone(),
+            message: refusal.message.clone(),
+        }));
+        true
+    }
+}
+
+impl Drop for PendingRelayGrants {
+    fn drop(&mut self) {
+        for (_, (_, response)) in self.by_seq.drain() {
+            let _ = response.send(Err(RelayControlError::Disconnected));
+        }
+        self.by_peer.clear();
+    }
+}
+
 #[derive(Debug)]
 enum ControlError {
     Io(String),
@@ -117,6 +212,7 @@ impl fmt::Display for ControlError {
 pub fn spawn_control_client(
     shared: Arc<Shared>,
     runtime: Arc<RendezvousRuntime>,
+    mut relay_requests: RelayControlReceiver,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let config = shared.profile.rendezvous.clone()?;
     Some(tokio::spawn(async move {
@@ -125,7 +221,14 @@ pub fn spawn_control_client(
             if shared.shutdown.is_cancelled() {
                 return;
             }
-            match run_control_session(Arc::clone(&shared), Arc::clone(&runtime), &config).await {
+            match run_control_session(
+                Arc::clone(&shared),
+                Arc::clone(&runtime),
+                &config,
+                &mut relay_requests,
+            )
+            .await
+            {
                 Ok(()) => {
                     shared.health.set_rendezvous(RendezvousHealth::Unreachable);
                     backoff = CONTROL_BACKOFF_INITIAL;
@@ -160,6 +263,7 @@ async fn run_control_session(
     shared: Arc<Shared>,
     runtime: Arc<RendezvousRuntime>,
     config: &fed_core::profile::RendezvousConfig,
+    relay_requests: &mut RelayControlReceiver,
 ) -> Result<(), ControlError> {
     let credential = load_credential(&config.device_token_path).map_err(ControlError::Io)?;
     let claims = decode_device_token_claims(&credential.device_token)?;
@@ -248,24 +352,65 @@ async fn run_control_session(
         state.local_candidates.len()
     );
 
-    while let Some(message) = ws.next().await {
-        let message =
-            message.map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
-        let bytes = message_bytes(message)?;
-        let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
-        match server {
-            ServerMessage::Signed(raw) => {
-                verify_signed_payload(
-                    &credential.account_signing_key,
-                    &raw.key_id,
-                    &raw.payload,
-                    &raw.sig_hex,
-                )?;
-                let payload: SignedPayload = serde_json::from_value(raw.payload)
-                    .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
-                handle_signed_payload(&mut ws, &shared, &runtime, &mut state, payload).await?;
+    let mut pending_relay = PendingRelayGrants::new();
+    loop {
+        tokio::select! {
+            message = ws.next() => {
+                let Some(message) = message else { break; };
+                let message = message
+                    .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+                let bytes = message_bytes(message)?;
+                let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
+                let context = ControlSessionContext {
+                    shared: &shared,
+                    runtime: &runtime,
+                    credential: &credential,
+                    claims: &claims,
+                };
+                handle_server_message(&mut ws, context, &mut state, &mut pending_relay, server)
+                    .await?;
             }
-            ServerMessage::Refusal(refusal) => {
+            request = relay_requests.recv() => {
+                let Some(request) = request else { break; };
+                send_relay_open(&mut ws, &mut state, &mut pending_relay, request).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ControlSessionContext<'a> {
+    shared: &'a Arc<Shared>,
+    runtime: &'a Arc<RendezvousRuntime>,
+    credential: &'a RendezvousCredential,
+    claims: &'a DeviceTokenClaims,
+}
+
+async fn handle_server_message<W>(
+    ws: &mut W,
+    context: ControlSessionContext<'_>,
+    state: &mut SessionState,
+    pending_relay: &mut PendingRelayGrants,
+    server: ServerMessage,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    match server {
+        ServerMessage::Signed(raw) => {
+            verify_signed_payload(
+                &context.credential.account_signing_key,
+                &raw.key_id,
+                &raw.payload,
+                &raw.sig_hex,
+            )?;
+            let payload: SignedPayload = serde_json::from_value(raw.payload)
+                .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
+            handle_signed_payload(ws, context.shared, context.runtime, state, payload).await?;
+        }
+        ServerMessage::Refusal(refusal) => {
+            if !pending_relay.refusal(&refusal) {
                 log::warn!(
                     "rendezvous refused {} seq {} with {}: {}",
                     refusal.of_type,
@@ -273,18 +418,64 @@ async fn run_control_session(
                     refusal.code,
                     refusal.message
                 );
-                if refusal.code == "rendezvous_unreachable" {
-                    shared.health.set_rendezvous(RendezvousHealth::Unreachable);
-                }
             }
-            ServerMessage::RelayGrant(_) | ServerMessage::RelayChallenge(_) => {}
-            ServerMessage::HelloChallenge(_) => {
-                return Err(ControlError::Protocol(
-                    "unexpected hello_challenge after hello".to_string(),
-                ));
+            if refusal.code == "rendezvous_unreachable" {
+                context
+                    .shared
+                    .health
+                    .set_rendezvous(RendezvousHealth::Unreachable);
             }
         }
+        ServerMessage::RelayGrant(grant) => {
+            let ticket = RelayGrantTicket {
+                account_id: context.claims.account_id.clone(),
+                grant,
+            };
+            if let Some(ticket) = pending_relay.grant(ticket) {
+                context.runtime.apply_relay_grant(ticket).await;
+            }
+        }
+        ServerMessage::RelayChallenge(_) => {
+            return Err(ControlError::Protocol(
+                "relay_challenge is only valid on the relay data websocket".to_string(),
+            ));
+        }
+        ServerMessage::HelloChallenge(_) => {
+            return Err(ControlError::Protocol(
+                "unexpected hello_challenge after hello".to_string(),
+            ));
+        }
     }
+    Ok(())
+}
+
+async fn send_relay_open<W>(
+    ws: &mut W,
+    state: &mut SessionState,
+    pending_relay: &mut PendingRelayGrants,
+    request: RelayOpenRequest,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    if request.response.is_closed() {
+        return Ok(());
+    }
+    if pending_relay.contains_live_peer(request.peer) {
+        let _ = request
+            .response
+            .send(Err(RelayControlError::DuplicatePending));
+        return Ok(());
+    }
+    let seq = state.next_seq()?;
+    let message = ClientMessage::RelayOpen(RelayOpen {
+        seq: seq.clone(),
+        to: request.peer.to_hex(),
+        nonce: mint_offer_nonce(),
+    });
+    send_client_message(ws, &message).await?;
+    let _ = pending_relay.insert(seq, request);
     Ok(())
 }
 

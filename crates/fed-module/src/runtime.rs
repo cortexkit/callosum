@@ -61,6 +61,7 @@ use crate::{
         CallSurfaceKind, EffectAdmission, Forwarder, InboundCall, OutboundCallFrame, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerRetention},
+    rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
     recovery::{
         pending_status_queries, reconcile_peer, spawn_reconciliation, PendingStatusQueries,
         StatusQueryAnswer,
@@ -82,6 +83,7 @@ use crate::store::FaultPoint;
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(60);
+const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
 
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
@@ -108,6 +110,7 @@ pub struct Shared {
     pub store: Arc<FedStore>,
     pub catalog: CatalogClient,
     pub dispatch: Arc<ConsumerDispatchShared>,
+    pub relay_control: Option<RelayControlHandle>,
     pub connection_file: PathBuf,
     /// The fed-module's own module id + launch nonce (consumer identity for
     /// re-export provider connections' HELLOs under the P2 reservation).
@@ -146,6 +149,9 @@ pub enum RendezvousHealth {
 pub struct PeerHealthEntry {
     /// `dialing` | `awaiting_dial` | `established` | `dormant` | `closed:<reason>`
     pub tunnel: String,
+    /// `direct` for TCP sessions, `relay` for relay WebSocket sessions. Omitted while no session is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<&'static str>,
     /// Unix ms of the last state transition.
     pub since_unix_ms: u64,
     /// Unix ms of the dormant reconnect deadline, present only while dormant.
@@ -155,7 +161,11 @@ pub struct PeerHealthEntry {
 
 impl HealthState {
     pub fn set(&self, peer_name: &str, tunnel: impl Into<String>) {
-        self.set_with_deadline(peer_name, tunnel, None);
+        self.set_with_deadline(peer_name, tunnel, None, None);
+    }
+
+    fn set_established(&self, peer_name: &str, carrier: CarrierKind) {
+        self.set_with_deadline(peer_name, "established", None, Some(carrier.health_label()));
     }
 
     pub fn set_dormant(&self, peer_name: &str, deadline: Instant) {
@@ -167,6 +177,7 @@ impl HealthState {
             peer_name,
             "dormant",
             Some(now_ms.saturating_add(remaining_ms)),
+            None,
         );
     }
 
@@ -175,12 +186,14 @@ impl HealthState {
         peer_name: &str,
         tunnel: impl Into<String>,
         deadline_unix_ms: Option<u64>,
+        carrier: Option<&'static str>,
     ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         peers.insert(
             peer_name.to_string(),
             PeerHealthEntry {
                 tunnel: tunnel.into(),
+                carrier,
                 since_unix_ms: unix_now_ms(),
                 deadline_unix_ms,
             },
@@ -255,6 +268,7 @@ enum PeerControl {
     /// from the store on its next loop turn; this only wakes a parked dial loop
     /// that would otherwise sit in `awaiting_dial` until a keepalive or offer.
     CandidatesRefreshed,
+    RelayGrant(RelayGrantTicket),
     Tombstone,
 }
 
@@ -429,6 +443,27 @@ impl RendezvousRuntime {
         }
     }
 
+    pub async fn apply_relay_grant(&self, ticket: RelayGrantTicket) {
+        let pubkey = match PublicKey::from_hex(&ticket.grant.peer) {
+            Ok(pubkey) => pubkey,
+            Err(e) => {
+                log::warn!("relay_grant peer is not a public key: {e}");
+                return;
+            }
+        };
+        let control = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| entry.control.clone());
+        if let Some(control) = control {
+            control.send(PeerControl::RelayGrant(ticket)).await;
+        } else {
+            log::warn!("relay_grant for unknown peer {}", pubkey.fingerprint());
+        }
+    }
+
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) {
         let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
             log::warn!(
@@ -599,7 +634,7 @@ struct DirectCandidate {
     source: CandidateSource,
     kind: DirectCandidateKind,
     provenance: Option<CandidateProvenance>,
-    addr: String,
+    addr: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -615,7 +650,7 @@ impl CandidateSet {
                 source: CandidateSource::StaticProfile,
                 kind: DirectCandidateKind::StaticProfile,
                 provenance: None,
-                addr: address.clone(),
+                addr: Some(address.clone()),
             });
         }
 
@@ -673,13 +708,11 @@ fn rendezvous_direct_candidates(
     );
     plan.attempts()
         .iter()
-        .filter_map(|attempt| {
-            attempt.addr.map(|addr| DirectCandidate {
-                source,
-                kind: DirectCandidateKind::Rendezvous(attempt.kind),
-                provenance: Some(attempt.provenance),
-                addr: addr.to_string(),
-            })
+        .map(|attempt| DirectCandidate {
+            source,
+            kind: DirectCandidateKind::Rendezvous(attempt.kind),
+            provenance: Some(attempt.provenance),
+            addr: attempt.addr.map(|addr| addr.to_string()),
         })
         .collect()
 }
@@ -780,8 +813,16 @@ enum SessionCloseClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CarrierKind {
     Tcp,
-    #[allow(dead_code)]
     RelayWs,
+}
+
+impl CarrierKind {
+    fn health_label(self) -> &'static str {
+        match self {
+            Self::Tcp => "direct",
+            Self::RelayWs => "relay",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1195,8 +1236,9 @@ impl ConnectionManager {
         let peer_name = peer.name.clone();
         let peer_key = peer.public_key;
         let keypair = Arc::clone(&self.runtime.shared.keypair);
+        let relay_control = self.runtime.shared.relay_control.clone();
         let raw = tokio::select! {
-            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name, &candidates.direct) => {
+            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name, &candidates.direct, relay_control) => {
                 match dialed {
                     Some(raw) => raw,
                     None => return self.sleep_dormant_after_failed_dial(dormant).await,
@@ -1444,6 +1486,9 @@ impl ConnectionManager {
                 }),
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                     if let Some(command) = command {
+                        if let PeerControl::RelayGrant(ticket) = command {
+                            return self.relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer).await;
+                        }
                         let mut active = None;
                         let mut dormant = None;
                         self.apply_control(command, &mut active, &mut dormant).await;
@@ -1456,8 +1501,9 @@ impl ConnectionManager {
 
         self.runtime.shared.health.set(&peer_name, "dialing");
         let keypair = Arc::clone(&self.runtime.shared.keypair);
+        let relay_control = self.runtime.shared.relay_control.clone();
         tokio::select! {
-            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name.clone(), &candidates) => dialed,
+            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name.clone(), &candidates, relay_control) => dialed,
             accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => accepted.map(|(stream, noise)| RawConnection {
                 stream,
                 noise,
@@ -1467,6 +1513,9 @@ impl ConnectionManager {
             }),
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 if let Some(command) = command {
+                    if let PeerControl::RelayGrant(ticket) = command {
+                        return self.relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer).await;
+                    }
                     let mut active = None;
                     let mut dormant = None;
                     self.apply_control(command, &mut active, &mut dormant).await;
@@ -1482,12 +1531,54 @@ impl ConnectionManager {
         peer_key: PublicKey,
         peer_name: String,
         candidates: &[DirectCandidate],
+        relay_control: Option<RelayControlHandle>,
     ) -> Option<RawConnection> {
         for candidate in candidates {
             let attempt_id = mint_connection_attempt_id();
+            if matches!(
+                candidate.kind,
+                DirectCandidateKind::Rendezvous(CandidateKind::Relay)
+            ) {
+                let Some(control) = relay_control.as_ref() else {
+                    log::warn!(
+                        "relay candidate for {peer_name} cannot dial without rendezvous control"
+                    );
+                    continue;
+                };
+                let grant =
+                    tokio::time::timeout(RELAY_GRANT_BUDGET, control.request_grant(peer_key)).await;
+                let ticket = match grant {
+                    Ok(Ok(ticket)) => ticket,
+                    Ok(Err(e)) => {
+                        log::warn!("relay grant for {peer_name} failed: {e}");
+                        return None;
+                    }
+                    Err(_) => {
+                        log::warn!("relay grant for {peer_name} timed out");
+                        return None;
+                    }
+                };
+                match Self::relay_ticket_to_raw(
+                    &keypair,
+                    peer_key,
+                    ticket,
+                    Some(attempt_id),
+                    candidate.source,
+                )
+                .await
+                {
+                    Some(raw) => {
+                        log::info!("connected to {peer_name} via relay websocket");
+                        return Some(raw);
+                    }
+                    None => return None,
+                }
+            }
+            let Some(addr) = candidate.addr.as_deref() else {
+                continue;
+            };
             let connect =
-                tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(&candidate.addr))
-                    .await;
+                tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(addr)).await;
             let Ok(Ok(mut stream)) = connect else {
                 continue;
             };
@@ -1503,7 +1594,7 @@ impl ConnectionManager {
                         "connected to {} via {:?} candidate {}",
                         peer_name,
                         candidate.kind,
-                        candidate.addr
+                        addr
                     );
                     return Some(RawConnection {
                         stream: Box::new(stream),
@@ -1517,7 +1608,7 @@ impl ConnectionManager {
                     log::warn!(
                         "Noise handshake to {} via {} failed: {e}; stopping candidate plan",
                         peer_name,
-                        candidate.addr
+                        addr
                     );
                     return None;
                 }
@@ -1525,6 +1616,49 @@ impl ConnectionManager {
             }
         }
         None
+    }
+
+    async fn relay_grant_to_raw(
+        &self,
+        ticket: RelayGrantTicket,
+        local_attempt_id: Option<String>,
+        source: CandidateSource,
+    ) -> Option<RawConnection> {
+        Self::relay_ticket_to_raw(
+            &self.runtime.shared.keypair,
+            self.peer().public_key,
+            ticket,
+            local_attempt_id,
+            source,
+        )
+        .await
+    }
+
+    async fn relay_ticket_to_raw(
+        keypair: &DeviceKeypair,
+        peer_key: PublicKey,
+        ticket: RelayGrantTicket,
+        local_attempt_id: Option<String>,
+        source: CandidateSource,
+    ) -> Option<RawConnection> {
+        let role = RelayNoiseRole::for_side(ticket.grant.side);
+        match connect_relay_noise(keypair, peer_key, &ticket, role).await {
+            Ok((stream, noise)) => Some(RawConnection {
+                stream: Box::new(stream),
+                noise,
+                local_attempt_id,
+                source,
+                carrier: CarrierKind::RelayWs,
+            }),
+            Err(error) => {
+                log::warn!(
+                    "relay websocket dial to {} for pipe {} failed: {error}",
+                    ticket.grant.peer,
+                    ticket.grant.pipe_id
+                );
+                None
+            }
+        }
     }
 
     async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
@@ -1739,7 +1873,10 @@ impl ConnectionManager {
         if let Some(tx) = barrier_tx {
             let _ = tx.send(());
         }
-        self.runtime.shared.health.set(&peer.name, "established");
+        self.runtime
+            .shared
+            .health
+            .set_established(&peer.name, carrier);
 
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.winning_transport = Some(source);
@@ -1815,6 +1952,33 @@ impl ConnectionManager {
                 // Persisted candidates changed; reset backoff so the next loop
                 // turn re-reads them and dials without waiting out the backoff.
                 self.backoff = DIAL_BACKOFF_INITIAL;
+            }
+            PeerControl::RelayGrant(ticket) => {
+                if let Some(dormant_state) = dormant.take() {
+                    match self
+                        .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                        .await
+                    {
+                        Some(raw) => {
+                            match self.prepare_and_promote_dormant(dormant_state, raw).await {
+                                DormantTransition::Promoted(session) => *active = Some(session),
+                                DormantTransition::Remain(state) => *dormant = Some(state),
+                                DormantTransition::Cleared | DormantTransition::Shutdown => {}
+                            }
+                        }
+                        None => *dormant = Some(dormant_state),
+                    }
+                    return;
+                }
+
+                if let Some(raw) = self
+                    .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                    .await
+                {
+                    if let Some(prepared) = self.prepare_session(raw).await {
+                        *active = self.admit_prepared(active.take(), prepared).await;
+                    }
+                }
             }
             PeerControl::Tombstone => {
                 self.close_active_for_tombstone(active, dormant).await;
@@ -3158,6 +3322,7 @@ mod tests {
     use fed_core::{
         frame::{parse_header, FrameAssembler},
         identity::DeviceKeypair,
+        rdv::DecimalString,
         session::{exchange_hello, FEATURE_EFFECTS_V1},
         transport::{initiate, respond, NoiseSession, WsCarrier},
     };
@@ -3879,6 +4044,27 @@ mod tests {
     }
 
     #[test]
+    fn relay_candidate_without_addr_survives_plan_and_order_gate() {
+        let candidate = Candidate {
+            kind: CandidateKind::Relay,
+            provenance: CandidateProvenance::Observed,
+            addr: None,
+            generation: DecimalString::new("1").unwrap(),
+            observed_at_ms: DecimalString::new("1700000000000").unwrap(),
+            expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+        };
+        let planned = rendezvous_direct_candidates(&[candidate], true, CandidateSource::LiveOffer);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(
+            planned[0].kind,
+            DirectCandidateKind::Rendezvous(CandidateKind::Relay)
+        );
+        assert!(planned[0].addr.is_none());
+        assert!(dial_permitted(planned[0].kind, true));
+        assert!(!dial_permitted(planned[0].kind, false));
+    }
+
+    #[test]
     fn double_dial_arbitration_picks_one_survivor_on_both_ends() {
         // Under the reachability-scoped rule both sides may dial each other's
         // public candidates, so simultaneous completion is MORE likely than under
@@ -4091,6 +4277,24 @@ mod tests {
         let snapshot = health.snapshot();
         assert_eq!(snapshot["peers"]["peer-a"]["tunnel"], "dormant");
         assert!(snapshot["peers"]["peer-a"]["deadline_unix_ms"].is_u64());
+        assert!(snapshot["peers"]["peer-a"].get("carrier").is_none());
+    }
+
+    #[test]
+    fn health_snapshot_tracks_active_carrier_only() {
+        let health = HealthState::default();
+        health.set_established("peer-a", CarrierKind::Tcp);
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot["peers"]["peer-a"]["tunnel"], "established");
+        assert_eq!(snapshot["peers"]["peer-a"]["carrier"], "direct");
+
+        health.set_established("peer-a", CarrierKind::RelayWs);
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot["peers"]["peer-a"]["carrier"], "relay");
+
+        health.set("peer-a", "closed:partition");
+        let snapshot = health.snapshot();
+        assert!(snapshot["peers"]["peer-a"].get("carrier").is_none());
     }
 
     #[tokio::test]

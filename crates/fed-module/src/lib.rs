@@ -8,6 +8,7 @@ pub mod cli;
 pub mod forwarder;
 pub mod ledger;
 pub mod rdv_control;
+pub mod rdv_relay;
 pub mod recovery;
 pub mod reexport;
 pub mod runtime;
