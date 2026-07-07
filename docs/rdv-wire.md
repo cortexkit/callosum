@@ -528,7 +528,10 @@ message; the device answers with the dual PoP over the `relay` context
   (the design's `max(10× keepalive, 5 min)` requires cadence knowledge
   the relay cannot infer from ciphertext — 10 min ≥ 10× the fed-wire
   default 5 s cadence with 12× margin, and ≥ the 5 min floor;
-  slice-G1 measurement may tune it, the constant lives here).
+  slice-G1 measurement may tune it UPWARD, the constant lives here.
+  Do not lower it below the design formula's envelope: an idle timeout
+  under 10× the keepalive cadence would tear down pipes that fed-wire
+  still considers live, turning healthy sessions dormant).
   Implemented via the DO alarm API (one alarm per pipe, re-armed on
   traffic — hibernation-compatible). The fed-module treats `4000` as
   **dormant, not partition** (design [C#3]; fed-module slice F2).
