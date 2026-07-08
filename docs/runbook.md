@@ -269,3 +269,208 @@ Evidence to collect: the two `[wan-latency]` lines, the
 edited file before/after the retry and
 `SELECT decision, outcome FROM fed_audit WHERE seq=<seq>` showing
 exactly one `allowed`/`settled` pair and one `replayed`.
+
+## 10. Relay + dormant drills (phase 3, slice H)
+
+Run against a deployed rendezvous Worker (dev: `subc-rendezvous-dev`, config
+`workers/rendezvous/wrangler.dev.jsonc`) plus the two-daemon rig. The rig here
+is the standing cloud test server and the laptop; both enroll under one dev account
+(`fed-cli enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
+The box has no IPv6 route the laptop can reach, so give the laptop's
+origin-profile the box peer a static `"address": "192.0.2.67:7841"` for a
+non-degenerate DIRECT baseline (hand-edit the JSON — `fed-cli add-peer` refuses
+to update an existing peer). Open the box's fed port for the direct baseline:
+`ufw allow 7841/tcp` (it is closed by default as a standing-asset precaution).
+
+**Forcing relay.** With a direct path established, cut it with
+`iptables -I INPUT 1 -p tcp --dport 7841 -j DROP` and
+`iptables -I OUTPUT 1 -p tcp --sport 7841 -j DROP` on the box (ufw won't cut an
+established conntrack flow). The direct session reaps `Stale` after the
+staleness window (~3× the keepalive), then the box (lower-pubkey initiator)
+issues a relay grant and both sides redeem a pipe. `subc-probe --health-probe
+subc-federation` shows `carrier=relay` once established.
+
+1. **Direct → relay fallover** (also the live floor for the G1.5 relay dialer).
+   Establish direct (`carrier=direct`), DROP 7841 both directions, watch the
+   `Stale` reap → relay fallover (`connected to <peer> via relay websocket
+   (pipe …)`), re-export re-registered, `carrier=relay`. Prove function: a
+   federated `aft read` of a seeded file over the relay carrier returns exact
+   content. Evidence: the reap-reason log line, the relay pipe id, the read
+   body, `carrier=relay`.
+2. **Exactly-once over relay** (phase-2 §9 replayed on the relay carrier). Same
+   four steps as §9, with two relay-specific changes: the partition is armed by
+   blocking the box's OUTBOUND 443 (over relay the data plane rides the box's WS
+   to Cloudflare:443, so the §9 `--sport 7841` cut does not apply — OUTBOUND-443
+   gives the same asymmetry, edit delivered+applied, terminal dropped), and the
+   dedup retry is cross-carrier: the effect is recorded over relay, then retried
+   over direct to `box:7841` (raw fed-wire, origin daemon stopped). Byte-
+   identical replay + unchanged box file (md5+mtime) + audit `1 allowed / 1
+   settled / 1 replayed` proves the ledger identity (Noise key + incarnation +
+   seq) survives the carrier flip.
+3. **Dormant reconnect vs grace-expiry** (F2b R3) and **revoke during
+   dormancy** (F2b R4). Mint genuine relay 4000-idle closes by lowering the dev
+   Worker's `RELAY_IDLE_TIMEOUT_MS` below the keepalive cadence (e.g. 4s idle vs
+   5s keepalive) and redeploying — the pipe then fires a real 4000 (→
+   `TransportClosed{Some(4000)}` → `classify_close(RelayWs,4000)` → Dormant) on
+   every quiet window. To HOLD one dormant window open (for R3/R4 assertions),
+   drop the box's outbound 443 ON the 4000 (its control-WS dies → `relay_open`
+   returns `target_offline` → the peer can't be re-dialed → dormancy holds); the
+   drop lands during the dormant window so it cuts no live pipe (dormant, not
+   partition). R3-A (reconnect-first, `reconnect_grace_ms` long): the re-export
+   stays registered mid-dormancy (`catalog.list` on the box shows it) and the
+   session resumes with no `closed:dormant_grace_elapsed`. R3-B (grace-first,
+   `reconnect_grace_ms` short + held window > grace): the grace-elapsed path
+   fires (`peer … left dormant: dormant reconnect grace elapsed`, health
+   `closed:dormant_grace_elapsed`, re-export withdrawn = catalog 2→1), then a
+   fresh session re-registers. R4 (`POST /v1/device/revoke` while dormant): the
+   peer goes Dormant→Tombstoned, the re-export is withdrawn, and re-entry is
+   REFUSED with a typed `fed_tombstoned` even when the peer is fully reachable,
+   surviving a daemon restart (store-persisted tombstone). Exactly-once holds
+   through continuous flapping: driving mutating edits through the 4000-storm
+   yields zero double-allocations, zero dedup duplicates, zero stuck
+   intent/sent.
+4. **Re-handshake cost + double-NAT.** Re-handshake: mine the close→connected
+   interval from the box (initiator) log under the 4s-idle flap for the WARM
+   dormant-resume number, and time fresh daemon starts (boot → re-export
+   registered) for the COLD full-establish number. Double-NAT: block 7841 both
+   directions so neither peer has a dialable direct candidate (assert positively
+   — external `nc` to `box:7841` times out, `carrier=relay` is the only
+   established path), then run `aft read`+`edit` over the relay-only path and
+   confirm on the box's RelayDO metering (`/v1/debug/pipe/:id`, dev only) that
+   real bytes flowed both directions.
+
+Reset `RELAY_IDLE_TIMEOUT_MS` back to 10 min and redeploy after the drills —
+the short idle is a dev-Worker constant artifact; the production timer never
+fires on a keepalived pipe (keepalives reset it well inside 10 min). Revert the
+rig-only profile edits (`reconnect_grace_ms`, `keepalive_interval_ms`, the
+static box `address`), clear the box iptables/ufw rules, and re-close `7841`.
+
+## 11. Phase-3 relay defect ledger
+
+**Verdict.** The relay path is production-shaped. Against a deployed rendezvous
+Worker and a real two-machine rig it survives partition (direct fails over to
+relay automatically and the re-export follows), holds exactly-once for mutating
+effects across a carrier flip and through 1044 real dormancy cycles with zero
+violations, revokes a device immediately and durably (reachable peers are
+refused with a typed error that survives a restart), and carries real tool
+traffic in the double-NAT home-user case where relay is the only path. Reconnect
+budgets are quantified: ~1.5 s to resume a dormant relay session (warm), 3-7 s
+for a cold full establish on daemon start (the number the CK app should surface
+as a connection-progress state on laptop-reopen, not pretend is instant). The
+drills found and fixed four real defects — a relay handshake race, a client-side
+session split-brain, harmful grant-refresh churn, and a revoke-path DO
+re-entrancy plus a 30-minute revocation-bypass window — all before any drill
+passed, which is the campaign's return on the standing WAN box.
+
+Four real defects surfaced by the live H drills before any drill passed —
+each fixed at root cause with a regression pin. Discovery order:
+
+1. **relay_ready barrier** (`05e9ee7`).
+   - *Symptom:* every relay dial failed deterministically (box→4008
+     `relay_hello_required`, laptop→4005 `peer_closed`).
+   - *Mechanism:* the dialer sent Noise msg1 before the RelayDO finished async
+     PoP auth of both sides; a binary frame arriving pre-auth closed the pipe.
+   - *Fix:* the RelayDO emits a plain `relay_ready` to both authenticated
+     sockets at the both-sides-authenticated branch, before bridging; the Rust
+     dialer waits for it after `relay_hello` and before Noise. `relay_ready` is
+     an untrusted timing signal only — Noise IK stays the sole authenticity
+     gate. Coordinated cut (WsCarrier treats a text frame as fatal, so DO +
+     dialer cut together).
+   - *Pin:* in-crate `rdv_relay` e2e drives the barrier through the spec-derived
+     server framing; the live workerd floor is drill 1.
+
+2. **client-side relay split-brain** (`da0a977`).
+   - *Symptom:* a relay session dropped ~20-30 s after establishing; the manager
+     reported `Failing` and redialed new pipes while the original stayed alive.
+   - *Mechanism:* `sleep_after_failed_dial` consumed a `PeerControl::RelayGrant`
+     during dial-backoff via a THROWAWAY local `active` slot. The RelayGrant arm
+     fully activated the session (spawned the driver, installed the
+     `SessionHandle` into `PeerLink`, registered the re-export), then the local
+     `active` was dropped on return — dropping `ActivePeerSession` detaches (not
+     aborts) the tokio task, so bytes kept flowing while `ConnectionManager.active`
+     stayed `None`.
+   - *Fix:* `sleep_after_failed_dial` returns `Option<RawConnection>` and the
+     RelayGrant bubbles to the outer active-owner install path (mirroring
+     `next_connection`). Guard: `log::error` if `link.session.current().is_some()`
+     while `active` is `None` (cannot false-positive — `current()` is `Some` only
+     in Active).
+   - *Pin:* `ActivePeerSession` doc comment records drop=orphan-not-close; the
+     6-minute live survival drill (same pipe stable, zero re-dials/guard-fires).
+
+3. **grant-refresh churn** (`da0a977`, same commit).
+   - *Symptom:* after the split-brain fix, 6 spurious relay re-dials at a regular
+     48 s cadence.
+   - *Mechanism:* G2's `relay_grant_refresh_due_ms` fired at 4/5 of the 60 s
+     grant TTL and re-requested a grant; the RelayDO mints a NEW pipe per grant
+     (no extend op), which only the refreshing side dialed → ReadyTimeout, and
+     the churn eventually 4005'd the original pipe.
+   - *Fix:* deleted the grant-refresh path entirely (209 lines). A redeemed pipe
+     lives on the RelayDO's 10-min idle timer (reset by keepalives), not on grant
+     expiry; the grant token is consumed once at redemption and nothing extends
+     it. Dead sessions are handled by reconnect/recovery.
+   - *Pin:* both refresh tests removed; the clean 6-min survival drill (same
+     original pipe past the 60 s TTL) is the gate. Docs corrected in
+     `phase-3-plan.md` and `rdv-wire.md` §7.3.
+
+4. **revoke re-entrancy + concurrent-grant TOCTOU** (`991eab7`).
+   - *Symptom:* `POST /v1/device/revoke` returned `Subrequest depth limit
+     exceeded` under concurrent pipe open/close load (the tombstone still landed).
+     Plus a latent up-to-30-min revocation-bypass window.
+   - *Mechanism (A):* `revokeDevice → closeAndRevoke` looped a device's
+     `live_pipes` calling `RelayDO.revoke_device`, whose `closePipe` called
+     `detachLivePipe` BACK into the same AccountDO (A→B→A). Under concurrent load
+     this stacked past the DO subrequest depth limit. *(B):* `handleRelayOpen`
+     checked liveness, then awaited cross-DO `init_pipe` (which OPENS the input
+     gate), then inserted `live_pipes` — a revoke interleaving at that await left
+     a live pipe for a revoked device with a pre-bump token_version, working
+     until `revalidatePipe` caught it (`RELAY_REVALIDATE_MS` = 30 min).
+   - *Fix (A):* `closePipe` takes `notifyAccount` (default true); `revoke_device`
+     passes false and the AccountDO deletes its own `live_pipes` rows directly.
+     *(B):* re-check both devices are live immediately before the INSERT with NO
+     await between recheck and INSERT; retire the pipe (`retire_pipe`, 4004 gate
+     kills its tokens) + typed refusal if either was revoked. Revoke response
+     reports truth (cleanup failure logs but returns 200 — tombstone already
+     durable).
+   - *Pin:* four non-vacuous tests — N=300 sequential-loop regression (a
+     `Promise.all` rewrite would reintroduce the depth blowup), broadcast-before-
+     cleanup ordering (inject cleanup failure), deterministic TOCTOU-abort (real
+     revoke fired at the `init_pipe` await), self-heal (revoke after INSERT).
+     Live-verified: revoke under 4s-flap with 26 accumulated pipes → HTTP 200,
+     zero depth errors, R4 re-pass.
+
+**Drill-pass matrix.** 1: direct→relay fallover + functional read (G1.5 live
+floor discharged). 2: exactly-once mutating over relay, cross-carrier dedup
+(recorded relay, replayed direct, file unchanged, audit 1/1/1). 3: R3-A
+(re-export retained through a held dormant window), R3-B (grace-elapsed path +
+withdrawal + fresh re-register), R4 (revoke→tombstone, reachable-refused,
+restart-durable), plus 17 mutating effects through 1044 real 4000-idle closes
+with zero exactly-once violations. 4: warm relay re-handshake p50 1.5 s (N=31,
+p99 1.79 s) / cold full establish p50 5.7 s (N=5); double-NAT relay-only
+`aft read`+`edit` with positive no-direct-path assertion + RelayDO byte
+metering.
+
+**Residuals and deferred (consciously left open).**
+
+- *Diagnosability — silent failed direct dial* (note #553): a failed direct TCP
+  dial (`runtime.rs` ~1639) does a bare `continue` with no log line, so the
+  direct→relay fallover ordering is not observable from the daemon log (the
+  double-NAT no-direct premise had to be proven externally with `nc` + iptables
+  + `carrier=relay`). Cheap fix — a `log::debug` in the timeout/Err arm.
+  Batched to the pre-cutover hygiene pass; zero correctness impact.
+- *Release-profile warning + CI gap* (note #532): `session.rs` imports
+  `parse_header`, used only under `#[cfg(debug_assertions)]` / `#[cfg(test)]`, so
+  a `--release` build warns `unused import`. CI's `clippy --all-targets` runs the
+  dev profile (tests compiled) and never catches it. Fix: gate the import to its
+  actual use, and add a release-profile lint gate to CI. Batched with #553.
+- *Cold-establish sample size:* the cold full-establish number is N=5 (p50
+  5.7 s, range 3.1-7.1 s). The variance is inherent to cold RelayDO/AccountDO
+  spin-up + discovery propagation, not sampling noise, but it is not a tight
+  distribution. The warm reconnect number (N=31, p99 1.79 s) is tight. Drill-3's
+  1044-cycle logs were rotated away by store-wipe restarts before mining, so the
+  warm number is a fresh N=31 rather than the full 1044 sample.
+- *Scope boundary:* the drills ran against the dev rendezvous Worker
+  (`FakeVerifier`, dev-operator-secret enrollment) on a personal Cloudflare
+  account. Production posture (a CortexKit-org account, real JWKS verification,
+  relay GA capacity/limits) is Phase-3b, not covered here. CKCRED account
+  integration (real login, the account-linking token audience check — note #543)
+  is likewise out of scope for the fed drills.
