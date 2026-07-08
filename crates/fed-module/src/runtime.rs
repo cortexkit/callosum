@@ -1637,6 +1637,15 @@ impl ConnectionManager {
             let connect =
                 tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(addr)).await;
             let Ok(Ok(mut stream)) = connect else {
+                // Log the skip so the direct->relay fallover ordering is visible:
+                // without this, a blocked or unreachable direct candidate is
+                // dropped silently and the log jumps straight to the relay dial.
+                log::debug!(
+                    "direct dial to {} via {:?} candidate {} failed (connect timeout/refused); trying next candidate",
+                    peer_name,
+                    candidate.kind,
+                    addr
+                );
                 continue;
             };
             let _ = stream.set_nodelay(true);
@@ -1669,7 +1678,14 @@ impl ConnectionManager {
                     );
                     return None;
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    log::debug!(
+                        "Noise handshake to {} via {} timed out; trying next candidate",
+                        peer_name,
+                        addr
+                    );
+                    continue;
+                }
             }
         }
         None

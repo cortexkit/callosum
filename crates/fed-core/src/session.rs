@@ -22,11 +22,16 @@ use tokio::{
 
 use crate::{
     frame::{
-        encode_frame, parse_header, CallFrameKind, CallSurface, EffectRef, EffectStatusKind,
-        FedFrame, FedHeader, FrameAssembler, FrameError,
+        encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
+        FrameAssembler, FrameError,
     },
     transport::{read_outer_record, write_outer_record, NoiseSession, TransportError},
 };
+// Only the debug-assert header check and the tests parse headers; gating the
+// import to those builds keeps a --release build (debug_assertions off, tests
+// not compiled) from warning on an otherwise-unused import.
+#[cfg(any(debug_assertions, test))]
+use crate::frame::parse_header;
 
 /// Inner protocol versions this build speaks (fed-wire §6).
 pub const SUPPORTED_VERSIONS: &[u64] = &[1];
