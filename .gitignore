@@ -7,3 +7,7 @@ node_modules/
 .wrangler/
 dist/
 worker-configuration.d.ts
+
+# Auto-materialized project-docs (regenerated per session, not source)
+/ARCHITECTURE.md
+/STRUCTURE.md
