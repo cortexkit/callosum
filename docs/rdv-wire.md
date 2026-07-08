@@ -585,6 +585,11 @@ message; the device answers with the dual PoP over the `relay` context
 
 ### 7.3 Pipe lifecycle
 
+- **Redeem-once grant:** each side's `pipe_token` is consumed when that
+  side successfully redeems the relay grant. Grant expiry only limits
+  redemption; it does not govern an already-live pipe, and there is no
+  refresh or extend operation for a live pipe. Reconnect after teardown
+  means `relay_open` creates a fresh pipe_id and fresh grants.
 - **Idle teardown:** no binary message for `relay_idle_timeout` → close
   BOTH ends `4000 idle`. The timeout is fixed **10 minutes** in v1
   (the design's `max(10× keepalive, 5 min)` requires cadence knowledge

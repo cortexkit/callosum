@@ -84,8 +84,6 @@ use crate::store::FaultPoint;
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
-const RELAY_PIPE_IDLE_RETIRE_MS: u64 = 10 * 60 * 1000;
-const RELAY_GRANT_REFRESH_RETRY: Duration = Duration::from_secs(5);
 
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
@@ -719,19 +717,12 @@ fn rendezvous_direct_candidates(
         .collect()
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RelayGrantTiming {
-    issued_at_ms: u64,
-    expires_at_ms: u64,
-}
-
 struct RawConnection {
     stream: BoxedSessionStream,
     noise: NoiseSession,
     local_attempt_id: Option<String>,
     source: CandidateSource,
     carrier: CarrierKind,
-    relay_grant_timing: Option<RelayGrantTiming>,
 }
 
 struct PreparedSession {
@@ -742,24 +733,19 @@ struct PreparedSession {
     candidate: SessionCandidate,
     source: CandidateSource,
     carrier: CarrierKind,
-    relay_grant_timing: Option<RelayGrantTiming>,
 }
 
+/// This struct owns the manager's live session task. Dropping it does not stop
+/// the task because the `JoinHandle` is detached and `PeerLink` still keeps a
+/// cloned `SessionHandle` after activation. So any code that activates a
+/// session must store this value back in `ConnectionManager.active`; otherwise
+/// the session keeps running without being closed.
 struct ActivePeerSession {
     candidate: SessionCandidate,
     handle: SessionHandle,
     task: tokio::task::JoinHandle<CloseReason>,
     carrier: CarrierKind,
     negotiated: NegotiatedSession,
-    _relay_refresh_task: Option<AbortOnDrop>,
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 struct DormantPeerState {
@@ -1086,6 +1072,13 @@ struct ConnectionManager {
     has_connected_before: bool,
 }
 
+fn link_has_live_session_without_manager_owner(
+    active: &Option<ActivePeerSession>,
+    link: &PeerLinkHandle,
+) -> bool {
+    active.is_none() && link.current().is_some()
+}
+
 const DIRECT_CANDIDATE_BUDGET: Duration = Duration::from_secs(2);
 const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
 const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
@@ -1145,11 +1138,36 @@ impl ConnectionManager {
             }
 
             if active.is_none() {
+                // If `active` is still `None` here, the earlier code did not
+                // reuse a dormant session. When the retry/backoff logic below
+                // later grants relay access, this path will create a fresh
+                // active session instead of reactivating the old one.
+                debug_assert!(
+                    dormant.is_none(),
+                    "dormant state must be handled before active acquisition"
+                );
+                // After activation, the manager must either continue holding
+                // the active session or explicitly move it into the dormant slot
+                // before proceeding. If `PeerLink` still has a live session
+                // handle while the manager has no owner, the old session was not
+                // released correctly, which can lead to opening the same relay
+                // path twice.
+                if link_has_live_session_without_manager_owner(&active, &self.link.session) {
+                    log::error!(
+                        "ConnectionManager active slot is empty for peer {} but PeerLink still holds a live session handle; manager/session ownership is inconsistent and can cause duplicate relay dials",
+                        peer_name
+                    );
+                }
                 let candidates =
                     CandidateSet::refresh(&self.runtime.shared, peer, &self.live_offers);
-                let Some(raw) = self.next_connection(&candidates).await else {
-                    self.sleep_after_failed_dial().await;
-                    continue;
+                let raw = match self.next_connection(&candidates).await {
+                    Some(raw) => raw,
+                    None => {
+                        let Some(raw) = self.sleep_after_failed_dial().await else {
+                            continue;
+                        };
+                        raw
+                    }
                 };
                 let Some(prepared) = self.prepare_session(raw).await else {
                     continue;
@@ -1190,7 +1208,6 @@ impl ConnectionManager {
                             local_attempt_id: None,
                             source: CandidateSource::StaticProfile,
                             carrier: CarrierKind::Tcp,
-                            relay_grant_timing: None,
                         })
                         .await
                     {
@@ -1289,7 +1306,6 @@ impl ConnectionManager {
                         local_attempt_id: None,
                         source: CandidateSource::StaticProfile,
                         carrier: CarrierKind::Tcp,
-                        relay_grant_timing: None,
                     },
                     None => return DormantTransition::Remain(dormant),
                 }
@@ -1331,7 +1347,6 @@ impl ConnectionManager {
                             local_attempt_id: None,
                             source: CandidateSource::StaticProfile,
                             carrier: CarrierKind::Tcp,
-                            relay_grant_timing: None,
                         };
                         self.prepare_and_promote_dormant(dormant, raw).await
                     }
@@ -1378,7 +1393,6 @@ impl ConnectionManager {
                             local_attempt_id: None,
                             source: CandidateSource::StaticProfile,
                             carrier: CarrierKind::Tcp,
-                            relay_grant_timing: None,
                         };
                         self.prepare_and_promote_dormant(dormant, raw).await
                     }
@@ -1525,7 +1539,6 @@ impl ConnectionManager {
                     local_attempt_id: None,
                     source: CandidateSource::StaticProfile,
                     carrier: CarrierKind::Tcp,
-                    relay_grant_timing: None,
                 }),
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                     if let Some(command) = command {
@@ -1553,7 +1566,6 @@ impl ConnectionManager {
                 local_attempt_id: None,
                 source: CandidateSource::StaticProfile,
                 carrier: CarrierKind::Tcp,
-                relay_grant_timing: None,
             }),
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 if let Some(command) = command {
@@ -1647,7 +1659,6 @@ impl ConnectionManager {
                         local_attempt_id: Some(attempt_id),
                         source: candidate.source,
                         carrier: CarrierKind::Tcp,
-                        relay_grant_timing: None,
                     });
                 }
                 Ok(Err(e)) => {
@@ -1695,7 +1706,6 @@ impl ConnectionManager {
                 local_attempt_id,
                 source,
                 carrier: CarrierKind::RelayWs,
-                relay_grant_timing: relay_grant_timing(&ticket),
             }),
             Err(error) => {
                 log::warn!(
@@ -1785,7 +1795,6 @@ impl ConnectionManager {
             candidate,
             source: raw.source,
             carrier: raw.carrier,
-            relay_grant_timing: raw.relay_grant_timing,
         })
     }
 
@@ -1843,7 +1852,6 @@ impl ConnectionManager {
         let carrier = prepared.carrier;
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
-        let relay_grant_timing = prepared.relay_grant_timing;
         let (driver, handle, events) = SessionDriver::new(
             prepared.stream,
             prepared.noise,
@@ -1928,18 +1936,6 @@ impl ConnectionManager {
             .health
             .set_established(&peer.name, carrier);
 
-        let relay_refresh_task = relay_grant_timing.and_then(|timing| {
-            self.runtime.shared.relay_control.clone().map(|control| {
-                AbortOnDrop(spawn_relay_grant_refresh(
-                    self.peer().public_key,
-                    self.peer().name.clone(),
-                    control,
-                    timing,
-                    self.runtime.shared.shutdown.clone(),
-                ))
-            })
-        });
-
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.winning_transport = Some(source);
         self.has_connected_before = true;
@@ -1949,7 +1945,6 @@ impl ConnectionManager {
             task,
             carrier,
             negotiated,
-            _relay_refresh_task: relay_refresh_task,
         })
     }
 
@@ -2094,20 +2089,32 @@ impl ConnectionManager {
         }
     }
 
-    async fn sleep_after_failed_dial(&mut self) {
+    async fn sleep_after_failed_dial(&mut self) -> Option<RawConnection> {
         let jitter = 1.0 + (rand_f64() - 0.5) * 0.4;
         let wait = self.backoff.mul_f64(jitter);
         self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
         tokio::select! {
-            () = sleep(wait) => {}
+            () = sleep(wait) => None,
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
-                if let Some(command) = command {
-                    let mut active = None;
-                    let mut dormant = None;
-                    self.apply_control(command, &mut active, &mut dormant).await;
+                match command {
+                    Some(PeerControl::RelayGrant(ticket)) => {
+                        self.relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer).await
+                    }
+                    Some(command) => {
+                        // In this retry path, only a relay-grant message can
+                        // create or keep the active session alive. Other control
+                        // messages only update local manager state, so this
+                        // connection should be considered closed only when both
+                        // the active and dormant session slots are empty.
+                        let mut active = None;
+                        let mut dormant = None;
+                        self.apply_control(command, &mut active, &mut dormant).await;
+                        None
+                    }
+                    None => None,
                 }
             }
-            () = self.runtime.shared.shutdown.cancelled() => {}
+            () = self.runtime.shared.shutdown.cancelled() => None,
         }
     }
 }
@@ -2155,92 +2162,6 @@ fn dormant_reconnect_recovery_mode(
     } else {
         ActivationRecovery::Skip
     }
-}
-
-fn relay_grant_timing(ticket: &RelayGrantTicket) -> Option<RelayGrantTiming> {
-    let issued_at_ms = match ticket.grant.issued_at_ms.parse_u64() {
-        Ok(value) => value,
-        Err(error) => {
-            log::warn!("relay grant has invalid issued_at_ms: {error}");
-            return None;
-        }
-    };
-    let expires_at_ms = match ticket.grant.expires_at_ms.parse_u64() {
-        Ok(value) => value,
-        Err(error) => {
-            log::warn!("relay grant has invalid expires_at_ms: {error}");
-            return None;
-        }
-    };
-    if expires_at_ms <= issued_at_ms {
-        log::warn!(
-            "relay grant expires before it becomes usable (issued_at_ms={issued_at_ms}, expires_at_ms={expires_at_ms})"
-        );
-        return None;
-    }
-    Some(RelayGrantTiming {
-        issued_at_ms,
-        expires_at_ms,
-    })
-}
-
-fn relay_grant_refresh_due_ms(timing: RelayGrantTiming) -> u64 {
-    let grant_lifetime = timing.expires_at_ms.saturating_sub(timing.issued_at_ms);
-    let refresh_window = grant_lifetime.min(RELAY_PIPE_IDLE_RETIRE_MS);
-    let due = timing
-        .issued_at_ms
-        .saturating_add(refresh_window.saturating_mul(4) / 5);
-    due.min(timing.expires_at_ms.saturating_sub(1))
-}
-
-fn relay_grant_refresh_delay(now_ms: u64, timing: RelayGrantTiming) -> Duration {
-    Duration::from_millis(relay_grant_refresh_due_ms(timing).saturating_sub(now_ms))
-}
-
-fn spawn_relay_grant_refresh(
-    peer_key: PublicKey,
-    peer_name: String,
-    control: RelayControlHandle,
-    initial_timing: RelayGrantTiming,
-    shutdown: CancellationToken,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut timing = initial_timing;
-        loop {
-            let delay = relay_grant_refresh_delay(unix_now_ms(), timing);
-            tokio::select! {
-                () = sleep(delay) => {}
-                () = shutdown.cancelled() => return,
-            }
-
-            let refresh =
-                tokio::time::timeout(RELAY_GRANT_BUDGET, control.request_grant(peer_key)).await;
-            match refresh {
-                Ok(Ok(ticket)) => {
-                    if let Some(next_timing) = relay_grant_timing(&ticket) {
-                        timing = next_timing;
-                        continue;
-                    }
-                    log::warn!("relay grant refresh for {peer_name} returned an unusable grant");
-                }
-                Ok(Err(error)) => {
-                    log::warn!("relay grant refresh for {peer_name} failed: {error}");
-                }
-                Err(_) => {
-                    log::warn!("relay grant refresh for {peer_name} timed out");
-                }
-            }
-
-            if unix_now_ms() >= timing.expires_at_ms {
-                log::warn!("relay grant for {peer_name} expired before refresh completed");
-                return;
-            }
-            tokio::select! {
-                () = sleep(RELAY_GRANT_REFRESH_RETRY) => {}
-                () = shutdown.cancelled() => return,
-            }
-        }
-    })
 }
 
 async fn send_bye_frame(
@@ -3487,7 +3408,7 @@ mod tests {
     use fed_core::{
         frame::{parse_header, FrameAssembler},
         identity::DeviceKeypair,
-        rdv::{DecimalString, PipeSide, RelayGrant},
+        rdv::DecimalString,
         session::{exchange_hello, FEATURE_EFFECTS_V1},
         transport::{initiate, respond, NoiseSession, WsCarrier},
     };
@@ -3868,6 +3789,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn split_brain_guard_detects_live_link_without_active_owner() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let active: Option<ActivePeerSession> = None;
+        assert!(
+            link_has_live_session_without_manager_owner(&active, &harness.link_handle),
+            "guard must fire when PeerLink has a live session but ConnectionManager has no owner"
+        );
+
+        let empty_link = PeerLinkHandle::new();
+        assert!(
+            !link_has_live_session_without_manager_owner(&active, &empty_link),
+            "guard must stay silent when no live PeerLink session exists"
+        );
+        harness.cleanup();
+    }
+
     async fn active_tcp_session(
         keepalive_ms: u64,
     ) -> (ActivePeerSession, tokio::task::JoinHandle<CloseReason>) {
@@ -4114,7 +4052,6 @@ mod tests {
             task: close_task(driver, events),
             carrier: CarrierKind::Tcp,
             negotiated,
-            _relay_refresh_task: None,
         }
     }
 
@@ -4278,69 +4215,6 @@ mod tests {
             choose_session_winner(&box_active, &laptop_to_box).unwrap(),
             SessionWinner::Second
         );
-    }
-
-    #[test]
-    fn relay_grant_refresh_schedules_before_shorter_lifetime() {
-        let timing = RelayGrantTiming {
-            issued_at_ms: 1_000,
-            expires_at_ms: 1_000 + RELAY_PIPE_IDLE_RETIRE_MS * 2,
-        };
-        assert!(
-            relay_grant_refresh_due_ms(timing) < timing.issued_at_ms + RELAY_PIPE_IDLE_RETIRE_MS,
-            "refresh must happen before the relay pipe's idle-retire window when it is shorter than the grant lifetime"
-        );
-
-        let short_grant = RelayGrantTiming {
-            issued_at_ms: 5_000,
-            expires_at_ms: 65_000,
-        };
-        assert!(relay_grant_refresh_due_ms(short_grant) < short_grant.expires_at_ms);
-    }
-
-    #[tokio::test]
-    async fn relay_grant_refresh_requests_control_before_expiry() {
-        let peer = DeviceKeypair::generate().unwrap().public();
-        let (control, mut requests) = crate::rdv_relay::relay_control_channel();
-        let shutdown = CancellationToken::new();
-        let now = unix_now_ms();
-        let task = spawn_relay_grant_refresh(
-            peer,
-            "relay-peer".to_string(),
-            control,
-            RelayGrantTiming {
-                issued_at_ms: now,
-                expires_at_ms: now + 1,
-            },
-            shutdown.clone(),
-        );
-
-        let request = timeout(Duration::from_secs(1), requests.recv())
-            .await
-            .expect("refresh relay_open should be requested before expiry")
-            .expect("relay request channel should stay open");
-        assert_eq!(request.peer, peer);
-        request
-            .response
-            .send(Ok(RelayGrantTicket {
-                account_id: "acct".to_string(),
-                grant: RelayGrant {
-                    server_seq: DecimalString::from(7),
-                    pipe_id: "pipe-refresh".to_string(),
-                    relay_url: "wss://relay.example/v1/pipe/pipe-refresh".to_string(),
-                    pipe_token: "token".to_string(),
-                    side: PipeSide::A,
-                    peer: peer.to_hex(),
-                    issued_at_ms: DecimalString::from(now + 1),
-                    expires_at_ms: DecimalString::from(now + 60_000),
-                },
-            }))
-            .unwrap();
-        shutdown.cancel();
-        timeout(Duration::from_secs(1), task)
-            .await
-            .expect("refresh task should observe shutdown")
-            .unwrap();
     }
 
     #[test]
