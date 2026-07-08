@@ -572,9 +572,16 @@ message; the device answers with the dual PoP over the `relay` context
 - Atomic check-and-consume per side inside the DO (single-threaded —
   no TOCTOU, design [C#1]). Second redemption of a consumed side →
   `4004 consumed`. Wrong device/side/bad MAC → `4003`.
-- Both sides redeemed → live: verbatim binary bridging, 16 MiB max
-  message (`4009` both ways on violation), WS backpressure propagated
-  end-to-end (slow reader throttles writer; no unbounded buffering).
+- Both sides redeemed → ready barrier → live: the RelayDO emits a plain
+  `{type:"relay_ready", server_seq?}` message to both authenticated sockets,
+  then marks the pipe live; each device MUST wait for `relay_ready` before
+  sending the first fed-wire/Noise binary frame. `relay_ready` is only an
+  untrusted timing signal: the Noise IK handshake remains the sole peer
+  authenticity gate, so an early or lying relay can only make Noise fail
+  closed, not forge peer identity. Live mode is verbatim binary bridging,
+  16 MiB max message (`4009` both ways on violation), WS backpressure
+  propagated end-to-end (slow reader throttles writer; no unbounded
+  buffering).
 
 ### 7.3 Pipe lifecycle
 
@@ -754,6 +761,7 @@ DO→device, plain (no envelope):
 |---|---|
 | `hello_challenge` / relay challenge | `{type, challenge_id, nonce, server_eph_x25519_pubkey, expires_at_ms}` |
 | `relay_grant` | `{type, server_seq, pipe_id, relay_url, pipe_token, side, peer, issued_at_ms, expires_at_ms}` |
+| `relay_ready` | `{type, server_seq?}` |
 | `refusal` | `{type, server_seq, of_type, of_seq, code, message, retry_after_ms?}` |
 
 DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;

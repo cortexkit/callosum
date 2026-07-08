@@ -15,8 +15,8 @@ use fed_core::{
         EnvelopeVerificationError, Hello, HelloChallenge, HelloPopContext, LocalTombstoneRecord,
         PipeSide, PipeToken, PrivateSubnet, PublicCandidate, Refusal, RegistryChange,
         RegistryDelta, RegistryRow, RegistrySnapshot, RelayChallenge, RelayGrant, RelayHello,
-        RelayOpen, RelayPopContext, ResyncRequired, ServerMessage, SessionCandidate, SessionWinner,
-        SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
+        RelayOpen, RelayPopContext, RelayReady, ResyncRequired, ServerMessage, SessionCandidate,
+        SessionWinner, SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
     },
 };
 use serde::Deserialize;
@@ -629,8 +629,11 @@ fn every_message_shape_round_trips_to_a_stable_canonical_form() {
             issued_at_ms: DecimalString::from(1_783_419_580_700),
             expires_at_ms: DecimalString::from(1_783_419_640_700),
         }),
+        ServerMessage::RelayReady(RelayReady {
+            server_seq: Some(DecimalString::from(8)),
+        }),
         ServerMessage::Refusal(Refusal {
-            server_seq: DecimalString::from(8),
+            server_seq: DecimalString::from(9),
             of_type: "connect_request".into(),
             of_seq: DecimalString::from(3),
             code: "not_initiator".into(),

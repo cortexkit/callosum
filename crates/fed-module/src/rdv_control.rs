@@ -435,9 +435,9 @@ where
                 context.runtime.apply_relay_grant(ticket).await;
             }
         }
-        ServerMessage::RelayChallenge(_) => {
+        ServerMessage::RelayChallenge(_) | ServerMessage::RelayReady(_) => {
             return Err(ControlError::Protocol(
-                "relay_challenge is only valid on the relay data websocket".to_string(),
+                "relay messages are only valid on the relay data websocket".to_string(),
             ));
         }
         ServerMessage::HelloChallenge(_) => {

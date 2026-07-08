@@ -7,7 +7,8 @@ use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     rdv::{
         canonical_json, parse_server_message, prove_relay_context, ChallengeBody, ClientMessage,
-        PipeSide, RelayChallenge, RelayGrant, RelayHello, RelayPopContext, ServerMessage,
+        PipeSide, RelayChallenge, RelayGrant, RelayHello, RelayPopContext, RelayReady,
+        ServerMessage,
     },
     transport::{initiate, respond, NoiseSession, TransportError, WsCarrier},
 };
@@ -122,6 +123,7 @@ pub enum RelayDialError {
         code: Option<u16>,
         stage: &'static str,
     },
+    ReadyTimeout,
     Pop(String),
     Noise(String),
 }
@@ -136,6 +138,7 @@ impl fmt::Display for RelayDialError {
                 Some(code) => write!(f, "relay closed with code {code} during {stage}"),
                 None => write!(f, "relay closed without a close code during {stage}"),
             },
+            Self::ReadyTimeout => write!(f, "relay timed out waiting for relay_ready"),
             Self::Pop(message) => write!(f, "relay PoP: {message}"),
             Self::Noise(message) => write!(f, "relay Noise handshake: {message}"),
         }
@@ -174,6 +177,14 @@ pub async fn connect_relay_noise(
 async fn connect_relay_carrier(
     keypair: &DeviceKeypair,
     ticket: &RelayGrantTicket,
+) -> Result<RelayCarrier, RelayDialError> {
+    connect_relay_carrier_with_ready_timeout(keypair, ticket, RELAY_POP_TIMEOUT).await
+}
+
+async fn connect_relay_carrier_with_ready_timeout(
+    keypair: &DeviceKeypair,
+    ticket: &RelayGrantTicket,
+    ready_timeout: Duration,
 ) -> Result<RelayCarrier, RelayDialError> {
     let mut request = ticket
         .grant
@@ -226,38 +237,53 @@ async fn connect_relay_carrier(
         .map_err(|_| RelayDialError::Protocol("relay_hello send timeout".to_string()))?
         .map_err(|e| RelayDialError::WebSocket(format!("relay_hello send: {e}")))?;
 
+    tokio::time::timeout(ready_timeout, read_relay_ready(&mut ws))
+        .await
+        .map_err(|_| RelayDialError::ReadyTimeout)??;
+
     Ok(WsCarrier::new(ws))
 }
 
 async fn read_relay_challenge(ws: &mut RelayWebSocket) -> Result<RelayChallenge, RelayDialError> {
-    let message = ws
-        .next()
-        .await
-        .ok_or(RelayDialError::RelayClosed {
-            code: None,
-            stage: "challenge",
-        })?
-        .map_err(|e| RelayDialError::WebSocket(format!("challenge read: {e}")))?;
-    let bytes = match message {
-        Message::Text(text) => text.to_string().into_bytes(),
-        Message::Binary(bytes) => bytes.to_vec(),
-        Message::Close(frame) => {
-            return Err(RelayDialError::RelayClosed {
-                code: frame.map(|frame| u16::from(frame.code)),
-                stage: "challenge",
-            });
-        }
-        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
-            return Err(RelayDialError::Protocol(
-                "relay sent a control frame before relay_challenge".to_string(),
-            ));
-        }
-    };
+    let bytes = read_relay_server_message(ws, "challenge", "relay_challenge").await?;
     match parse_server_message(&bytes).map_err(|e| RelayDialError::Protocol(e.to_string()))? {
         ServerMessage::RelayChallenge(challenge) => Ok(challenge),
         other => Err(RelayDialError::Protocol(format!(
             "expected relay_challenge, got {other:?}"
         ))),
+    }
+}
+
+async fn read_relay_ready(ws: &mut RelayWebSocket) -> Result<RelayReady, RelayDialError> {
+    let bytes = read_relay_server_message(ws, "ready", "relay_ready").await?;
+    match parse_server_message(&bytes).map_err(|e| RelayDialError::Protocol(e.to_string()))? {
+        ServerMessage::RelayReady(ready) => Ok(ready),
+        other => Err(RelayDialError::Protocol(format!(
+            "expected relay_ready, got {other:?}"
+        ))),
+    }
+}
+
+async fn read_relay_server_message(
+    ws: &mut RelayWebSocket,
+    stage: &'static str,
+    expected: &str,
+) -> Result<Vec<u8>, RelayDialError> {
+    let message = ws
+        .next()
+        .await
+        .ok_or(RelayDialError::RelayClosed { code: None, stage })?
+        .map_err(|e| RelayDialError::WebSocket(format!("{stage} read: {e}")))?;
+    match message {
+        Message::Text(text) => Ok(text.to_string().into_bytes()),
+        Message::Binary(bytes) => Ok(bytes.to_vec()),
+        Message::Close(frame) => Err(RelayDialError::RelayClosed {
+            code: frame.map(|frame| u16::from(frame.code)),
+            stage,
+        }),
+        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Err(RelayDialError::Protocol(
+            format!("relay sent a control frame before {expected}"),
+        )),
     }
 }
 
@@ -279,30 +305,26 @@ mod tests {
         rdv::{parse_client_message, DecimalString},
         session::{exchange_hello, HelloParams, SUPPORTED_FEATURES},
     };
-    use tokio::{net::TcpListener, time::timeout};
+    use tokio::{
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     const PIPE_ID: &str = "01JTESTRELAYPIPE0000000000";
     const CLIENT_INCARNATION: &str = "1777d7c4-4245-476a-b5b0-658f375c8df6";
     const PEER_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
-    // In-crate INTEGRATION proof of the relay dial sequence (grant → WS →
-    // relay_challenge → dual-PoP relay_hello → Noise → hello) and the typed
-    // refusal path. This is NOT the live-workerd floor: the local server is a
-    // spec-derived stand-in, so it can only prove the client drives the sequence
-    // correctly, not that real workerd accepts it. The Rust↔TS relay-PoP contract
-    // is closed transitively (RelayPopContext is KAT-pinned to exact bytes in
-    // fed-core dual_pop_known_answer_vectors_match_expected_bytes, and the workerd
-    // RelayDO is asserted to accept/reject exactly those constructions in the
-    // TS suite; canonical JSON is golden both ways). The genuine live dial —
-    // Rust dialer against the DEPLOYED RelayDO over the real network — is the
-    // named H first-drill acceptance item (docs/phase-3-plan.md §H).
+    // This test checks the client's relay connection flow against a local
+    // stand-in server: open the WebSocket, read relay_challenge, send the
+    // relay_hello proof, wait for relay_ready, start Noise, and exchange
+    // fed-wire hello messages. The local server simulates the relay protocol,
+    // so this confirms client sequencing; worker tests separately check the real
+    // RelayDO behavior.
     //
-    // The stand-in server's framing is SPEC-DERIVED: it emits RelayChallenge and
-    // parses relay_hello through fed-core's own ServerMessage/ClientMessage
-    // canonical_json, so it cannot silently drift from rdv-wire §7.2. Any §7.2
-    // upgrade/challenge/hello framing change MUST be reflected through those
-    // types (and will break this test if it is not) — keep it that way.
+    // The stand-in server builds and parses relay JSON with fed-core message
+    // types instead of hard-coded strings. That keeps relay handshake framing
+    // changes routed through the shared parser and serializer.
     #[tokio::test]
     async fn relay_grant_connects_redeems_pop_and_carries_noise() {
         let client = DeviceKeypair::generate().unwrap();
@@ -343,6 +365,21 @@ mod tests {
                 }
                 other => panic!("expected relay_hello, got {other:?}"),
             }
+            assert!(
+                timeout(Duration::from_millis(100), ws.next())
+                    .await
+                    .is_err(),
+                "dialer sent Noise before relay_ready"
+            );
+            ws.send(Message::Text(
+                canonical_json(&ServerMessage::RelayReady(RelayReady {
+                    server_seq: Some(DecimalString::from(2)),
+                }))
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
             let mut carrier = WsCarrier::new(ws);
             let pinned = [client_pub];
             let mut noise = respond(&mut carrier, &peer, &pinned).await.unwrap();
@@ -369,6 +406,103 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(server_ticket.grant.pipe_id, PIPE_ID);
+    }
+
+    #[tokio::test]
+    async fn missing_relay_ready_times_out_with_typed_error() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let challenge = RelayChallenge {
+                challenge_id: "01JCHALLENGE000000000000001".to_string(),
+                nonce: "66".repeat(32),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+            };
+            ws.send(Message::Text(
+                canonical_json(&ServerMessage::RelayChallenge(challenge))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            sleep(Duration::from_millis(100)).await;
+            drop(ws);
+        });
+
+        let error = match connect_relay_carrier_with_ready_timeout(
+            &client,
+            &ticket,
+            Duration::from_millis(20),
+        )
+        .await
+        {
+            Ok(_) => panic!("relay dial unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert_eq!(error, RelayDialError::ReadyTimeout);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_close_while_waiting_for_ready_is_typed() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let challenge = RelayChallenge {
+                challenge_id: "01JCHALLENGE000000000000002".to_string(),
+                nonce: "77".repeat(32),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+            };
+            ws.send(Message::Text(
+                canonical_json(&ServerMessage::RelayChallenge(challenge))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _hello = ws.next().await.unwrap().unwrap();
+            ws.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(
+                    4003,
+                ),
+                reason: "auth_failed".into(),
+            }))
+            .await
+            .unwrap();
+        });
+
+        let error = match connect_relay_carrier_with_ready_timeout(
+            &client,
+            &ticket,
+            Duration::from_secs(1),
+        )
+        .await
+        {
+            Ok(_) => panic!("relay dial unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            RelayDialError::RelayClosed {
+                code: Some(4003),
+                stage: "ready"
+            }
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

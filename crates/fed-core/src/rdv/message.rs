@@ -349,6 +349,8 @@ pub enum ServerMessage {
     RelayChallenge(RelayChallenge),
     #[serde(rename = "relay_grant")]
     RelayGrant(RelayGrant),
+    #[serde(rename = "relay_ready")]
+    RelayReady(RelayReady),
     #[serde(rename = "refusal")]
     Refusal(Refusal),
     #[serde(rename = "signed")]
@@ -381,6 +383,12 @@ pub struct RelayGrant {
     pub peer: String,
     pub issued_at_ms: DecimalString,
     pub expires_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayReady {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_seq: Option<DecimalString>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,6 +671,7 @@ impl ServerMessage {
             Self::HelloChallenge(_)
             | Self::RelayChallenge(_)
             | Self::RelayGrant(_)
+            | Self::RelayReady(_)
             | Self::Refusal(_) => Ok(()),
             Self::Signed(envelope) => {
                 let payload = parse_signed_payload_value(envelope.payload.clone())?;
