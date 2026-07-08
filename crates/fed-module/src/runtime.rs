@@ -1170,6 +1170,11 @@ impl ConnectionManager {
             .await
             {
                 ActiveEvent::SessionClosed(reason) => {
+                    log::info!(
+                        "session with {} ({:?}) closed: {reason:?}",
+                        self.peer().name,
+                        current_carrier
+                    );
                     active = None;
                     if self.after_session_close(&reason, current_carrier).await
                         == SessionCloseClass::Dormant
@@ -1597,6 +1602,7 @@ impl ConnectionManager {
                         return None;
                     }
                 };
+                let pipe_id = ticket.grant.pipe_id.clone();
                 match Self::relay_ticket_to_raw(
                     &keypair,
                     peer_key,
@@ -1607,7 +1613,7 @@ impl ConnectionManager {
                 .await
                 {
                     Some(raw) => {
-                        log::info!("connected to {peer_name} via relay websocket");
+                        log::info!("connected to {peer_name} via relay websocket (pipe {pipe_id})");
                         return Some(raw);
                     }
                     None => return None,
