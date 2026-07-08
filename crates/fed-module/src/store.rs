@@ -132,6 +132,17 @@ const MIGRATIONS: &[Migration] = &[
                 ON rdv_tombstones (x25519_pubkey_hex, row_id DESC);
         ",
     },
+    Migration {
+        version: 5,
+        statements: "
+            ALTER TABLE ledger_meta
+                ADD COLUMN reachable_time_ms INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE dedup_ledger
+                ADD COLUMN admitted_reachable_ms INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE dedup_ledger
+                ADD COLUMN recorded_reachable_ms INTEGER NULL;
+        ",
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -173,6 +184,7 @@ pub struct LedgerMeta {
     pub high_water_seq: Option<u64>,
     pub expired_floor_seq: Option<u64>,
     pub confirmed_watermark_seq: Option<u64>,
+    pub reachable_time_ms: u64,
 }
 
 /// Serving-side answer for one effect lookup (fed-wire §8.8).
@@ -728,7 +740,7 @@ impl FedStore {
     ) -> Result<Option<LedgerMeta>, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
-                "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq
+                "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq, reachable_time_ms
                  FROM ledger_meta
                  WHERE peer_fp = ?1 AND incarnation = ?2",
                 rusqlite::params![peer_fp, incarnation],
@@ -757,7 +769,7 @@ impl FedStore {
     pub fn ledger_meta_for_peer(&self, peer_fp: &str) -> Result<Vec<PeerLedgerMeta>, StoreError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT peer_fp, incarnation, high_water_seq, expired_floor_seq, confirmed_watermark_seq
+                "SELECT peer_fp, incarnation, high_water_seq, expired_floor_seq, confirmed_watermark_seq, reachable_time_ms
                  FROM ledger_meta
                  WHERE peer_fp = ?1
                  ORDER BY incarnation ASC",
@@ -771,6 +783,7 @@ impl FedStore {
                             high_water_seq: decode_seq_option(row.get::<_, i64>(2)?),
                             expired_floor_seq: decode_seq_option(row.get::<_, i64>(3)?),
                             confirmed_watermark_seq: decode_seq_option(row.get::<_, i64>(4)?),
+                            reachable_time_ms: row.get::<_, i64>(5)? as u64,
                         },
                     })
                 })?
@@ -813,13 +826,15 @@ impl FedStore {
             );
             conn.execute(
                 "INSERT INTO dedup_ledger
-                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms, recorded_ms)
-                 VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL)",
+                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms, recorded_ms,
+                  admitted_reachable_ms, recorded_reachable_ms)
+                 VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL)",
                 rusqlite::params![
                     peer_fp,
                     effect.incarnation,
                     effect.seq as i64,
                     admitted_ms as i64,
+                    meta.reachable_time_ms as i64,
                 ],
             )?;
             upsert_ledger_meta(conn, peer_fp, &effect.incarnation, &meta)
@@ -836,9 +851,11 @@ impl FedStore {
     ) -> Result<(), StoreError> {
         let recorded_ms = now_unix_ms();
         self.store.with_conn(|conn| {
+            let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
             let changed = conn.execute(
                 "UPDATE dedup_ledger
-                 SET state = 'recorded', outcome_kind = ?4, outcome_body = ?5, recorded_ms = ?6
+                 SET state = 'recorded', outcome_kind = ?4, outcome_body = ?5, recorded_ms = ?6,
+                     recorded_reachable_ms = ?7
                  WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3 AND state = 'admitted'",
                 rusqlite::params![
                     peer_fp,
@@ -847,6 +864,7 @@ impl FedStore {
                     kind,
                     body,
                     recorded_ms as i64,
+                    meta.reachable_time_ms as i64,
                 ],
             )?;
             if changed == 0 {
@@ -945,8 +963,28 @@ impl FedStore {
         })
     }
 
-    /// Prune rows the watermark and grace have both released, advancing the
-    /// expired floor to the highest pruned sequence.
+    /// Add reachable-session time to every serving-ledger incarnation for a peer.
+    pub fn ledger_accrue_reachable_time(
+        &self,
+        peer_fp: &str,
+        reachable_ms: u64,
+    ) -> Result<(), StoreError> {
+        if reachable_ms == 0 {
+            return Ok(());
+        }
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE ledger_meta
+                 SET reachable_time_ms = reachable_time_ms + ?2
+                 WHERE peer_fp = ?1",
+                rusqlite::params![peer_fp, reachable_ms as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Prune rows the watermark and reachable-time grace have both released,
+    /// advancing the expired floor to the highest pruned sequence.
     pub fn ledger_prune(
         &self,
         peer_fp: &str,
@@ -954,17 +992,25 @@ impl FedStore {
         up_to_seq: u64,
         retention_grace_ms: u64,
     ) -> Result<Option<u64>, StoreError> {
-        let now_ms = now_unix_ms();
         with_write_transaction(&self.store, |conn| {
-            let cutoff_ms = now_ms.saturating_sub(retention_grace_ms);
+            let mut meta = query_ledger_meta(conn, peer_fp, incarnation)?.unwrap_or_default();
+            if meta.reachable_time_ms < retention_grace_ms {
+                return Ok(None);
+            }
+            let cutoff_reachable_ms = meta.reachable_time_ms - retention_grace_ms;
             let pruned_high: Option<u64> = conn.query_row(
                 "SELECT MAX(seq) FROM dedup_ledger
                  WHERE peer_fp = ?1
                    AND incarnation = ?2
                    AND seq <= ?3
                    AND state IN ('recorded', 'admitted')
-                   AND COALESCE(recorded_ms, admitted_ms) <= ?4",
-                rusqlite::params![peer_fp, incarnation, up_to_seq as i64, cutoff_ms as i64],
+                   AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4",
+                rusqlite::params![
+                    peer_fp,
+                    incarnation,
+                    up_to_seq as i64,
+                    cutoff_reachable_ms as i64,
+                ],
                 |row| {
                     row.get::<_, Option<i64>>(0)
                         .map(|value| value.map(|seq| seq as u64))
@@ -979,10 +1025,14 @@ impl FedStore {
                    AND incarnation = ?2
                    AND seq <= ?3
                    AND state IN ('recorded', 'admitted')
-                   AND COALESCE(recorded_ms, admitted_ms) <= ?4",
-                rusqlite::params![peer_fp, incarnation, up_to_seq as i64, cutoff_ms as i64],
+                   AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4",
+                rusqlite::params![
+                    peer_fp,
+                    incarnation,
+                    up_to_seq as i64,
+                    cutoff_reachable_ms as i64,
+                ],
             )?;
-            let mut meta = query_ledger_meta(conn, peer_fp, incarnation)?.unwrap_or_default();
             meta.expired_floor_seq = Some(
                 meta.expired_floor_seq
                     .map_or(pruned_high, |floor| floor.max(pruned_high)),
@@ -1031,7 +1081,7 @@ fn query_ledger_meta(
     incarnation: &str,
 ) -> rusqlite::Result<Option<LedgerMeta>> {
     conn.query_row(
-        "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq
+        "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq, reachable_time_ms
          FROM ledger_meta
          WHERE peer_fp = ?1 AND incarnation = ?2",
         rusqlite::params![peer_fp, incarnation],
@@ -1052,18 +1102,20 @@ fn upsert_ledger_meta(
 ) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO ledger_meta
-         (peer_fp, incarnation, high_water_seq, expired_floor_seq, confirmed_watermark_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+         (peer_fp, incarnation, high_water_seq, expired_floor_seq, confirmed_watermark_seq, reachable_time_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(peer_fp, incarnation) DO UPDATE SET
              high_water_seq = excluded.high_water_seq,
              expired_floor_seq = excluded.expired_floor_seq,
-             confirmed_watermark_seq = excluded.confirmed_watermark_seq",
+             confirmed_watermark_seq = excluded.confirmed_watermark_seq,
+             reachable_time_ms = excluded.reachable_time_ms",
         rusqlite::params![
             peer_fp,
             incarnation,
             encode_seq_option(meta.high_water_seq),
             encode_seq_option(meta.expired_floor_seq),
             encode_seq_option(meta.confirmed_watermark_seq),
+            meta.reachable_time_ms as i64,
         ],
     )?;
     Ok(())
@@ -1082,6 +1134,7 @@ fn row_to_ledger_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerMeta> {
         high_water_seq: decode_seq_option(row.get(0)?),
         expired_floor_seq: decode_seq_option(row.get(1)?),
         confirmed_watermark_seq: decode_seq_option(row.get(2)?),
+        reachable_time_ms: row.get::<_, i64>(3)? as u64,
     })
 }
 
@@ -1193,7 +1246,9 @@ impl FaultHooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::{LedgerReachability, LedgerRetention};
     use cortexkit_store::StorageBackend;
+    use std::sync::Arc;
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
@@ -1217,6 +1272,45 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn age_ledger_wall_clock(store: &FedStore, peer_fp: &str, effect: &EffectRef, age_ms: u64) {
+        let old_ms = now_unix_ms().saturating_sub(age_ms) as i64;
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE dedup_ledger
+                     SET admitted_ms = ?4, recorded_ms = CASE WHEN recorded_ms IS NULL THEN NULL ELSE ?4 END
+                     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    rusqlite::params![
+                        peer_fp,
+                        effect.incarnation,
+                        effect.seq as i64,
+                        old_ms,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn closed_retention(
+        store: Arc<FedStore>,
+        peer_fp: &str,
+        retention_grace_ms: u64,
+    ) -> LedgerRetention {
+        let reachability = Arc::new(LedgerReachability::new(
+            Arc::clone(&store),
+            peer_fp.to_string(),
+        ));
+        reachability.close();
+        LedgerRetention::with_reachability(
+            store,
+            peer_fp.to_string(),
+            retention_grace_ms,
+            reachability,
+        )
     }
 
     #[test]
@@ -1656,6 +1750,68 @@ mod tests {
             store.ledger_meta_for_peer("peer-a").unwrap().len(),
             2,
             "each origin incarnation tracks its own watermark state"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reachable_time_pruning_ignores_wall_clock_outage_until_reachable_grace_accrues() {
+        let dir = temp_dir("ledger-reachable-retention");
+        let peer_fp = "peer-reachable";
+        let grace_ms = 1_000;
+        let effect = EffectRef {
+            incarnation: "33333333-3333-4333-8333-333333333333".to_string(),
+            seq: 1,
+        };
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        store.ledger_admit(peer_fp, &effect).unwrap();
+        store
+            .ledger_record(peer_fp, &effect, "response", b"durable")
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark(peer_fp, &effect)
+            .unwrap();
+        age_ledger_wall_clock(&store, peer_fp, &effect, grace_ms * 60);
+
+        closed_retention(Arc::clone(&store), peer_fp, grace_ms).prune_due();
+        assert_eq!(
+            store.ledger_lookup(peer_fp, &effect).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: b"durable".to_vec(),
+            },
+            "wall-clock age without reachable time must not prune a recorded outcome"
+        );
+
+        store
+            .ledger_accrue_reachable_time(peer_fp, grace_ms / 2)
+            .unwrap();
+        drop(store);
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            grace_ms / 2,
+            "reachable-time accumulator must survive reopen without double counting"
+        );
+        closed_retention(Arc::clone(&store), peer_fp, grace_ms).prune_due();
+        assert!(matches!(
+            store.ledger_lookup(peer_fp, &effect).unwrap(),
+            LedgerAnswer::Recorded { .. }
+        ));
+
+        store
+            .ledger_accrue_reachable_time(peer_fp, grace_ms / 2 + 1)
+            .unwrap();
+        closed_retention(Arc::clone(&store), peer_fp, grace_ms).prune_due();
+        assert_eq!(
+            store.ledger_lookup(peer_fp, &effect).unwrap(),
+            LedgerAnswer::Expired,
+            "the same row prunes once reachable time exceeds the retention grace"
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();

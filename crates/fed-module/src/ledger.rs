@@ -1,9 +1,70 @@
-use std::sync::Arc;
+use std::{
+    sync::{Arc, Mutex as StdMutex},
+    time::Instant,
+};
 
 use crate::{
     forwarder::{AdmissionDecision, EffectAdmission, InboundCall, RingAdmission},
     store::{FedStore, LedgerAnswer},
 };
+
+/// Per-peer accumulator for time when a serving ledger is reachable.
+///
+/// The clock advances only while its owning session is active. Callers checkpoint
+/// it before durable ledger writes so each row is stamped at the reachable-time
+/// value that was current when the row was admitted or recorded.
+pub struct LedgerReachability {
+    store: Arc<FedStore>,
+    peer_fp: String,
+    state: StdMutex<ReachabilityState>,
+}
+
+struct ReachabilityState {
+    active: bool,
+    last_accounted: Instant,
+}
+
+impl LedgerReachability {
+    pub fn new(store: Arc<FedStore>, peer_fp: String) -> Self {
+        Self {
+            store,
+            peer_fp,
+            state: StdMutex::new(ReachabilityState {
+                active: true,
+                last_accounted: Instant::now(),
+            }),
+        }
+    }
+
+    pub fn checkpoint(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.active {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed_ms = now.duration_since(state.last_accounted).as_millis() as u64;
+        if elapsed_ms == 0 {
+            return;
+        }
+        match self
+            .store
+            .ledger_accrue_reachable_time(&self.peer_fp, elapsed_ms)
+        {
+            Ok(()) => state.last_accounted = now,
+            Err(error) => log::error!(
+                "serving ledger reachable-time update failed for {}: {}",
+                self.peer_fp,
+                error
+            ),
+        }
+    }
+
+    pub fn close(&self) {
+        self.checkpoint();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.active = false;
+    }
+}
 
 /// Serving-side retention helper for one authenticated peer.
 ///
@@ -14,15 +75,31 @@ pub struct LedgerRetention {
     store: Arc<FedStore>,
     peer_fp: String,
     retention_grace_ms: u64,
+    reachability: Arc<LedgerReachability>,
 }
 
 impl LedgerRetention {
     pub fn new(store: Arc<FedStore>, peer_fp: String, retention_grace_ms: u64) -> Self {
+        let reachability = Arc::new(LedgerReachability::new(Arc::clone(&store), peer_fp.clone()));
+        Self::with_reachability(store, peer_fp, retention_grace_ms, reachability)
+    }
+
+    pub fn with_reachability(
+        store: Arc<FedStore>,
+        peer_fp: String,
+        retention_grace_ms: u64,
+        reachability: Arc<LedgerReachability>,
+    ) -> Self {
         Self {
             store,
             peer_fp,
             retention_grace_ms,
+            reachability,
         }
+    }
+
+    pub fn close_reachable_time(&self) {
+        self.reachability.close();
     }
 
     pub fn note_watermark(&self, watermark: &fed_core::frame::EffectRef) {
@@ -40,6 +117,7 @@ impl LedgerRetention {
     }
 
     pub fn prune_due(&self) {
+        self.reachability.checkpoint();
         let metas = match self.store.ledger_meta_for_peer(&self.peer_fp) {
             Ok(metas) => metas,
             Err(error) => {
@@ -81,6 +159,7 @@ pub struct LedgerAdmission {
     inner: RingAdmission,
     max_rows_per_peer: u64,
     max_bytes_per_peer: u64,
+    reachability: Option<Arc<LedgerReachability>>,
 }
 
 impl LedgerAdmission {
@@ -90,6 +169,22 @@ impl LedgerAdmission {
             inner: RingAdmission::new(),
             max_rows_per_peer,
             max_bytes_per_peer,
+            reachability: None,
+        }
+    }
+
+    pub fn with_reachability(
+        store: Arc<FedStore>,
+        max_rows_per_peer: u64,
+        max_bytes_per_peer: u64,
+        reachability: Arc<LedgerReachability>,
+    ) -> Self {
+        Self {
+            store,
+            inner: RingAdmission::new(),
+            max_rows_per_peer,
+            max_bytes_per_peer,
+            reachability: Some(reachability),
         }
     }
 
@@ -220,6 +315,9 @@ impl EffectAdmission for LedgerAdmission {
         if !matches!(call.mutating, Some(true)) {
             return Ok(());
         }
+        if let Some(reachability) = &self.reachability {
+            reachability.checkpoint();
+        }
         self.store
             .ledger_admit(peer_fp, &call.effect)
             .map_err(|error| {
@@ -238,6 +336,9 @@ impl EffectAdmission for LedgerAdmission {
         body: &[u8],
     ) -> Result<(), String> {
         if matches!(call.mutating, Some(true)) {
+            if let Some(reachability) = &self.reachability {
+                reachability.checkpoint();
+            }
             self.store
                 .ledger_record(peer_fp, &call.effect, outcome_kind, body)
                 .map_err(|error| {

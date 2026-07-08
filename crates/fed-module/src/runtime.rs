@@ -60,7 +60,7 @@ use crate::{
     forwarder::{
         CallSurfaceKind, EffectAdmission, Forwarder, InboundCall, OutboundCallFrame, RingAdmission,
     },
-    ledger::{LedgerAdmission, LedgerRetention},
+    ledger::{LedgerAdmission, LedgerReachability, LedgerRetention},
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
     recovery::{
         pending_status_queries, reconcile_peer, spawn_reconciliation, PendingStatusQueries,
@@ -84,6 +84,8 @@ use crate::store::FaultPoint;
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
+const RELAY_PIPE_IDLE_RETIRE_MS: u64 = 10 * 60 * 1000;
+const RELAY_GRANT_REFRESH_RETRY: Duration = Duration::from_secs(5);
 
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
@@ -717,12 +719,19 @@ fn rendezvous_direct_candidates(
         .collect()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RelayGrantTiming {
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+}
+
 struct RawConnection {
     stream: BoxedSessionStream,
     noise: NoiseSession,
     local_attempt_id: Option<String>,
     source: CandidateSource,
     carrier: CarrierKind,
+    relay_grant_timing: Option<RelayGrantTiming>,
 }
 
 struct PreparedSession {
@@ -733,6 +742,7 @@ struct PreparedSession {
     candidate: SessionCandidate,
     source: CandidateSource,
     carrier: CarrierKind,
+    relay_grant_timing: Option<RelayGrantTiming>,
 }
 
 struct ActivePeerSession {
@@ -741,6 +751,15 @@ struct ActivePeerSession {
     task: tokio::task::JoinHandle<CloseReason>,
     carrier: CarrierKind,
     negotiated: NegotiatedSession,
+    _relay_refresh_task: Option<AbortOnDrop>,
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 struct DormantPeerState {
@@ -762,7 +781,17 @@ enum DormantTransition {
 enum ActivationRecovery {
     Background,
     SynchronousDormant,
+    SynchronousReconnect,
     Skip,
+}
+
+impl ActivationRecovery {
+    fn is_synchronous(self) -> bool {
+        matches!(
+            self,
+            ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect
+        )
+    }
 }
 
 enum ActiveEvent {
@@ -1054,6 +1083,7 @@ struct ConnectionManager {
     backoff: Duration,
     live_offers: Vec<Candidate>,
     winning_transport: Option<CandidateSource>,
+    has_connected_before: bool,
 }
 
 const DIRECT_CANDIDATE_BUDGET: Duration = Duration::from_secs(2);
@@ -1071,6 +1101,7 @@ impl ConnectionManager {
             backoff: DIAL_BACKOFF_INITIAL,
             live_offers: Vec::new(),
             winning_transport: None,
+            has_connected_before: false,
         }
     }
 
@@ -1154,6 +1185,7 @@ impl ConnectionManager {
                             local_attempt_id: None,
                             source: CandidateSource::StaticProfile,
                             carrier: CarrierKind::Tcp,
+                            relay_grant_timing: None,
                         })
                         .await
                     {
@@ -1252,6 +1284,7 @@ impl ConnectionManager {
                         local_attempt_id: None,
                         source: CandidateSource::StaticProfile,
                         carrier: CarrierKind::Tcp,
+                        relay_grant_timing: None,
                     },
                     None => return DormantTransition::Remain(dormant),
                 }
@@ -1293,6 +1326,7 @@ impl ConnectionManager {
                             local_attempt_id: None,
                             source: CandidateSource::StaticProfile,
                             carrier: CarrierKind::Tcp,
+                            relay_grant_timing: None,
                         };
                         self.prepare_and_promote_dormant(dormant, raw).await
                     }
@@ -1339,6 +1373,7 @@ impl ConnectionManager {
                             local_attempt_id: None,
                             source: CandidateSource::StaticProfile,
                             carrier: CarrierKind::Tcp,
+                            relay_grant_timing: None,
                         };
                         self.prepare_and_promote_dormant(dormant, raw).await
                     }
@@ -1400,9 +1435,11 @@ impl ConnectionManager {
                 Some(active) => DormantTransition::Promoted(active),
                 None => DormantTransition::Remain(dormant),
             },
-            ActivationRecovery::Background => unreachable!(
+            ActivationRecovery::Background | ActivationRecovery::SynchronousReconnect => {
+                unreachable!(
                 "dormant reconnects use either synchronous recovery or skip on incarnation change"
-            ),
+            )
+            }
         }
     }
 
@@ -1483,6 +1520,7 @@ impl ConnectionManager {
                     local_attempt_id: None,
                     source: CandidateSource::StaticProfile,
                     carrier: CarrierKind::Tcp,
+                    relay_grant_timing: None,
                 }),
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                     if let Some(command) = command {
@@ -1510,6 +1548,7 @@ impl ConnectionManager {
                 local_attempt_id: None,
                 source: CandidateSource::StaticProfile,
                 carrier: CarrierKind::Tcp,
+                relay_grant_timing: None,
             }),
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 if let Some(command) = command {
@@ -1602,6 +1641,7 @@ impl ConnectionManager {
                         local_attempt_id: Some(attempt_id),
                         source: candidate.source,
                         carrier: CarrierKind::Tcp,
+                        relay_grant_timing: None,
                     });
                 }
                 Ok(Err(e)) => {
@@ -1649,6 +1689,7 @@ impl ConnectionManager {
                 local_attempt_id,
                 source,
                 carrier: CarrierKind::RelayWs,
+                relay_grant_timing: relay_grant_timing(&ticket),
             }),
             Err(error) => {
                 log::warn!(
@@ -1738,6 +1779,7 @@ impl ConnectionManager {
             candidate,
             source: raw.source,
             carrier: raw.carrier,
+            relay_grant_timing: raw.relay_grant_timing,
         })
     }
 
@@ -1779,7 +1821,8 @@ impl ConnectionManager {
     }
 
     async fn activate_prepared(&mut self, prepared: PreparedSession) -> Option<ActivePeerSession> {
-        self.activate_prepared_with_recovery(prepared, ActivationRecovery::Background)
+        let recovery = activation_recovery_for_next_session(self.has_connected_before);
+        self.activate_prepared_with_recovery(prepared, recovery)
             .await
     }
 
@@ -1794,6 +1837,7 @@ impl ConnectionManager {
         let carrier = prepared.carrier;
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
+        let relay_grant_timing = prepared.relay_grant_timing;
         let (driver, handle, events) = SessionDriver::new(
             prepared.stream,
             prepared.noise,
@@ -1815,7 +1859,7 @@ impl ConnectionManager {
         }
 
         let pending_status = Arc::clone(&self.link.pending_status);
-        let (barrier_tx, startup_barrier) = if recovery == ActivationRecovery::SynchronousDormant {
+        let (barrier_tx, startup_barrier) = if recovery.is_synchronous() {
             let (tx, rx) = oneshot::channel();
             (
                 Some(tx),
@@ -1859,7 +1903,7 @@ impl ConnectionManager {
         });
 
         match recovery {
-            ActivationRecovery::SynchronousDormant => {
+            ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
                 self.recovery_barrier(&peer_fp, &negotiated, Some(handle.clone()))
                     .await;
             }
@@ -1878,14 +1922,28 @@ impl ConnectionManager {
             .health
             .set_established(&peer.name, carrier);
 
+        let relay_refresh_task = relay_grant_timing.and_then(|timing| {
+            self.runtime.shared.relay_control.clone().map(|control| {
+                AbortOnDrop(spawn_relay_grant_refresh(
+                    self.peer().public_key,
+                    self.peer().name.clone(),
+                    control,
+                    timing,
+                    self.runtime.shared.shutdown.clone(),
+                ))
+            })
+        });
+
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.winning_transport = Some(source);
+        self.has_connected_before = true;
         Some(ActivePeerSession {
             candidate,
             handle,
             task,
             carrier,
             negotiated,
+            _relay_refresh_task: relay_refresh_task,
         })
     }
 
@@ -1907,9 +1965,9 @@ impl ConnectionManager {
                 .await;
             }
         }
-        // Future reconnect reconciliation work extends this ordering point. It
-        // must remain before a dormant re-export can send catalog or call
-        // traffic on the newly installed session.
+        // Run the recovery query before the reconnected session may send
+        // catalog or call traffic, so fresh traffic cannot overtake replay of
+        // effects that were unsettled when the previous session closed.
     }
 
     async fn after_session_close(
@@ -2074,6 +2132,14 @@ fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseCla
     }
 }
 
+fn activation_recovery_for_next_session(has_connected_before: bool) -> ActivationRecovery {
+    if has_connected_before {
+        ActivationRecovery::SynchronousReconnect
+    } else {
+        ActivationRecovery::Background
+    }
+}
+
 fn dormant_reconnect_recovery_mode(
     previous_incarnation: &str,
     negotiated: &NegotiatedSession,
@@ -2083,6 +2149,92 @@ fn dormant_reconnect_recovery_mode(
     } else {
         ActivationRecovery::Skip
     }
+}
+
+fn relay_grant_timing(ticket: &RelayGrantTicket) -> Option<RelayGrantTiming> {
+    let issued_at_ms = match ticket.grant.issued_at_ms.parse_u64() {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("relay grant has invalid issued_at_ms: {error}");
+            return None;
+        }
+    };
+    let expires_at_ms = match ticket.grant.expires_at_ms.parse_u64() {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("relay grant has invalid expires_at_ms: {error}");
+            return None;
+        }
+    };
+    if expires_at_ms <= issued_at_ms {
+        log::warn!(
+            "relay grant expires before it becomes usable (issued_at_ms={issued_at_ms}, expires_at_ms={expires_at_ms})"
+        );
+        return None;
+    }
+    Some(RelayGrantTiming {
+        issued_at_ms,
+        expires_at_ms,
+    })
+}
+
+fn relay_grant_refresh_due_ms(timing: RelayGrantTiming) -> u64 {
+    let grant_lifetime = timing.expires_at_ms.saturating_sub(timing.issued_at_ms);
+    let refresh_window = grant_lifetime.min(RELAY_PIPE_IDLE_RETIRE_MS);
+    let due = timing
+        .issued_at_ms
+        .saturating_add(refresh_window.saturating_mul(4) / 5);
+    due.min(timing.expires_at_ms.saturating_sub(1))
+}
+
+fn relay_grant_refresh_delay(now_ms: u64, timing: RelayGrantTiming) -> Duration {
+    Duration::from_millis(relay_grant_refresh_due_ms(timing).saturating_sub(now_ms))
+}
+
+fn spawn_relay_grant_refresh(
+    peer_key: PublicKey,
+    peer_name: String,
+    control: RelayControlHandle,
+    initial_timing: RelayGrantTiming,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timing = initial_timing;
+        loop {
+            let delay = relay_grant_refresh_delay(unix_now_ms(), timing);
+            tokio::select! {
+                () = sleep(delay) => {}
+                () = shutdown.cancelled() => return,
+            }
+
+            let refresh =
+                tokio::time::timeout(RELAY_GRANT_BUDGET, control.request_grant(peer_key)).await;
+            match refresh {
+                Ok(Ok(ticket)) => {
+                    if let Some(next_timing) = relay_grant_timing(&ticket) {
+                        timing = next_timing;
+                        continue;
+                    }
+                    log::warn!("relay grant refresh for {peer_name} returned an unusable grant");
+                }
+                Ok(Err(error)) => {
+                    log::warn!("relay grant refresh for {peer_name} failed: {error}");
+                }
+                Err(_) => {
+                    log::warn!("relay grant refresh for {peer_name} timed out");
+                }
+            }
+
+            if unix_now_ms() >= timing.expires_at_ms {
+                log::warn!("relay grant for {peer_name} expired before refresh completed");
+                return;
+            }
+            tokio::select! {
+                () = sleep(RELAY_GRANT_REFRESH_RETRY) => {}
+                () = shutdown.cancelled() => return,
+            }
+        }
+    })
 }
 
 async fn send_bye_frame(
@@ -2212,16 +2364,22 @@ impl PeerSession {
                 session: peer.bind_identity.session.clone(),
             },
         ));
-        let retention = Arc::new(LedgerRetention::new(
+        let reachability = Arc::new(LedgerReachability::new(
+            Arc::clone(&self.shared.store),
+            fingerprint.clone(),
+        ));
+        let retention = Arc::new(LedgerRetention::with_reachability(
             Arc::clone(&self.shared.store),
             fingerprint.clone(),
             peer.ledger_retention_grace_ms,
+            Arc::clone(&reachability),
         ));
         let admission: Arc<dyn EffectAdmission> = if self.negotiated.peer_supports_effects() {
-            Arc::new(LedgerAdmission::new(
+            Arc::new(LedgerAdmission::with_reachability(
                 Arc::clone(&self.shared.store),
                 peer.max_ledger_rows_per_peer,
                 peer.max_ledger_bytes_per_peer,
+                Arc::clone(&reachability),
             ))
         } else {
             Arc::new(RingAdmission::new())
@@ -2319,6 +2477,7 @@ impl PeerSession {
 
         // §9 serving-side teardown remains per-session; peer-link origin state
         // is torn down by ConnectionManager after it classifies the close.
+        retention.close_reachable_time();
         forwarder.shutdown();
         close_reason
     }
@@ -3322,7 +3481,7 @@ mod tests {
     use fed_core::{
         frame::{parse_header, FrameAssembler},
         identity::DeviceKeypair,
-        rdv::DecimalString,
+        rdv::{DecimalString, PipeSide, RelayGrant},
         session::{exchange_hello, FEATURE_EFFECTS_V1},
         transport::{initiate, respond, NoiseSession, WsCarrier},
     };
@@ -3949,6 +4108,7 @@ mod tests {
             task: close_task(driver, events),
             carrier: CarrierKind::Tcp,
             negotiated,
+            _relay_refresh_task: None,
         }
     }
 
@@ -4112,6 +4272,69 @@ mod tests {
             choose_session_winner(&box_active, &laptop_to_box).unwrap(),
             SessionWinner::Second
         );
+    }
+
+    #[test]
+    fn relay_grant_refresh_schedules_before_shorter_lifetime() {
+        let timing = RelayGrantTiming {
+            issued_at_ms: 1_000,
+            expires_at_ms: 1_000 + RELAY_PIPE_IDLE_RETIRE_MS * 2,
+        };
+        assert!(
+            relay_grant_refresh_due_ms(timing) < timing.issued_at_ms + RELAY_PIPE_IDLE_RETIRE_MS,
+            "refresh must happen before the relay pipe's idle-retire window when it is shorter than the grant lifetime"
+        );
+
+        let short_grant = RelayGrantTiming {
+            issued_at_ms: 5_000,
+            expires_at_ms: 65_000,
+        };
+        assert!(relay_grant_refresh_due_ms(short_grant) < short_grant.expires_at_ms);
+    }
+
+    #[tokio::test]
+    async fn relay_grant_refresh_requests_control_before_expiry() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (control, mut requests) = crate::rdv_relay::relay_control_channel();
+        let shutdown = CancellationToken::new();
+        let now = unix_now_ms();
+        let task = spawn_relay_grant_refresh(
+            peer,
+            "relay-peer".to_string(),
+            control,
+            RelayGrantTiming {
+                issued_at_ms: now,
+                expires_at_ms: now + 1,
+            },
+            shutdown.clone(),
+        );
+
+        let request = timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("refresh relay_open should be requested before expiry")
+            .expect("relay request channel should stay open");
+        assert_eq!(request.peer, peer);
+        request
+            .response
+            .send(Ok(RelayGrantTicket {
+                account_id: "acct".to_string(),
+                grant: RelayGrant {
+                    server_seq: DecimalString::from(7),
+                    pipe_id: "pipe-refresh".to_string(),
+                    relay_url: "wss://relay.example/v1/pipe/pipe-refresh".to_string(),
+                    pipe_token: "token".to_string(),
+                    side: PipeSide::A,
+                    peer: peer.to_hex(),
+                    issued_at_ms: DecimalString::from(now + 1),
+                    expires_at_ms: DecimalString::from(now + 60_000),
+                },
+            }))
+            .unwrap();
+        shutdown.cancel();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("refresh task should observe shutdown")
+            .unwrap();
     }
 
     #[test]
@@ -4344,6 +4567,68 @@ mod tests {
         task.abort();
         let _ = task.await;
         harness.outbound.lock().await.remove(&effect);
+        harness.cleanup();
+    }
+
+    #[test]
+    fn non_dormant_reconnect_recovery_is_synchronous_after_first_session() {
+        assert_eq!(
+            activation_recovery_for_next_session(false),
+            ActivationRecovery::Background,
+            "first connect must stay immediate because this run has no prior session to reconcile"
+        );
+        assert_eq!(
+            activation_recovery_for_next_session(true),
+            ActivationRecovery::SynchronousReconnect,
+            "a non-dormant reconnect must replay recovery before startup traffic"
+        );
+        assert!(ActivationRecovery::SynchronousReconnect.is_synchronous());
+    }
+
+    // This unit test drives reconcile_peer directly: it proves that recovery
+    // emits an effect_status query for a sent-without-outcome row and settles on
+    // the answer. It does NOT prove that PeerSession::run holds catalog/call
+    // traffic behind the SynchronousReconnect startup barrier; that ordering
+    // path needs Shared plus a live daemon and is covered by the H
+    // settle-on-reconnect drill.
+    #[tokio::test]
+    async fn reconcile_peer_emits_effect_status_query_for_unsettled_rows() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let pump = spawn_status_result_pump(
+            harness.events.take().expect("events not yet taken"),
+            Arc::clone(&pending),
+        );
+        let recovery_effect = insert_sent_effect(&harness, 99);
+
+        let recovery = tokio::spawn(reconcile_peer(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            harness.handle.clone(),
+            Arc::clone(&pending),
+        ));
+        let query = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            query.header,
+            FedHeader::EffectStatus { effect: ref queried } if queried == &recovery_effect
+        ));
+
+        send_not_found_status(&mut harness, &recovery_effect, true).await;
+        timeout(Duration::from_secs(1), recovery)
+            .await
+            .expect("recovery should finish")
+            .unwrap();
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&recovery_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "not_sent",
+            "a complete NotFound answer should settle the recovered row"
+        );
+        pump.abort();
         harness.cleanup();
     }
 

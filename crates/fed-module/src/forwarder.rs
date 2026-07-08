@@ -1613,6 +1613,7 @@ mod tests {
                     high_water_seq: Some(1),
                     expired_floor_seq: Some(1),
                     confirmed_watermark_seq: Some(1),
+                    ..LedgerMeta::default()
                 },
             )
             .unwrap();
