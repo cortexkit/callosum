@@ -3,6 +3,8 @@ use std::{
     time::Instant,
 };
 
+use cortexkit_store::StoreError;
+
 use crate::{
     forwarder::{AdmissionDecision, EffectAdmission, InboundCall, RingAdmission},
     store::{FedStore, LedgerAnswer},
@@ -10,9 +12,9 @@ use crate::{
 
 /// Per-peer accumulator for time when a serving ledger is reachable.
 ///
-/// The clock advances only while its owning session is active. Callers checkpoint
-/// it before durable ledger writes so each row is stamped at the reachable-time
-/// value that was current when the row was admitted or recorded.
+/// The clock advances only while its owning session is active. Ledger writes can
+/// accrue the elapsed time in their own transaction so each row is stamped at the
+/// reachable-time value that was current when it was admitted or recorded.
 pub struct LedgerReachability {
     store: Arc<FedStore>,
     peer_fp: String,
@@ -34,6 +36,26 @@ impl LedgerReachability {
                 last_accounted: Instant::now(),
             }),
         }
+    }
+
+    /// Run a ledger write with elapsed reachable time while holding the per-peer clock lock.
+    /// The accounted instant advances only after the write commits successfully.
+    pub fn accrue_within<T>(
+        &self,
+        f: impl FnOnce(u64) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let elapsed_ms = if state.active {
+            now.duration_since(state.last_accounted).as_millis() as u64
+        } else {
+            0
+        };
+        let result = f(elapsed_ms);
+        if result.is_ok() && elapsed_ms > 0 {
+            state.last_accounted = now;
+        }
+        result
     }
 
     pub fn checkpoint(&self) {
@@ -315,17 +337,18 @@ impl EffectAdmission for LedgerAdmission {
         if !matches!(call.mutating, Some(true)) {
             return Ok(());
         }
-        if let Some(reachability) = &self.reachability {
-            reachability.checkpoint();
-        }
-        self.store
-            .ledger_admit(peer_fp, &call.effect)
-            .map_err(|error| {
-                format!(
-                    "serving ledger admission write failed for {}:{}: {error}",
-                    call.effect.incarnation, call.effect.seq
-                )
-            })
+        let result = if let Some(reachability) = &self.reachability {
+            reachability
+                .accrue_within(|delta| self.store.ledger_admit(peer_fp, &call.effect, delta))
+        } else {
+            self.store.ledger_admit(peer_fp, &call.effect, 0)
+        };
+        result.map_err(|error| {
+            format!(
+                "serving ledger admission write failed for {}:{}: {error}",
+                call.effect.incarnation, call.effect.seq
+            )
+        })
     }
 
     fn settle(
@@ -336,17 +359,21 @@ impl EffectAdmission for LedgerAdmission {
         body: &[u8],
     ) -> Result<(), String> {
         if matches!(call.mutating, Some(true)) {
-            if let Some(reachability) = &self.reachability {
-                reachability.checkpoint();
-            }
-            self.store
-                .ledger_record(peer_fp, &call.effect, outcome_kind, body)
-                .map_err(|error| {
-                    format!(
-                        "serving ledger outcome write failed for {}:{}: {error}",
-                        call.effect.incarnation, call.effect.seq
-                    )
+            let result = if let Some(reachability) = &self.reachability {
+                reachability.accrue_within(|delta| {
+                    self.store
+                        .ledger_record(peer_fp, &call.effect, outcome_kind, body, delta)
                 })
+            } else {
+                self.store
+                    .ledger_record(peer_fp, &call.effect, outcome_kind, body, 0)
+            };
+            result.map_err(|error| {
+                format!(
+                    "serving ledger outcome write failed for {}:{}: {error}",
+                    call.effect.incarnation, call.effect.seq
+                )
+            })
         } else {
             self.inner
                 .settle(peer_fp, call, outcome_kind, body)

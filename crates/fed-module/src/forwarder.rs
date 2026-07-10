@@ -1601,9 +1601,9 @@ mod tests {
         let recorded_body = br#"{  "answer" : true }"#.to_vec();
         let effect = effect(1);
 
-        store.ledger_admit("fp", &effect).unwrap();
+        store.ledger_admit("fp", &effect, 0).unwrap();
         store
-            .ledger_record("fp", &effect, "response", &recorded_body)
+            .ledger_record("fp", &effect, "response", &recorded_body, 0)
             .unwrap();
         store
             .ledger_meta_set(
@@ -1644,9 +1644,9 @@ mod tests {
         let (store, dir) = temp_store("ledger-expired");
         let effect = effect(3);
 
-        store.ledger_admit("fp", &effect).unwrap();
+        store.ledger_admit("fp", &effect, 0).unwrap();
         store
-            .ledger_record("fp", &effect, "response", b"ok")
+            .ledger_record("fp", &effect, "response", b"ok", 0)
             .unwrap();
         store
             .ledger_note_confirmed_watermark("fp", &effect)
@@ -1680,9 +1680,9 @@ mod tests {
         let (store, dir) = temp_store("ledger-fence");
         let high_water = effect(5);
 
-        store.ledger_admit("fp", &high_water).unwrap();
+        store.ledger_admit("fp", &high_water, 0).unwrap();
         store
-            .ledger_record("fp", &high_water, "response", b"ok")
+            .ledger_record("fp", &high_water, "response", b"ok", 0)
             .unwrap();
 
         let (fwd, mut rx) = ledger_forwarder(
@@ -1997,9 +1997,9 @@ mod tests {
         )));
         let (store, dir) = temp_store("ledger-incarnation");
         let old_effect = effect(1);
-        store.ledger_admit("fp", &old_effect).unwrap();
+        store.ledger_admit("fp", &old_effect, 0).unwrap();
         store
-            .ledger_record("fp", &old_effect, "response", b"old-incarnation")
+            .ledger_record("fp", &old_effect, "response", b"old-incarnation", 0)
             .unwrap();
 
         let (fwd, mut rx) = ledger_forwarder(

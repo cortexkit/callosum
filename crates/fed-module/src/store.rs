@@ -815,9 +815,15 @@ impl FedStore {
     }
 
     /// Durable admitted row before serving-side dispatch.
-    pub fn ledger_admit(&self, peer_fp: &str, effect: &EffectRef) -> Result<(), StoreError> {
+    pub fn ledger_admit(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        reachable_delta_ms: u64,
+    ) -> Result<(), StoreError> {
         let admitted_ms = now_unix_ms();
         with_write_transaction(&self.store, |conn| {
+            accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
             let mut meta =
                 query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
             meta.high_water_seq = Some(
@@ -848,9 +854,11 @@ impl FedStore {
         effect: &EffectRef,
         kind: &str,
         body: &[u8],
+        reachable_delta_ms: u64,
     ) -> Result<(), StoreError> {
         let recorded_ms = now_unix_ms();
-        self.store.with_conn(|conn| {
+        with_write_transaction(&self.store, |conn| {
+            accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
             let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
             let changed = conn.execute(
                 "UPDATE dedup_ledger
@@ -972,15 +980,8 @@ impl FedStore {
         if reachable_ms == 0 {
             return Ok(());
         }
-        self.store.with_conn(|conn| {
-            conn.execute(
-                "UPDATE ledger_meta
-                 SET reachable_time_ms = reachable_time_ms + ?2
-                 WHERE peer_fp = ?1",
-                rusqlite::params![peer_fp, reachable_ms as i64],
-            )?;
-            Ok(())
-        })
+        self.store
+            .with_conn(|conn| accrue_ledger_reachable_time(conn, peer_fp, reachable_ms))
     }
 
     /// Prune rows the watermark and reachable-time grace have both released,
@@ -998,41 +999,35 @@ impl FedStore {
                 return Ok(None);
             }
             let cutoff_reachable_ms = meta.reachable_time_ms - retention_grace_ms;
-            let pruned_high: Option<u64> = conn.query_row(
-                "SELECT MAX(seq) FROM dedup_ledger
-                 WHERE peer_fp = ?1
-                   AND incarnation = ?2
-                   AND seq <= ?3
-                   AND state IN ('recorded', 'admitted')
-                   AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4",
-                rusqlite::params![
-                    peer_fp,
-                    incarnation,
-                    up_to_seq as i64,
-                    cutoff_reachable_ms as i64,
-                ],
-                |row| {
-                    row.get::<_, Option<i64>>(0)
-                        .map(|value| value.map(|seq| seq as u64))
-                },
-            )?;
+            let pruned_high = {
+                let mut statement = conn.prepare(
+                    "DELETE FROM dedup_ledger
+                     WHERE peer_fp = ?1
+                       AND incarnation = ?2
+                       AND seq <= ?3
+                       AND state IN ('recorded', 'admitted')
+                       AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
+                     RETURNING seq",
+                )?;
+                let deleted = statement.query_map(
+                    rusqlite::params![
+                        peer_fp,
+                        incarnation,
+                        up_to_seq as i64,
+                        cutoff_reachable_ms as i64,
+                    ],
+                    |row| row.get::<_, i64>(0).map(|seq| seq as u64),
+                )?;
+                let mut pruned_high: Option<u64> = None;
+                for seq in deleted {
+                    let seq = seq?;
+                    pruned_high = Some(pruned_high.map_or(seq, |high| high.max(seq)));
+                }
+                pruned_high
+            };
             let Some(pruned_high) = pruned_high else {
                 return Ok(None);
             };
-            conn.execute(
-                "DELETE FROM dedup_ledger
-                 WHERE peer_fp = ?1
-                   AND incarnation = ?2
-                   AND seq <= ?3
-                   AND state IN ('recorded', 'admitted')
-                   AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4",
-                rusqlite::params![
-                    peer_fp,
-                    incarnation,
-                    up_to_seq as i64,
-                    cutoff_reachable_ms as i64,
-                ],
-            )?;
             meta.expired_floor_seq = Some(
                 meta.expired_floor_seq
                     .map_or(pruned_high, |floor| floor.max(pruned_high)),
@@ -1073,6 +1068,22 @@ where
             }
         }
     })
+}
+
+fn accrue_ledger_reachable_time(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    reachable_delta_ms: u64,
+) -> rusqlite::Result<()> {
+    if reachable_delta_ms > 0 {
+        conn.execute(
+            "UPDATE ledger_meta
+             SET reachable_time_ms = reachable_time_ms + ?2
+             WHERE peer_fp = ?1",
+            rusqlite::params![peer_fp, reachable_delta_ms as i64],
+        )?;
+    }
+    Ok(())
 }
 
 fn query_ledger_meta(
@@ -1672,7 +1683,7 @@ mod tests {
 
         {
             let store = FedStore::open(&desc).unwrap();
-            store.ledger_admit("peer-a", &effect).unwrap();
+            store.ledger_admit("peer-a", &effect, 0).unwrap();
         }
 
         let store = FedStore::open(&desc).unwrap();
@@ -1691,6 +1702,175 @@ mod tests {
     }
 
     #[test]
+    fn ledger_writes_stamp_post_accrual_reachable_time() {
+        let dir = temp_dir("ledger-reachable-stamps");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-stamps";
+        let effect = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
+            seq: 1,
+        };
+        store
+            .ledger_meta_set(
+                peer_fp,
+                &effect.incarnation,
+                &LedgerMeta {
+                    reachable_time_ms: 10,
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+
+        store.ledger_admit(peer_fp, &effect, 7).unwrap();
+        let admitted_stamp = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admitted_reachable_ms FROM dedup_ledger
+                     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                    |row| row.get::<_, i64>(0).map(|value| value as u64),
+                )
+            })
+            .unwrap();
+        assert_eq!(admitted_stamp, 17);
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            17
+        );
+
+        store
+            .ledger_record(peer_fp, &effect, "response", b"ok", 5)
+            .unwrap();
+        let (admitted_stamp, recorded_stamp) = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT admitted_reachable_ms, recorded_reachable_ms FROM dedup_ledger
+                     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                    |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+                )
+            })
+            .unwrap();
+        assert_eq!((admitted_stamp, recorded_stamp), (17, 22));
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            22
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ledger_admit_accrues_reachable_time_for_every_incarnation() {
+        let dir = temp_dir("ledger-all-incarnations-accrual");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-incarnations";
+        let inc_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let inc_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        store
+            .ledger_meta_set(
+                peer_fp,
+                inc_a,
+                &LedgerMeta {
+                    reachable_time_ms: 11,
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .ledger_meta_set(
+                peer_fp,
+                inc_b,
+                &LedgerMeta {
+                    reachable_time_ms: 23,
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+
+        store
+            .ledger_admit(
+                peer_fp,
+                &EffectRef {
+                    incarnation: inc_b.to_string(),
+                    seq: 1,
+                },
+                7,
+            )
+            .unwrap();
+
+        // This assertion fails if admission accrues time only for the effect's incarnation.
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, inc_a)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            18
+        );
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, inc_b)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            30
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn admit_reachability_and_row_write_share_one_transaction() {
+        let dir = temp_dir("ledger-admit-transaction");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-transaction";
+        let effect = EffectRef {
+            incarnation: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_string(),
+            seq: 1,
+        };
+        store
+            .ledger_meta_set(
+                peer_fp,
+                &effect.incarnation,
+                &LedgerMeta {
+                    reachable_time_ms: 4,
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+        store.ledger_admit(peer_fp, &effect, 6).unwrap();
+
+        // The duplicate insert fails after accrual begins. An unchanged metadata value is
+        // the observable proxy for both writes sharing one transaction boundary; a separately
+        // committed accrual would leave the value at 19.
+        assert!(store.ledger_admit(peer_fp, &effect, 9).is_err());
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            10
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn watermark_pruning_advances_the_floor_and_regressions_are_ignored_per_incarnation() {
         let dir = temp_dir("ledger-watermark");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -1701,9 +1881,9 @@ mod tests {
             seq: 1,
         };
 
-        store.ledger_admit("peer-a", &a1).unwrap();
+        store.ledger_admit("peer-a", &a1, 0).unwrap();
         store
-            .ledger_record("peer-a", &a1, "response", b"ok")
+            .ledger_record("peer-a", &a1, "response", b"ok", 0)
             .unwrap();
         store
             .ledger_note_confirmed_watermark("peer-a", &a1)
@@ -1765,9 +1945,9 @@ mod tests {
             seq: 1,
         };
         let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
-        store.ledger_admit(peer_fp, &effect).unwrap();
+        store.ledger_admit(peer_fp, &effect, 0).unwrap();
         store
-            .ledger_record(peer_fp, &effect, "response", b"durable")
+            .ledger_record(peer_fp, &effect, "response", b"durable", 0)
             .unwrap();
         store
             .ledger_note_confirmed_watermark(peer_fp, &effect)
@@ -1877,9 +2057,9 @@ mod tests {
     // RUN THIS ON THE SERVING HARDWARE, NOT A macOS DEV MACHINE. fsync cost is
     // filesystem/OS-specific: on a Linux ext4 serving disk a WAL+FULL commit is
     // ~1.5ms; on macOS (fullfsync off by default) the SAME commit is ~0.1ms. The
-    // macOS number (full 6-commit path ~0.6ms) would falsely say "the ledger is
-    // free"; the Linux number (full path ~8.8ms p50 / 11.6ms p90) matches the real
-    // ~9-11ms mutating premium over pure reads. Measure where the code runs.
+    // macOS number for the previous six-commit path (~0.6ms) would falsely say
+    // "the ledger is free"; the Linux number (~8.8ms p50 / 11.6ms p90) matches the
+    // observed ~9-11ms mutating premium over pure reads. Measure where the code runs.
     #[test]
     #[ignore]
     fn measure_commit_fsync_cost() {
@@ -1927,7 +2107,16 @@ mod tests {
 
         // One autocommit UPDATE that dirties a page = one WAL+FULL commit (this is
         // exactly the reachability checkpoint's shape). Seed a meta row first.
-        store.ledger_admit(peer, &EffectRef { incarnation: incarnation.clone(), seq: 0 }).unwrap();
+        store
+            .ledger_admit(
+                peer,
+                &EffectRef {
+                    incarnation: incarnation.clone(),
+                    seq: 0,
+                },
+                0,
+            )
+            .unwrap();
         let mut accrue_us = Vec::new();
         for i in 0..(n + warmup) {
             let t = Instant::now();
@@ -1940,20 +2129,28 @@ mod tests {
         // ledger_admit: BEGIN IMMEDIATE + INSERT dedup + upsert meta, one COMMIT.
         let mut admit_us = Vec::new();
         for seq in 1..=(n + warmup) {
-            let effect = EffectRef { incarnation: incarnation.clone(), seq };
+            let effect = EffectRef {
+                incarnation: incarnation.clone(),
+                seq,
+            };
             let t = Instant::now();
-            store.ledger_admit(peer, &effect).unwrap();
+            store.ledger_admit(peer, &effect, 0).unwrap();
             if seq > warmup {
                 admit_us.push(t.elapsed().as_micros());
             }
         }
 
-        // ledger_record: bare with_conn UPDATE, one autocommit COMMIT.
+        // ledger_record: BEGIN IMMEDIATE + UPDATE, one COMMIT.
         let mut record_us = Vec::new();
         for seq in 1..=(n + warmup) {
-            let effect = EffectRef { incarnation: incarnation.clone(), seq };
+            let effect = EffectRef {
+                incarnation: incarnation.clone(),
+                seq,
+            };
             let t = Instant::now();
-            store.ledger_record(peer, &effect, "response", b"ok").unwrap();
+            store
+                .ledger_record(peer, &effect, "response", b"ok", 0)
+                .unwrap();
             if seq > warmup {
                 record_us.push(t.elapsed().as_micros());
             }
@@ -1980,30 +2177,43 @@ mod tests {
             }
         }
 
-        // Full serving mutating call: the exact 6-commit sequence the forwarder
-        // runs per ledgered call (accrue + admit + audit_allowed before dispatch,
-        // then accrue + record + audit_settled before the terminal reply).
+        // Full serving mutating call: the exact four-commit sequence the forwarder
+        // runs per ledgered call (admit-with-accrual + audit_allowed before dispatch,
+        // then record-with-accrual + audit_settled before the terminal reply).
         let mut full_us = Vec::new();
         for seq in (n + warmup + 1)..=(2 * (n + warmup)) {
-            let effect = EffectRef { incarnation: incarnation.clone(), seq };
+            let effect = EffectRef {
+                incarnation: incarnation.clone(),
+                seq,
+            };
             let allowed = AuditEvent {
-                ts_unix_ms: now_unix_ms(), peer_fingerprint: peer.to_string(),
-                incarnation: incarnation.clone(), seq, module: "remote".to_string(),
-                tool: "edit".to_string(), decision: "allowed".to_string(),
-                outcome: None, duration_ms: None,
+                ts_unix_ms: now_unix_ms(),
+                peer_fingerprint: peer.to_string(),
+                incarnation: incarnation.clone(),
+                seq,
+                module: "remote".to_string(),
+                tool: "edit".to_string(),
+                decision: "allowed".to_string(),
+                outcome: None,
+                duration_ms: None,
             };
             let settled = AuditEvent {
-                ts_unix_ms: now_unix_ms(), peer_fingerprint: peer.to_string(),
-                incarnation: incarnation.clone(), seq, module: "remote".to_string(),
-                tool: "edit".to_string(), decision: "settled".to_string(),
-                outcome: Some("response".to_string()), duration_ms: Some(3),
+                ts_unix_ms: now_unix_ms(),
+                peer_fingerprint: peer.to_string(),
+                incarnation: incarnation.clone(),
+                seq,
+                module: "remote".to_string(),
+                tool: "edit".to_string(),
+                decision: "settled".to_string(),
+                outcome: Some("response".to_string()),
+                duration_ms: Some(3),
             };
             let t = Instant::now();
-            store.ledger_accrue_reachable_time(peer, 1).unwrap();
-            store.ledger_admit(peer, &effect).unwrap();
+            store.ledger_admit(peer, &effect, 1).unwrap();
             store.append_audit(&allowed).unwrap();
-            store.ledger_accrue_reachable_time(peer, 1).unwrap();
-            store.ledger_record(peer, &effect, "response", b"ok").unwrap();
+            store
+                .ledger_record(peer, &effect, "response", b"ok", 1)
+                .unwrap();
             store.append_audit(&settled).unwrap();
             if seq > n + 2 * warmup {
                 full_us.push(t.elapsed().as_micros());
@@ -2016,8 +2226,8 @@ mod tests {
         report("ledger_admit (1 commit)", admit_us);
         report("ledger_record (1 commit)", record_us);
         report("append_audit (1 commit)", audit_us);
-        report("FULL mutating call (6 commits)", full_us);
-        println!("=== if 1-commit ~= premium/6 and FULL ~= premium, fsync is the cost; else it is not ===\n");
+        report("FULL mutating call (4 commits)", full_us);
+        println!("=== if 1-commit ~= premium/4 and FULL ~= premium, fsync is the cost; else it is not ===\n");
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();

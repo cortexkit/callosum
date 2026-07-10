@@ -4763,9 +4763,9 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 1,
         };
-        store.ledger_admit(peer_fp, &recorded).unwrap();
+        store.ledger_admit(peer_fp, &recorded, 0).unwrap();
         store
-            .ledger_record(peer_fp, &recorded, "response", b"recorded-body")
+            .ledger_record(peer_fp, &recorded, "response", b"recorded-body", 0)
             .unwrap();
 
         let (header_json, body) = effect_status_answer(&store, peer_fp, &recorded, 100);
@@ -4812,7 +4812,7 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 3,
         };
-        store.ledger_admit(peer_fp, &orphan).unwrap();
+        store.ledger_admit(peer_fp, &orphan, 0).unwrap();
         let (header_json, body) = effect_status_answer(&store, peer_fp, &orphan, 100);
         assert!(body.is_empty());
         assert!(matches!(
