@@ -1,12 +1,12 @@
-//! The InterSUBC federation module binary.
+//! The InterSUBC federation module binary (`ck-fed`).
 //!
-//! Supervised module mode (default, `--subc <connection-file>` from the
-//! daemon): registers as `subc-federation`, opens the managed store from
-//! HELLO_ACK, loads the profile from `FED_PROFILE`, and runs the WAN endpoint
-//! + peer runtimes.
-//!
-//! `fed-module init <device-key-path>` remains as a one-release alias for
-//! `fed-cli keygen <device-key-path>` and prints a deprecation warning.
+//! One binary, two roles by argv:
+//! - Serve mode (`--subc <connection-file>`, how subc supervises it): registers
+//!   as `subc-federation`, opens the managed store from HELLO_ACK, loads the
+//!   profile from `FED_PROFILE`, and runs the WAN endpoint + peer runtimes.
+//! - CLI mode (any invocation without `--subc`): the operator CLI in
+//!   [`fed_module::cli`], reached directly as `ck-fed <cmd>` or transparently
+//!   through the `ck fed <cmd>` umbrella dispatch.
 
 #![forbid(unsafe_code)]
 
@@ -40,23 +40,25 @@ const MODULE_ID: &str = "subc-federation";
 const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
 
 fn main() -> ExitCode {
-    // Connection-lifecycle observability: the runtime logs control-WS,
-    // discovery, dial, and session events via the `log` facade. Without a
-    // backend these vanish, leaving an operator blind to why a peer will not
-    // connect. Default to `info` so a supervised daemon is observable out of
-    // the box; `RUST_LOG` overrides (e.g. `fed_module=debug`). CLI subcommands
-    // print to stdout directly and do not need it, but initializing once here
-    // is harmless for them.
+    // This one binary plays both roles by argv. subc supervises it with
+    // `--subc <connection-file>` (serve mode); any other invocation is the
+    // operator CLI (`ck-fed <cmd>` directly, or transparently via the `ck fed`
+    // umbrella dispatch). `--subc` is exclusively the supervision flag — no CLI
+    // subcommand accepts it and subc always passes it — so its presence is a
+    // safe serve-vs-CLI discriminator.
+    if parse_subc_arg().is_none() {
+        return cli::run_from_env();
+    }
+
+    // Serve mode only: the runtime logs control-WS, discovery, dial, and
+    // session events via the `log` facade; default to `info` so a supervised
+    // daemon is observable out of the box (`RUST_LOG` overrides). The CLI does
+    // not init a backend, keeping its stdout/stderr clean for operators.
     let _ = env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,fed_module=debug"),
     )
     .format_timestamp_millis()
     .try_init();
-
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if args.first().and_then(|a| a.to_str()) == Some("init") {
-        return cli::run_init_alias(args.get(1).map(PathBuf::from));
-    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -65,7 +67,7 @@ fn main() -> ExitCode {
     match runtime.block_on(run_module()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("fed-module: {e}");
+            eprintln!("ck-fed: {e}");
             ExitCode::FAILURE
         }
     }

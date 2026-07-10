@@ -677,7 +677,7 @@ pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
         })
     } else {
         Err(format!(
-            "rendezvous token '{}' is missing account_signing_key; rerun fed-cli login",
+            "rendezvous token '{}' is missing account_signing_key; rerun ck fed login",
             path.display()
         ))
     }

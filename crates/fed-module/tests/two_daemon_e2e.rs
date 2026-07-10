@@ -146,13 +146,13 @@ async fn start_daemon(subc_core: &Path, label: &str, subc_jsonc: Value) -> Daemo
     }
 }
 
-/// Run `fed-module init` and return (public_key_hex, fingerprint).
+/// Run `ck-fed keygen` and return (public_key_hex, fingerprint).
 fn fed_init(key_path: &Path) -> (String, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_fed-module"))
-        .args(["init"])
+        .args(["keygen"])
         .arg(key_path)
         .output()
-        .expect("run fed-module init");
+        .expect("run ck-fed keygen");
     assert!(
         out.status.success(),
         "fed init failed: {}",

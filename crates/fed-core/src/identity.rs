@@ -20,7 +20,7 @@ const VERIFY_CODE_DIGITS_PER_GROUP: usize = 5;
 const VERIFY_CODE_DIGITS: usize = VERIFY_CODE_GROUPS * VERIFY_CODE_DIGITS_PER_GROUP;
 const VERIFY_CODE_MODULUS: u128 = 1_000_000_000_000_000_000_000_000_000_000;
 const VERIFY_CODE_DOMAIN: &[u8] = b"fed-verify-v1";
-const CLOUD_KEY_UPGRADE_HINT: &str = "fed-cli key upgrade <device-key-path>";
+const CLOUD_KEY_UPGRADE_HINT: &str = "ck fed key upgrade <device-key-path>";
 
 /// A peer's authoritative identity: its 32-byte X25519 static public key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -204,7 +204,7 @@ pub struct DeviceKeypair {
 }
 
 impl DeviceKeypair {
-    /// Generate a fresh keypair using snow's key generator (used by `fed-cli keygen` and the `fed-module init` compatibility alias).
+    /// Generate a fresh keypair using snow's key generator (used by `ck fed keygen`).
     pub fn generate() -> Result<Self, IdentityError> {
         let keypair = snow::Builder::new(
             crate::transport::NOISE_PATTERN

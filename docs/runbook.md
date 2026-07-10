@@ -14,15 +14,21 @@ modules it will expose. Build from the pinned commits:
 # in subconscious/
 cargo build --release --bin subc-core            # both machines
 # in subc-federation/
-cargo build --release -p fed-module --bin fed-module --bin fed-cli  # both machines
+cargo build --release -p fed-module --bin fed-module   # both machines
 
-# Stage the supervised daemon under the fleet ck-* name (Activity Monitor / Task
-# Manager group every subc-supervised binary by a "ck-" prefix). The Cargo bin
-# stays "fed-module" (its name is load-bearing via CARGO_BIN_EXE_fed-module in
-# the e2e/WAN harnesses); only the INSTALLED filename subc supervises is renamed.
-# fed-cli is an operator CLI, not subc-supervised, so it keeps its name.
-cp target/release/fed-module target/release/ck-fed   # or: ln -sf fed-module target/release/ck-fed
+# One binary, two roles by argv: subc supervises it with `--subc` (serve mode);
+# any other invocation is the operator CLI. Install it to the fleet bin dir
+# under the ck-* name, which is where both the `ck` umbrella dispatch discovers
+# it AND subc.jsonc's program path points. The Cargo bin stays "fed-module"
+# (load-bearing via CARGO_BIN_EXE_fed-module in the e2e/WAN harnesses); only the
+# installed filename is ck-fed. In dogfood, symlink to the repo build:
+mkdir -p ~/.local/share/cortexkit/bin
+ln -sf "$PWD/target/release/fed-module" ~/.local/share/cortexkit/bin/ck-fed
 ```
+
+The operator CLI is reached as `ck fed <cmd>` (the umbrella `ck` transparently
+execs `ck-fed <cmd>`) or as `ck-fed <cmd>` directly. This runbook uses the
+`ck fed` form; before the umbrella `ck` ships, run `ck-fed <cmd>` directly.
 
 The workspaces path-dep each other as siblings (`../subconscious`,
 `../commons`); keep that layout when building on a fresh box.
@@ -32,19 +38,18 @@ The workspaces path-dep each other as siblings (`../subconscious`,
 One keypair per machine, generated where it will live and never copied:
 
 ```sh
-fed-cli keygen /etc/fed/device.key
+ck fed keygen /etc/fed/device.key
 # prints:
 #   public_key_hex: <64 hex>   ← paste into the OTHER machine's profile
 #   fingerprint:    <32 hex>   ← appears in fed:<fp>:<module> ids
 ```
 
 The key file is written `0600`. Losing it is identity loss: peers pin the
-public key, so a new key means re-exchanging profiles. `fed-module init` is a
-one-release alias for `fed-cli keygen` and prints a deprecation warning.
+public key, so a new key means re-exchanging profiles.
 
 ## 3. Profiles + manual verification
 
-`fed-cli` mutates plain JSON profiles on disk, then validates the result by
+`ck fed` mutates plain JSON profiles on disk, then validates the result by
 parsing it back through the real profile loader before replacing the file.
 
 1. Create the serving profile on the serving machine. The first `add-peer` on a
@@ -52,7 +57,7 @@ parsing it back through the real profile loader before replacing the file.
    seeds `listen_addr: 0.0.0.0:7841` so this side can accept inbound sessions.
 
 ```sh
-fed-cli add-peer /etc/fed/serving-profile.json \
+ck fed add-peer /etc/fed/serving-profile.json \
   --device-key /etc/fed/device.key \
   --name laptop \
   --pubkey <laptop public_key_hex>
@@ -62,7 +67,7 @@ fed-cli add-peer /etc/fed/serving-profile.json \
    makes this profile dial the serving side.
 
 ```sh
-fed-cli add-peer ~/.config/fed/origin-profile.json \
+ck fed add-peer ~/.config/fed/origin-profile.json \
   --device-key ~/.config/fed/device.key \
   --name box \
   --pubkey <box public_key_hex> \
@@ -73,8 +78,8 @@ fed-cli add-peer ~/.config/fed/origin-profile.json \
    must print the same 6×5-digit code.
 
 ```sh
-fed-cli verify-code /etc/fed/serving-profile.json --peer laptop
-fed-cli verify-code ~/.config/fed/origin-profile.json --peer box
+ck fed verify-code /etc/fed/serving-profile.json --peer laptop
+ck fed verify-code ~/.config/fed/origin-profile.json --peer box
 ```
 
 A swapped-key simulation is the MITM drill: if either profile pins the wrong
@@ -85,15 +90,15 @@ operators resolve the mismatch.
    machines:
 
 ```sh
-fed-cli verify-code /etc/fed/serving-profile.json --peer laptop --confirm
-fed-cli verify-code ~/.config/fed/origin-profile.json --peer box --confirm
+ck fed verify-code /etc/fed/serving-profile.json --peer laptop --confirm
+ck fed verify-code ~/.config/fed/origin-profile.json --peer box --confirm
 ```
 
 5. Add exposure only after both peers are verified. Before confirmation,
-   `fed-cli expose add` exits 2 and refuses the mutation.
+   `ck fed expose add` exits 2 and refuses the mutation.
 
 ```sh
-fed-cli expose add /etc/fed/serving-profile.json \
+ck fed expose add /etc/fed/serving-profile.json \
   --peer laptop \
   --module stub \
   --tool stub_echo
@@ -116,7 +121,7 @@ routing state takes effect.
 
 ### Appendix — profiles are still plain JSON
 
-Profiles remain plain JSON files. `fed-cli` is a convenience + validation layer,
+Profiles remain plain JSON files. `ck fed` is a convenience + validation layer,
 not a second config format. If you need to inspect or hand-edit `listen_addr`,
 `bind_identity`, or an exposure list directly, do it in JSON and keep the file
 valid under `fed_core::profile::Profile::parse`.
@@ -132,7 +137,7 @@ Both machines run the fed-module supervised, with managed storage and the
   "storage": { "backend": "sqlite" },          // REQUIRED: fed-module refuses to run without managed storage
   "modules": {
     "subc-federation": {                       // module_id — unchanged; storage/lease/audit all key off this
-      "program": "/path/to/ck-fed",            // supervised binary = fleet ck-* name (what Activity Monitor shows)
+      "program": "~/.local/share/cortexkit/bin/ck-fed",  // fleet bin dir: same binary `ck fed` discovers
       "env": { "FED_PROFILE": "/path/to/profile.json" },
       "reserved": true,
       "reserved_prefixes": ["fed:"]            // P2: nobody else may register fed:* ids
@@ -282,10 +287,10 @@ exactly one `allowed`/`settled` pair and one `replayed`.
 Run against a deployed rendezvous Worker (dev: `subc-rendezvous-dev`, config
 `workers/rendezvous/wrangler.dev.jsonc`) plus the two-daemon rig. The rig here
 is the standing cloud test server and the laptop; both enroll under one dev account
-(`fed-cli enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
+(`ck fed enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
 The box has no IPv6 route the laptop can reach, so give the laptop's
 origin-profile the box peer a static `"address": "192.0.2.67:7841"` for a
-non-degenerate DIRECT baseline (hand-edit the JSON — `fed-cli add-peer` refuses
+non-degenerate DIRECT baseline (hand-edit the JSON — `ck fed add-peer` refuses
 to update an existing peer). Open the box's fed port for the direct baseline:
 `ufw allow 7841/tcp` (it is closed by default as a standing-asset precaution).
 

@@ -152,10 +152,10 @@ async fn start_daemon(subc_core: &Path, label: &str, subc_jsonc: Value) -> Daemo
 
 fn fed_init(key_path: &Path) -> (String, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_fed-module"))
-        .args(["init"])
+        .args(["keygen"])
         .arg(key_path)
         .output()
-        .expect("run fed-module init");
+        .expect("run ck-fed keygen");
     assert!(
         out.status.success(),
         "fed init failed: {}",

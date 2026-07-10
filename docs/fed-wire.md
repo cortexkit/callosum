@@ -398,7 +398,7 @@ A violation from an **authenticated** peer (oversize declared lengths, non-hello
 
 ## 13. Profile v1.5 (the config this protocol reads)
 
-Profiles are plain JSON files. `fed-cli` is a convenience + validation layer,
+Profiles are plain JSON files. `ck fed` is a convenience + validation layer,
 not a second config format; hand-authored files remain valid if they satisfy
 this section.
 
@@ -434,7 +434,7 @@ Validation and semantics:
 - **Profile load validation (fail-loud at startup):** a peer `public_key_hex` MUST decode to 32 bytes; the profile is REJECTED if any peer key equals this device's own public key (self-peering), duplicates another peer's key, or collides with another peer's **fingerprint**; X25519 low-order/small-subgroup points are rejected (the all-zero shared-secret check `snow` performs is required, not optional).
 - Deny-all default: a peer with no `expose` list can connect, exchange catalogs (receiving an **empty** snapshot from us), and call nothing. `expose` entries are structured objects, not delimited strings — no split-character ambiguity, and both fields are validated against the §7.1 identifier rules at load.
 - **Verified gate (both directions):** `verified: false` does NOT block Noise session establishment or keepalive. It only makes the exposure set behave as empty in both directions: (1) the serving side advertises no tools or management operations to that peer and refuses every forwarded call at the exposure boundary, and (2) the receiving side builds no `fed:<fp>:*` loopback providers from that peer's advertised snapshot.
-- The device private key never leaves `device_key_path` (I4); keygen is explicit (`fed-cli keygen`, with `fed-module init` as a compatibility alias), never implicit.
+- The device private key never leaves `device_key_path` (I4); keygen is explicit (`ck fed keygen`), never implicit.
 - Profile reload semantics (hot vs restart) are implementation-specific, not wire; on any exposure or verification change the serving side MUST enforce the new profile on the next catalog snapshot and the next call taken under that profile (§8.3's per-call check makes stale-catalog exploitation structurally impossible).
 - **Peer removal / key change is immediate revocation:** when a reload removes a peer or changes its pinned key, the fed-module MUST immediately close all sessions for the old key (no `bye` owed — the peer is no longer trusted), tear down every `fed:<fp>:*` loopback provider connection (consumers get GOODBYE), cancel serving-side in-flight effects from that peer, and forget its catalog/generation state. The old key never completes another handshake.
 
