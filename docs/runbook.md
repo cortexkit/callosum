@@ -15,6 +15,13 @@ modules it will expose. Build from the pinned commits:
 cargo build --release --bin subc-core            # both machines
 # in subc-federation/
 cargo build --release -p fed-module --bin fed-module --bin fed-cli  # both machines
+
+# Stage the supervised daemon under the fleet ck-* name (Activity Monitor / Task
+# Manager group every subc-supervised binary by a "ck-" prefix). The Cargo bin
+# stays "fed-module" (its name is load-bearing via CARGO_BIN_EXE_fed-module in
+# the e2e/WAN harnesses); only the INSTALLED filename subc supervises is renamed.
+# fed-cli is an operator CLI, not subc-supervised, so it keeps its name.
+cp target/release/fed-module target/release/ck-fed   # or: ln -sf fed-module target/release/ck-fed
 ```
 
 The workspaces path-dep each other as siblings (`../subconscious`,
@@ -124,8 +131,8 @@ Both machines run the fed-module supervised, with managed storage and the
   "version": 1,
   "storage": { "backend": "sqlite" },          // REQUIRED: fed-module refuses to run without managed storage
   "modules": {
-    "subc-federation": {
-      "program": "/path/to/fed-module",
+    "subc-federation": {                       // module_id — unchanged; storage/lease/audit all key off this
+      "program": "/path/to/ck-fed",            // supervised binary = fleet ck-* name (what Activity Monitor shows)
       "env": { "FED_PROFILE": "/path/to/profile.json" },
       "reserved": true,
       "reserved_prefixes": ["fed:"]            // P2: nobody else may register fed:* ids
