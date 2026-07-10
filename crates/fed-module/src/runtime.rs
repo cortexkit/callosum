@@ -695,6 +695,35 @@ fn dial_permitted(kind: DirectCandidateKind, may_initiate_relay: bool) -> bool {
     }
 }
 
+fn filter_dialable_candidates(
+    set: &CandidateSet,
+    may_initiate_relay: bool,
+    winning_transport: Option<CandidateSource>,
+) -> Vec<DirectCandidate> {
+    let mut candidates = set
+        .direct
+        .iter()
+        .filter(|candidate| dial_permitted(candidate.kind, may_initiate_relay))
+        .cloned()
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|candidate| {
+        let class_rank = match candidate.kind {
+            DirectCandidateKind::StaticProfile => 0,
+            DirectCandidateKind::Rendezvous(CandidateKind::Lan) => 1,
+            DirectCandidateKind::Rendezvous(CandidateKind::Public) => 2,
+            DirectCandidateKind::Rendezvous(CandidateKind::Relay) => 3,
+        };
+        let provenance_rank = match candidate.provenance {
+            Some(CandidateProvenance::Observed) | None => 0,
+            Some(CandidateProvenance::SelfReported) => 1,
+        };
+        let winner_rank =
+            winning_transport.map_or(0, |preferred| u8::from(candidate.source != preferred));
+        (class_rank, provenance_rank, winner_rank)
+    });
+    candidates
+}
+
 fn rendezvous_direct_candidates(
     candidates: &[Candidate],
     peer_verified: bool,
@@ -723,6 +752,25 @@ struct RawConnection {
     local_attempt_id: Option<String>,
     source: CandidateSource,
     carrier: CarrierKind,
+}
+
+enum DialAttempt {
+    Connected(Box<RawConnection>),
+    Retry,
+    Backoff,
+    Shutdown,
+}
+
+enum DialControlAction {
+    ConnectRelay(RelayGrantTicket),
+    Retry(PeerControl),
+}
+
+fn classify_dial_control(command: PeerControl) -> DialControlAction {
+    match command {
+        PeerControl::RelayGrant(ticket) => DialControlAction::ConnectRelay(ticket),
+        command => DialControlAction::Retry(command),
+    }
 }
 
 struct PreparedSession {
@@ -1161,8 +1209,9 @@ impl ConnectionManager {
                 let candidates =
                     CandidateSet::refresh(&self.runtime.shared, peer, &self.live_offers);
                 let raw = match self.next_connection(&candidates).await {
-                    Some(raw) => raw,
-                    None => {
+                    DialAttempt::Connected(raw) => *raw,
+                    DialAttempt::Retry | DialAttempt::Shutdown => continue,
+                    DialAttempt::Backoff => {
                         let Some(raw) = self.sleep_after_failed_dial().await else {
                             continue;
                         };
@@ -1282,7 +1331,8 @@ impl ConnectionManager {
 
         let candidates =
             CandidateSet::refresh(&self.runtime.shared, self.peer(), &self.live_offers);
-        if candidates.direct.is_empty() {
+        let dialable = self.dialable_candidates(&candidates);
+        if dialable.is_empty() {
             return self.wait_dormant_without_candidates(dormant).await;
         }
 
@@ -1292,7 +1342,7 @@ impl ConnectionManager {
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
         let raw = tokio::select! {
-            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name, &candidates.direct, relay_control) => {
+            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name, &dialable, relay_control) => {
                 match dialed {
                     Some(raw) => raw,
                     None => return self.sleep_dormant_after_failed_dial(dormant).await,
@@ -1496,89 +1546,93 @@ impl ConnectionManager {
     }
 
     fn dialable_candidates(&self, set: &CandidateSet) -> Vec<DirectCandidate> {
-        let peer = self.peer();
-        let may_initiate_relay = self.may_initiate_relay(peer);
-        let mut candidates = set
-            .direct
-            .iter()
-            .filter(|candidate| dial_permitted(candidate.kind, may_initiate_relay))
-            .cloned()
-            .collect::<Vec<_>>();
-        let winner = self.winning_transport;
-        candidates.sort_by_key(|candidate| {
-            let class_rank = match candidate.kind {
-                DirectCandidateKind::StaticProfile => 0,
-                DirectCandidateKind::Rendezvous(CandidateKind::Lan) => 1,
-                DirectCandidateKind::Rendezvous(CandidateKind::Public) => 2,
-                DirectCandidateKind::Rendezvous(CandidateKind::Relay) => 3,
-            };
-            let provenance_rank = match candidate.provenance {
-                Some(CandidateProvenance::Observed) | None => 0,
-                Some(CandidateProvenance::SelfReported) => 1,
-            };
-            let winner_rank = winner.map_or(0, |preferred| u8::from(candidate.source != preferred));
-            (class_rank, provenance_rank, winner_rank)
-        });
-        candidates
+        filter_dialable_candidates(
+            set,
+            self.may_initiate_relay(self.peer()),
+            self.winning_transport,
+        )
     }
 
-    async fn next_connection(&mut self, set: &CandidateSet) -> Option<RawConnection> {
+    async fn next_connection(&mut self, set: &CandidateSet) -> DialAttempt {
         let candidates = self.dialable_candidates(set);
         let peer = self.peer();
         let peer_name = peer.name.clone();
         let peer_key = peer.public_key;
         if candidates.is_empty() {
             self.runtime.shared.health.set(&peer_name, "awaiting_dial");
-            if self.runtime.accepted_rx.is_closed() {
-                return None;
-            }
-            return tokio::select! {
-                accepted = self.runtime.accepted_rx.recv() => accepted.map(|(stream, noise)| RawConnection {
-                    stream,
-                    noise,
-                    local_attempt_id: None,
-                    source: CandidateSource::StaticProfile,
-                    carrier: CarrierKind::Tcp,
-                }),
-                command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
-                    if let Some(command) = command {
-                        if let PeerControl::RelayGrant(ticket) = command {
-                            return self.relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer).await;
-                        }
-                        let mut active = None;
-                        let mut dormant = None;
-                        self.apply_control(command, &mut active, &mut dormant).await;
+            loop {
+                tokio::select! {
+                    accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                        let Some((stream, noise)) = accepted else {
+                            continue;
+                        };
+                        return DialAttempt::Connected(Box::new(RawConnection {
+                            stream,
+                            noise,
+                            local_attempt_id: None,
+                            source: CandidateSource::StaticProfile,
+                            carrier: CarrierKind::Tcp,
+                        }));
                     }
-                    None
+                    command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                        let Some(command) = command else {
+                            continue;
+                        };
+                        return self.handle_dial_control(command).await;
+                    }
+                    () = self.runtime.shared.shutdown.cancelled() => {
+                        return DialAttempt::Shutdown;
+                    }
                 }
-                () = self.runtime.shared.shutdown.cancelled() => None,
-            };
+            }
         }
 
         self.runtime.shared.health.set(&peer_name, "dialing");
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
         tokio::select! {
-            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name.clone(), &candidates, relay_control) => dialed,
-            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => accepted.map(|(stream, noise)| RawConnection {
-                stream,
-                noise,
-                local_attempt_id: None,
-                source: CandidateSource::StaticProfile,
-                carrier: CarrierKind::Tcp,
-            }),
-            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
-                if let Some(command) = command {
-                    if let PeerControl::RelayGrant(ticket) = command {
-                        return self.relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer).await;
-                    }
-                    let mut active = None;
-                    let mut dormant = None;
-                    self.apply_control(command, &mut active, &mut dormant).await;
+            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name.clone(), &candidates, relay_control) => {
+                match dialed {
+                    Some(raw) => DialAttempt::Connected(Box::new(raw)),
+                    None => DialAttempt::Backoff,
                 }
-                None
             }
-            () = self.runtime.shared.shutdown.cancelled() => None,
+            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                match accepted {
+                    Some((stream, noise)) => DialAttempt::Connected(Box::new(RawConnection {
+                        stream,
+                        noise,
+                        local_attempt_id: None,
+                        source: CandidateSource::StaticProfile,
+                        carrier: CarrierKind::Tcp,
+                    })),
+                    None => DialAttempt::Retry,
+                }
+            }
+            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                match command {
+                    Some(command) => self.handle_dial_control(command).await,
+                    None => DialAttempt::Retry,
+                }
+            }
+            () = self.runtime.shared.shutdown.cancelled() => DialAttempt::Shutdown,
+        }
+    }
+
+    async fn handle_dial_control(&mut self, command: PeerControl) -> DialAttempt {
+        match classify_dial_control(command) {
+            DialControlAction::ConnectRelay(ticket) => self
+                .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                .await
+                .map_or(DialAttempt::Backoff, |raw| {
+                    DialAttempt::Connected(Box::new(raw))
+                }),
+            DialControlAction::Retry(command) => {
+                let mut active = None;
+                let mut dormant = None;
+                self.apply_control(command, &mut active, &mut dormant).await;
+                DialAttempt::Retry
+            }
         }
     }
 
@@ -4160,6 +4214,67 @@ mod tests {
         ));
         // Static profile addresses are always dialable (phase-2 parity).
         assert!(dial_permitted(DirectCandidateKind::StaticProfile, false));
+    }
+
+    #[test]
+    fn candidate_refresh_wake_retries_without_failed_dial_backoff() {
+        let refreshed = classify_dial_control(PeerControl::CandidatesRefreshed);
+        assert!(matches!(
+            refreshed,
+            DialControlAction::Retry(PeerControl::CandidatesRefreshed)
+        ));
+
+        let tombstone = classify_dial_control(PeerControl::Tombstone);
+        assert!(matches!(
+            tombstone,
+            DialControlAction::Retry(PeerControl::Tombstone)
+        ));
+
+        // A live cold-establish drill remains the integration boundary for measuring
+        // wake-to-dial latency because ConnectionManager requires a daemon connection.
+    }
+
+    #[test]
+    fn dormant_candidate_filter_keeps_public_and_gates_relay_by_pubkey_order() {
+        let candidates = CandidateSet {
+            direct: vec![
+                DirectCandidate {
+                    source: CandidateSource::LiveOffer,
+                    kind: DirectCandidateKind::Rendezvous(CandidateKind::Relay),
+                    provenance: Some(CandidateProvenance::Observed),
+                    addr: None,
+                },
+                DirectCandidate {
+                    source: CandidateSource::LiveOffer,
+                    kind: DirectCandidateKind::Rendezvous(CandidateKind::Public),
+                    provenance: Some(CandidateProvenance::Observed),
+                    addr: Some("203.0.113.10:7447".to_string()),
+                },
+            ],
+        };
+
+        // Normal establishment and dormant reconnect both consume this filtered
+        // list, so a non-preferred relay initiator must never receive the relay.
+        let higher_pubkey = filter_dialable_candidates(&candidates, false, None);
+        assert_eq!(
+            higher_pubkey
+                .iter()
+                .map(|candidate| candidate.kind)
+                .collect::<Vec<_>>(),
+            vec![DirectCandidateKind::Rendezvous(CandidateKind::Public)]
+        );
+
+        let lower_pubkey = filter_dialable_candidates(&candidates, true, None);
+        assert_eq!(
+            lower_pubkey
+                .iter()
+                .map(|candidate| candidate.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                DirectCandidateKind::Rendezvous(CandidateKind::Public),
+                DirectCandidateKind::Rendezvous(CandidateKind::Relay),
+            ]
+        );
     }
 
     #[test]
