@@ -333,7 +333,7 @@ impl Drop for FedRig {
 }
 
 async fn start_fed_rig() -> FedRig {
-    let subc_core = build_subc_binary("subc-core");
+    let subc_core = build_subc_binary("ck-subc");
     let stub = build_subc_binary("fake-aft-stub");
     let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_fed-module"));
 

@@ -320,7 +320,7 @@ impl Drop for AftRig {
 }
 
 async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
-    let subc_core = build_subc_binary("subc-core");
+    let subc_core = build_subc_binary("ck-subc");
     let aft = build_aft_binary();
     let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_fed-module"));
 
