@@ -329,10 +329,14 @@ impl AcceptRouter {
         match self.inner.store.rdv_is_tombstoned(peer_static) {
             Ok(true) => return,
             Ok(false) => {}
-            Err(e) => log::error!(
-                "tombstone lookup for accepted peer {} failed: {e}",
-                peer_static.fingerprint()
-            ),
+            Err(e) => {
+                log::error!(
+                    "tombstone lookup for accepted peer {} failed: {e}",
+                    peer_static.fingerprint()
+                );
+                // Fail closed: a lookup error must never admit a possibly-revoked peer.
+                return;
+            }
         }
         let sender = self
             .inner
@@ -1158,7 +1162,7 @@ impl ConnectionManager {
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
-            if self.is_tombstoned(peer) {
+            if Self::is_tombstoned(&self.runtime.shared.store, peer) {
                 self.close_active_for_tombstone(&mut active, &mut dormant)
                     .await;
                 self.runtime
@@ -1282,12 +1286,13 @@ impl ConnectionManager {
         &self.runtime.peer
     }
 
-    fn is_tombstoned(&self, peer: &Peer) -> bool {
-        match self.runtime.shared.store.rdv_is_tombstoned(peer.public_key) {
+    fn is_tombstoned(store: &FedStore, peer: &Peer) -> bool {
+        match store.rdv_is_tombstoned(peer.public_key) {
             Ok(tombstoned) => tombstoned,
             Err(e) => {
                 log::error!("tombstone lookup for {} failed: {e}", peer.name);
-                false
+                // Fail closed: a lookup error must never admit a possibly-revoked peer.
+                true
             }
         }
     }
@@ -1790,7 +1795,7 @@ impl ConnectionManager {
 
     async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let peer = self.peer();
-        if self.is_tombstoned(peer) {
+        if Self::is_tombstoned(&self.runtime.shared.store, peer) {
             return None;
         }
         let ours = HelloParams {
@@ -3786,6 +3791,109 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn peer_for_tombstone_test(public_key: PublicKey) -> Peer {
+        Peer {
+            name: "tombstone-test-peer".to_string(),
+            public_key,
+            address: None,
+            expose: Vec::new(),
+            verified: true,
+            bind_identity: BindIdentityConfig {
+                project_root: PathBuf::from("."),
+                harness: "fed-test".to_string(),
+                session: "tombstone-test".to_string(),
+            },
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
+            default_deadline_ms: DEFAULT_DEADLINE_MS,
+            ledger_retention_grace_ms: DEFAULT_LEDGER_RETENTION_GRACE_MS,
+            max_ledger_rows_per_peer: DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+            max_ledger_bytes_per_peer: DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+            ledger_dispatch_max_ms: DEFAULT_DEADLINE_MS.saturating_mul(2).min(7_200_000),
+            reconnect_grace_ms: DEFAULT_RECONNECT_GRACE_MS,
+        }
+    }
+
+    fn store_with_malformed_tombstone(peer: PublicKey) -> (PathBuf, Arc<FedStore>) {
+        let root = temp_dir("tombstone-lookup-error");
+        let store_descriptor = descriptor(&root);
+        drop(FedStore::open(&store_descriptor).unwrap());
+        let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+        conn.execute(
+            "INSERT INTO rdv_tombstones
+                (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms, record_json, created_ms)
+             VALUES (?1, 'enrollment', '1', '1', 'not-json', 0)",
+            rusqlite::params![peer.to_hex()],
+        )
+        .unwrap();
+        (root, Arc::new(FedStore::open(&store_descriptor).unwrap()))
+    }
+
+    #[test]
+    fn connection_manager_tombstone_lookup_error_fails_closed() {
+        let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let (root, store) = store_with_malformed_tombstone(peer.public_key);
+        assert!(
+            store.rdv_is_tombstoned(peer.public_key).is_err(),
+            "malformed tombstone record must make the lookup fail"
+        );
+
+        // Invariant: a tombstone lookup error fails closed, so the peer is refused.
+        assert!(
+            ConnectionManager::is_tombstoned(&store, &peer),
+            "a lookup error must refuse a possibly-revoked peer"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn accept_router_tombstone_lookup_error_refuses_accepted_connection() {
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let peer_public = peer_key.public();
+        let (root, store) = store_with_malformed_tombstone(peer_public);
+        assert!(
+            store.rdv_is_tombstoned(peer_public).is_err(),
+            "malformed tombstone record must make the lookup fail"
+        );
+
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let (accepted_tx, mut accepted_rx) = mpsc::channel(1);
+        router.register(peer_public, accepted_tx);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener_key = DeviceKeypair::generate().unwrap();
+        let listener_public = listener_key.public();
+        let pins = [peer_public];
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let session = respond(&mut stream, &listener_key, &pins).await.unwrap();
+            router.route(stream, session);
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let _session = initiate(&mut stream, &peer_key, listener_public)
+                .await
+                .unwrap();
+        };
+        tokio::join!(accept, dial);
+
+        // Invariant: a tombstone lookup error fails closed, so the peer is refused.
+        assert!(
+            timeout(Duration::from_millis(100), accepted_rx.recv())
+                .await
+                .is_err(),
+            "an accepted connection must not reach a peer after its tombstone lookup fails"
+        );
+
+        drop(router);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }
 
     // This test stays in this in-crate module because it must construct the
