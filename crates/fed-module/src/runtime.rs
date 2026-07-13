@@ -67,7 +67,7 @@ use crate::{
         StatusQueryAnswer,
     },
     reexport::{reexport_manifest, reexportable},
-    store::{FedStore, LedgerAnswer, SettlementTransition},
+    store::{FedStore, LedgerAnswer, SendLogRow, SentTransition, SettlementTransition},
     subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
 };
 
@@ -1325,6 +1325,28 @@ impl PeerAdmission {
         }
     }
 
+    fn provisional_transmit(&self, generation: u64) -> bool {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        !state.tombstoned
+            && matches!(state.gate, MutationGateState::Open)
+            && state.session.as_ref().is_some_and(|session| {
+                session.generation == generation && !session.fence.is_cancelled()
+            })
+    }
+
+    fn mint_transmit_token(&self, generation: u64) -> Option<TransmitToken> {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        let session = state.session.as_ref()?;
+        (!state.tombstoned
+            && matches!(state.gate, MutationGateState::Open)
+            && session.generation == generation
+            && !session.fence.is_cancelled())
+        .then(|| TransmitToken {
+            handle: session.handle.clone(),
+            generation,
+        })
+    }
+
     fn pure_facts(&self) -> Option<SessionFacts> {
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
@@ -1391,6 +1413,29 @@ enum MutationAdmissionError {
     Tombstoned,
 }
 
+struct TransmitToken {
+    handle: SessionHandle,
+    generation: u64,
+}
+
+impl TransmitToken {
+    async fn send(&self, frame: OutboundFrame, deadline: Duration) -> Result<(), SessionClosed> {
+        log::trace!(
+            "transmitting through peer session generation {}",
+            self.generation
+        );
+        tokio::time::timeout(deadline, self.handle.send(frame))
+            .await
+            .map_err(|_| SessionClosed)?
+    }
+}
+
+enum TransmitDecision {
+    TransmitToken(TransmitToken),
+    Terminal(Box<SendLogRow>),
+    AlreadySent,
+}
+
 #[allow(dead_code)]
 struct MutationGuard {
     authority: Arc<PeerAdmission>,
@@ -1401,6 +1446,10 @@ struct MutationGuard {
 
 #[allow(dead_code)]
 impl MutationGuard {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn set_effect(&mut self, effect: EffectRef) {
         self.effect = Some(effect);
     }
@@ -3756,20 +3805,56 @@ impl ReexportHandler {
             watermark.as_ref(),
             self.deadline_ms,
         );
-        if let Err(error) = self
-            .session
-            .send_with_deadline(
-                OutboundFrame {
-                    header_json: header,
-                    body,
-                },
-                Duration::from_millis(self.deadline_ms),
-            )
-            .await
-        {
+        let transmit_token = if let Some(admission) = mutation.as_mut() {
+            match self.transmit_decision(&effect, admission.guard.generation()) {
+                Ok(TransmitDecision::TransmitToken(token)) => Some(token),
+                Ok(TransmitDecision::Terminal(row)) => {
+                    self.outbound.lock().await.remove(&effect);
+                    admission.guard.disarm();
+                    return self.terminal_row_outcome(*row);
+                }
+                Ok(TransmitDecision::AlreadySent) => {
+                    self.outbound.lock().await.remove(&effect);
+                    admission
+                        .guard
+                        .handoff("another transmitter already claimed the intent");
+                    return self.ambiguous_error(
+                        true,
+                        &effect,
+                        "fed_dispatch_ambiguous",
+                        "durable intent was already claimed for transmission",
+                    );
+                }
+                Err(message) => {
+                    self.outbound.lock().await.remove(&effect);
+                    admission.guard.handoff(&message);
+                    return self.ambiguous_error(true, &effect, "fed_partition", &message);
+                }
+            }
+        } else {
+            None
+        };
+        let frame = OutboundFrame {
+            header_json: header,
+            body,
+        };
+        let send_result = match transmit_token.as_ref() {
+            Some(token) => token
+                .send(frame, Duration::from_millis(self.deadline_ms))
+                .await
+                .map_err(|_| PeerLinkSendError::Closed),
+            None => {
+                self.session
+                    .send_with_deadline(frame, Duration::from_millis(self.deadline_ms))
+                    .await
+            }
+        };
+        if let Err(error) = send_result {
             self.outbound.lock().await.remove(&effect);
             if let Some(admission) = mutation.as_mut() {
-                admission.guard.handoff("first wire write did not complete");
+                admission
+                    .guard
+                    .handoff("exact session write did not complete");
             }
             let (code, message) = match error {
                 PeerLinkSendError::Closed => ("fed_partition", "session to peer is down"),
@@ -3785,25 +3870,52 @@ impl ReexportHandler {
                 .fault_hooks()
                 .check(FaultPoint::AfterSendBeforeMarkSent);
         }
-        if mutating {
-            match self.store.send_log_mark_sent(&effect) {
-                Ok(
-                    crate::store::SentTransition::Applied
-                    | crate::store::SentTransition::AlreadySent,
-                ) => {}
-                Ok(crate::store::SentTransition::Terminal(_)) => {
-                    log::error!(
-                        "send-log row settled concurrently after bytes entered the session"
-                    );
-                }
-                Ok(crate::store::SentTransition::Missing) => {
-                    log::error!("send-log row disappeared after bytes entered the session");
-                }
-                Err(error) => log::error!("send-log mark-sent failed: {error}"),
-            }
-        }
         self.await_outcome(effect, mutating, reply_rx, cancellation, mutation.as_mut())
             .await
+    }
+
+    fn terminal_row_outcome(&self, row: SendLogRow) -> subc_client_rs::HandlerOutcome {
+        let effect = EffectRef {
+            incarnation: row.incarnation.clone(),
+            seq: row.seq,
+        };
+        if row.state == "recorded" {
+            if let (Some(kind), Some(body)) = (
+                row.outcome_kind
+                    .as_deref()
+                    .and_then(terminal_kind_from_store),
+                row.outcome_body,
+            ) {
+                return terminal_to_handler_outcome(OutboundTerminal { kind, body });
+            }
+        }
+        self.ambiguous_error(
+            true,
+            &effect,
+            "fed_dispatch_ambiguous",
+            "durable intent was already terminal without a replayable response",
+        )
+    }
+
+    fn transmit_decision(
+        &self,
+        effect: &EffectRef,
+        generation: u64,
+    ) -> Result<TransmitDecision, String> {
+        if !self.admission.provisional_transmit(generation) {
+            return Err("session changed before intent-to-sent claim".to_string());
+        }
+        match self.store.send_log_mark_sent(effect) {
+            Ok(SentTransition::Applied) => self
+                .admission
+                .mint_transmit_token(generation)
+                .map(TransmitDecision::TransmitToken)
+                .ok_or_else(|| "session changed after intent-to-sent claim".to_string()),
+            Ok(SentTransition::AlreadySent) => Ok(TransmitDecision::AlreadySent),
+            Ok(SentTransition::Terminal(row)) => Ok(TransmitDecision::Terminal(row)),
+            Ok(SentTransition::Missing) => Err("durable intent disappeared".to_string()),
+            Err(error) => Err(format!("intent-to-sent claim failed: {error}")),
+        }
     }
 
     fn origin_call_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
@@ -4106,6 +4218,45 @@ mod tests {
             .expect("peer admission lock poisoned");
         assert_eq!(state.generations[&0].recovery_owned, 1);
         assert_eq!(state.recovery_registry.get(&effect(3)), Some(&0));
+    }
+
+    #[tokio::test]
+    async fn transmit_decision_never_swaps_sessions_after_the_sent_cas() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: harness.store.next_seq().unwrap(),
+        };
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                "peer-ledger-epoch",
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+
+        // Once the CAS claims the row, a generation change must leave it for recovery.
+        assert!(harness.admission.provisional_transmit(generation));
+        assert_eq!(
+            harness.store.send_log_mark_sent(&effect).unwrap(),
+            SentTransition::Applied
+        );
+        harness.admission.close("test generation fence");
+        assert!(harness.admission.mint_transmit_token(generation).is_none());
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
     }
 
     #[test]
