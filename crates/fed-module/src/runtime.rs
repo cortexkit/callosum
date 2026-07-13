@@ -84,6 +84,12 @@ use crate::store::FaultPoint;
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
+/// A provider generation gets five seconds to finish requests accepted before a
+/// catalog reclassification freezes it. Expiry requests cooperative force-cancel;
+/// activation still waits for observable quiescence rather than treating the
+/// cancellation request as an acknowledgement.
+const PROVIDER_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
 
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
@@ -1136,6 +1142,20 @@ struct GenerationObligations {
     recovery_owned: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderLifecycle {
+    Registering,
+    Active,
+    Draining,
+}
+
+struct ProviderGeneration {
+    lifecycle: ProviderLifecycle,
+    accepted_futures: usize,
+    serve_terminated: bool,
+    force_cancel: CancellationToken,
+}
+
 struct PeerAdmissionState {
     tombstoned: bool,
     tombstone_token: CancellationToken,
@@ -1146,6 +1166,8 @@ struct PeerAdmissionState {
     demand_generation: u64,
     demand_capacity: Arc<Semaphore>,
     generations: BTreeMap<u64, GenerationObligations>,
+    next_provider_generation: u64,
+    providers: BTreeMap<u64, ProviderGeneration>,
     next_guard_id: u64,
     guards: BTreeMap<u64, GuardEntry>,
     inbound_dispatches: usize,
@@ -1172,6 +1194,8 @@ impl PeerAdmission {
                 demand_generation: 0,
                 demand_capacity: Arc::new(Semaphore::new(1)),
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
+                next_provider_generation: 1,
+                providers: BTreeMap::new(),
                 next_guard_id: 1,
                 guards: BTreeMap::new(),
                 inbound_dispatches: 0,
@@ -1338,7 +1362,156 @@ impl PeerAdmission {
             .clone()
     }
 
-    fn mint_guard_locked(state: &mut PeerAdmissionState, generation: u64) -> u64 {
+    fn register_provider(&self) -> u64 {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let generation = state.next_provider_generation;
+        state.next_provider_generation = state.next_provider_generation.wrapping_add(1);
+        state.providers.insert(
+            generation,
+            ProviderGeneration {
+                lifecycle: ProviderLifecycle::Registering,
+                accepted_futures: 0,
+                serve_terminated: false,
+                force_cancel: CancellationToken::new(),
+            },
+        );
+        generation
+    }
+
+    fn activate_provider(&self, generation: u64) -> bool {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let old_generations_clear = state.providers.iter().all(|(old_generation, provider)| {
+            *old_generation == generation
+                || provider.lifecycle != ProviderLifecycle::Draining
+                || (provider.serve_terminated
+                    && Self::provider_quiescent_locked(&state, *old_generation))
+        });
+        let valid = !state.tombstoned
+            && old_generations_clear
+            && state
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.fence.is_cancelled());
+        if valid {
+            if let Some(provider) = state.providers.get_mut(&generation) {
+                if provider.lifecycle == ProviderLifecycle::Registering {
+                    provider.lifecycle = ProviderLifecycle::Active;
+                    drop(state);
+                    self.changed.notify_waiters();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn abandon_provider(&self, generation: u64) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state
+            .providers
+            .get(&generation)
+            .is_some_and(|provider| provider.accepted_futures == 0)
+        {
+            state.providers.remove(&generation);
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn freeze_provider(&self, generation: u64) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if let Some(provider) = state.providers.get_mut(&generation) {
+            provider.lifecycle = ProviderLifecycle::Draining;
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn provider_task_terminated(&self, generation: u64) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if let Some(provider) = state.providers.get_mut(&generation) {
+            provider.serve_terminated = true;
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn force_cancel_provider(&self, generation: u64) {
+        let token = self
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .providers
+            .get(&generation)
+            .map(|provider| provider.force_cancel.clone());
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn provider_quiescent_locked(state: &PeerAdmissionState, generation: u64) -> bool {
+        let accepted_clear = state
+            .providers
+            .get(&generation)
+            .is_none_or(|provider| provider.accepted_futures == 0);
+        let guards_clear = state.guards.values().all(|guard| {
+            guard.provider_generation != Some(generation)
+                || guard.state == MutationGuardState::Disarmed
+        });
+        accepted_clear && guards_clear
+    }
+
+    fn provider_quiescent(&self, generation: u64) -> bool {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        Self::provider_quiescent_locked(&state, generation)
+    }
+
+    async fn wait_provider_quiescent(&self, generation: u64) {
+        loop {
+            let notified = self.changed.notified();
+            if self.provider_quiescent(generation) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn retire_provider(&self, generation: u64) -> bool {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if !Self::provider_quiescent_locked(&state, generation) {
+            return false;
+        }
+        state.providers.remove(&generation);
+        true
+    }
+
+    fn handler_permit(self: &Arc<Self>, generation: u64) -> Option<HandlerPermit> {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state.tombstoned {
+            return None;
+        }
+        let facts = state
+            .session
+            .as_ref()
+            .and_then(|session| (!session.fence.is_cancelled()).then(|| session.facts.clone()))?;
+        let provider = state.providers.get_mut(&generation)?;
+        if provider.lifecycle != ProviderLifecycle::Active {
+            return None;
+        }
+        provider.accepted_futures += 1;
+        Some(HandlerPermit {
+            authority: Arc::clone(self),
+            provider_generation: generation,
+            force_cancel: provider.force_cancel.clone(),
+            facts,
+        })
+    }
+
+    fn mint_guard_locked(
+        state: &mut PeerAdmissionState,
+        generation: u64,
+        provider_generation: Option<u64>,
+    ) -> u64 {
         let id = state.next_guard_id;
         state.next_guard_id = state.next_guard_id.wrapping_add(1);
         state.generations.entry(generation).or_default().committing += 1;
@@ -1346,6 +1519,7 @@ impl PeerAdmission {
             id,
             GuardEntry {
                 generation,
+                provider_generation,
                 effect: None,
                 state: MutationGuardState::Committing,
                 local_live: true,
@@ -1357,7 +1531,7 @@ impl PeerAdmission {
     #[allow(dead_code)]
     fn mint_guard(self: &Arc<Self>, generation: u64) -> MutationGuard {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        let id = Self::mint_guard_locked(&mut state, generation);
+        let id = Self::mint_guard_locked(&mut state, generation, None);
         MutationGuard {
             authority: Arc::clone(self),
             id,
@@ -1367,6 +1541,7 @@ impl PeerAdmission {
     async fn begin_mutation(
         self: &Arc<Self>,
         lane: Arc<Mutex<()>>,
+        provider_generation: Option<u64>,
     ) -> Result<MutationAdmission, MutationAdmissionError> {
         loop {
             let (demand_generation, capacity) = {
@@ -1418,7 +1593,8 @@ impl PeerAdmission {
                         }
                         let generation = session.generation;
                         let facts = session.facts.clone();
-                        let guard_id = Self::mint_guard_locked(&mut state, generation);
+                        let guard_id =
+                            Self::mint_guard_locked(&mut state, generation, provider_generation);
                         let guard = MutationGuard {
                             authority: Arc::clone(self),
                             id: guard_id,
@@ -1604,9 +1780,32 @@ enum MutationGuardState {
 
 struct GuardEntry {
     generation: u64,
+    provider_generation: Option<u64>,
     effect: Option<EffectRef>,
     state: MutationGuardState,
     local_live: bool,
+}
+
+struct HandlerPermit {
+    authority: Arc<PeerAdmission>,
+    provider_generation: u64,
+    force_cancel: CancellationToken,
+    facts: SessionFacts,
+}
+
+impl Drop for HandlerPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        if let Some(provider) = state.providers.get_mut(&self.provider_generation) {
+            provider.accepted_futures = provider.accepted_futures.saturating_sub(1);
+        }
+        drop(state);
+        self.authority.changed.notify_waiters();
+    }
 }
 
 struct MutationAdmission {
@@ -4091,6 +4290,9 @@ struct ProviderEntry {
     handle: ModuleHandle,
     task: tokio::task::JoinHandle<()>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
+    tool_modes: HashMap<String, WireExecutionMode>,
+    ops_modes: HashMap<String, WireOpKind>,
+    authority_generation: u64,
 }
 
 impl ProviderSet {
@@ -4142,7 +4344,7 @@ impl ProviderSet {
             .collect();
         for id in removed {
             if let Some(entry) = self.providers.remove(&id) {
-                entry.task.abort();
+                self.drain_provider(&id, entry, "module gone").await;
                 log::info!(
                     "re-export fed:{}:{id} withdrawn (module gone)",
                     self.fingerprint
@@ -4154,8 +4356,12 @@ impl ProviderSet {
             let hash = module_hash(module);
             match self.providers.get(&id) {
                 Some(entry) if entry.modules_hash == hash => continue, // unchanged
-                Some(entry) if module.concurrency == entry.concurrency => {
-                    // provides changed, concurrency same → P1 catalog.update
+                Some(entry)
+                    if module.concurrency == entry.concurrency
+                        && provider_modes_unchanged(entry, module) =>
+                {
+                    // Mutable descriptions/schema can update in place only while every
+                    // captured tool and management-operation mutability stays unchanged.
                     let provides = reexport_manifest(&self.fingerprint, module).provides;
                     match entry.handle.catalog_update(provides).await {
                         Ok(()) => {
@@ -4173,9 +4379,19 @@ impl ProviderSet {
                 }
                 _ => {}
             }
-            // New module, frozen-field change, or update failure: (re)connect.
+            // New module, frozen-field change, mutability reclassification, or
+            // update failure: freeze the old generation before re-registering.
             if let Some(old) = self.providers.remove(&id) {
-                old.task.abort();
+                if !self
+                    .drain_provider(&id, old, "catalog re-registration")
+                    .await
+                {
+                    log::warn!(
+                        "re-export fed:{}:{id} remains deferred until old-generation recovery quiesces",
+                        self.fingerprint
+                    );
+                    continue;
+                }
             }
             match self.spawn_provider(&id, module).await {
                 Ok(entry) => {
@@ -4196,24 +4412,14 @@ impl ProviderSet {
         &self,
         remote_id: &str,
         module: &RemoteModule,
-    ) -> Result<ProviderEntry, subc_client_rs::SubcModuleError> {
+    ) -> Result<ProviderEntry, String> {
         let manifest = reexport_manifest(&self.fingerprint, module);
-        let tool_modes = module
-            .tools
-            .iter()
-            .map(|tool| (tool.name.clone(), tool.execution_mode))
-            .collect();
-        let ops_modes = module
-            .management
-            .as_ref()
-            .map(|management| {
-                management
-                    .operations
-                    .iter()
-                    .map(|operation| (operation.name.clone(), operation.kind))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (tool_modes, ops_modes) = provider_modes(module);
+        let authority_generation = self.admission.register_provider();
+        if !self.admission.activate_provider(authority_generation) {
+            self.admission.abandon_provider(authority_generation);
+            return Err("peer authority refused provider activation".to_string());
+        }
         let surface_kind = if module.tools.is_empty() {
             CallSurfaceKind::Management
         } else {
@@ -4236,14 +4442,21 @@ impl ProviderSet {
             peer_fp: self.fingerprint.clone(),
             remote_module: remote_id.to_string(),
             surface_kind,
-            tool_modes,
-            ops_modes,
+            tool_modes: tool_modes.clone(),
+            ops_modes: ops_modes.clone(),
             mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
+            provider_generation: authority_generation,
         };
 
         let (handle, serve_future) =
-            serve_with_handle(&self.shared.connection_file, manifest, handler).await?;
+            match serve_with_handle(&self.shared.connection_file, manifest, handler).await {
+                Ok(provider) => provider,
+                Err(error) => {
+                    self.admission.abandon_provider(authority_generation);
+                    return Err(error.to_string());
+                }
+            };
         let task = tokio::spawn(async move {
             if let Err(e) = serve_future.await {
                 log::warn!("re-export provider serve loop ended: {e}");
@@ -4255,12 +4468,53 @@ impl ProviderSet {
             handle,
             task,
             concurrency: module.concurrency,
+            tool_modes,
+            ops_modes,
+            authority_generation,
         })
+    }
+
+    async fn drain_provider(&self, remote_id: &str, entry: ProviderEntry, reason: &str) -> bool {
+        let generation = entry.authority_generation;
+        self.admission.freeze_provider(generation);
+
+        // Aborting the serve loop only requests provider-connection shutdown;
+        // awaiting the join observes its actual termination. Already accepted
+        // handlers are detached by subc and remain counted by HandlerPermit.
+        entry.task.abort();
+        let _ = entry.task.await;
+        drop(entry.handle);
+        self.admission.provider_task_terminated(generation);
+
+        let force_cancelled = drain_provider_requests(
+            &self.admission,
+            generation,
+            PROVIDER_DRAIN_DEADLINE,
+            PROVIDER_FORCE_CANCEL_SETTLE_BUDGET,
+        )
+        .await;
+        if force_cancelled.is_none() {
+            return false;
+        }
+        if force_cancelled == Some(true) {
+            log::warn!(
+                "re-export fed:{}:{remote_id} drain deadline elapsed during {reason}; accepted handlers were force-cancelled",
+                self.fingerprint
+            );
+        }
+        self.admission.retire_provider(generation)
     }
 
     async fn teardown_all(&mut self) {
         for (id, entry) in self.providers.drain() {
+            let generation = entry.authority_generation;
+            self.admission.freeze_provider(generation);
+            self.admission.force_cancel_provider(generation);
             entry.task.abort();
+            let _ = entry.task.await;
+            drop(entry.handle);
+            self.admission.provider_task_terminated(generation);
+            let _ = self.admission.retire_provider(generation);
             log::info!(
                 "re-export fed:{}:{id} torn down (session loss)",
                 self.fingerprint
@@ -4268,6 +4522,61 @@ impl ProviderSet {
         }
         self.last_applied_generation = None;
     }
+}
+
+/// Wait for accepted handlers and mutation guards to drain. `None` means a
+/// force-cancel request did not reach observable quiescence within the bounded
+/// acknowledgement budget, so the caller must defer fresh-provider exposure.
+async fn drain_provider_requests(
+    admission: &Arc<PeerAdmission>,
+    generation: u64,
+    graceful_budget: Duration,
+    forced_budget: Duration,
+) -> Option<bool> {
+    if tokio::time::timeout(
+        graceful_budget,
+        admission.wait_provider_quiescent(generation),
+    )
+    .await
+    .is_ok()
+    {
+        return Some(false);
+    }
+    admission.force_cancel_provider(generation);
+    tokio::time::timeout(forced_budget, admission.wait_provider_quiescent(generation))
+        .await
+        .ok()
+        .map(|()| true)
+}
+
+fn provider_modes(
+    module: &RemoteModule,
+) -> (
+    HashMap<String, WireExecutionMode>,
+    HashMap<String, WireOpKind>,
+) {
+    let tool_modes = module
+        .tools
+        .iter()
+        .map(|tool| (tool.name.clone(), tool.execution_mode))
+        .collect();
+    let ops_modes = module
+        .management
+        .as_ref()
+        .map(|management| {
+            management
+                .operations
+                .iter()
+                .map(|operation| (operation.name.clone(), operation.kind))
+                .collect()
+        })
+        .unwrap_or_default();
+    (tool_modes, ops_modes)
+}
+
+fn provider_modes_unchanged(entry: &ProviderEntry, module: &RemoteModule) -> bool {
+    let (tool_modes, ops_modes) = provider_modes(module);
+    entry.tool_modes == tool_modes && entry.ops_modes == ops_modes
 }
 
 fn module_hash(module: &RemoteModule) -> u64 {
@@ -4316,20 +4625,33 @@ struct ReexportHandler {
     ops_modes: HashMap<String, WireOpKind>,
     mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
+    provider_generation: u64,
 }
 
 impl ReexportHandler {
+    #[cfg(test)]
     async fn handle_request(
         &self,
         cancellation: CancellationToken,
         body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        self.handle_request_with_provider(cancellation, body, None, None)
+            .await
+    }
+
+    async fn handle_request_with_provider(
+        &self,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+        provider_generation: Option<u64>,
+        provider_facts: Option<SessionFacts>,
     ) -> subc_client_rs::HandlerOutcome {
         let (call_name, mutating) = self.origin_call_mutability(&body);
         let mut mutation = if mutating {
             self.session.notify_demand();
             match self
                 .admission
-                .begin_mutation(Arc::clone(&self.mutating_lane))
+                .begin_mutation(Arc::clone(&self.mutating_lane), provider_generation)
                 .await
             {
                 Ok(admission) => Some(admission),
@@ -4358,6 +4680,7 @@ impl ReexportHandler {
         let facts = mutation
             .as_ref()
             .map(|admission| admission.facts.clone())
+            .or(provider_facts)
             .or_else(|| self.admission.pure_facts());
         let Some(facts) = facts else {
             if let Some(admission) = mutation.as_mut() {
@@ -4618,6 +4941,34 @@ impl ReexportHandler {
         }
     }
 
+    async fn handle_provider_request(
+        &self,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "re-export provider generation is not active".to_string(),
+            };
+        };
+        let force_cancel = permit.force_cancel.clone();
+        let facts = permit.facts.clone();
+        tokio::select! {
+            biased;
+            () = force_cancel.cancelled() => subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "re-export provider generation was force-cancelled during drain".to_string(),
+            },
+            outcome = self.handle_request_with_provider(
+                cancellation,
+                body,
+                Some(permit.provider_generation),
+                Some(facts),
+            ) => outcome,
+        }
+    }
+
     fn origin_call_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
         let name_field = match self.surface_kind {
             CallSurfaceKind::Tool => "name",
@@ -4856,7 +5207,8 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_request(ctx.cancellation_token(), body).await
+        self.handle_provider_request(ctx.cancellation_token(), body)
+            .await
     }
 }
 
@@ -5363,7 +5715,18 @@ mod tests {
                 ops_modes: HashMap::new(),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
+                provider_generation: 0,
             })
+        }
+
+        fn provider_handler(&self, deadline_ms: u64) -> Arc<ReexportHandler> {
+            let generation = self.admission.register_provider();
+            assert!(self.admission.activate_provider(generation));
+            let mut handler = self.handler(true, deadline_ms);
+            Arc::get_mut(&mut handler)
+                .expect("new handler has one owner")
+                .provider_generation = generation;
+            handler
         }
 
         fn management_handler(
@@ -5388,6 +5751,7 @@ mod tests {
                 ]),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
+                provider_generation: 0,
             })
         }
 
@@ -7434,6 +7798,56 @@ mod tests {
 
         first.cleanup();
         second.cleanup();
+    }
+
+    #[tokio::test]
+    async fn provider_drain_force_cancels_accepted_future_before_fresh_activation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.provider_handler(300_000);
+        let old_generation = handler.provider_generation;
+        let request = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_provider_request(CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, mutating, _) = take_call(frame);
+        assert_eq!(mutating, Some(false));
+        assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+
+        harness.admission.freeze_provider(old_generation);
+        harness.admission.provider_task_terminated(old_generation);
+        let fresh_generation = harness.admission.register_provider();
+        assert!(
+            !harness.admission.activate_provider(fresh_generation),
+            "a fresh provider must remain frozen while an old accepted future is live"
+        );
+
+        let forced = drain_provider_requests(
+            &harness.admission,
+            old_generation,
+            Duration::from_millis(25),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(forced, Some(true), "drain expiry must request force-cancel");
+        assert_eq!(
+            request.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "re-export provider generation was force-cancelled during drain"
+                    .to_string(),
+            }
+        );
+        assert!(
+            harness.admission.activate_provider(fresh_generation),
+            "fresh activation is allowed only after old-generation quiescence"
+        );
+        assert!(harness.admission.retire_provider(old_generation));
+        harness.cleanup();
     }
 
     #[tokio::test]

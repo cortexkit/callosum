@@ -39,7 +39,14 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
+use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
+use subc_protocol::{
+    manifest::{
+        Bindings, Concurrency, ExecutionMode, IdentityBinding, ModuleManifest, ProviderRole,
+        StorageBinding, StorageKind, StorageScope, Tool, TrustTier,
+    },
+    BindIdentity, Flags, FrameType, Priority, RouteTarget,
+};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -372,7 +379,10 @@ async fn start_fed_rig() -> FedRig {
                 "name": "origin",
                 "public_key_hex": origin_pub,
                 "verified": true,
-                "expose": [ { "module": "stub", "tool": "stub_echo" } ],
+                "expose": [
+                    { "module": "stub", "tool": "stub_echo" },
+                    { "module": "modeflip", "tool": "write" }
+                ],
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
                     "project_root": serving_root,
@@ -466,6 +476,120 @@ async fn start_fed_rig() -> FedRig {
     }
 }
 
+struct ModeFlipHandler;
+
+#[async_trait::async_trait]
+impl ModuleHandler for ModeFlipHandler {
+    async fn handle(&self, _ctx: RequestCtx, _body: Vec<u8>) -> HandlerOutcome {
+        HandlerOutcome::Response(b"mode-flip-ok".to_vec())
+    }
+}
+
+fn mode_flip_provides(execution_mode: ExecutionMode) -> Vec<ProviderRole> {
+    vec![ProviderRole::ToolProvider {
+        tools: vec![Tool {
+            name: "write".to_string(),
+            description: Some("catalog mutability reclassification probe".to_string()),
+            execution_mode,
+            schema: json!({ "type": "object" }),
+        }],
+        identity_scope: vec![],
+        concurrency: Concurrency::Serial,
+        emits_push: false,
+        sub_supervises: false,
+    }]
+}
+
+fn mode_flip_manifest(execution_mode: ExecutionMode) -> ModuleManifest {
+    ModuleManifest {
+        module_id: "modeflip".to_string(),
+        module_version: "1.0.0".to_string(),
+        protocol_ver: subc_protocol::PROTOCOL_VERSION,
+        trust_tier: TrustTier::FirstParty,
+        provides: mode_flip_provides(execution_mode),
+        consumes: vec![],
+        scheduled_tasks: vec![],
+        bindings: Bindings {
+            storage: StorageBinding {
+                kind: StorageKind::Sqlite,
+                scope: StorageScope::Project,
+                owns_schema: false,
+            },
+            vault_grants: vec![],
+            identity: IdentityBinding {
+                requires: vec![],
+                optional: vec![],
+            },
+        },
+    }
+}
+
+async fn wait_for_tool_mode(
+    stream: &mut TcpStream,
+    module_id: &str,
+    expected: &str,
+    wait: Duration,
+) {
+    let deadline = Instant::now() + wait;
+    let mut corr = 20_000;
+    loop {
+        let modules = catalog_modules(stream, corr).await;
+        corr += 1;
+        let observed = modules
+            .iter()
+            .find(|module| module["module_id"] == module_id);
+        if observed
+            .and_then(|module| module["roles"].as_array())
+            .and_then(|provides| provides.first())
+            .and_then(|provider| provider["tools"].as_array())
+            .and_then(|tools| tools.first())
+            .and_then(|tool| tool["execution_mode"].as_str())
+            == Some(expected)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{module_id} did not publish execution_mode={expected}; last catalog entry: {observed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn count_origin_send_log_rows(root: &Path, module: &str) -> usize {
+    fn visit(path: &Path, module: &str, rows: &mut usize) {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return;
+        };
+        if metadata.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                visit(&entry.path(), module, rows);
+            }
+            return;
+        }
+        let Ok(connection) =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return;
+        };
+        let Ok(count) = connection.query_row(
+            "SELECT COUNT(*) FROM send_log WHERE module = ?1",
+            [module],
+            |row| row.get::<_, usize>(0),
+        ) else {
+            return;
+        };
+        *rows += count;
+    }
+
+    let mut rows = 0;
+    visit(root, module, &mut rows);
+    rows
+}
+
 fn stub_event_count(path: &Path, kind: &str) -> usize {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return 0;
@@ -523,6 +647,54 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
         calls_after_allowed,
         "the refused call must never reach the stub"
     );
+}
+
+/// A catalog mutability change must replace the re-export handler because the
+/// handler captures execution modes at registration time.
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log() {
+    let rig = start_fed_rig().await;
+    let (provider, serve_future) = serve_with_handle(
+        &rig.serving.connection_file,
+        mode_flip_manifest(ExecutionMode::Pure),
+        ModeFlipHandler,
+    )
+    .await
+    .expect("register mode-flip provider");
+    let serve_task = tokio::spawn(serve_future);
+
+    let fed_id = format!("fed:{}:modeflip", rig.serving_fp);
+    let mut consumer = connect_consumer(&rig.origin.connection_file).await;
+    wait_for_tool_mode(&mut consumer, &fed_id, "pure", SETUP_TIMEOUT).await;
+    let pure_route = route_open(&mut consumer, &fed_id, 30_000).await;
+    let pure = tool_call(&mut consumer, pure_route, 30_001, "write").await;
+    assert_eq!(pure.header.ty, FrameType::Response);
+    assert_eq!(
+        count_origin_send_log_rows(&rig.origin.rig, "modeflip"),
+        0,
+        "the initial pure call must not create an origin send-log intent"
+    );
+
+    provider
+        .catalog_update(mode_flip_provides(ExecutionMode::Mutating))
+        .await
+        .expect("publish mutating catalog update");
+    wait_for_tool_mode(&mut consumer, &fed_id, "mutating", SETUP_TIMEOUT).await;
+    let mutating_route = route_open(&mut consumer, &fed_id, 30_002).await;
+    let mutating = tool_call(&mut consumer, mutating_route, 30_003, "write").await;
+    assert_eq!(mutating.header.ty, FrameType::Response);
+
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    while count_origin_send_log_rows(&rig.origin.rig, "modeflip") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "mutating catalog refresh did not route the next call through the origin send log"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    serve_task.abort();
 }
 
 /// Proof 3: partition teardown — killing the serving daemon withdraws the
