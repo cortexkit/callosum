@@ -555,3 +555,32 @@ listener binds.
 
 Teardown per §8 + re-close 7841; revert any worker idle-timeout override to
 the committed 10-minute build.
+
+### §12 results (2026-07-13 campaign, direct WAN path, acct-e-drill)
+
+- **E1 PASS** — serving store deleted mid-unsettled-effect: origin classified
+  the outstanding row `ambiguous` (never `not_sent`), gate reopened after
+  reconcile, next mutation settled. The pre-F3 false-`not_sent` hole is closed
+  on the real wire.
+- **E2 PASS** — same-epoch rollback restore tripped the sentinel:
+  `FED_LEDGER_EPOCH_POISON` logged, durable `peer_epoch_poison` row survived an
+  origin restart, gate held closed; a fresh-epoch store resumed traffic
+  (poison keys the old epoch only).
+- **E3 PASS** — 5s-deadline mutation with the serving module SIGSTOPped:
+  origin got `fed_deadline` + effect id, row stayed unsettled, serving ran the
+  dispatch to its own terminal and recorded the REAL outcome
+  (`recorded|response`), reconcile served the truth.
+- **E5 PASS** — pure p50 79.6 ms vs mutating p50 99.4 ms (~20 ms premium, no
+  F3 regression); partition-mid-effect → ambiguous → heal → reconcile settled
+  `recorded`; single execution proven by file marker + md5.
+- **E6 PASS** — live revoke: durable tombstone, re-export withdrawn,
+  `closed:tombstoned` health, refusal survived origin restart while the box
+  stayed TCP-reachable.
+- **E4 DEFERRED** — dormancy×gate flapping is a regression re-run of §10
+  drill 3 (idle=4s); E6's revoke tombstoned the drill device, so E4 needs a
+  re-enrollment and rides the next campaign.
+
+Teardown note: delete drill iptables rules SPECIFICALLY (`iptables -D ...`);
+never flush a chain on this box — `-F INPUT` removes ufw's own ACCEPT rules
+under an INPUT DROP policy and locks out SSH (recovery: cloud test server
+reboot restores ufw's saved ruleset, no login needed).
