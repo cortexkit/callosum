@@ -3708,6 +3708,16 @@ impl PeerSession {
                 None
             }
             Some(SessionEvent::Watermark(watermark)) => {
+                let admitted = self
+                    .link
+                    .admission
+                    .inbound_permit(self.admission_generation)
+                    .and_then(|permit| permit.admit_dispatch());
+                let Some(_admission_guard) = admitted else {
+                    return Some(CloseReason::LocalBye {
+                        code: "fed_admission_fenced".to_string(),
+                    });
+                };
                 retention.note_watermark(&watermark);
                 None
             }
@@ -3808,14 +3818,14 @@ impl PeerSession {
                     let _ = self.handle.bye("fed_admission_fenced").await;
                     return;
                 };
-                if let Some(watermark) = confirmed_watermark.as_ref() {
-                    retention.note_watermark(watermark);
-                }
-                // Linearize publication versus dispatch under the authority immediately before use.
+                // Linearize publication versus watermark use and dispatch under the authority.
                 let Some(_dispatch_guard) = permit.admit_dispatch() else {
                     let _ = self.handle.bye("fed_admission_fenced").await;
                     return;
                 };
+                if let Some(watermark) = confirmed_watermark.as_ref() {
+                    retention.note_watermark(watermark);
+                }
                 forwarder
                     .on_call(
                         self.peer(),
