@@ -3640,6 +3640,7 @@ impl PeerSession {
                         buffered_events.push_back(SessionEvent::Watermark(watermark));
                     }
                     Some(SessionEvent::Closed(reason)) => {
+                        barrier.pending_status.lock().await.clear();
                         log::info!("session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
                         self.shared
                             .health
@@ -3647,6 +3648,7 @@ impl PeerSession {
                         return Some(reason);
                     }
                     None => {
+                        barrier.pending_status.lock().await.clear();
                         return Some(CloseReason::LocalBye {
                             code: SHUTDOWN_BYE.to_string(),
                         });
@@ -3710,15 +3712,19 @@ impl PeerSession {
                 None
             }
             Some(SessionEvent::Closed(reason)) => {
+                self.link.pending_status.lock().await.clear();
                 log::info!("session with {} closed: {reason:?}", self.peer().name);
                 self.shared
                     .health
                     .set(&self.peer().name, format!("closed:{reason:?}"));
                 Some(reason)
             }
-            None => Some(CloseReason::LocalBye {
-                code: SHUTDOWN_BYE.to_string(),
-            }),
+            None => {
+                self.link.pending_status.lock().await.clear();
+                Some(CloseReason::LocalBye {
+                    code: SHUTDOWN_BYE.to_string(),
+                })
+            }
         }
     }
 
