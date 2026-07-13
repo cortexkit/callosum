@@ -1,6 +1,9 @@
 //! Client-side relay data-plane helpers for rdv-wire relay pipes.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
@@ -29,6 +32,7 @@ use tokio_tungstenite::{
 
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RELAY_POP_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_READY_TIMEOUT_CAP: Duration = Duration::from_secs(60);
 
 pub type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type RelayCarrier = WsCarrier<RelayWebSocket>;
@@ -285,7 +289,28 @@ async fn connect_relay_carrier(
     keypair: &DeviceKeypair,
     ticket: &RelayGrantTicket,
 ) -> Result<RelayCarrier, RelayDialError> {
-    connect_relay_carrier_with_ready_timeout(keypair, ticket, RELAY_POP_TIMEOUT).await
+    let ready_timeout = remaining_ready_timeout(ticket)?;
+    connect_relay_carrier_with_ready_timeout(keypair, ticket, ready_timeout).await
+}
+
+fn remaining_ready_timeout(ticket: &RelayGrantTicket) -> Result<Duration, RelayDialError> {
+    let expires_at_ms = ticket
+        .grant
+        .expires_at_ms
+        .parse_u64()
+        .map_err(|e| RelayDialError::BadGrant(format!("invalid expires_at_ms: {e}")))?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| RelayDialError::BadGrant(format!("system clock before Unix epoch: {e}")))?
+        .as_millis();
+    let remaining_ms = u128::from(expires_at_ms).saturating_sub(now_ms);
+    if remaining_ms == 0 {
+        return Err(RelayDialError::BadGrant(
+            "relay grant expired before redemption".to_string(),
+        ));
+    }
+    let remaining_ms = u64::try_from(remaining_ms).unwrap_or(u64::MAX);
+    Ok(Duration::from_millis(remaining_ms).min(RELAY_READY_TIMEOUT_CAP))
 }
 
 async fn connect_relay_carrier_with_ready_timeout(
@@ -546,6 +571,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(server_ticket.grant.pipe_id, PIPE_ID);
+    }
+
+    #[tokio::test]
+    async fn relay_ready_after_pop_timeout_still_uses_remaining_grant_ttl() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        let expires_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            + 7_000;
+        ticket.grant.expires_at_ms = DecimalString::new(expires_at_ms.to_string()).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let challenge = RelayChallenge {
+                challenge_id: "01JCHALLENGE000000000000004".to_string(),
+                nonce: "88".repeat(32),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+            };
+            ws.send(Message::Text(
+                canonical_json(&ServerMessage::RelayChallenge(challenge))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            let bytes = match hello {
+                Message::Text(text) => text.to_string().into_bytes(),
+                other => panic!("expected relay_hello, got {other:?}"),
+            };
+            assert!(matches!(
+                parse_client_message(&bytes).unwrap(),
+                ClientMessage::RelayHello(_)
+            ));
+            sleep(Duration::from_millis(5_200)).await;
+            ws.send(Message::Text(
+                canonical_json(&ServerMessage::RelayReady(RelayReady {
+                    server_seq: Some(DecimalString::from(2)),
+                }))
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let carrier = connect_relay_carrier(&client, &ticket)
+            .await
+            .expect("relay_ready within the remaining grant TTL must be accepted");
+        drop(carrier);
+        server.await.unwrap();
     }
 
     #[tokio::test]
