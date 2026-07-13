@@ -21,6 +21,10 @@ const PIPE_TOKEN_DOMAIN: &[u8] = b"rdv-v1 pipe-token";
 const PIPE_TOKEN_LAYOUT_VERSION: u8 = 0x01;
 const PIPE_TOKEN_BODY_LEN: usize = 92;
 const PIPE_TOKEN_TOTAL_LEN: usize = PIPE_TOKEN_BODY_LEN + 32;
+const MAX_REGISTRY_DEVICES: usize = 50;
+const MAX_LAN_CANDIDATES: usize = 4;
+const MAX_PUBLIC_CANDIDATES: usize = 4;
+const MAX_RELAY_CANDIDATES: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -195,10 +199,7 @@ pub struct RegistryRow {
 
 impl RegistryRow {
     fn validate(&self) -> Result<(), MessageError> {
-        for candidate in &self.candidates {
-            candidate.validate()?;
-        }
-        Ok(())
+        validate_candidates(&self.candidates)
     }
 }
 
@@ -548,6 +549,11 @@ impl SignedPayload {
     fn validate(&self) -> Result<(), MessageError> {
         match self {
             Self::RegistrySnapshot(snapshot) => {
+                if snapshot.devices.len() > MAX_REGISTRY_DEVICES {
+                    return Err(MessageError::Validation(format!(
+                        "registry_snapshot allows at most {MAX_REGISTRY_DEVICES} devices"
+                    )));
+                }
                 for device in &snapshot.devices {
                     device.validate()?;
                 }
@@ -694,8 +700,21 @@ fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, MessageError> {
 }
 
 fn validate_candidates(candidates: &[Candidate]) -> Result<(), MessageError> {
+    let mut lan = 0;
+    let mut public = 0;
+    let mut relay = 0;
     for candidate in candidates {
+        match candidate.kind {
+            CandidateKind::Lan => lan += 1,
+            CandidateKind::Public => public += 1,
+            CandidateKind::Relay => relay += 1,
+        }
         candidate.validate()?;
+    }
+    if lan > MAX_LAN_CANDIDATES || public > MAX_PUBLIC_CANDIDATES || relay > MAX_RELAY_CANDIDATES {
+        return Err(MessageError::Validation(format!(
+            "candidate list allows at most {MAX_LAN_CANDIDATES} lan, {MAX_PUBLIC_CANDIDATES} public, and {MAX_RELAY_CANDIDATES} relay candidates"
+        )));
     }
     Ok(())
 }
@@ -1071,3 +1090,77 @@ impl fmt::Display for EnvelopeVerificationError {
 }
 
 impl Error for EnvelopeVerificationError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry_row(candidates: Vec<Candidate>) -> RegistryRow {
+        RegistryRow {
+            x25519_pubkey_hex: "11".repeat(32),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: "device".to_string(),
+            platform: "test".to_string(),
+            candidates,
+            last_seen_ms: DecimalString::from(1),
+            online: true,
+            reenrolled_after_tombstone: false,
+        }
+    }
+
+    fn signed_snapshot(devices: Vec<RegistryRow>) -> Vec<u8> {
+        let payload = SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices,
+        });
+        let message = ServerMessage::Signed(RawSignedEnvelope {
+            key_id: "test-key".to_string(),
+            payload: serde_json::to_value(payload).unwrap(),
+            sig_hex: "00".repeat(64),
+        });
+        canonical_json(&message).unwrap().into_bytes()
+    }
+
+    #[test]
+    fn server_message_parse_reports_the_json_depth_limit() {
+        let deeply_nested = format!(
+            "{{\"deep\":{}\"leaf\"{}}}",
+            "[".repeat(json::MAX_NESTING_DEPTH),
+            "]".repeat(json::MAX_NESTING_DEPTH)
+        );
+        assert_eq!(
+            parse_server_message(deeply_nested.as_bytes()),
+            Err(MessageError::Json(json::JsonError::NestingDepthExceeded {
+                max: json::MAX_NESTING_DEPTH
+            }))
+        );
+    }
+
+    #[test]
+    fn registry_snapshot_rejects_more_than_fifty_devices() {
+        let bytes = signed_snapshot(vec![registry_row(Vec::new()); MAX_REGISTRY_DEVICES + 1]);
+        assert!(matches!(
+            parse_server_message(&bytes),
+            Err(MessageError::Validation(message))
+                if message == "registry_snapshot allows at most 50 devices"
+        ));
+    }
+
+    #[test]
+    fn registry_row_rejects_candidate_counts_above_protocol_caps() {
+        let candidate = Candidate {
+            kind: CandidateKind::Lan,
+            provenance: CandidateProvenance::SelfReported,
+            addr: Some("192.168.1.10:7841".to_string()),
+            generation: DecimalString::from(1),
+            observed_at_ms: DecimalString::from(1),
+            expires_at_ms: DecimalString::from(2),
+        };
+        let bytes = signed_snapshot(vec![registry_row(vec![candidate; MAX_LAN_CANDIDATES + 1])]);
+        assert!(matches!(
+            parse_server_message(&bytes),
+            Err(MessageError::Validation(message))
+                if message.contains("at most 4 lan")
+        ));
+    }
+}

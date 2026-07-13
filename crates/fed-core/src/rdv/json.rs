@@ -11,6 +11,8 @@ use std::{error::Error, fmt};
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
+pub(crate) const MAX_NESTING_DEPTH: usize = 128;
+
 /// Parse one rdv-wire JSON document. All rdv-wire documents are JSON objects at
 /// the top level, so arrays and scalars are rejected even if the JSON syntax is
 /// otherwise valid.
@@ -117,6 +119,11 @@ impl<'a> Parser<'a> {
         let Some(byte) = self.peek() else {
             return Err(JsonError::Syntax("unexpected end of input".into()));
         };
+        if depth >= MAX_NESTING_DEPTH && matches!(byte, b'{' | b'[') {
+            return Err(JsonError::NestingDepthExceeded {
+                max: MAX_NESTING_DEPTH,
+            });
+        }
         match byte {
             b'{' => self.parse_object(depth + 1),
             b'[' => self.parse_array(depth + 1),
@@ -382,6 +389,7 @@ pub enum JsonError {
     NumberLiteral { float: bool },
     NonNfcString,
     NonMinimalEscape(&'static str),
+    NestingDepthExceeded { max: usize },
     TopLevelNotObject,
 }
 
@@ -408,6 +416,9 @@ impl fmt::Display for JsonError {
             }
             Self::NonNfcString => write!(f, "string is not NFC-normalized"),
             Self::NonMinimalEscape(reason) => write!(f, "non-minimal escape: {reason}"),
+            Self::NestingDepthExceeded { max } => {
+                write!(f, "JSON nesting exceeds the maximum depth of {max}")
+            }
             Self::TopLevelNotObject => write!(f, "top level is not an object"),
         }
     }
@@ -438,6 +449,28 @@ mod tests {
             parse(br#"{"a":"1","a":"2"}"#),
             Err(JsonError::DuplicateKey { key, .. }) if key == "a"
         ));
+    }
+
+    #[test]
+    fn parser_rejects_nesting_beyond_the_fixed_limit() {
+        let at_limit = format!(
+            "{{\"nested\":{}\"leaf\"{}}}",
+            "[".repeat(MAX_NESTING_DEPTH - 1),
+            "]".repeat(MAX_NESTING_DEPTH - 1)
+        );
+        assert!(parse(at_limit.as_bytes()).is_ok());
+
+        let beyond_limit = format!(
+            "{{\"nested\":{}\"leaf\"{}}}",
+            "[".repeat(MAX_NESTING_DEPTH),
+            "]".repeat(MAX_NESTING_DEPTH)
+        );
+        assert_eq!(
+            parse(beyond_limit.as_bytes()),
+            Err(JsonError::NestingDepthExceeded {
+                max: MAX_NESTING_DEPTH
+            })
+        );
     }
 
     #[test]
