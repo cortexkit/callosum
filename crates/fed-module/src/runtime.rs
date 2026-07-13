@@ -3360,11 +3360,11 @@ impl ConnectionManager {
                 }
                 Ok(Err(e)) => {
                     log::warn!(
-                        "Noise handshake to {} via {} failed: {e}; stopping candidate plan",
+                        "Noise handshake to {} via {} failed: {e}; trying next candidate",
                         peer_name,
                         addr
                     );
-                    return None;
+                    continue;
                 }
                 Err(_) => {
                     log::debug!(
@@ -6072,7 +6072,11 @@ mod tests {
 
     use crate::store::LedgerMeta;
     use std::{collections::VecDeque, path::PathBuf};
-    use tokio::{io::DuplexStream, net::TcpListener, time::timeout};
+    use tokio::{
+        io::{AsyncWriteExt, DuplexStream},
+        net::TcpListener,
+        time::timeout,
+    };
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
@@ -7563,6 +7567,61 @@ mod tests {
         ));
         // Static profile addresses are always dialable (phase-2 parity).
         assert!(dial_permitted(DirectCandidateKind::StaticProfile, false));
+    }
+
+    #[tokio::test]
+    async fn remote_noise_error_falls_through_to_later_valid_candidate() {
+        let local = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer = DeviceKeypair::generate().unwrap();
+        let peer_key = peer.public();
+
+        let garbage_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let garbage_addr = garbage_listener.local_addr().unwrap();
+        let garbage_server = tokio::spawn(async move {
+            let (mut stream, _) = garbage_listener.accept().await.unwrap();
+            stream.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+        });
+
+        let valid_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let valid_addr = valid_listener.local_addr().unwrap();
+        let local_public = local.public();
+        let valid_server = tokio::spawn(async move {
+            let (mut stream, _) = valid_listener.accept().await.unwrap();
+            respond(&mut stream, &peer, &[local_public]).await.unwrap()
+        });
+
+        let candidates = vec![
+            DirectCandidate {
+                kind: DirectCandidateKind::Rendezvous(CandidateKind::Public),
+                provenance: Some(CandidateProvenance::Observed),
+                addr: Some(garbage_addr.to_string()),
+                source: CandidateSource::LiveOffer,
+            },
+            DirectCandidate {
+                kind: DirectCandidateKind::Rendezvous(CandidateKind::Public),
+                provenance: Some(CandidateProvenance::Observed),
+                addr: Some(valid_addr.to_string()),
+                source: CandidateSource::LiveOffer,
+            },
+        ];
+        let raw = timeout(
+            Duration::from_secs(2),
+            ConnectionManager::dial_candidates_with(
+                local,
+                peer_key,
+                "noise-fallback-peer".to_string(),
+                &candidates,
+                None,
+            ),
+        )
+        .await
+        .expect("candidate plan timed out");
+        assert!(raw.is_some(), "the later valid endpoint must establish");
+        garbage_server.await.unwrap();
+        timeout(Duration::from_secs(1), valid_server)
+            .await
+            .expect("the later valid endpoint was not contacted")
+            .unwrap();
     }
 
     #[test]
