@@ -12,11 +12,14 @@ use fed_core::{
     session::{effect_status_header, OutboundFrame, SessionHandle},
 };
 use tokio::{
-    sync::{oneshot, Mutex},
+    sync::{oneshot, Mutex, OwnedMutexGuard},
     time::{sleep, timeout},
 };
 
-use crate::store::FedStore;
+use crate::{
+    runtime::RecoveryOwner,
+    store::{FedStore, SettlementTransition},
+};
 
 const EFFECT_STATUS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const EFFECT_STATUS_BUSY_RETRIES: usize = 3;
@@ -32,133 +35,310 @@ pub(crate) fn pending_status_queries() -> PendingStatusQueries {
 #[derive(Debug)]
 pub(crate) enum StatusQueryAnswer {
     Recorded {
+        ledger_epoch: String,
         kind: CallFrameKind,
         body: Vec<u8>,
         body_omitted: bool,
     },
     NotFound {
+        ledger_epoch: String,
         ledger_complete: bool,
     },
-    Expired,
-    Busy,
+    Expired {
+        ledger_epoch: String,
+    },
+    Busy {
+        ledger_epoch: String,
+    },
 }
 
 impl StatusQueryAnswer {
+    fn ledger_epoch(&self) -> &str {
+        match self {
+            Self::Recorded { ledger_epoch, .. }
+            | Self::NotFound { ledger_epoch, .. }
+            | Self::Expired { ledger_epoch }
+            | Self::Busy { ledger_epoch } => ledger_epoch,
+        }
+    }
+
     pub(crate) fn from_wire(
         status: EffectStatusKind,
         k: Option<CallFrameKind>,
         body_omitted: bool,
         ledger_complete: bool,
+        ledger_epoch: String,
         body: Vec<u8>,
     ) -> Option<Self> {
         Some(match status {
             EffectStatusKind::Recorded => Self::Recorded {
+                ledger_epoch,
                 kind: k?,
                 body,
                 body_omitted,
             },
-            EffectStatusKind::NotFound => Self::NotFound { ledger_complete },
-            EffectStatusKind::Expired => Self::Expired,
-            EffectStatusKind::Busy => Self::Busy,
+            EffectStatusKind::NotFound => Self::NotFound {
+                ledger_epoch,
+                ledger_complete,
+            },
+            EffectStatusKind::Expired => Self::Expired { ledger_epoch },
+            EffectStatusKind::Busy => Self::Busy { ledger_epoch },
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconcileResult {
+    Complete,
+    Incomplete,
+    SessionClosed,
+}
+
+#[derive(Debug)]
+pub(crate) enum RecoverySettlement {
+    Recorded { kind: CallFrameKind, body: Vec<u8> },
+    NotSent,
+    Ambiguous,
 }
 
 #[derive(Debug)]
 enum StatusQueryError {
     NoResponse,
+    WriteFailed,
     SessionClosed,
 }
 
-pub(crate) fn spawn_reconciliation(
-    store: Arc<FedStore>,
-    peer_fp: String,
-    handle: SessionHandle,
-    pending: PendingStatusQueries,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        reconcile_peer(store, peer_fp, handle, pending).await;
-    })
+pub(crate) struct RecoveryPermit {
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl RecoveryPermit {
+    pub(crate) async fn acquire(lock: Arc<Mutex<()>>) -> Self {
+        Self {
+            _guard: lock.lock_owned().await,
+        }
+    }
 }
 
 pub(crate) async fn reconcile_peer(
     store: Arc<FedStore>,
     peer_fp: String,
+    peer_ledger_epoch: String,
     handle: SessionHandle,
     pending: PendingStatusQueries,
-) {
-    let rows = match store.send_log_unsettled_for_peer(&peer_fp) {
-        Ok(rows) => rows,
-        Err(e) => {
-            log::error!("send-log recovery scan failed for peer {peer_fp}: {e}");
-            return;
+    owner: Option<RecoveryOwner>,
+    _permit: &RecoveryPermit,
+) -> ReconcileResult {
+    if let Some(owner) = owner.as_ref() {
+        if !owner.matches_peer(&peer_fp) {
+            log::error!("recovery owner peer does not match reconciliation target {peer_fp}");
+            return ReconcileResult::Incomplete;
+        }
+        for effect in owner.effects() {
+            match store.send_log_get(&effect) {
+                Ok(None) => owner.resolve_vacuous(&effect),
+                Ok(Some(row)) if row.state == "recorded" => {
+                    let Some(kind) = row.outcome_kind.as_deref().and_then(|kind| match kind {
+                        "response" => Some(CallFrameKind::Response),
+                        "error" => Some(CallFrameKind::Error),
+                        _ => None,
+                    }) else {
+                        return ReconcileResult::Incomplete;
+                    };
+                    let Some(body) = row.outcome_body else {
+                        return ReconcileResult::Incomplete;
+                    };
+                    owner
+                        .deliver(&effect, RecoverySettlement::Recorded { kind, body })
+                        .await;
+                }
+                Ok(Some(row)) if row.state == "not_sent" => {
+                    owner.deliver(&effect, RecoverySettlement::NotSent).await;
+                }
+                Ok(Some(row)) if row.state == "ambiguous" => {
+                    owner.deliver(&effect, RecoverySettlement::Ambiguous).await;
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    log::error!("send-log recovery registry probe failed: {error}");
+                    return ReconcileResult::Incomplete;
+                }
+            }
+        }
+    }
+
+    // The highest recorded row is a same-epoch tripwire against false complete misses.
+    let sentinel = match store.send_log_recorded_sentinel(&peer_fp, &peer_ledger_epoch) {
+        Ok(sentinel) => sentinel,
+        Err(error) => {
+            log::error!("send-log sentinel scan failed for peer {peer_fp}: {error}");
+            return ReconcileResult::Incomplete;
         }
     };
-
-    for row in rows {
+    if let Some(row) = sentinel {
         let effect = EffectRef {
             incarnation: row.incarnation,
             seq: row.seq,
         };
-
-        let mut settled = false;
-        for attempt in 1..=EFFECT_STATUS_BUSY_RETRIES {
-            match query_effect_status(&handle, &pending, &effect).await {
-                Ok(StatusQueryAnswer::Recorded {
-                    kind,
-                    body,
-                    body_omitted,
-                }) => {
-                    if body_omitted {
-                        log::warn!(
-                            "effect_status for {}:{} omitted a recorded body over the negotiated cap; storing the empty replay body",
-                            effect.incarnation,
-                            effect.seq
-                        );
-                    }
-                    settled = settle_recorded(&store, &effect, kind, &body);
-                    break;
+        let answer = match query_with_retries(&handle, &pending, &effect, &peer_ledger_epoch).await
+        {
+            Ok(answer) => answer,
+            Err(result) => return result,
+        };
+        if answer.ledger_epoch() != peer_ledger_epoch {
+            return ReconcileResult::Incomplete;
+        }
+        match answer {
+            StatusQueryAnswer::Recorded {
+                body_omitted: false,
+                ..
+            }
+            | StatusQueryAnswer::Expired { .. } => {}
+            StatusQueryAnswer::Recorded {
+                body_omitted: true, ..
+            }
+            | StatusQueryAnswer::NotFound {
+                ledger_complete: false,
+                ..
+            }
+            | StatusQueryAnswer::Busy { .. } => return ReconcileResult::Incomplete,
+            StatusQueryAnswer::NotFound {
+                ledger_complete: true,
+                ..
+            } => {
+                let reason = format!(
+                    "same-epoch complete miss for recorded sentinel {}:{}",
+                    effect.incarnation, effect.seq
+                );
+                if let Err(error) = store.poison_peer_epoch(&peer_fp, &peer_ledger_epoch, &reason) {
+                    log::error!("failed to persist epoch poison for peer {peer_fp}: {error}");
+                } else if let Some(owner) = owner.as_ref() {
+                    owner.poison_epoch(&peer_ledger_epoch);
                 }
-                Ok(StatusQueryAnswer::NotFound {
-                    ledger_complete: true,
-                }) => {
-                    settled = settle_state(&store, &effect, "not_sent");
-                    break;
-                }
-                Ok(StatusQueryAnswer::NotFound {
-                    ledger_complete: false,
-                })
-                | Ok(StatusQueryAnswer::Expired) => {
-                    settled = settle_state(&store, &effect, "ambiguous");
-                    break;
-                }
-                Ok(StatusQueryAnswer::Busy) if attempt < EFFECT_STATUS_BUSY_RETRIES => {
-                    sleep(EFFECT_STATUS_BUSY_BACKOFF * attempt as u32).await;
-                }
-                Ok(StatusQueryAnswer::Busy) => {
-                    log::warn!(
-                        "effect_status stayed busy for {}:{} after {EFFECT_STATUS_BUSY_RETRIES} tries; leaving unsettled",
-                        effect.incarnation,
-                        effect.seq
-                    );
-                    break;
-                }
-                Err(StatusQueryError::NoResponse) => {
-                    log::warn!(
-                        "effect_status timed out for {}:{}; leaving this and later rows for the next session",
-                        effect.incarnation,
-                        effect.seq
-                    );
-                    return;
-                }
-                Err(StatusQueryError::SessionClosed) => return,
+                log::error!(
+                    "FED_LEDGER_EPOCH_POISON peer={peer_fp} epoch={peer_ledger_epoch}: {reason}"
+                );
+                return ReconcileResult::Incomplete;
             }
         }
+    }
 
-        if settled {
-            advance_watermark(&store, &peer_fp, &handle).await;
+    let rows = match store.send_log_unsettled_for_peer(&peer_fp) {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::error!("send-log recovery scan failed for peer {peer_fp}: {error}");
+            return ReconcileResult::Incomplete;
+        }
+    };
+    for row in rows {
+        let effect = EffectRef {
+            incarnation: row.incarnation.clone(),
+            seq: row.seq,
+        };
+        let answer = match query_with_retries(&handle, &pending, &effect, &peer_ledger_epoch).await
+        {
+            Ok(answer) => answer,
+            Err(result) => return result,
+        };
+        let answer_epoch_matches = answer.ledger_epoch() == peer_ledger_epoch;
+        let (settled, settlement) = if !answer_epoch_matches {
+            (
+                settle_state(&store, &effect, "ambiguous"),
+                RecoverySettlement::Ambiguous,
+            )
+        } else {
+            match answer {
+                StatusQueryAnswer::Recorded {
+                    kind,
+                    body,
+                    body_omitted: false,
+                    ..
+                } => (
+                    settle_recorded(&store, &effect, kind, &body),
+                    RecoverySettlement::Recorded { kind, body },
+                ),
+                StatusQueryAnswer::Recorded {
+                    body_omitted: true, ..
+                } => return ReconcileResult::Incomplete,
+                StatusQueryAnswer::Expired { .. } => (
+                    settle_state(&store, &effect, "ambiguous"),
+                    RecoverySettlement::Ambiguous,
+                ),
+                StatusQueryAnswer::NotFound {
+                    ledger_complete, ..
+                } => {
+                    if store.is_peer_epoch_poisoned(&peer_fp, &peer_ledger_epoch) {
+                        (
+                            settle_state(&store, &effect, "ambiguous"),
+                            RecoverySettlement::Ambiguous,
+                        )
+                    } else if ledger_complete
+                        && row.peer_ledger_epoch.as_deref() == Some(peer_ledger_epoch.as_str())
+                    {
+                        (
+                            settle_state(&store, &effect, "not_sent"),
+                            RecoverySettlement::NotSent,
+                        )
+                    } else {
+                        (
+                            settle_state(&store, &effect, "ambiguous"),
+                            RecoverySettlement::Ambiguous,
+                        )
+                    }
+                }
+                StatusQueryAnswer::Busy { .. } => return ReconcileResult::Incomplete,
+            }
+        };
+        if !settled {
+            return ReconcileResult::Incomplete;
+        }
+        if let Some(owner) = owner.as_ref() {
+            owner.deliver(&effect, settlement).await;
+        }
+        advance_watermark(&store, &peer_fp, &handle).await;
+    }
+
+    match store.send_log_unsettled_for_peer(&peer_fp) {
+        Ok(rows)
+            if rows.is_empty()
+                && owner
+                    .as_ref()
+                    .is_none_or(|owner| owner.effects().is_empty()) =>
+        {
+            ReconcileResult::Complete
+        }
+        Ok(_) | Err(_) => ReconcileResult::Incomplete,
+    }
+}
+
+async fn query_with_retries(
+    handle: &SessionHandle,
+    pending: &PendingStatusQueries,
+    effect: &EffectRef,
+    expected_ledger_epoch: &str,
+) -> Result<StatusQueryAnswer, ReconcileResult> {
+    for attempt in 1..=EFFECT_STATUS_BUSY_RETRIES {
+        match query_effect_status(handle, pending, effect).await {
+            Ok(answer) if answer.ledger_epoch() != expected_ledger_epoch => return Ok(answer),
+            Ok(StatusQueryAnswer::Busy { .. }) if attempt < EFFECT_STATUS_BUSY_RETRIES => {
+                sleep(EFFECT_STATUS_BUSY_BACKOFF * attempt as u32).await;
+            }
+            Ok(StatusQueryAnswer::Busy { .. }) => {
+                log::warn!(
+                    "effect_status stayed busy for {}:{} after {EFFECT_STATUS_BUSY_RETRIES} tries",
+                    effect.incarnation,
+                    effect.seq
+                );
+                return Err(ReconcileResult::Incomplete);
+            }
+            Ok(answer) => return Ok(answer),
+            Err(StatusQueryError::NoResponse | StatusQueryError::WriteFailed) => {
+                return Err(ReconcileResult::Incomplete);
+            }
+            Err(StatusQueryError::SessionClosed) => return Err(ReconcileResult::SessionClosed),
         }
     }
+    Err(ReconcileResult::Incomplete)
 }
 
 async fn query_effect_status(
@@ -179,7 +359,7 @@ async fn query_effect_status(
         .is_err()
     {
         pending.lock().await.remove(effect);
-        return Err(StatusQueryError::SessionClosed);
+        return Err(StatusQueryError::WriteFailed);
     }
 
     match timeout(EFFECT_STATUS_RESPONSE_TIMEOUT, reply_rx).await {
@@ -194,7 +374,15 @@ async fn query_effect_status(
 
 fn settle_recorded(store: &FedStore, effect: &EffectRef, kind: CallFrameKind, body: &[u8]) -> bool {
     match store.send_log_settle(effect, kind.as_str(), body) {
-        Ok(()) => true,
+        Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => true,
+        Ok(SettlementTransition::Conflict) => {
+            log::error!(
+                "send-log recovery recorded settlement conflicted for {}:{}",
+                effect.incarnation,
+                effect.seq
+            );
+            false
+        }
         Err(e) => {
             log::error!(
                 "send-log recovery recorded settlement failed for {}:{}: {e}",
@@ -208,7 +396,15 @@ fn settle_recorded(store: &FedStore, effect: &EffectRef, kind: CallFrameKind, bo
 
 fn settle_state(store: &FedStore, effect: &EffectRef, state: &str) -> bool {
     match store.send_log_settle_state(effect, state) {
-        Ok(()) => true,
+        Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => true,
+        Ok(SettlementTransition::Conflict) => {
+            log::error!(
+                "send-log recovery {state} settlement conflicted for {}:{}",
+                effect.incarnation,
+                effect.seq
+            );
+            false
+        }
         Err(e) => {
             log::error!(
                 "send-log recovery {state} settlement failed for {}:{}: {e}",
@@ -253,6 +449,7 @@ mod tests {
         peer_fp: String,
         handle: SessionHandle,
         pending: PendingStatusQueries,
+        recovery_lock: Arc<Mutex<()>>,
         peer_stream: DuplexStream,
         peer_noise: NoiseSession,
         peer_assembler: FrameAssembler,
@@ -297,6 +494,7 @@ mod tests {
                 peer_fp,
                 handle,
                 pending,
+                recovery_lock: Arc::new(Mutex::new(())),
                 peer_stream,
                 peer_noise,
                 peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
@@ -311,19 +509,38 @@ mod tests {
                 seq,
             };
             self.store
-                .send_log_intent(&self.peer_fp, &effect, "remote", "mutate")
+                .send_log_intent(
+                    &self.peer_fp,
+                    PEER_INCARNATION,
+                    "peer-ledger-epoch",
+                    &effect,
+                    "remote",
+                    "mutate",
+                )
                 .unwrap();
             self.store.send_log_mark_sent(&effect).unwrap();
             effect
         }
 
-        fn spawn_recovery(&self) -> tokio::task::JoinHandle<()> {
-            spawn_reconciliation(
-                Arc::clone(&self.store),
-                self.peer_fp.clone(),
-                self.handle.clone(),
-                Arc::clone(&self.pending),
-            )
+        fn spawn_recovery(&self) -> tokio::task::JoinHandle<ReconcileResult> {
+            let store = Arc::clone(&self.store);
+            let peer_fp = self.peer_fp.clone();
+            let handle = self.handle.clone();
+            let pending = Arc::clone(&self.pending);
+            let lock = Arc::clone(&self.recovery_lock);
+            tokio::spawn(async move {
+                let permit = RecoveryPermit::acquire(lock).await;
+                reconcile_peer(
+                    store,
+                    peer_fp,
+                    "peer-ledger-epoch".to_string(),
+                    handle,
+                    pending,
+                    None,
+                    &permit,
+                )
+                .await
+            })
         }
 
         async fn next_status_query(&mut self) -> EffectRef {
@@ -360,13 +577,48 @@ mod tests {
             ledger_complete: bool,
             body: Vec<u8>,
         ) {
+            self.send_status_at_epoch(
+                effect,
+                "peer-ledger-epoch",
+                (status, k, false, ledger_complete),
+                body,
+            )
+            .await;
+        }
+
+        async fn send_status_with_body_omitted(
+            &mut self,
+            effect: &EffectRef,
+            status: EffectStatusKind,
+            k: Option<CallFrameKind>,
+            body_omitted: bool,
+            ledger_complete: bool,
+            body: Vec<u8>,
+        ) {
+            self.send_status_at_epoch(
+                effect,
+                "peer-ledger-epoch",
+                (status, k, body_omitted, ledger_complete),
+                body,
+            )
+            .await;
+        }
+
+        async fn send_status_at_epoch(
+            &mut self,
+            effect: &EffectRef,
+            ledger_epoch: &str,
+            status: (EffectStatusKind, Option<CallFrameKind>, bool, bool),
+            body: Vec<u8>,
+        ) {
+            let (status, k, body_omitted, ledger_complete) = status;
             let header = effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
-                self.store.ledger_epoch(),
+                ledger_epoch,
                 status,
                 k,
-                false,
+                body_omitted,
                 ledger_complete,
             );
             let frame = encode_frame(&header, &body);
@@ -397,7 +649,7 @@ mod tests {
                             k,
                             body_omitted,
                             ledger_complete,
-                            ledger_epoch: _,
+                            ledger_epoch,
                         } = frame.header
                         {
                             if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -405,6 +657,7 @@ mod tests {
                                 k,
                                 body_omitted,
                                 ledger_complete,
+                                ledger_epoch,
                                 frame.body,
                             ) {
                                 if let Some(reply) = pending.lock().await.remove(&effect) {
@@ -462,6 +715,28 @@ mod tests {
         dir
     }
 
+    #[tokio::test]
+    async fn concurrent_reconciliations_require_one_serial_barrier_per_peer() {
+        let lock = Arc::new(Mutex::new(()));
+        let first = RecoveryPermit::acquire(Arc::clone(&lock)).await;
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        let second = tokio::spawn(async move {
+            let _permit = RecoveryPermit::acquire(lock).await;
+            let _ = entered_tx.send(());
+        });
+
+        // A second reconciliation cannot begin its scan while the first owns the barrier.
+        assert!(timeout(Duration::from_millis(50), &mut entered_rx)
+            .await
+            .is_err());
+        drop(first);
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        second.await.unwrap();
+    }
+
     #[test]
     fn status_answer_decodes_wire_variants() {
         assert!(matches!(
@@ -470,29 +745,53 @@ mod tests {
                 Some(CallFrameKind::Response),
                 false,
                 true,
+                "peer-ledger-epoch".to_string(),
                 b"ok".to_vec(),
             ),
             Some(StatusQueryAnswer::Recorded { body, .. }) if body == b"ok"
         ));
         assert!(matches!(
-            StatusQueryAnswer::from_wire(EffectStatusKind::NotFound, None, false, false, vec![]),
+            StatusQueryAnswer::from_wire(
+                EffectStatusKind::NotFound,
+                None,
+                false,
+                false,
+                "peer-ledger-epoch".to_string(),
+                vec![],
+            ),
             Some(StatusQueryAnswer::NotFound {
-                ledger_complete: false
+                ledger_complete: false,
+                ..
             })
         ));
         assert!(matches!(
-            StatusQueryAnswer::from_wire(EffectStatusKind::Expired, None, false, true, vec![]),
-            Some(StatusQueryAnswer::Expired)
+            StatusQueryAnswer::from_wire(
+                EffectStatusKind::Expired,
+                None,
+                false,
+                true,
+                "peer-ledger-epoch".to_string(),
+                vec![],
+            ),
+            Some(StatusQueryAnswer::Expired { .. })
         ));
         assert!(matches!(
-            StatusQueryAnswer::from_wire(EffectStatusKind::Busy, None, false, true, vec![]),
-            Some(StatusQueryAnswer::Busy)
+            StatusQueryAnswer::from_wire(
+                EffectStatusKind::Busy,
+                None,
+                false,
+                true,
+                "peer-ledger-epoch".to_string(),
+                vec![],
+            ),
+            Some(StatusQueryAnswer::Busy { .. })
         ));
         assert!(StatusQueryAnswer::from_wire(
             EffectStatusKind::Recorded,
             None,
             false,
             true,
+            "peer-ledger-epoch".to_string(),
             vec![]
         )
         .is_none());
@@ -573,6 +872,107 @@ mod tests {
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "ambiguous"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn recorded_body_omission_is_incomplete_and_never_settles_empty_bytes() {
+        let mut harness = Harness::new().await;
+        let effect = harness.insert_unsettled(4);
+        let recovery = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, effect);
+        harness
+            .send_status_with_body_omitted(
+                &effect,
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                true,
+                true,
+                vec![],
+            )
+            .await;
+
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+        // An omitted replay body cannot be corrupted into a recorded empty response.
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn same_epoch_complete_sentinel_miss_durably_poisons_the_epoch() {
+        let mut harness = Harness::new().await;
+        let sentinel = harness.insert_unsettled(5);
+        assert!(settle_recorded(
+            &harness.store,
+            &sentinel,
+            CallFrameKind::Response,
+            b"recorded"
+        ));
+        let recovery = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, sentinel);
+        harness
+            .send_status(&sentinel, EffectStatusKind::NotFound, None, true, vec![])
+            .await;
+
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+        // Only recorded rows are sentinel-eligible, and a complete miss poisons durably.
+        assert!(harness
+            .store
+            .is_peer_epoch_poisoned(&harness.peer_fp, "peer-ledger-epoch"));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn reconciliation_reports_session_closed_without_settling() {
+        let mut harness = Harness::new().await;
+        let effect = harness.insert_unsettled(6);
+        let recovery = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, effect);
+        harness.handle.bye("test_session_close").await.unwrap();
+
+        assert_eq!(
+            timeout(Duration::from_secs(2), recovery)
+                .await
+                .expect("recovery should observe close")
+                .unwrap(),
+            ReconcileResult::SessionClosed
+        );
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mismatched_epoch_busy_is_classified_after_one_response() {
+        let mut harness = Harness::new().await;
+        let effect = harness.insert_unsettled(45);
+        let task = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, effect);
+        harness
+            .send_status_at_epoch(
+                &effect,
+                "different-ledger-epoch",
+                (EffectStatusKind::Busy, None, false, false),
+                vec![],
+            )
+            .await;
+
+        // Epoch mismatch outranks Busy, so no retry is allowed after this one response.
+        assert_eq!(task.await.unwrap(), ReconcileResult::Complete);
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "ambiguous"
+        );
+        assert!(
+            timeout(Duration::from_millis(100), harness.next_status_query())
+                .await
+                .is_err()
         );
         harness.cleanup();
     }

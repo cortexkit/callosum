@@ -12,11 +12,17 @@
 //! `bye {code:"fed_protocol_violation"}` and closes; the close reason
 //! surfaces in [`SessionEvent::Closed`].
 
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
+    sync::{mpsc, Notify},
     time::{sleep_until, Instant},
 };
 
@@ -165,35 +171,79 @@ pub enum SessionCommand {
 }
 
 /// Sender half handed to the composition layer.
+struct SessionFence {
+    fenced: AtomicBool,
+    changed: Notify,
+}
+
+impl SessionFence {
+    fn new() -> Self {
+        Self {
+            fenced: AtomicBool::new(false),
+            changed: Notify::new(),
+        }
+    }
+
+    fn fence(&self) {
+        if !self.fenced.swap(true, Ordering::AcqRel) {
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.changed.notified();
+            if self.is_fenced() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionHandle {
     tx: mpsc::Sender<SessionCommand>,
+    fence: Arc<SessionFence>,
 }
 
 impl SessionHandle {
-    /// Queue a frame. Fails only when the session is already closed.
+    async fn enqueue(&self, command: SessionCommand) -> Result<(), SessionClosed> {
+        if self.fence.is_fenced() {
+            return Err(SessionClosed);
+        }
+        let permit = self.tx.reserve().await.map_err(|_| SessionClosed)?;
+        if self.fence.is_fenced() {
+            return Err(SessionClosed);
+        }
+        permit.send(command);
+        Ok(())
+    }
+
+    /// Queue a frame. Fails when the session is closed or synchronously fenced.
     pub async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
-        self.tx
-            .send(SessionCommand::Send(frame))
-            .await
-            .map_err(|_| SessionClosed)
+        self.enqueue(SessionCommand::Send(frame)).await
     }
 
     pub async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
-        self.tx
-            .send(SessionCommand::SetWatermark(watermark))
-            .await
-            .map_err(|_| SessionClosed)
+        self.enqueue(SessionCommand::SetWatermark(watermark)).await
     }
 
     /// Request a graceful bye + close.
     pub async fn bye(&self, code: &str) -> Result<(), SessionClosed> {
-        self.tx
-            .send(SessionCommand::Bye {
-                code: code.to_string(),
-            })
-            .await
-            .map_err(|_| SessionClosed)
+        self.enqueue(SessionCommand::Bye {
+            code: code.to_string(),
+        })
+        .await
+    }
+
+    /// Synchronously revoke this handle and stop its driver before more bytes can be written.
+    pub fn fence(&self) {
+        self.fence.fence();
     }
 }
 
@@ -320,6 +370,7 @@ pub struct SessionDriver<S> {
     confirmed_watermark: Option<EffectRef>,
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
+    fence: Arc<SessionFence>,
 }
 
 /// Channel capacities: outbound commands and inbound events. Bounded so a
@@ -336,6 +387,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     ) -> (Self, SessionHandle, mpsc::Receiver<SessionEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (evt_tx, evt_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let fence = Arc::new(SessionFence::new());
         (
             Self {
                 stream,
@@ -345,8 +397,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 confirmed_watermark: None,
                 events: evt_tx,
                 commands: cmd_rx,
+                fence: Arc::clone(&fence),
             },
-            SessionHandle { tx: cmd_tx },
+            SessionHandle { tx: cmd_tx, fence },
             evt_rx,
         )
     }
@@ -367,11 +420,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut next_keepalive = Instant::now() + keepalive_every;
         // Assembly budget arms when a frame is partially buffered (§9).
         let mut assembly_deadline: Option<Instant> = None;
+        let fence = Arc::clone(&self.fence);
 
         loop {
             let assembly_at = assembly_deadline.unwrap_or_else(far_future);
 
             tokio::select! {
+                biased;
+                () = fence.cancelled() => {
+                    return CloseReason::LocalBye {
+                        code: "fed_admission_fenced".to_string(),
+                    };
+                }
+
                 // Inbound: one outer record at a time.
                 record = read_outer_record(&mut self.stream) => {
                     let ciphertext = match record {
@@ -413,8 +474,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 continue;
                             }
                             let bytes = encode_frame(&frame.header_json, &frame.body);
-                            if let Err(e) = self.send_bytes(&bytes).await {
-                                return close_reason_from_transport(e);
+                            let write = self.send_bytes(&bytes);
+                            tokio::select! {
+                                biased;
+                                () = fence.cancelled() => {
+                                    return CloseReason::LocalBye {
+                                        code: "fed_admission_fenced".to_string(),
+                                    };
+                                }
+                                result = write => {
+                                    if let Err(e) = result {
+                                        return close_reason_from_transport(e);
+                                    }
+                                }
                             }
                             next_keepalive = Instant::now() + keepalive_every;
                             if self.noise.needs_rekey() {
@@ -441,8 +513,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 () = sleep_until(next_keepalive) => {
                     let header = keepalive_header(self.confirmed_watermark.as_ref());
                     let bytes = encode_frame(&header, &[]);
-                    if let Err(e) = self.send_bytes(&bytes).await {
-                        return close_reason_from_transport(e);
+                    let write = self.send_bytes(&bytes);
+                    tokio::select! {
+                        biased;
+                        () = fence.cancelled() => {
+                            return CloseReason::LocalBye {
+                                code: "fed_admission_fenced".to_string(),
+                            };
+                        }
+                        result = write => {
+                            if let Err(e) = result {
+                                return close_reason_from_transport(e);
+                            }
+                        }
                     }
                     next_keepalive = Instant::now() + keepalive_every;
                     if self.noise.needs_rekey() {

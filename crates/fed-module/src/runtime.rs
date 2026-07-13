@@ -16,9 +16,9 @@
 //! session to the owning peer's runtime.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -63,11 +63,11 @@ use crate::{
     ledger::{LedgerAdmission, LedgerReachability, LedgerRetention},
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
     recovery::{
-        pending_status_queries, reconcile_peer, spawn_reconciliation, PendingStatusQueries,
-        StatusQueryAnswer,
+        pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
+        RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
     },
     reexport::{reexport_manifest, reexportable},
-    store::{FedStore, LedgerAnswer},
+    store::{FedStore, LedgerAnswer, SendLogRow, SentTransition, SettlementTransition},
     subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
 };
 
@@ -149,6 +149,11 @@ pub struct PeerHealthEntry {
     /// Unix ms of the dormant reconnect deadline, present only while dormant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
+    pub gate_closed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_closed_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poisoned_ledger_epoch: Option<String>,
 }
 
 impl HealthState {
@@ -181,15 +186,50 @@ impl HealthState {
         carrier: Option<&'static str>,
     ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let tunnel = tunnel.into();
+        let poisoned_ledger_epoch = peers
+            .get(peer_name)
+            .and_then(|entry| entry.poisoned_ledger_epoch.clone());
+        let gate_closed = tunnel != "established";
         peers.insert(
             peer_name.to_string(),
             PeerHealthEntry {
-                tunnel: tunnel.into(),
+                gate_closed_reason: gate_closed.then(|| tunnel.clone()),
+                gate_closed,
+                poisoned_ledger_epoch,
+                tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
                 deadline_unix_ms,
             },
         );
+    }
+
+    fn set_gate_closed(&self, peer_name: &str, reason: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.gate_closed = true;
+            entry.gate_closed_reason = Some(reason.to_string());
+        }
+    }
+
+    fn set_gate_open(&self, peer_name: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.gate_closed = false;
+            entry.gate_closed_reason = None;
+        }
+    }
+
+    fn set_poisoned_epoch(&self, peer_name: &str, epoch: Option<String>) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.poisoned_ledger_epoch = epoch;
+            if entry.poisoned_ledger_epoch.is_some() {
+                entry.gate_closed = true;
+                entry.gate_closed_reason = Some("peer ledger epoch is poisoned".to_string());
+            }
+        }
     }
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
@@ -228,6 +268,7 @@ fn unix_now_ms() -> u64 {
 pub struct PeerRuntime {
     shared: Arc<Shared>,
     peer: Arc<Peer>,
+    admission: Arc<PeerAdmission>,
     /// One mutating network-admission lane per peer. The current runtime has at
     /// most one live session per peer, so this single lane is the cross-session
     /// drain rule in fed-wire §8.8; future overlap/rekey support can batch here
@@ -274,6 +315,7 @@ pub struct RendezvousRuntime {
 #[derive(Clone)]
 struct RendezvousPeerEntry {
     peer: Arc<Peer>,
+    admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
 }
 
@@ -358,17 +400,21 @@ impl RendezvousRuntime {
         let peer = Arc::new(peer);
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
+        let admission =
+            PeerAdmission::new_for_peer(Arc::clone(&self.shared.health), peer.name.clone());
         self.router.register(peer.public_key, accepted_tx);
         self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(
             peer.public_key,
             RendezvousPeerEntry {
                 peer: Arc::clone(&peer),
+                admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
             },
         );
         PeerRuntime {
             shared: Arc::clone(&self.shared),
             peer,
+            admission,
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
             control_rx,
@@ -461,28 +507,38 @@ impl RendezvousRuntime {
     }
 
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) {
-        let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
-            log::warn!(
-                "rendezvous tombstone with invalid X25519 key ignored: {}",
-                record.x25519_pubkey_hex
-            );
-            return;
-        };
-        if let Err(e) = self.shared.store.rdv_append_tombstone(record) {
-            log::error!(
-                "could not persist rendezvous tombstone for {}: {e}",
-                pubkey.fingerprint()
-            );
-        }
-        let control = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|entry| entry.control.clone());
-        if let Some(control) = control {
-            control.send(PeerControl::Tombstone).await;
-        }
+        apply_tombstone_inner(&self.shared.store, &self.peers, record).await;
+    }
+}
+
+async fn apply_tombstone_inner(
+    store: &Arc<FedStore>,
+    peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    record: &LocalTombstoneRecord,
+) {
+    let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
+        log::warn!(
+            "rendezvous tombstone with invalid X25519 key ignored: {}",
+            record.x25519_pubkey_hex
+        );
+        return;
+    };
+    if let Err(error) = store.rdv_append_tombstone(record) {
+        log::error!(
+            "could not persist rendezvous tombstone for {}: {error}",
+            pubkey.fingerprint()
+        );
+        return;
+    }
+    let target = peers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&pubkey)
+        .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
+    if let Some((admission, control)) = target {
+        // Publication must revoke startup-buffered calls before control delivery can await.
+        admission.publish_tombstone();
+        control.send(PeerControl::Tombstone).await;
     }
 }
 
@@ -796,7 +852,6 @@ struct DormantPeerState {
     since: Instant,
     deadline: Instant,
     negotiated: NegotiatedSession,
-    peer_incarnation: String,
     demand_gate: Arc<DormantDemandGate>,
 }
 
@@ -812,7 +867,6 @@ enum ActivationRecovery {
     Background,
     SynchronousDormant,
     SynchronousReconnect,
-    Skip,
 }
 
 impl ActivationRecovery {
@@ -973,6 +1027,14 @@ impl PeerLinkHandle {
         }
     }
 
+    fn notify_demand(&self) {
+        if let PeerLinkState::Dormant(gate) =
+            &*self.state.lock().expect("peer link session slot poisoned")
+        {
+            gate.demand.notify_one();
+        }
+    }
+
     async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
         self.send_with_deadline(frame, Duration::ZERO)
             .await
@@ -1037,13 +1099,6 @@ impl PeerLinkHandle {
             }
         }
     }
-
-    async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
-        match self.current() {
-            Some(handle) => handle.set_watermark(watermark).await,
-            None => Err(SessionClosed),
-        }
-    }
 }
 
 enum PeerLinkSnapshot {
@@ -1052,54 +1107,935 @@ enum PeerLinkSnapshot {
     Dormant(Arc<DormantDemandGate>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MutationGateState {
+    Open,
+    Closed(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionFacts {
+    pub peer_incarnation: String,
+    pub peer_ledger_epoch: String,
+    pub peer_effects_v1: bool,
+    pub peer_max_body: u64,
+}
+
+struct AdmissionSession {
+    handle: SessionHandle,
+    generation: u64,
+    facts: SessionFacts,
+    fence: CancellationToken,
+}
+
+#[derive(Default)]
+struct GenerationObligations {
+    minting: bool,
+    committing: usize,
+    armed: usize,
+    recovery_owned: usize,
+}
+
+struct PeerAdmissionState {
+    tombstoned: bool,
+    tombstone_token: CancellationToken,
+    gate: MutationGateState,
+    gate_generation: u64,
+    session: Option<AdmissionSession>,
+    session_generation: u64,
+    demand_generation: u64,
+    demand_capacity: Arc<Semaphore>,
+    generations: BTreeMap<u64, GenerationObligations>,
+    next_guard_id: u64,
+    guards: BTreeMap<u64, GuardEntry>,
+    inbound_dispatches: usize,
+}
+
+/// Synchronous authority for privileges tied to one peer session.
+/// The lock protects only in-memory state and is never held across I/O or await.
+pub(crate) struct PeerAdmission {
+    state: StdMutex<PeerAdmissionState>,
+    changed: Notify,
+    health: Option<(Arc<HealthState>, String)>,
+}
+
+impl PeerAdmission {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(PeerAdmissionState {
+                tombstoned: false,
+                tombstone_token: CancellationToken::new(),
+                gate: MutationGateState::Closed("no active session".to_string()),
+                gate_generation: 0,
+                session: None,
+                session_generation: 0,
+                demand_generation: 0,
+                demand_capacity: Arc::new(Semaphore::new(1)),
+                generations: BTreeMap::from([(0, GenerationObligations::default())]),
+                next_guard_id: 1,
+                guards: BTreeMap::new(),
+                inbound_dispatches: 0,
+            }),
+            changed: Notify::new(),
+            health: None,
+        })
+    }
+
+    fn new_for_peer(health: Arc<HealthState>, peer_name: String) -> Arc<Self> {
+        let mut authority = Self::new();
+        Arc::get_mut(&mut authority)
+            .expect("new authority has one owner")
+            .health = Some((health, peer_name));
+        authority
+    }
+
+    fn mirror_gate(&self, gate: &MutationGateState) {
+        let Some((health, peer_name)) = self.health.as_ref() else {
+            return;
+        };
+        match gate {
+            MutationGateState::Open => health.set_gate_open(peer_name),
+            MutationGateState::Closed(reason) => health.set_gate_closed(peer_name, reason),
+        }
+    }
+
+    fn bind_session(
+        &self,
+        handle: SessionHandle,
+        negotiated: &NegotiatedSession,
+        poisoned: bool,
+    ) -> Option<(u64, CancellationToken)> {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state.tombstoned {
+            return None;
+        }
+        if let Some(previous) = state.session.take() {
+            previous.handle.fence();
+            previous.fence.cancel();
+        }
+        state.session_generation = state.session_generation.wrapping_add(1);
+        state.gate_generation = state.gate_generation.wrapping_add(1);
+        state.demand_generation = state.demand_generation.wrapping_add(1);
+        state.demand_capacity = Arc::new(Semaphore::new(
+            usize::try_from(negotiated.peer_max_in_flight)
+                .unwrap_or(usize::MAX)
+                .max(1),
+        ));
+        let generation = state.session_generation;
+        state.generations.entry(generation).or_default().minting = !poisoned;
+        let fence = CancellationToken::new();
+        state.session = Some(AdmissionSession {
+            handle,
+            generation,
+            facts: SessionFacts {
+                peer_incarnation: negotiated.peer_incarnation.clone(),
+                peer_ledger_epoch: negotiated.peer_ledger_epoch.clone(),
+                peer_effects_v1: negotiated.peer_supports_effects(),
+                peer_max_body: negotiated.peer_max_body_bytes,
+            },
+            fence: fence.clone(),
+        });
+        state.gate = MutationGateState::Closed(if poisoned {
+            "peer ledger epoch is poisoned".to_string()
+        } else {
+            "session recovery has not completed".to_string()
+        });
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+        Some((generation, fence))
+    }
+
+    fn final_install(&self, generation: u64, slot: &PeerLinkHandle) -> bool {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let valid = !state.tombstoned
+            && state.session.as_ref().is_some_and(|session| {
+                session.generation == generation && !session.fence.is_cancelled()
+            })
+            && !matches!(
+                state.gate,
+                MutationGateState::Closed(ref reason) if reason == "peer ledger epoch is poisoned"
+            );
+        if !valid {
+            return false;
+        }
+        let session = state
+            .session
+            .as_ref()
+            .expect("validated session disappeared");
+        log::trace!(
+            "opening peer admission generation {generation}: incarnation={}, epoch={}, effects_v1={}, body_cap={}",
+            session.facts.peer_incarnation,
+            session.facts.peer_ledger_epoch,
+            session.facts.peer_effects_v1,
+            session.facts.peer_max_body,
+        );
+        let exact_handle = session.handle.clone();
+        state.gate = MutationGateState::Open;
+        state.generations.entry(generation).or_default().minting = true;
+        slot.install(exact_handle);
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+        true
+    }
+
+    fn down(&self, reason: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        Self::close_locked(&mut state, reason);
+        state.session = None;
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
+    fn close(&self, reason: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        Self::close_locked(&mut state, reason);
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
+    fn publish_tombstone(&self) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.tombstoned = true;
+        state.tombstone_token.cancel();
+        Self::close_locked(&mut state, "peer tombstoned");
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
+    fn poison_epoch(&self, epoch: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.facts.peer_ledger_epoch == epoch)
+        {
+            Self::close_locked(&mut state, "peer ledger epoch is poisoned");
+        }
+        let gate = state.gate.clone();
+        drop(state);
+        if let Some((health, peer_name)) = self.health.as_ref() {
+            health.set_poisoned_epoch(peer_name, Some(epoch.to_string()));
+        }
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
+    fn tombstone_token(&self) -> CancellationToken {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstone_token
+            .clone()
+    }
+
+    fn mint_guard_locked(state: &mut PeerAdmissionState, generation: u64) -> u64 {
+        let id = state.next_guard_id;
+        state.next_guard_id = state.next_guard_id.wrapping_add(1);
+        state.generations.entry(generation).or_default().committing += 1;
+        state.guards.insert(
+            id,
+            GuardEntry {
+                generation,
+                effect: None,
+                state: MutationGuardState::Committing,
+                local_live: true,
+            },
+        );
+        id
+    }
+
+    #[allow(dead_code)]
+    fn mint_guard(self: &Arc<Self>, generation: u64) -> MutationGuard {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let id = Self::mint_guard_locked(&mut state, generation);
+        MutationGuard {
+            authority: Arc::clone(self),
+            id,
+        }
+    }
+
+    async fn begin_mutation(
+        self: &Arc<Self>,
+        lane: Arc<Mutex<()>>,
+    ) -> Result<MutationAdmission, MutationAdmissionError> {
+        loop {
+            let (demand_generation, capacity) = {
+                let state = self.state.lock().expect("peer admission lock poisoned");
+                if state.tombstoned {
+                    return Err(MutationAdmissionError::Tombstoned);
+                }
+                (state.demand_generation, Arc::clone(&state.demand_capacity))
+            };
+            let permit = capacity
+                .try_acquire_owned()
+                .map_err(|_| MutationAdmissionError::Busy)?;
+            loop {
+                let notified = self.changed.notified();
+                let ready = {
+                    let state = self.state.lock().expect("peer admission lock poisoned");
+                    if state.tombstoned {
+                        return Err(MutationAdmissionError::Tombstoned);
+                    }
+                    if state.demand_generation != demand_generation {
+                        None
+                    } else if matches!(state.gate, MutationGateState::Open) {
+                        Some(true)
+                    } else if state.session.is_none() {
+                        return Err(MutationAdmissionError::Closed);
+                    } else {
+                        Some(false)
+                    }
+                };
+                match ready {
+                    None => break,
+                    Some(false) => notified.await,
+                    Some(true) => {
+                        let lane_guard = Arc::clone(&lane).lock_owned().await;
+                        let mut state = self.state.lock().expect("peer admission lock poisoned");
+                        let Some(session) = state.session.as_ref() else {
+                            drop(state);
+                            drop(lane_guard);
+                            break;
+                        };
+                        if state.tombstoned
+                            || state.demand_generation != demand_generation
+                            || !matches!(state.gate, MutationGateState::Open)
+                            || session.fence.is_cancelled()
+                        {
+                            drop(state);
+                            drop(lane_guard);
+                            break;
+                        }
+                        let generation = session.generation;
+                        let facts = session.facts.clone();
+                        let guard_id = Self::mint_guard_locked(&mut state, generation);
+                        let guard = MutationGuard {
+                            authority: Arc::clone(self),
+                            id: guard_id,
+                        };
+                        drop(state);
+                        return Ok(MutationAdmission {
+                            facts,
+                            guard,
+                            _capacity: permit,
+                            _lane: lane_guard,
+                        });
+                    }
+                }
+            }
+            drop(permit);
+        }
+    }
+
+    fn fence_generation(&self, generation: u64, reason: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.generation == generation)
+        {
+            Self::close_locked(&mut state, reason);
+            let gate = state.gate.clone();
+            drop(state);
+            self.mirror_gate(&gate);
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn inbound_permit(self: &Arc<Self>, generation: u64) -> Option<InboundAdmissionPermit> {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        let session = state.session.as_ref()?;
+        (!state.tombstoned
+            && session.generation == generation
+            && !session.fence.is_cancelled()
+            && !state.tombstone_token.is_cancelled())
+        .then(|| InboundAdmissionPermit {
+            authority: Arc::downgrade(self),
+            generation,
+        })
+    }
+
+    fn provisional_transmit(&self, generation: u64) -> bool {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        !state.tombstoned
+            && matches!(state.gate, MutationGateState::Open)
+            && state.session.as_ref().is_some_and(|session| {
+                session.generation == generation && !session.fence.is_cancelled()
+            })
+    }
+
+    fn mint_transmit_token(&self, generation: u64) -> Option<TransmitToken> {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        let session = state.session.as_ref()?;
+        (!state.tombstoned
+            && matches!(state.gate, MutationGateState::Open)
+            && session.generation == generation
+            && !session.fence.is_cancelled())
+        .then(|| TransmitToken {
+            handle: session.handle.clone(),
+            generation,
+        })
+    }
+
+    fn pure_facts(&self) -> Option<SessionFacts> {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        let session = state.session.as_ref()?;
+        (!state.tombstoned && !session.fence.is_cancelled()).then(|| session.facts.clone())
+    }
+
+    fn owns_recovery(&self, effect: &EffectRef) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .guards
+            .values()
+            .any(|entry| {
+                entry.state == MutationGuardState::HandedOff
+                    && entry.effect.as_ref() == Some(effect)
+            })
+    }
+
+    fn recovery_effects(&self) -> Vec<EffectRef> {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .guards
+            .values()
+            .filter(|entry| entry.state == MutationGuardState::HandedOff)
+            .filter_map(|entry| entry.effect.clone())
+            .collect()
+    }
+
+    fn resolve_recovery(&self, effect: &EffectRef) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let Some(id) = state.guards.iter().find_map(|(id, entry)| {
+            (entry.state == MutationGuardState::HandedOff && entry.effect.as_ref() == Some(effect))
+                .then_some(*id)
+        }) else {
+            return;
+        };
+        let generation = state.guards[&id].generation;
+        let local_live = {
+            let entry = state.guards.get_mut(&id).unwrap();
+            entry.state = MutationGuardState::Disarmed;
+            entry.local_live
+        };
+        if let Some(obligations) = state.generations.get_mut(&generation) {
+            obligations.recovery_owned -= 1;
+        }
+        if !local_live {
+            state.guards.remove(&id);
+        }
+        Self::retire_generations(&mut state);
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    #[allow(dead_code)]
+    fn obligations_clear(&self) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .generations
+            .values()
+            .all(|generation| {
+                generation.committing == 0
+                    && generation.armed == 0
+                    && generation.recovery_owned == 0
+            })
+    }
+
+    fn close_locked(state: &mut PeerAdmissionState, reason: &str) {
+        state.gate = MutationGateState::Closed(reason.to_string());
+        let armed: Vec<(u64, u64)> = state
+            .guards
+            .iter()
+            .filter_map(|(id, entry)| {
+                (entry.state == MutationGuardState::Armed).then_some((*id, entry.generation))
+            })
+            .collect();
+        for (id, generation_id) in armed {
+            state.guards.get_mut(&id).unwrap().state = MutationGuardState::HandedOff;
+            if let Some(generation) = state.generations.get_mut(&generation_id) {
+                generation.armed -= 1;
+                generation.recovery_owned += 1;
+            }
+        }
+        state.gate_generation = state.gate_generation.wrapping_add(1);
+        state.demand_generation = state.demand_generation.wrapping_add(1);
+        if let Some(session) = state.session.as_ref() {
+            session.handle.fence();
+            session.fence.cancel();
+            if let Some(generation) = state.generations.get_mut(&session.generation) {
+                generation.minting = false;
+            }
+        }
+    }
+
+    fn retire_generations(state: &mut PeerAdmissionState) {
+        let current = state.session_generation;
+        state.generations.retain(|generation, obligations| {
+            *generation == current
+                || obligations.minting
+                || obligations.committing != 0
+                || obligations.armed != 0
+                || obligations.recovery_owned != 0
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationGuardState {
+    Committing,
+    Armed,
+    HandedOff,
+    Disarmed,
+}
+
+struct GuardEntry {
+    generation: u64,
+    effect: Option<EffectRef>,
+    state: MutationGuardState,
+    local_live: bool,
+}
+
+struct MutationAdmission {
+    facts: SessionFacts,
+    guard: MutationGuard,
+    _capacity: tokio::sync::OwnedSemaphorePermit,
+    _lane: tokio::sync::OwnedMutexGuard<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationAdmissionError {
+    Busy,
+    Closed,
+    Tombstoned,
+}
+
+struct InboundAdmissionPermit {
+    authority: Weak<PeerAdmission>,
+    generation: u64,
+}
+
+struct InboundDispatchGuard {
+    authority: Weak<PeerAdmission>,
+}
+
+impl InboundAdmissionPermit {
+    fn admit_dispatch(&self) -> Option<InboundDispatchGuard> {
+        let authority = self.authority.upgrade()?;
+        let mut state = authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let admitted = !state.tombstoned
+            && state.session.as_ref().is_some_and(|session| {
+                session.generation == self.generation && !session.fence.is_cancelled()
+            })
+            && !state.tombstone_token.is_cancelled();
+        if !admitted {
+            return None;
+        }
+        state.inbound_dispatches += 1;
+        Some(InboundDispatchGuard {
+            authority: Arc::downgrade(&authority),
+        })
+    }
+}
+
+impl Drop for InboundDispatchGuard {
+    fn drop(&mut self) {
+        let Some(authority) = self.authority.upgrade() else {
+            return;
+        };
+        let mut state = authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        state.inbound_dispatches -= 1;
+    }
+}
+
+struct TransmitToken {
+    handle: SessionHandle,
+    generation: u64,
+}
+
+struct ExactSession {
+    handle: SessionHandle,
+    generation: u64,
+}
+
+impl ExactSession {
+    async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
+        log::trace!(
+            "sending follow-up through peer session generation {}",
+            self.generation
+        );
+        self.handle.send(frame).await
+    }
+}
+
+impl TransmitToken {
+    async fn send(
+        self,
+        frame: OutboundFrame,
+        deadline: Duration,
+    ) -> Result<ExactSession, SessionClosed> {
+        log::trace!(
+            "transmitting through peer session generation {}",
+            self.generation
+        );
+        tokio::time::timeout(deadline, self.handle.send(frame))
+            .await
+            .map_err(|_| SessionClosed)??;
+        Ok(ExactSession {
+            handle: self.handle,
+            generation: self.generation,
+        })
+    }
+
+    async fn set_watermark(self, watermark: EffectRef) -> Result<(), SessionClosed> {
+        self.handle.set_watermark(watermark).await
+    }
+}
+
+enum TransmitDecision {
+    TransmitToken(TransmitToken),
+    Terminal(Box<SendLogRow>),
+    AlreadySent,
+}
+
+struct MutationGuard {
+    authority: Arc<PeerAdmission>,
+    id: u64,
+}
+
+#[allow(dead_code)]
+impl MutationGuard {
+    fn generation(&self) -> u64 {
+        self.authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .guards
+            .get(&self.id)
+            .expect("guard entry must remain authority-owned")
+            .generation
+    }
+
+    fn set_effect(&mut self, effect: EffectRef) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let entry = state
+            .guards
+            .get_mut(&self.id)
+            .expect("guard entry must remain authority-owned");
+        debug_assert_eq!(entry.state, MutationGuardState::Committing);
+        debug_assert!(entry.effect.is_none());
+        entry.effect = Some(effect);
+    }
+
+    fn commit_succeeded(&mut self) -> bool {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let (generation, effect, guard_state) = {
+            let entry = state
+                .guards
+                .get(&self.id)
+                .expect("guard entry must remain authority-owned");
+            (entry.generation, entry.effect.clone(), entry.state)
+        };
+        debug_assert_eq!(guard_state, MutationGuardState::Committing);
+        debug_assert!(
+            effect.is_some(),
+            "intent completion requires an effect identity"
+        );
+        let current = state.session.as_ref().is_some_and(|session| {
+            session.generation == generation && !session.fence.is_cancelled()
+        }) && matches!(state.gate, MutationGateState::Open);
+        let obligations = state
+            .generations
+            .get_mut(&generation)
+            .expect("guard generation must remain tracked");
+        obligations.committing -= 1;
+        if current {
+            obligations.armed += 1;
+            state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Armed;
+            true
+        } else {
+            obligations.recovery_owned += 1;
+            state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::HandedOff;
+            PeerAdmission::close_locked(&mut state, "intent committed on a stale session");
+            false
+        }
+    }
+
+    fn commit_failed(&mut self) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let (generation, guard_state) = {
+            let entry = state
+                .guards
+                .get(&self.id)
+                .expect("guard entry must remain authority-owned");
+            (entry.generation, entry.state)
+        };
+        if guard_state != MutationGuardState::Committing {
+            return;
+        }
+        state
+            .generations
+            .get_mut(&generation)
+            .expect("guard generation must remain tracked")
+            .committing -= 1;
+        state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
+        PeerAdmission::retire_generations(&mut state);
+    }
+
+    fn handoff(&mut self, reason: &str) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let (generation, effect, guard_state) = {
+            let entry = state
+                .guards
+                .get(&self.id)
+                .expect("guard entry must remain authority-owned");
+            (entry.generation, entry.effect.clone(), entry.state)
+        };
+        match guard_state {
+            MutationGuardState::Committing if effect.is_none() => {
+                state
+                    .generations
+                    .get_mut(&generation)
+                    .expect("guard generation must remain tracked")
+                    .committing -= 1;
+                state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
+                PeerAdmission::retire_generations(&mut state);
+                return;
+            }
+            MutationGuardState::Committing => {
+                let obligations = state
+                    .generations
+                    .get_mut(&generation)
+                    .expect("guard generation must remain tracked");
+                obligations.committing -= 1;
+                obligations.recovery_owned += 1;
+            }
+            MutationGuardState::Armed => {
+                let obligations = state
+                    .generations
+                    .get_mut(&generation)
+                    .expect("guard generation must remain tracked");
+                obligations.armed -= 1;
+                obligations.recovery_owned += 1;
+            }
+            MutationGuardState::HandedOff | MutationGuardState::Disarmed => return,
+        }
+        state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::HandedOff;
+        PeerAdmission::close_locked(&mut state, reason);
+        let gate = state.gate.clone();
+        drop(state);
+        self.authority.mirror_gate(&gate);
+        self.authority.changed.notify_waiters();
+    }
+
+    fn accept_recovery_settlement(&mut self) {
+        let state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        debug_assert_eq!(
+            state
+                .guards
+                .get(&self.id)
+                .expect("guard entry must remain authority-owned")
+                .state,
+            MutationGuardState::Disarmed,
+            "recovery must disarm authority ownership before delivery"
+        );
+    }
+
+    fn disarm(&mut self) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let (generation, guard_state) = {
+            let entry = state
+                .guards
+                .get(&self.id)
+                .expect("guard entry must remain authority-owned");
+            (entry.generation, entry.state)
+        };
+        match guard_state {
+            MutationGuardState::Armed => {
+                state
+                    .generations
+                    .get_mut(&generation)
+                    .expect("guard generation must remain tracked")
+                    .armed -= 1;
+            }
+            MutationGuardState::HandedOff => {
+                state
+                    .generations
+                    .get_mut(&generation)
+                    .expect("guard generation must remain tracked")
+                    .recovery_owned -= 1;
+            }
+            MutationGuardState::Disarmed => return,
+            MutationGuardState::Committing => {
+                panic!("cannot disarm a guard before intent completion")
+            }
+        }
+        state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
+        PeerAdmission::retire_generations(&mut state);
+    }
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        let guard_state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .guards
+            .get(&self.id)
+            .map(|entry| entry.state);
+        match guard_state {
+            Some(MutationGuardState::Committing) => {
+                self.handoff("mutation task ended during intent commit");
+            }
+            Some(MutationGuardState::Armed) => {
+                self.handoff("mutation task ended before durable settlement");
+            }
+            Some(MutationGuardState::HandedOff) => {
+                let has_effect = self
+                    .authority
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned")
+                    .guards
+                    .get(&self.id)
+                    .is_some_and(|entry| entry.effect.is_some());
+                if !has_effect {
+                    self.disarm();
+                }
+            }
+            Some(MutationGuardState::Disarmed) | None => {}
+        }
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let remove = if let Some(entry) = state.guards.get_mut(&self.id) {
+            entry.local_live = false;
+            entry.state == MutationGuardState::Disarmed
+        } else {
+            false
+        };
+        if remove {
+            state.guards.remove(&self.id);
+        }
+    }
+}
+
 struct PeerLink {
+    peer_fp: String,
     session: PeerLinkHandle,
+    admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
     providers: Mutex<ProviderSet>,
-    recovery_lock: Mutex<()>,
+    recovery_lock: Arc<Mutex<()>>,
 }
 
 impl PeerLink {
     fn new(runtime: &PeerRuntime) -> Self {
+        let peer_fp = runtime.peer.public_key.fingerprint();
         let session = PeerLinkHandle::new();
+        let admission = Arc::clone(&runtime.admission);
         let outbound = Arc::new(Mutex::new(HashMap::new()));
         let providers = ProviderSet::new(
             Arc::clone(&runtime.shared),
             runtime.peer.public_key.fingerprint(),
             session.clone(),
+            Arc::clone(&admission),
             Arc::clone(&outbound),
             Arc::clone(&runtime.mutating_lane),
             runtime.peer.as_ref(),
         );
         Self {
+            peer_fp,
             session,
+            admission,
             outbound,
             pending_status: pending_status_queries(),
             providers: Mutex::new(providers),
-            recovery_lock: Mutex::new(()),
+            recovery_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    async fn activate_session(&self, handle: SessionHandle, negotiated: &NegotiatedSession) {
-        self.providers.lock().await.configure_session(negotiated);
-        self.session.install(handle);
+    fn recovery_owner(&self) -> RecoveryOwner {
+        RecoveryOwner {
+            peer_fp: self.peer_fp.clone(),
+            admission: Arc::clone(&self.admission),
+            outbound: Arc::clone(&self.outbound),
+        }
+    }
+
+    async fn activate_session(&self, generation: u64) -> bool {
+        self.admission.final_install(generation, &self.session)
     }
 
     fn enter_dormant(&self, deadline: Instant, queue_capacity: usize) -> Arc<DormantDemandGate> {
+        self.admission.close("peer entered dormant state");
         self.session.enter_dormant(deadline, queue_capacity)
     }
 
     async fn teardown_reachable_close(&self) {
+        self.admission.down("peer session closed");
         self.session.clear();
         let mut pending = self.outbound.lock().await;
-        for (_, effect) in pending.drain() {
-            let _ = effect
-                .reply
-                .send(OutboundReply::LocalError(subc_protocol::ErrorBody {
-                    code: "fed_partition".to_string(),
-                    message: "session to origin peer lost before terminal".to_string(),
-                }));
+        let effects = std::mem::take(&mut *pending);
+        for (effect_ref, effect) in effects {
+            if effect.mutating {
+                pending.insert(effect_ref, effect);
+            } else {
+                let _ = effect
+                    .reply
+                    .send(OutboundReply::LocalError(subc_protocol::ErrorBody {
+                        code: "fed_partition".to_string(),
+                        message: "session to origin peer lost before terminal".to_string(),
+                    }));
+            }
         }
         drop(pending);
         self.pending_status.lock().await.clear();
@@ -1260,7 +2196,19 @@ impl ConnectionManager {
                     }
                 }
                 ActiveEvent::AcceptedClosed => {
-                    active = None;
+                    self.link
+                        .admission
+                        .close("accepted connection channel closed");
+                    if let Some(active_session) = active.take() {
+                        let carrier = active_session.carrier;
+                        let _ = active_session.handle.bye(SHUTDOWN_BYE).await;
+                        let reason = active_session.task.await.unwrap_or_else(|error| {
+                            CloseReason::Transport {
+                                what: format!("session task failed: {error}"),
+                            }
+                        });
+                        self.after_session_close(&reason, carrier).await;
+                    }
                 }
                 ActiveEvent::Control(command) => {
                     self.apply_control(command, &mut active, &mut dormant).await;
@@ -1303,7 +2251,6 @@ impl ConnectionManager {
         DormantPeerState {
             since: now,
             deadline,
-            peer_incarnation: negotiated.peer_incarnation.clone(),
             negotiated,
             demand_gate,
         }
@@ -1479,21 +2426,10 @@ impl ConnectionManager {
         dormant: DormantPeerState,
         prepared: PreparedSession,
     ) -> DormantTransition {
-        match dormant_reconnect_recovery_mode(&dormant.peer_incarnation, &prepared.negotiated) {
-            ActivationRecovery::Skip => {
-                log::warn!(
-                    "peer {} changed incarnation during dormant reconnect; treating it as a fresh partition recovery",
-                    self.peer().name
-                );
-                self.link.teardown_reachable_close().await;
-                match self
-                    .activate_prepared_with_recovery(prepared, ActivationRecovery::Skip)
-                    .await
-                {
-                    Some(active) => DormantTransition::Promoted(active),
-                    None => DormantTransition::Cleared,
-                }
-            }
+        match dormant_reconnect_recovery_mode(
+            &dormant.negotiated.peer_ledger_epoch,
+            &prepared.negotiated,
+        ) {
             ActivationRecovery::SynchronousDormant => match self
                 .activate_prepared_with_recovery(prepared, ActivationRecovery::SynchronousDormant)
                 .await
@@ -1501,10 +2437,25 @@ impl ConnectionManager {
                 Some(active) => DormantTransition::Promoted(active),
                 None => DormantTransition::Remain(dormant),
             },
-            ActivationRecovery::Background | ActivationRecovery::SynchronousReconnect => {
-                unreachable!(
-                "dormant reconnects use either synchronous recovery or skip on incarnation change"
-            )
+            ActivationRecovery::SynchronousReconnect => {
+                log::warn!(
+                    "peer {} changed ledger epoch during dormant reconnect; settling old rows before activation",
+                    self.peer().name
+                );
+                self.link.teardown_reachable_close().await;
+                match self
+                    .activate_prepared_with_recovery(
+                        prepared,
+                        ActivationRecovery::SynchronousReconnect,
+                    )
+                    .await
+                {
+                    Some(active) => DormantTransition::Promoted(active),
+                    None => DormantTransition::Cleared,
+                }
+            }
+            ActivationRecovery::Background => {
+                unreachable!("dormant reconnects always use synchronous recovery")
             }
         }
     }
@@ -1889,6 +2840,9 @@ impl ConnectionManager {
                 Some(active_session)
             }
             SessionWinner::Second => {
+                self.link
+                    .admission
+                    .close("active session lost duplicate arbitration");
                 let _ = active_session.handle.bye(DUPLICATE_SESSION_BYE).await;
                 let reason = active_session
                     .task
@@ -1904,7 +2858,37 @@ impl ConnectionManager {
     }
 
     async fn activate_prepared(&mut self, prepared: PreparedSession) -> Option<ActivePeerSession> {
-        let recovery = activation_recovery_for_next_session(self.has_connected_before);
+        let peer_fp = self.peer().public_key.fingerprint();
+        let durable_unsettled = match self
+            .runtime
+            .shared
+            .store
+            .send_log_has_unsettled_for_peer(&peer_fp)
+        {
+            Ok(has_rows) => has_rows,
+            Err(error) => {
+                log::error!("send-log activation scan failed for peer {peer_fp}: {error}");
+                true
+            }
+        };
+        let sentinel_present = match self
+            .runtime
+            .shared
+            .store
+            .send_log_recorded_sentinel(&peer_fp, &prepared.negotiated.peer_ledger_epoch)
+        {
+            Ok(sentinel) => sentinel.is_some(),
+            Err(error) => {
+                log::error!("send-log sentinel activation scan failed for peer {peer_fp}: {error}");
+                true
+            }
+        };
+        let recovery = activation_recovery_for_state(
+            self.has_connected_before,
+            durable_unsettled,
+            sentinel_present,
+            self.link.admission.obligations_clear(),
+        );
         self.activate_prepared_with_recovery(prepared, recovery)
             .await
     }
@@ -1927,6 +2911,23 @@ impl ConnectionManager {
             prepared.ours,
         );
         let driver_task = tokio::spawn(driver.run());
+        let poisoned = self
+            .runtime
+            .shared
+            .store
+            .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
+        self.runtime.shared.health.set_poisoned_epoch(
+            &peer.name,
+            poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
+        );
+        let Some((admission_generation, session_fence)) =
+            self.link
+                .admission
+                .bind_session(handle.clone(), &negotiated, poisoned)
+        else {
+            driver_task.abort();
+            return None;
+        };
         match self
             .runtime
             .shared
@@ -1956,16 +2957,31 @@ impl ConnectionManager {
 
         let recovery_task =
             if recovery == ActivationRecovery::Background && negotiated.peer_supports_effects() {
-                Some(spawn_reconciliation(
-                    Arc::clone(&self.runtime.shared.store),
-                    peer_fp.clone(),
-                    handle.clone(),
-                    Arc::clone(&pending_status),
-                ))
+                let store = Arc::clone(&self.runtime.shared.store);
+                let recovery_peer_fp = peer_fp.clone();
+                let recovery_epoch = negotiated.peer_ledger_epoch.clone();
+                let recovery_handle = handle.clone();
+                let recovery_pending = Arc::clone(&pending_status);
+                let recovery_owner = self.link.recovery_owner();
+                let recovery_lock = Arc::clone(&self.link.recovery_lock);
+                Some(tokio::spawn(async move {
+                    let permit = RecoveryPermit::acquire(recovery_lock).await;
+                    reconcile_peer(
+                        store,
+                        recovery_peer_fp,
+                        recovery_epoch,
+                        recovery_handle,
+                        recovery_pending,
+                        Some(recovery_owner),
+                        &permit,
+                    )
+                    .await
+                }))
             } else {
                 None
             };
 
+        let driver_abort = driver_task.abort_handle();
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
             peer: Arc::clone(&self.runtime.peer),
@@ -1973,7 +2989,12 @@ impl ConnectionManager {
             handle: handle.clone(),
             link: Arc::clone(&self.link),
             startup_barrier,
+            admission_generation,
+            session_fence,
+            tombstone_token: self.link.admission.tombstone_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
+            #[cfg(test)]
+            startup_buffered: None,
         };
         let task = tokio::spawn(async move {
             let reason = session.run(events).await;
@@ -1984,18 +3005,36 @@ impl ConnectionManager {
             reason
         });
 
-        match recovery {
+        let reconciliation = match recovery {
             ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
                 self.recovery_barrier(&peer_fp, &negotiated, Some(handle.clone()))
-                    .await;
+                    .await
             }
-            ActivationRecovery::Background | ActivationRecovery::Skip => {
-                self.recovery_barrier(&peer_fp, &negotiated, None).await;
+            ActivationRecovery::Background => {
+                self.recovery_barrier(&peer_fp, &negotiated, None).await
             }
+        };
+        if reconciliation != ReconcileResult::Complete {
+            let poisoned = self
+                .runtime
+                .shared
+                .store
+                .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
+            self.runtime.shared.health.set_poisoned_epoch(
+                &peer.name,
+                poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
+            );
+            let _ = handle.bye("fed_recovery_incomplete").await;
+            self.link.admission.close("session recovery incomplete");
+            task.abort();
+            driver_abort.abort();
+            return None;
         }
-        self.link
-            .activate_session(handle.clone(), &negotiated)
-            .await;
+        if !self.link.activate_session(admission_generation).await {
+            task.abort();
+            driver_abort.abort();
+            return None;
+        }
         if let Some(tx) = barrier_tx {
             let _ = tx.send(());
         }
@@ -2021,22 +3060,43 @@ impl ConnectionManager {
         peer_fp: &str,
         negotiated: &NegotiatedSession,
         handle: Option<SessionHandle>,
-    ) {
-        let _guard = self.link.recovery_lock.lock().await;
-        if negotiated.peer_supports_effects() {
-            if let Some(handle) = handle {
-                reconcile_peer(
-                    Arc::clone(&self.runtime.shared.store),
-                    peer_fp.to_string(),
-                    handle,
-                    Arc::clone(&self.link.pending_status),
-                )
-                .await;
+    ) -> ReconcileResult {
+        let permit = RecoveryPermit::acquire(Arc::clone(&self.link.recovery_lock)).await;
+        let result = if negotiated.peer_supports_effects() {
+            match handle {
+                Some(handle) => {
+                    reconcile_peer(
+                        Arc::clone(&self.runtime.shared.store),
+                        peer_fp.to_string(),
+                        negotiated.peer_ledger_epoch.clone(),
+                        handle,
+                        Arc::clone(&self.link.pending_status),
+                        Some(self.link.recovery_owner()),
+                        &permit,
+                    )
+                    .await
+                }
+                None => ReconcileResult::Complete,
             }
+        } else {
+            ReconcileResult::Complete
+        };
+        if result != ReconcileResult::Complete {
+            return result;
         }
-        // Run the recovery query before the reconnected session may send
-        // catalog or call traffic, so fresh traffic cannot overtake replay of
-        // effects that were unsettled when the previous session closed.
+        // The final scan is protected by the recovery lock, so activation cannot
+        // observe Complete while a durable row or generation obligation remains.
+        match self
+            .runtime
+            .shared
+            .store
+            .send_log_unsettled_for_peer(peer_fp)
+        {
+            Ok(rows) if rows.is_empty() && self.link.admission.obligations_clear() => {
+                ReconcileResult::Complete
+            }
+            Ok(_) | Err(_) => ReconcileResult::Incomplete,
+        }
     }
 
     async fn after_session_close(
@@ -2108,6 +3168,7 @@ impl ConnectionManager {
                 }
             }
             PeerControl::Tombstone => {
+                self.link.admission.publish_tombstone();
                 self.close_active_for_tombstone(active, dormant).await;
                 let name = self.peer().name.clone();
                 self.runtime.shared.health.set(&name, "closed:tombstoned");
@@ -2120,6 +3181,7 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
+        self.link.admission.publish_tombstone();
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
@@ -2141,6 +3203,7 @@ impl ConnectionManager {
         active: Option<ActivePeerSession>,
         dormant: Option<DormantPeerState>,
     ) {
+        self.link.admission.close("peer runtime shutting down");
         if dormant.is_some() {
             self.link.teardown_reachable_close().await;
         }
@@ -2221,14 +3284,28 @@ fn activation_recovery_for_next_session(has_connected_before: bool) -> Activatio
     }
 }
 
+fn activation_recovery_for_state(
+    has_connected_before: bool,
+    durable_unsettled: bool,
+    sentinel_present: bool,
+    obligations_clear: bool,
+) -> ActivationRecovery {
+    if durable_unsettled || sentinel_present || !obligations_clear {
+        ActivationRecovery::SynchronousReconnect
+    } else {
+        activation_recovery_for_next_session(has_connected_before)
+    }
+}
+
 fn dormant_reconnect_recovery_mode(
-    previous_incarnation: &str,
+    previous_ledger_epoch: &str,
     negotiated: &NegotiatedSession,
 ) -> ActivationRecovery {
-    if negotiated.peer_incarnation == previous_incarnation {
+    if negotiated.peer_ledger_epoch == previous_ledger_epoch {
         ActivationRecovery::SynchronousDormant
     } else {
-        ActivationRecovery::Skip
+        // A new epoch must classify old rows ambiguous before fresh traffic starts.
+        ActivationRecovery::SynchronousReconnect
     }
 }
 
@@ -2261,7 +3338,12 @@ struct PeerSession {
     handle: SessionHandle,
     link: Arc<PeerLink>,
     startup_barrier: Option<StartupBarrier>,
+    admission_generation: u64,
+    session_fence: CancellationToken,
+    tombstone_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
+    #[cfg(test)]
+    startup_buffered: Option<Arc<Notify>>,
 }
 
 struct EffectStatusLimiter {
@@ -2325,17 +3407,70 @@ impl EffectStatusLimiter {
 /// State for one in-flight OUTBOUND effect (a local consumer's call we
 /// forwarded to the peer).
 struct OutboundEffect {
+    peer_fp: String,
     reply: oneshot::Sender<OutboundReply>,
+    mutating: bool,
 }
 
 struct OutboundTerminal {
     kind: CallFrameKind,
     body: Vec<u8>,
+    body_omitted: bool,
 }
 
 enum OutboundReply {
     Terminal(OutboundTerminal),
+    Recovery(RecoverySettlement),
     LocalError(subc_protocol::ErrorBody),
+}
+
+#[derive(Clone)]
+pub(crate) struct RecoveryOwner {
+    peer_fp: String,
+    admission: Arc<PeerAdmission>,
+    outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+}
+
+impl RecoveryOwner {
+    pub(crate) fn matches_peer(&self, peer_fp: &str) -> bool {
+        self.peer_fp == peer_fp
+    }
+
+    pub(crate) fn effects(&self) -> Vec<EffectRef> {
+        self.admission.recovery_effects()
+    }
+
+    pub(crate) fn resolve_vacuous(&self, effect: &EffectRef) {
+        if self.admission.owns_recovery(effect) {
+            self.admission.resolve_recovery(effect);
+        }
+    }
+
+    pub(crate) fn poison_epoch(&self, epoch: &str) {
+        self.admission.poison_epoch(epoch);
+    }
+
+    pub(crate) async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {
+        if !self.admission.owns_recovery(effect) {
+            return;
+        }
+        let waiter = {
+            let mut outbound = self.outbound.lock().await;
+            match outbound.remove(effect) {
+                Some(waiter) if waiter.peer_fp == self.peer_fp => Some(waiter),
+                Some(waiter) => {
+                    outbound.insert(effect.clone(), waiter);
+                    return;
+                }
+                None => None,
+            }
+        };
+        // Recovery owns and disarms the obligation before making completion observable.
+        self.admission.resolve_recovery(effect);
+        if let Some(waiter) = waiter {
+            let _ = waiter.reply.send(OutboundReply::Recovery(settlement));
+        }
+    }
 }
 
 impl PeerSession {
@@ -2461,6 +3596,18 @@ impl PeerSession {
                     self.send_snapshot(&mut last_sent_generation).await;
                     retention.prune_due();
                 }
+                () = self.session_fence.cancelled() => {
+                    close_reason = CloseReason::LocalBye {
+                        code: "fed_admission_fenced".to_string(),
+                    };
+                    break;
+                }
+                () = self.tombstone_token.cancelled() => {
+                    close_reason = CloseReason::LocalBye {
+                        code: TOMBSTONE_BYE.to_string(),
+                    };
+                    break;
+                }
                 () = self.shared.shutdown.cancelled() => {
                     let _ = self.handle.bye(SHUTDOWN_BYE).await;
                     close_reason = CloseReason::LocalBye {
@@ -2491,12 +3638,17 @@ impl PeerSession {
                     Some(SessionEvent::Frame(frame)) => {
                         if let Some(frame) = self.route_startup_frame(frame, &barrier.pending_status).await {
                             buffered_events.push_back(SessionEvent::Frame(frame));
+                            #[cfg(test)]
+                            if let Some(buffered) = self.startup_buffered.as_ref() {
+                                buffered.notify_waiters();
+                            }
                         }
                     }
                     Some(SessionEvent::Watermark(watermark)) => {
                         buffered_events.push_back(SessionEvent::Watermark(watermark));
                     }
                     Some(SessionEvent::Closed(reason)) => {
+                        barrier.pending_status.lock().await.clear();
                         log::info!("session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
                         self.shared
                             .health
@@ -2504,6 +3656,7 @@ impl PeerSession {
                         return Some(reason);
                     }
                     None => {
+                        barrier.pending_status.lock().await.clear();
                         return Some(CloseReason::LocalBye {
                             code: SHUTDOWN_BYE.to_string(),
                         });
@@ -2530,7 +3683,7 @@ impl PeerSession {
             k,
             body_omitted,
             ledger_complete,
-            ledger_epoch: _,
+            ledger_epoch,
         } = &frame.header
         {
             if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -2538,6 +3691,7 @@ impl PeerSession {
                 *k,
                 *body_omitted,
                 *ledger_complete,
+                ledger_epoch.clone(),
                 frame.body.clone(),
             ) {
                 if let Some(reply) = pending_status.lock().await.remove(effect) {
@@ -2550,18 +3704,38 @@ impl PeerSession {
         }
     }
 
+    async fn clear_pending_on_session_end(
+        event: &Option<SessionEvent>,
+        pending_status: &PendingStatusQueries,
+    ) {
+        if matches!(event, Some(SessionEvent::Closed(_)) | None) {
+            pending_status.lock().await.clear();
+        }
+    }
+
     async fn handle_session_event(
         &self,
         event: Option<SessionEvent>,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
     ) -> Option<CloseReason> {
+        Self::clear_pending_on_session_end(&event, &self.link.pending_status).await;
         match event {
             Some(SessionEvent::Frame(frame)) => {
                 self.on_frame(frame, forwarder, retention).await;
                 None
             }
             Some(SessionEvent::Watermark(watermark)) => {
+                let admitted = self
+                    .link
+                    .admission
+                    .inbound_permit(self.admission_generation)
+                    .and_then(|permit| permit.admit_dispatch());
+                let Some(_admission_guard) = admitted else {
+                    return Some(CloseReason::LocalBye {
+                        code: "fed_admission_fenced".to_string(),
+                    });
+                };
                 retention.note_watermark(&watermark);
                 None
             }
@@ -2650,6 +3824,19 @@ impl PeerSession {
                     let _ = self.handle.bye("fed_protocol_violation").await;
                     return;
                 }
+                let Some(permit) = self
+                    .link
+                    .admission
+                    .inbound_permit(self.admission_generation)
+                else {
+                    let _ = self.handle.bye("fed_admission_fenced").await;
+                    return;
+                };
+                // Linearize publication versus watermark use and dispatch under the authority.
+                let Some(_dispatch_guard) = permit.admit_dispatch() else {
+                    let _ = self.handle.bye("fed_admission_fenced").await;
+                    return;
+                };
                 if let Some(watermark) = confirmed_watermark.as_ref() {
                     retention.note_watermark(watermark);
                 }
@@ -2671,7 +3858,12 @@ impl PeerSession {
             FedHeader::CallCancel { effect } => {
                 forwarder.on_cancel(&effect).await;
             }
-            FedHeader::CallFrame { effect, kind, .. } => {
+            FedHeader::CallFrame {
+                effect,
+                kind,
+                body_omitted,
+                ..
+            } => {
                 // Phase 1: unary only — push/stream frames before the
                 // terminal are relayed as-is? No consumer path exists for
                 // them (the local unary caller sees only the terminal), so
@@ -2688,6 +3880,7 @@ impl PeerSession {
                 let _ = entry.reply.send(OutboundReply::Terminal(OutboundTerminal {
                     kind,
                     body: frame.body,
+                    body_omitted,
                 }));
             }
             FedHeader::Catalog { generation } => match translate_snapshot(&frame.body) {
@@ -2713,13 +3906,14 @@ impl PeerSession {
                 k,
                 body_omitted,
                 ledger_complete,
-                ledger_epoch: _,
+                ledger_epoch,
             } => {
                 if let Some(answer) = StatusQueryAnswer::from_wire(
                     status,
                     k,
                     body_omitted,
                     ledger_complete,
+                    ledger_epoch,
                     frame.body,
                 ) {
                     if let Some(reply) = self.link.pending_status.lock().await.remove(&effect) {
@@ -2880,12 +4074,12 @@ fn terminal_kind_from_store(kind: &str) -> Option<CallFrameKind> {
 /// (peer, remote module), reconciled against catalog snapshots (§7.3).
 struct ProviderSet {
     shared: Arc<Shared>,
+    peer_name: String,
     fingerprint: String,
     session: PeerLinkHandle,
+    admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
-    peer_max_body: u64,
     default_deadline_ms: u64,
-    peer_effects_v1: bool,
     peer_verified: bool,
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
@@ -2904,28 +4098,24 @@ impl ProviderSet {
         shared: Arc<Shared>,
         fingerprint: String,
         session: PeerLinkHandle,
+        admission: Arc<PeerAdmission>,
         outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         mutating_lane: Arc<Mutex<()>>,
         peer: &Peer,
     ) -> Self {
         Self {
+            peer_name: peer.name.clone(),
             shared,
             fingerprint,
             session,
+            admission,
             outbound,
-            peer_max_body: peer.max_body_bytes,
             default_deadline_ms: peer.default_deadline_ms,
-            peer_effects_v1: false,
             peer_verified: peer.verified,
             mutating_lane,
             last_applied_generation: None,
             providers: HashMap::new(),
         }
-    }
-
-    fn configure_session(&mut self, negotiated: &NegotiatedSession) {
-        self.peer_max_body = negotiated.peer_max_body_bytes;
-        self.peer_effects_v1 = negotiated.peer_supports_effects();
     }
 
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
@@ -3038,6 +4228,9 @@ impl ProviderSet {
 
         let handler = ReexportHandler {
             session: self.session.clone(),
+            admission: Arc::clone(&self.admission),
+            health: Arc::clone(&self.shared.health),
+            peer_name: self.peer_name.clone(),
             outbound: Arc::clone(&self.outbound),
             store: Arc::clone(&self.shared.store),
             peer_fp: self.fingerprint.clone(),
@@ -3045,10 +4238,8 @@ impl ProviderSet {
             surface_kind,
             tool_modes,
             ops_modes,
-            peer_effects_v1: self.peer_effects_v1,
             mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
-            peer_max_body: self.peer_max_body,
         };
 
         let (handle, serve_future) =
@@ -3106,6 +4297,9 @@ fn module_hash(module: &RemoteModule) -> u64 {
 /// on `fed:<fp>:<module>` becomes an outbound `call` (§8.1).
 struct ReexportHandler {
     session: PeerLinkHandle,
+    admission: Arc<PeerAdmission>,
+    health: Arc<HealthState>,
+    peer_name: String,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     store: Arc<FedStore>,
     peer_fp: String,
@@ -3120,10 +4314,8 @@ struct ReexportHandler {
     /// Operation kinds for re-exported management calls, copied from the
     /// peer's translated export snapshot.
     ops_modes: HashMap<String, WireOpKind>,
-    peer_effects_v1: bool,
     mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
-    peer_max_body: u64,
 }
 
 impl ReexportHandler {
@@ -3132,20 +4324,67 @@ impl ReexportHandler {
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        // §6 sender-side cap: never transmit over the peer's advertised cap.
-        if body.len() as u64 > self.peer_max_body {
+        let (call_name, mutating) = self.origin_call_mutability(&body);
+        let mut mutation = if mutating {
+            self.session.notify_demand();
+            match self
+                .admission
+                .begin_mutation(Arc::clone(&self.mutating_lane))
+                .await
+            {
+                Ok(admission) => Some(admission),
+                Err(MutationAdmissionError::Busy) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_busy".to_string(),
+                        message: "peer mutation admission queue is full".to_string(),
+                    };
+                }
+                Err(MutationAdmissionError::Closed) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_partition".to_string(),
+                        message: "peer has no mutation-capable session".to_string(),
+                    };
+                }
+                Err(MutationAdmissionError::Tombstoned) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_tombstoned".to_string(),
+                        message: "peer admission was revoked".to_string(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        let facts = mutation
+            .as_ref()
+            .map(|admission| admission.facts.clone())
+            .or_else(|| self.admission.pure_facts());
+        let Some(facts) = facts else {
+            if let Some(admission) = mutation.as_mut() {
+                admission.guard.commit_failed();
+            }
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "session to peer is down".to_string(),
+            };
+        };
+        if body.len() as u64 > facts.peer_max_body {
+            if let Some(admission) = mutation.as_mut() {
+                admission.guard.commit_failed();
+            }
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_body_too_large".to_string(),
                 message: format!(
                     "call body ({} bytes) exceeds the peer's advertised cap ({})",
                     body.len(),
-                    self.peer_max_body
+                    facts.peer_max_body
                 ),
             };
         }
-
-        let (call_name, mutating) = self.origin_call_mutability(&body);
-        if mutating && !self.peer_effects_v1 {
+        if mutating && !facts.peer_effects_v1 {
+            if let Some(admission) = mutation.as_mut() {
+                admission.guard.commit_failed();
+            }
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_effects_unsupported".to_string(),
                 message: "peer did not negotiate effects-v1 for a mutating federated call"
@@ -3153,19 +4392,13 @@ impl ReexportHandler {
             };
         }
 
-        let _lane = if mutating {
-            Some(Arc::clone(&self.mutating_lane).lock_owned().await)
-        } else {
-            None
-        };
-
-        // Assign sequence numbers for mutating operations only after taking the
-        // per-peer serialization lane, so concurrent requests are sent in the
-        // same order as their sequence numbers.
         let seq = match self.store.next_seq() {
-            Ok(s) => s,
-            Err(e) => {
-                log::error!("seq mint failed: {e}");
+            Ok(sequence) => sequence,
+            Err(error) => {
+                if let Some(admission) = mutation.as_mut() {
+                    admission.guard.commit_failed();
+                }
+                log::error!("seq mint failed: {error}");
                 return subc_client_rs::HandlerOutcome::Error {
                     code: "fed_internal".to_string(),
                     message: "effect id mint failed".to_string(),
@@ -3176,15 +4409,18 @@ impl ReexportHandler {
             incarnation: self.store.incarnation().to_string(),
             seq,
         };
-
-        if mutating {
-            if let Err(e) = self.store.send_log_intent(
+        if let Some(admission) = mutation.as_mut() {
+            admission.guard.set_effect(effect.clone());
+            if let Err(error) = self.store.send_log_intent(
                 &self.peer_fp,
+                &facts.peer_incarnation,
+                &facts.peer_ledger_epoch,
                 &effect,
                 &self.remote_module,
                 call_name.as_deref().unwrap_or(""),
             ) {
-                log::error!("send-log intent failed: {e}");
+                admission.guard.commit_failed();
+                log::error!("send-log intent failed: {error}");
                 return subc_client_rs::HandlerOutcome::Error {
                     code: "fed_internal".to_string(),
                     message: "send-log intent failed".to_string(),
@@ -3194,28 +4430,33 @@ impl ReexportHandler {
             self.store
                 .fault_hooks()
                 .check(FaultPoint::AfterIntentFsyncBeforeSend);
+            if !admission.guard.commit_succeeded() {
+                return self.ambiguous_error(
+                    true,
+                    &effect,
+                    "fed_partition",
+                    "session changed while the durable intent was committing",
+                );
+            }
         }
 
-        // Register the reply slot BEFORE sending (no answer-before-register race).
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.outbound
-            .lock()
-            .await
-            .insert(effect.clone(), OutboundEffect { reply: reply_tx });
-
+        self.outbound.lock().await.insert(
+            effect.clone(),
+            OutboundEffect {
+                peer_fp: self.peer_fp.clone(),
+                reply: reply_tx,
+                mutating,
+            },
+        );
         let watermark = if mutating {
             match self.store.send_log_settled_watermark(&self.peer_fp) {
                 Ok(watermark) => watermark,
-                Err(e) => {
-                    log::error!("send-log watermark read failed: {e}");
+                Err(error) => {
+                    log::error!("send-log watermark read failed: {error}");
                     None
                 }
             }
-        } else {
-            None
-        };
-        let mutating_header = if self.peer_effects_v1 {
-            Some(mutating)
         } else {
             None
         };
@@ -3228,21 +4469,64 @@ impl ReexportHandler {
             effect.seq,
             &self.remote_module,
             Some(&surface),
-            mutating_header,
+            facts.peer_effects_v1.then_some(mutating),
             watermark.as_ref(),
             self.deadline_ms,
         );
-        if let Err(error) = self
-            .session
-            .send_with_deadline(
-                OutboundFrame {
-                    header_json: header,
-                    body,
-                },
-                Duration::from_millis(self.deadline_ms),
-            )
-            .await
-        {
+        let transmit_token = if let Some(admission) = mutation.as_mut() {
+            match self.transmit_decision(&effect, admission.guard.generation()) {
+                Ok(TransmitDecision::TransmitToken(token)) => Some(token),
+                Ok(TransmitDecision::Terminal(row)) => {
+                    return self
+                        .finish_terminal_decision(&effect, &mut admission.guard, *row)
+                        .await;
+                }
+                Ok(TransmitDecision::AlreadySent) => {
+                    admission
+                        .guard
+                        .handoff("another transmitter already claimed the intent");
+                    self.outbound.lock().await.remove(&effect);
+                    return self.ambiguous_error(
+                        true,
+                        &effect,
+                        "fed_dispatch_ambiguous",
+                        "durable intent was already claimed for transmission",
+                    );
+                }
+                Err(message) => {
+                    admission.guard.handoff(&message);
+                    self.outbound.lock().await.remove(&effect);
+                    return self.ambiguous_error(true, &effect, "fed_partition", &message);
+                }
+            }
+        } else {
+            None
+        };
+        let frame = OutboundFrame {
+            header_json: header,
+            body,
+        };
+        let (send_result, exact_session) = match transmit_token {
+            Some(token) => match token
+                .send(frame, Duration::from_millis(self.deadline_ms))
+                .await
+            {
+                Ok(session) => (Ok(()), Some(session)),
+                Err(_) => (Err(PeerLinkSendError::Closed), None),
+            },
+            None => (
+                self.session
+                    .send_with_deadline(frame, Duration::from_millis(self.deadline_ms))
+                    .await,
+                None,
+            ),
+        };
+        if let Err(error) = send_result {
+            if let Some(admission) = mutation.as_mut() {
+                admission
+                    .guard
+                    .handoff("exact session write did not complete");
+            }
             self.outbound.lock().await.remove(&effect);
             let (code, message) = match error {
                 PeerLinkSendError::Closed => ("fed_partition", "session to peer is down"),
@@ -3258,17 +4542,80 @@ impl ReexportHandler {
                 .fault_hooks()
                 .check(FaultPoint::AfterSendBeforeMarkSent);
         }
-        if mutating {
-            if let Err(e) = self.store.send_log_mark_sent(&effect) {
-                // `intent` and `sent` recover identically, so a mark failure is
-                // loud but does not fabricate a local failure after bytes may
-                // have been admitted to the session.
-                log::error!("send-log mark-sent failed: {e}");
+        self.await_outcome(
+            effect,
+            mutating,
+            reply_rx,
+            cancellation,
+            mutation.as_mut(),
+            exact_session,
+        )
+        .await
+    }
+
+    async fn finish_terminal_decision(
+        &self,
+        effect: &EffectRef,
+        guard: &mut MutationGuard,
+        row: SendLogRow,
+    ) -> subc_client_rs::HandlerOutcome {
+        // Clear authority ownership before waiting on unrelated outbound bookkeeping.
+        guard.disarm();
+        self.outbound.lock().await.remove(effect);
+        self.terminal_row_outcome(row)
+    }
+
+    fn terminal_row_outcome(&self, row: SendLogRow) -> subc_client_rs::HandlerOutcome {
+        let effect = EffectRef {
+            incarnation: row.incarnation.clone(),
+            seq: row.seq,
+        };
+        if row.state == "recorded" {
+            if let (Some(kind), Some(body)) = (
+                row.outcome_kind
+                    .as_deref()
+                    .and_then(terminal_kind_from_store),
+                row.outcome_body,
+            ) {
+                return terminal_to_handler_outcome(OutboundTerminal {
+                    kind,
+                    body,
+                    body_omitted: false,
+                });
             }
         }
+        self.ambiguous_error(
+            true,
+            &effect,
+            "fed_dispatch_ambiguous",
+            "durable intent was already terminal without a replayable response",
+        )
+    }
 
-        self.await_outcome(effect, mutating, reply_rx, cancellation)
-            .await
+    fn transmit_decision(
+        &self,
+        effect: &EffectRef,
+        generation: u64,
+    ) -> Result<TransmitDecision, String> {
+        if !self.admission.provisional_transmit(generation) {
+            return Err("session changed before intent-to-sent claim".to_string());
+        }
+        match self.store.send_log_mark_sent(effect) {
+            Ok(SentTransition::Applied) => {
+                #[cfg(any(test, feature = "fault-hooks"))]
+                self.store
+                    .fault_hooks()
+                    .check(FaultPoint::AfterSentCasBeforeTokenMint);
+                self.admission
+                    .mint_transmit_token(generation)
+                    .map(TransmitDecision::TransmitToken)
+                    .ok_or_else(|| "session changed after intent-to-sent claim".to_string())
+            }
+            Ok(SentTransition::AlreadySent) => Ok(TransmitDecision::AlreadySent),
+            Ok(SentTransition::Terminal(row)) => Ok(TransmitDecision::Terminal(row)),
+            Ok(SentTransition::Missing) => Err("durable intent disappeared".to_string()),
+            Err(error) => Err(format!("intent-to-sent claim failed: {error}")),
+        }
     }
 
     fn origin_call_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
@@ -3311,9 +4658,9 @@ impl ReexportHandler {
         mutating: bool,
         mut reply_rx: oneshot::Receiver<OutboundReply>,
         cancellation: CancellationToken,
+        mut mutation: Option<&mut MutationAdmission>,
+        exact_session: Option<ExactSession>,
     ) -> subc_client_rs::HandlerOutcome {
-        // Serving side enforces the real call deadline; +5s is the existing
-        // origin-side ambiguity backstop for a missing terminal.
         let backstop = sleep(Duration::from_millis(self.deadline_ms) + Duration::from_secs(5));
         tokio::pin!(backstop);
         let mut cancel_sent = false;
@@ -3323,38 +4670,71 @@ impl ReexportHandler {
                     let reply = match result {
                         Ok(reply) => reply,
                         Err(_) => {
-                            return self.ambiguous_error(
-                                mutating,
-                                &effect,
-                                "fed_partition",
-                                "session lost before terminal",
-                            );
+                            if let Some(admission) = mutation.as_mut() {
+                                admission.guard.handoff("session lost before terminal");
+                            }
+                            return self.ambiguous_error(mutating, &effect, "fed_partition", "session lost before terminal");
                         }
                     };
                     return match reply {
                         OutboundReply::Terminal(terminal) => {
-                            if let Err(error) = self.settle_terminal(&effect, mutating, &terminal).await {
-                                return error;
+                            #[cfg(any(test, feature = "fault-hooks"))]
+                            self.store
+                                .fault_hooks()
+                                .check(FaultPoint::AfterTerminalReceivedBeforeOriginSettle);
+                            if let Some(admission) = mutation.as_mut() {
+                                if let Err(error) = self.settle_terminal(&effect, &terminal, &mut admission.guard).await {
+                                    return error;
+                                }
                             }
                             terminal_to_handler_outcome(terminal)
                         }
-                        OutboundReply::LocalError(error_body) => self.ambiguous_error(
-                            mutating,
-                            &effect,
-                            &error_body.code,
-                            &error_body.message,
-                        ),
+                        OutboundReply::Recovery(settlement) => {
+                            let admission = mutation
+                                .as_mut()
+                                .expect("only mutating waiters receive recovery settlements");
+                            admission.guard.accept_recovery_settlement();
+                            match settlement {
+                                RecoverySettlement::Recorded { kind, body } => {
+                                    terminal_to_handler_outcome(OutboundTerminal {
+                                        kind,
+                                        body,
+                                        body_omitted: false,
+                                    })
+                                }
+                                RecoverySettlement::NotSent => self.ambiguous_error(
+                                    true,
+                                    &effect,
+                                    "fed_not_sent",
+                                    "recovery proved the call was not sent",
+                                ),
+                                RecoverySettlement::Ambiguous => self.ambiguous_error(
+                                    true,
+                                    &effect,
+                                    "fed_dispatch_ambiguous",
+                                    "recovery could not prove the dispatch outcome",
+                                ),
+                            }
+                        }
+                        OutboundReply::LocalError(error_body) => {
+                            if let Some(admission) = mutation.as_mut() {
+                                admission.guard.handoff("local session error before terminal");
+                            }
+                            self.ambiguous_error(mutating, &effect, &error_body.code, &error_body.message)
+                        }
                     };
                 }
                 () = cancellation.cancelled(), if !cancel_sent => {
                     cancel_sent = true;
-                    let _ = self
-                        .session
-                        .send(OutboundFrame {
-                            header_json: call_cancel_header(&effect.incarnation, effect.seq),
-                            body: Vec::new(),
-                        })
-                        .await;
+                    let cancel = OutboundFrame {
+                        header_json: call_cancel_header(&effect.incarnation, effect.seq),
+                        body: Vec::new(),
+                    };
+                    if let Some(session) = exact_session.as_ref() {
+                        let _ = session.send(cancel).await;
+                    } else {
+                        let _ = self.session.send(cancel).await;
+                    }
                     if !mutating {
                         self.outbound.lock().await.remove(&effect);
                         return subc_client_rs::HandlerOutcome::Error {
@@ -3362,53 +4742,90 @@ impl ReexportHandler {
                             message: "cancelled by local consumer".to_string(),
                         };
                     }
-                    // Ledgered cancels do not prove non-execution. Keep the
-                    // mutating lane held until a terminal or the backstop.
                 }
                 () = &mut backstop => {
+                    if let Some(admission) = mutation.as_mut() {
+                        admission.guard.handoff("no terminal arrived before ambiguity backstop");
+                    }
                     self.outbound.lock().await.remove(&effect);
-                    return self.ambiguous_error(
-                        mutating,
-                        &effect,
-                        "fed_deadline",
-                        "no terminal from serving peer within deadline",
-                    );
+                    return self.ambiguous_error(mutating, &effect, "fed_deadline", "no terminal from serving peer within deadline");
                 }
             }
         }
     }
 
+    fn nonsettling_terminal(terminal: &OutboundTerminal) -> Option<(String, String)> {
+        if terminal.body_omitted {
+            return Some((
+                "fed_dispatch_ambiguous".to_string(),
+                "peer replay omitted the terminal body".to_string(),
+            ));
+        }
+        if terminal.kind != CallFrameKind::Error {
+            return None;
+        }
+        let error = serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body).ok()?;
+        matches!(
+            error.code.as_str(),
+            "fed_deadline" | "fed_cancelled" | "fed_shutdown" | "fed_dispatch_ambiguous"
+        )
+        .then(|| (error.code, error.message))
+    }
+
     async fn settle_terminal(
         &self,
         effect: &EffectRef,
-        mutating: bool,
         terminal: &OutboundTerminal,
+        guard: &mut MutationGuard,
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
-        if !mutating {
-            return Ok(());
+        if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
+            self.health
+                .set_gate_closed(&self.peer_name, "peer returned a non-settling terminal");
+            self.admission
+                .fence_generation(guard.generation(), "peer returned a non-settling terminal");
+            guard.handoff("non-settling terminal requires recovery");
+            return Err(self.ambiguous_error(true, effect, &code, &message));
         }
         #[cfg(any(test, feature = "fault-hooks"))]
         self.store
             .fault_hooks()
             .check(FaultPoint::AfterTerminalBeforeSettle);
-        if let Err(e) = self
+        match self
             .store
             .send_log_settle(effect, terminal.kind.as_str(), &terminal.body)
         {
-            log::error!("send-log settle failed: {e}");
-            return Err(self.ambiguous_error(
-                true,
-                effect,
-                "fed_internal",
-                "send-log settle failed before the terminal could be returned",
-            ));
+            Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => {}
+            Ok(SettlementTransition::Conflict) => {
+                guard.handoff("durable terminal conflicted with an existing settlement");
+                return Err(self.ambiguous_error(
+                    true,
+                    effect,
+                    "fed_internal",
+                    "send-log settlement conflicted before the terminal could be returned",
+                ));
+            }
+            Err(error) => {
+                guard.handoff("durable terminal settlement failed");
+                log::error!("send-log settle failed: {error}");
+                return Err(self.ambiguous_error(
+                    true,
+                    effect,
+                    "fed_internal",
+                    "send-log settle failed before the terminal could be returned",
+                ));
+            }
         }
+        // Disarm before watermark publication performs an await.
+        let generation = guard.generation();
+        guard.disarm();
         match self.store.send_log_settled_watermark(&self.peer_fp) {
             Ok(Some(watermark)) => {
-                let _ = self.session.set_watermark(watermark).await;
+                if let Some(permit) = self.admission.mint_transmit_token(generation) {
+                    let _ = permit.set_watermark(watermark).await;
+                }
             }
             Ok(None) => {}
-            Err(e) => log::error!("send-log watermark advance failed: {e}"),
+            Err(error) => log::error!("send-log watermark advance failed: {error}"),
         }
         Ok(())
     }
@@ -3497,6 +4914,245 @@ mod tests {
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
+    #[tokio::test]
+    async fn mutation_guard_state_is_authority_owned_across_external_close() {
+        fn effect(seq: u64) -> EffectRef {
+            EffectRef {
+                incarnation: INC_B.to_string(),
+                seq,
+            }
+        }
+
+        let pre_intent = PeerAdmission::new();
+        {
+            let _guard = pre_intent.mint_guard(0);
+            // A proven pre-intent exit has no effect identity and must be vacuous.
+        }
+        assert!(pre_intent.obligations_clear());
+        assert!(pre_intent.recovery_effects().is_empty());
+
+        let externally_closed_pre_intent = PeerAdmission::new();
+        let guard = externally_closed_pre_intent.mint_guard(0);
+        externally_closed_pre_intent.close("test pre-intent close");
+        drop(guard);
+        assert!(
+            externally_closed_pre_intent.obligations_clear(),
+            "a handed-off guard with no possible effect identity is vacuous"
+        );
+
+        let maybe_committed = PeerAdmission::new();
+        {
+            let mut guard = maybe_committed.mint_guard(0);
+            guard.set_effect(effect(1));
+            // Once intent I/O may have started, Drop must create a probeable obligation.
+        }
+        assert_eq!(maybe_committed.recovery_effects(), vec![effect(1)]);
+        assert!(!maybe_committed.obligations_clear());
+        maybe_committed.resolve_recovery(&effect(1));
+        assert!(maybe_committed.obligations_clear());
+
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let mut guard = harness.admission.mint_guard(generation);
+        guard.set_effect(effect(2));
+        assert!(guard.commit_succeeded());
+
+        // External close must transition the same authority entry that a late terminal disarms.
+        harness.admission.close("test external close");
+        assert_eq!(harness.admission.recovery_effects(), vec![effect(2)]);
+        assert!(
+            !harness.admission.obligations_clear(),
+            "Complete must remain impossible until the handed-off guard is disarmed"
+        );
+        guard.disarm();
+        assert!(harness.admission.obligations_clear());
+        assert!(harness.admission.recovery_effects().is_empty());
+        drop(guard);
+        harness.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transmit_decision_never_swaps_sessions_after_the_sent_cas() {
+        let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+        first.store.fault_hooks().arm_callback(
+            FaultPoint::AfterSentCasBeforeTokenMint,
+            move || {
+                let _ = entered_tx.send(());
+                resume_rx.recv().expect("test activation resume dropped");
+            },
+        );
+        let handler = first.handler(true, 1_000);
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        entered_rx.await.unwrap();
+
+        let (replacement_generation, _) = first
+            .admission
+            .bind_session(second.handle.clone(), &second.negotiated, false)
+            .expect("replacement session binds through admission activation");
+        assert!(first
+            .admission
+            .final_install(replacement_generation, &first.link_handle));
+        resume_tx.send(()).unwrap();
+        let outcome = task.await.unwrap();
+
+        // Phase-three revalidation must reject the real replacement session after the durable CAS.
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_partition"
+        ));
+        assert!(first.no_peer_frame_for(Duration::from_millis(100)).await);
+        assert!(second.no_peer_frame_for(Duration::from_millis(100)).await);
+        let rows = first
+            .store
+            .send_log_unsettled_for_peer(&first.peer_fp)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "sent");
+        assert_eq!(first.admission.recovery_effects().len(), 1);
+        first.cleanup();
+        second.cleanup();
+    }
+
+    #[tokio::test]
+    async fn terminal_cas_disarms_before_outbound_cleanup_can_block() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: harness.store.next_seq().unwrap(),
+        };
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                "peer-ledger-epoch",
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", b"done")
+            .unwrap();
+        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let mut guard = harness.admission.mint_guard(generation);
+        guard.set_effect(effect.clone());
+        assert!(guard.commit_succeeded());
+        let outbound_lock = harness.outbound.lock().await;
+        let handler = harness.handler(true, 1_000);
+        let task_effect = effect.clone();
+        let task = tokio::spawn(async move {
+            handler
+                .finish_terminal_decision(&task_effect, &mut guard, row)
+                .await
+        });
+        for _ in 0..100 {
+            if harness.admission.obligations_clear() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Settlement ownership clears even while unrelated cleanup remains blocked.
+        assert!(harness.admission.obligations_clear());
+        drop(outbound_lock);
+        assert!(matches!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(body) if body == b"done"
+        ));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mutating_cancel_stays_on_the_transmitted_session_after_slot_swap() {
+        let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = first.spawn_origin_pump();
+        let handler = first.handler(true, 30_000);
+        let cancellation = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancellation = cancellation.clone();
+            async move {
+                handler
+                    .handle_request(cancellation, call_body("mutate"))
+                    .await
+            }
+        });
+        let call = first.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, _, _) = take_call(call);
+        first.link_handle.install(second.handle.clone());
+        cancellation.cancel();
+
+        // Real await_outcome cancellation must follow the CALL's exact session, not the slot.
+        let cancel = first.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            cancel.header,
+            FedHeader::CallCancel { effect: ref received } if received == &effect
+        ));
+        assert!(second.no_peer_frame_for(Duration::from_millis(100)).await);
+        first
+            .send_terminal(
+                &effect,
+                "error",
+                serde_json::to_vec(&subc_protocol::ErrorBody {
+                    code: "fed_cancelled".to_string(),
+                    message: "serving side acknowledged cancellation".to_string(),
+                })
+                .unwrap(),
+            )
+            .await;
+        assert!(matches!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_cancelled"
+        ));
+        first.cleanup();
+        second.cleanup();
+    }
+
+    #[tokio::test]
+    async fn tombstone_revokes_existing_and_future_inbound_permits() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let permit = harness
+            .admission
+            .inbound_permit(generation)
+            .expect("active session admits inbound calls");
+
+        // Publication between permit mint and dispatch must win the authority linearization.
+        harness.admission.publish_tombstone();
+        let dispatch_count = StdMutex::new(0usize);
+        if let Some(_dispatch) = permit.admit_dispatch() {
+            *dispatch_count.lock().unwrap() += 1;
+        }
+        assert_eq!(*dispatch_count.lock().unwrap(), 0);
+        assert!(harness.admission.inbound_permit(generation).is_none());
+        harness.cleanup();
+    }
+
     #[test]
     fn serving_replay_header_marks_an_omitted_body() {
         let header = call_frame_header(INC_B, 7, "response", false, true, true);
@@ -3518,10 +5174,14 @@ mod tests {
         store: Arc<FedStore>,
         handle: SessionHandle,
         link_handle: PeerLinkHandle,
+        admission: Arc<PeerAdmission>,
+        health: Arc<HealthState>,
         events: Option<mpsc::Receiver<SessionEvent>>,
         outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         lane: Arc<Mutex<()>>,
         peer_fp: String,
+        peer_public: PublicKey,
+        negotiated: NegotiatedSession,
         peer_stream: DuplexStream,
         peer_noise: NoiseSession,
         peer_assembler: FrameAssembler,
@@ -3551,14 +5211,22 @@ mod tests {
                 exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
                 exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
             );
+            let origin_negotiated = origin_negotiated.unwrap();
             let (driver, handle, events) = SessionDriver::new(
                 origin_stream,
                 origin_noise,
-                origin_negotiated.unwrap(),
+                origin_negotiated.clone(),
                 origin_params,
             );
             let driver_task = tokio::spawn(driver.run());
             let link_handle = PeerLinkHandle::with_session(handle.clone());
+            let health = Arc::new(HealthState::default());
+            health.set_established("peer", CarrierKind::Tcp);
+            let admission = PeerAdmission::new_for_peer(Arc::clone(&health), "peer".to_string());
+            let (generation, _) = admission
+                .bind_session(handle.clone(), &origin_negotiated, false)
+                .expect("test peer is not tombstoned");
+            assert!(admission.final_install(generation, &link_handle));
             let peer_negotiated = peer_negotiated.unwrap();
 
             Self {
@@ -3566,10 +5234,14 @@ mod tests {
                 store,
                 handle,
                 link_handle,
+                admission,
+                health,
                 events: Some(events),
                 outbound: Arc::new(Mutex::new(HashMap::new())),
                 lane: Arc::new(Mutex::new(())),
                 peer_fp,
+                peer_public: bob_pub,
+                negotiated: origin_negotiated,
                 peer_stream,
                 peer_noise,
                 peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
@@ -3578,7 +5250,100 @@ mod tests {
             }
         }
 
-        fn handler(&self, peer_effects_v1: bool, deadline_ms: u64) -> Arc<ReexportHandler> {
+        fn peer_session(
+            &mut self,
+            startup_barrier: Option<StartupBarrier>,
+            startup_buffered: Option<Arc<Notify>>,
+        ) -> (
+            PeerSession,
+            mpsc::Receiver<SessionEvent>,
+            Arc<ConsumerDispatchShared>,
+            Arc<PeerLink>,
+        ) {
+            let own_keypair = Arc::new(DeviceKeypair::generate().unwrap());
+            let raw_profile = format!(
+                r#"{{
+                  "device_key_path": "/tmp/fed-test.key",
+                  "listen_addr": "127.0.0.1:7841",
+                  "peers": [{{
+                    "name": "peer",
+                    "public_key_hex": "{}",
+                    "verified": true,
+                    "expose": [{{"module":"remote","tool":"mutate"}}],
+                    "bind_identity": {{
+                      "project_root": ".",
+                      "harness": "fed-test",
+                      "session": "peer-session"
+                    }}
+                  }}]
+                }}"#,
+                self.peer_public.to_hex()
+            );
+            let profile = Profile::parse(&raw_profile, own_keypair.public()).unwrap();
+            let peer = Arc::new(
+                Profile::parse(&raw_profile, own_keypair.public())
+                    .unwrap()
+                    .peers
+                    .into_iter()
+                    .next()
+                    .unwrap(),
+            );
+            let dispatch = ConsumerDispatchShared::disconnected();
+            let shared = Arc::new(Shared {
+                keypair: own_keypair,
+                profile,
+                store: Arc::clone(&self.store),
+                catalog: CatalogClient::new(&self.root.join("missing-connection.json")),
+                dispatch: Arc::clone(&dispatch),
+                relay_control: None,
+                connection_file: self.root.join("missing-connection.json"),
+                own_module_id: "fed-test".to_string(),
+                health: Arc::clone(&self.health),
+                shutdown: CancellationToken::new(),
+            });
+            let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+            let (_control_tx, control_rx) = mpsc::channel(1);
+            let runtime = PeerRuntime {
+                shared,
+                peer,
+                admission: Arc::clone(&self.admission),
+                mutating_lane: Arc::clone(&self.lane),
+                accepted_rx,
+                control_rx,
+            };
+            let link = Arc::new(PeerLink::new(&runtime));
+            let (generation, fence) = {
+                let state = self
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned");
+                let session = state.session.as_ref().expect("test session is bound");
+                (session.generation, session.fence.clone())
+            };
+            link.session.install(self.handle.clone());
+            let session = PeerSession {
+                shared: Arc::clone(&runtime.shared),
+                peer: Arc::clone(&runtime.peer),
+                negotiated: self.negotiated.clone(),
+                handle: self.handle.clone(),
+                link,
+                startup_barrier,
+                admission_generation: generation,
+                session_fence: fence,
+                tombstone_token: self.admission.tombstone_token(),
+                effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
+                startup_buffered,
+            };
+            let events = self
+                .events
+                .take()
+                .expect("peer session events already taken");
+            let retained_link = Arc::clone(&session.link);
+            (session, events, dispatch, retained_link)
+        }
+
+        fn handler(&self, _peer_effects_v1: bool, deadline_ms: u64) -> Arc<ReexportHandler> {
             let tool_modes = HashMap::from([
                 ("pure".to_string(), WireExecutionMode::Pure),
                 ("mutate".to_string(), WireExecutionMode::Mutating),
@@ -3586,6 +5351,9 @@ mod tests {
             ]);
             Arc::new(ReexportHandler {
                 session: self.link_handle.clone(),
+                admission: Arc::clone(&self.admission),
+                health: Arc::clone(&self.health),
+                peer_name: "peer".to_string(),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
@@ -3593,20 +5361,21 @@ mod tests {
                 surface_kind: CallSurfaceKind::Tool,
                 tool_modes,
                 ops_modes: HashMap::new(),
-                peer_effects_v1,
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
-                peer_max_body: 16 * 1024 * 1024,
             })
         }
 
         fn management_handler(
             &self,
-            peer_effects_v1: bool,
+            _peer_effects_v1: bool,
             deadline_ms: u64,
         ) -> Arc<ReexportHandler> {
             Arc::new(ReexportHandler {
                 session: self.link_handle.clone(),
+                admission: Arc::clone(&self.admission),
+                health: Arc::clone(&self.health),
+                peer_name: "peer".to_string(),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
@@ -3617,10 +5386,8 @@ mod tests {
                     ("usage.get".to_string(), WireOpKind::Query),
                     ("usage.reset".to_string(), WireOpKind::Mutate),
                 ]),
-                peer_effects_v1,
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
-                peer_max_body: 16 * 1024 * 1024,
             })
         }
 
@@ -3631,7 +5398,13 @@ mod tests {
                 while let Some(event) = events.recv().await {
                     match event {
                         SessionEvent::Frame(frame) => {
-                            if let FedHeader::CallFrame { effect, kind, .. } = frame.header {
+                            if let FedHeader::CallFrame {
+                                effect,
+                                kind,
+                                body_omitted,
+                                ..
+                            } = frame.header
+                            {
                                 if !kind.is_terminal() {
                                     continue;
                                 }
@@ -3641,6 +5414,7 @@ mod tests {
                                         OutboundTerminal {
                                             kind,
                                             body: frame.body,
+                                            body_omitted,
                                         },
                                     ));
                                 }
@@ -3649,14 +5423,19 @@ mod tests {
                         SessionEvent::Watermark(_) => {}
                         SessionEvent::Closed(_) => {
                             let mut pending = outbound.lock().await;
-                            for (_, effect) in pending.drain() {
-                                let _ = effect.reply.send(OutboundReply::LocalError(
-                                    subc_protocol::ErrorBody {
-                                        code: "fed_partition".to_string(),
-                                        message: "session to origin peer lost before terminal"
-                                            .to_string(),
-                                    },
-                                ));
+                            let effects = std::mem::take(&mut *pending);
+                            for (effect_ref, effect) in effects {
+                                if effect.mutating {
+                                    pending.insert(effect_ref, effect);
+                                } else {
+                                    let _ = effect.reply.send(OutboundReply::LocalError(
+                                        subc_protocol::ErrorBody {
+                                            code: "fed_partition".to_string(),
+                                            message: "session to origin peer lost before terminal"
+                                                .to_string(),
+                                        },
+                                    ));
+                                }
                             }
                             break;
                         }
@@ -3707,7 +5486,7 @@ mod tests {
                     self.peer_pending.extend(frames);
                     false
                 }
-                Ok(Err(_)) => false,
+                Ok(Err(_)) => true,
             }
         }
 
@@ -3738,9 +5517,39 @@ mod tests {
                         let frames = self.peer_assembler.feed(&plaintext).unwrap();
                         self.peer_pending.extend(frames);
                     }
-                    Ok(Err(_)) => return false,
+                    Ok(Err(_)) => return true,
                 }
             }
+        }
+
+        async fn send_peer_bye(&mut self, code: &str) {
+            let header = serde_json::to_vec(&serde_json::json!({
+                "type": "bye",
+                "code": code,
+            }))
+            .unwrap();
+            let frame = encode_frame(&header, &[]);
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
+        }
+
+        async fn send_mutating_call(&mut self, effect: &EffectRef) {
+            let header = call_header(
+                &effect.incarnation,
+                effect.seq,
+                "remote",
+                Some(&CallSurface::Tool),
+                Some(true),
+                None,
+                30_000,
+            );
+            let frame = encode_frame(&header, &call_body("mutate"));
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
         }
 
         async fn send_terminal(&mut self, effect: &EffectRef, kind: &str, body: Vec<u8>) {
@@ -3843,6 +5652,88 @@ mod tests {
         )
         .unwrap();
         (root, Arc::new(FedStore::open(&store_descriptor).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn apply_tombstone_revokes_buffered_call_before_blocked_control_delivery() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let buffered_signal = buffered.notified();
+        let (session, events, dispatch, _link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: pending,
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        let session_task = tokio::spawn(session.run(events));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 1,
+        };
+        harness.send_mutating_call(&effect).await;
+        buffered_signal.await;
+
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        control_tx
+            .send(PeerControl::CandidatesRefreshed)
+            .await
+            .unwrap();
+        let peers = Arc::new(StdMutex::new(HashMap::from([(
+            harness.peer_public,
+            RendezvousPeerEntry {
+                peer: Arc::new(peer_for_tombstone_test(harness.peer_public)),
+                admission: Arc::clone(&harness.admission),
+                control: PeerControlHandle { tx: control_tx },
+            },
+        )])));
+        let record = LocalTombstoneRecord {
+            x25519_pubkey_hex: harness.peer_public.to_hex(),
+            enrollment_id: "enrollment".to_string(),
+            generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
+        };
+        let store = Arc::clone(&harness.store);
+        let apply = tokio::spawn({
+            let peers = Arc::clone(&peers);
+            async move { apply_tombstone_inner(&store, &peers, &record).await }
+        });
+        timeout(Duration::from_secs(1), async {
+            while !harness
+                .store
+                .rdv_is_tombstoned(harness.peer_public)
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("tombstone was not durably appended");
+        assert!(
+            !apply.is_finished(),
+            "control delivery must still be blocked"
+        );
+        let _ = barrier_tx.send(());
+
+        // A CALL buffered by the real startup barrier must never reach Forwarder dispatch.
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("tombstoned peer session did not close")
+            .unwrap();
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(PeerControl::CandidatesRefreshed)
+        ));
+        apply.await.unwrap();
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(PeerControl::Tombstone)
+        ));
+        harness.cleanup();
     }
 
     #[test]
@@ -4566,10 +6457,40 @@ mod tests {
         };
         harness
             .store
-            .send_log_intent(&harness.peer_fp, &effect, "remote", "mutate")
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                "peer-ledger-epoch",
+                &effect,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         harness.store.send_log_mark_sent(&effect).unwrap();
         effect
+    }
+
+    fn spawn_test_reconciliation(
+        store: Arc<FedStore>,
+        peer_fp: String,
+        peer_ledger_epoch: String,
+        handle: SessionHandle,
+        pending: PendingStatusQueries,
+        owner: Option<RecoveryOwner>,
+    ) -> tokio::task::JoinHandle<ReconcileResult> {
+        tokio::spawn(async move {
+            let permit = RecoveryPermit::acquire(Arc::new(Mutex::new(()))).await;
+            reconcile_peer(
+                store,
+                peer_fp,
+                peer_ledger_epoch,
+                handle,
+                pending,
+                owner,
+                &permit,
+            )
+            .await
+        })
     }
 
     fn spawn_status_result_pump(
@@ -4585,7 +6506,7 @@ mod tests {
                         k,
                         body_omitted,
                         ledger_complete,
-                        ledger_epoch: _,
+                        ledger_epoch,
                     } = frame.header
                     {
                         if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -4593,6 +6514,7 @@ mod tests {
                             k,
                             body_omitted,
                             ledger_complete,
+                            ledger_epoch,
                             frame.body,
                         ) {
                             if let Some(reply) = pending.lock().await.remove(&effect) {
@@ -4610,10 +6532,19 @@ mod tests {
         effect: &EffectRef,
         ledger_complete: bool,
     ) {
+        send_not_found_status_at_epoch(harness, effect, "peer-ledger-epoch", ledger_complete).await;
+    }
+
+    async fn send_not_found_status_at_epoch(
+        harness: &mut Harness,
+        effect: &EffectRef,
+        ledger_epoch: &str,
+        ledger_complete: bool,
+    ) {
         let header = effect_status_result_header(
             &effect.incarnation,
             effect.seq,
-            harness.store.ledger_epoch(),
+            ledger_epoch,
             EffectStatusKind::NotFound,
             None,
             false,
@@ -4636,6 +6567,89 @@ mod tests {
         assert_eq!(snapshot["peers"]["peer-a"]["tunnel"], "dormant");
         assert!(snapshot["peers"]["peer-a"]["deadline_unix_ms"].is_u64());
         assert!(snapshot["peers"]["peer-a"].get("carrier").is_none());
+    }
+
+    #[test]
+    fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
+        let health = Arc::new(HealthState::default());
+        health.set_established("peer-a", CarrierKind::Tcp);
+        let authority = PeerAdmission::new_for_peer(Arc::clone(&health), "peer-a".to_string());
+
+        // The operator view must change in the same synchronous transition that closes the gate.
+        authority.close("recovery incomplete");
+        authority.poison_epoch("poisoned-epoch");
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot["peers"]["peer-a"]["gate_closed"], true);
+        assert_eq!(
+            snapshot["peers"]["peer-a"]["gate_closed_reason"],
+            "recovery incomplete"
+        );
+        assert_eq!(
+            snapshot["peers"]["peer-a"]["poisoned_ledger_epoch"],
+            "poisoned-epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn sentinel_poison_immediately_fences_live_authority_and_health() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: harness.store.next_seq().unwrap(),
+        };
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                "ledger-peer",
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", b"recorded")
+            .unwrap();
+        let pending = pending_status_queries();
+        let pump = spawn_status_result_pump(
+            harness.events.take().expect("events not yet taken"),
+            Arc::clone(&pending),
+        );
+        let owner = RecoveryOwner {
+            peer_fp: harness.peer_fp.clone(),
+            admission: Arc::clone(&harness.admission),
+            outbound: Arc::clone(&harness.outbound),
+        };
+        let recovery = spawn_test_reconciliation(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            "ledger-peer".to_string(),
+            harness.handle.clone(),
+            pending,
+            Some(owner),
+        );
+        assert_eq!(
+            match harness.next_peer_frame(Duration::from_secs(1)).await.header {
+                FedHeader::EffectStatus { effect } => effect,
+                other => panic!("expected sentinel query, got {other:?}"),
+            },
+            effect
+        );
+        send_not_found_status_at_epoch(&mut harness, &effect, "ledger-peer", true).await;
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+
+        // Durable poison publication must synchronously revoke the carrying session and status.
+        assert!(harness.handle.send(outbound_catalog(99)).await.is_err());
+        let snapshot = harness.health.snapshot();
+        assert_eq!(snapshot["peers"]["peer"]["gate_closed"], true);
+        assert_eq!(
+            snapshot["peers"]["peer"]["poisoned_ledger_epoch"],
+            "ledger-peer"
+        );
+        pump.abort();
+        harness.cleanup();
     }
 
     #[test]
@@ -4717,6 +6731,16 @@ mod tests {
             ActivationRecovery::SynchronousReconnect,
             "a non-dormant reconnect must replay recovery before startup traffic"
         );
+        assert_eq!(
+            activation_recovery_for_state(false, true, false, true),
+            ActivationRecovery::SynchronousReconnect,
+            "first-connect durable rows must force the startup barrier"
+        );
+        assert_eq!(
+            activation_recovery_for_state(false, false, false, false),
+            ActivationRecovery::SynchronousReconnect,
+            "first-connect recovery-owned guards must force the startup barrier"
+        );
         assert!(ActivationRecovery::SynchronousReconnect.is_synchronous());
     }
 
@@ -4727,6 +6751,56 @@ mod tests {
     // path needs Shared plus a live daemon and is covered by the H
     // settle-on-reconnect drill.
     #[tokio::test]
+    async fn peer_session_close_event_cancels_pending_status_query() {
+        async fn assert_close_cancels(startup: bool) {
+            let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+            let pending = pending_status_queries();
+            let effect = EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: if startup { 71 } else { 72 },
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            pending.lock().await.insert(effect, reply_tx);
+            let (startup_barrier, _barrier_guard) = if startup {
+                let (barrier_tx, barrier_rx) = oneshot::channel();
+                (
+                    Some(StartupBarrier {
+                        done: barrier_rx,
+                        pending_status: Arc::clone(&pending),
+                    }),
+                    Some(barrier_tx),
+                )
+            } else {
+                (None, None)
+            };
+            let (session, events, _dispatch, link) = harness.peer_session(startup_barrier, None);
+            if !startup {
+                link.pending_status
+                    .lock()
+                    .await
+                    .extend(pending.lock().await.drain());
+            }
+            let session_task = tokio::spawn(session.run(events));
+            tokio::task::yield_now().await;
+            harness.send_peer_bye("test_session_close").await;
+
+            // Both real PeerSession loops must wake reconciliation well before its 10-second timeout.
+            assert!(timeout(Duration::from_millis(500), reply_rx)
+                .await
+                .expect("pending reconciliation was not cancelled promptly")
+                .is_err());
+            timeout(Duration::from_secs(1), session_task)
+                .await
+                .expect("peer session did not observe close")
+                .unwrap();
+            harness.cleanup();
+        }
+
+        assert_close_cancels(true).await;
+        assert_close_cancels(false).await;
+    }
+
+    #[tokio::test]
     async fn reconcile_peer_emits_effect_status_query_for_unsettled_rows() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let pending = pending_status_queries();
@@ -4736,12 +6810,14 @@ mod tests {
         );
         let recovery_effect = insert_sent_effect(&harness, 99);
 
-        let recovery = tokio::spawn(reconcile_peer(
+        let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),
             harness.peer_fp.clone(),
+            "peer-ledger-epoch".to_string(),
             harness.handle.clone(),
             Arc::clone(&pending),
-        ));
+            None,
+        );
         let query = harness.next_peer_frame(Duration::from_secs(1)).await;
         assert!(matches!(
             query.header,
@@ -4775,23 +6851,26 @@ mod tests {
     // that can re-emit a 4000 close — E/H-tier, exercised for real by the H
     // idle-teardown-mid-effect drill. Here we assert the ordering invariant the
     // lock guarantees: the lock is taken BEFORE reconciliation begins.
-    #[test]
-    fn r2_recovery_barrier_takes_lock_before_reconcile() {
-        let source = include_str!("runtime.rs");
-        let barrier = source
-            .split("async fn recovery_barrier")
-            .nth(1)
-            .expect("recovery_barrier source must be present");
-        let guard = barrier
-            .find("recovery_lock.lock().await")
-            .expect("recovery_barrier must take the per-peer recovery lock");
-        let reconcile = barrier
-            .find("reconcile_peer(")
-            .expect("recovery_barrier must run reconciliation inside the barrier");
-        assert!(
-            guard < reconcile,
-            "recovery_barrier must take the lock before reconciliation starts"
-        );
+    #[tokio::test]
+    async fn r2_recovery_barrier_takes_lock_before_reconcile() {
+        let lock = Arc::new(Mutex::new(()));
+        let first = RecoveryPermit::acquire(Arc::clone(&lock)).await;
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        let contender = tokio::spawn(async move {
+            let _second = RecoveryPermit::acquire(lock).await;
+            let _ = entered_tx.send(());
+        });
+
+        // The final scan and every competing reconcile share one exclusive permit.
+        assert!(timeout(Duration::from_millis(50), &mut entered_rx)
+            .await
+            .is_err());
+        drop(first);
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        contender.await.unwrap();
     }
 
     // R3 (grace-expiry racing a successful reconnect resolves to ONE outcome).
@@ -4918,15 +6997,184 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bumped_incarnation_reconnect_leaves_prior_sent_effect_unsettled() {
+    async fn recovery_owner_rejects_same_effect_waiter_from_another_peer() {
+        let admission_a = PeerAdmission::new();
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 700,
+        };
+        {
+            let mut guard = admission_a.mint_guard(0);
+            guard.set_effect(effect.clone());
+        }
+        let outbound_b = Arc::new(Mutex::new(HashMap::new()));
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        outbound_b.lock().await.insert(
+            effect.clone(),
+            OutboundEffect {
+                peer_fp: "peer-b".to_string(),
+                reply: reply_tx,
+                mutating: true,
+            },
+        );
+        let owner_a = RecoveryOwner {
+            peer_fp: "peer-a".to_string(),
+            admission: Arc::clone(&admission_a),
+            outbound: Arc::clone(&outbound_b),
+        };
+
+        // Matching effect IDs cannot cross peer identity when recovery delivers settlement.
+        owner_a
+            .deliver(&effect, RecoverySettlement::Ambiguous)
+            .await;
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(outbound_b.lock().await.contains_key(&effect));
+        assert!(!admission_a.obligations_clear());
+        admission_a.resolve_recovery(&effect);
+    }
+
+    #[tokio::test]
+    async fn recovery_vacuously_resolves_prewrite_guard_without_wire_query() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 900,
+        };
+        {
+            let mut guard = harness.admission.mint_guard(0);
+            guard.set_effect(effect);
+            // Drop models a panic before the intent write became durable.
+        }
+        let owner = RecoveryOwner {
+            peer_fp: harness.peer_fp.clone(),
+            admission: Arc::clone(&harness.admission),
+            outbound: Arc::clone(&harness.outbound),
+        };
+        let permit = RecoveryPermit::acquire(Arc::new(Mutex::new(()))).await;
+        assert_eq!(
+            reconcile_peer(
+                Arc::clone(&harness.store),
+                harness.peer_fp.clone(),
+                "peer-ledger-epoch".to_string(),
+                harness.handle.clone(),
+                pending_status_queries(),
+                Some(owner),
+                &permit,
+            )
+            .await,
+            ReconcileResult::Complete
+        );
+        assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
+        assert!(harness.admission.obligations_clear());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn recovery_settles_retained_waiter_without_a_second_store_write() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut recovery_session = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let pump = spawn_status_result_pump(
+            recovery_session
+                .events
+                .take()
+                .expect("events not yet taken"),
+            Arc::clone(&pending),
+        );
+        let effect = insert_sent_effect(&harness, 77);
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let mut guard = harness.admission.mint_guard(generation);
+        guard.set_effect(effect.clone());
+        assert!(guard.commit_succeeded());
+        let (reply_tx, reply_rx) = oneshot::channel();
+        harness.outbound.lock().await.insert(
+            effect.clone(),
+            OutboundEffect {
+                peer_fp: harness.peer_fp.clone(),
+                reply: reply_tx,
+                mutating: true,
+            },
+        );
+        harness.admission.close("test session loss");
+        let owner = RecoveryOwner {
+            peer_fp: harness.peer_fp.clone(),
+            admission: Arc::clone(&harness.admission),
+            outbound: Arc::clone(&harness.outbound),
+        };
+        let recovery = spawn_test_reconciliation(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            "peer-ledger-epoch".to_string(),
+            recovery_session.handle.clone(),
+            Arc::clone(&pending),
+            Some(owner),
+        );
+        assert_eq!(
+            match recovery_session
+                .next_peer_frame(Duration::from_secs(1))
+                .await
+                .header
+            {
+                FedHeader::EffectStatus { effect } => effect,
+                other => panic!("expected effect_status, got {other:?}"),
+            },
+            effect
+        );
+        let body = b"recovered".to_vec();
+        let header = effect_status_result_header(
+            &effect.incarnation,
+            effect.seq,
+            "peer-ledger-epoch",
+            EffectStatusKind::Recorded,
+            Some(CallFrameKind::Response),
+            false,
+            true,
+        );
+        let frame = encode_frame(&header, &body);
+        recovery_session
+            .peer_noise
+            .send_all(&mut recovery_session.peer_stream, &frame)
+            .await
+            .unwrap();
+
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        match reply_rx.await.unwrap() {
+            OutboundReply::Recovery(RecoverySettlement::Recorded {
+                kind: CallFrameKind::Response,
+                body: recovered,
+            }) => assert_eq!(recovered, body),
+            _ => panic!("expected typed recovery settlement"),
+        }
+        guard.accept_recovery_settlement();
+        assert!(harness.admission.obligations_clear());
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "recorded"
+        );
+        pump.abort();
+        harness.cleanup();
+        recovery_session.cleanup();
+    }
+
+    #[tokio::test]
+    async fn different_epoch_reconnect_settles_prior_rows_ambiguous_before_activation() {
         let same = negotiated_for_incarnation(INC_B);
         assert_eq!(
-            dormant_reconnect_recovery_mode(INC_B, &same),
+            dormant_reconnect_recovery_mode("peer-ledger-epoch", &same),
             ActivationRecovery::SynchronousDormant
         );
-        let bumped = negotiated_for_incarnation("bumped-incarnation");
-        let mode = dormant_reconnect_recovery_mode(INC_B, &bumped);
-        assert_eq!(mode, ActivationRecovery::Skip);
+        let mut bumped = negotiated_for_incarnation("bumped-incarnation");
+        bumped.peer_ledger_epoch = "new-peer-ledger-epoch".to_string();
+        let mode = dormant_reconnect_recovery_mode("peer-ledger-epoch", &bumped);
+        assert_eq!(mode, ActivationRecovery::SynchronousReconnect);
 
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let pending = pending_status_queries();
@@ -4935,30 +7183,33 @@ mod tests {
             Arc::clone(&pending),
         );
         let effect = insert_sent_effect(&harness, 1);
-
-        if mode == ActivationRecovery::SynchronousDormant {
-            let recovery = tokio::spawn(reconcile_peer(
-                Arc::clone(&harness.store),
-                harness.peer_fp.clone(),
-                harness.handle.clone(),
-                Arc::clone(&pending),
-            ));
-            let query = harness.next_peer_frame(Duration::from_secs(1)).await;
-            assert!(matches!(
-                query.header,
-                FedHeader::EffectStatus { effect: ref queried } if queried == &effect
-            ));
-            send_not_found_status(&mut harness, &effect, true).await;
+        let recovery = spawn_test_reconciliation(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            bumped.peer_ledger_epoch.clone(),
+            harness.handle.clone(),
+            Arc::clone(&pending),
+            None,
+        );
+        let query = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            query.header,
+            FedHeader::EffectStatus { effect: ref queried } if queried == &effect
+        ));
+        send_not_found_status_at_epoch(&mut harness, &effect, &bumped.peer_ledger_epoch, true)
+            .await;
+        assert_eq!(
             timeout(Duration::from_secs(1), recovery)
                 .await
                 .expect("recovery should finish")
-                .unwrap();
-        }
+                .unwrap(),
+            ReconcileResult::Complete
+        );
 
+        // A fresh epoch proves no old execution outcome and must not skip old rows.
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent",
-            "a bumped incarnation must skip recovery against the new empty ledger"
+            "ambiguous"
         );
         pump.abort();
         harness.cleanup();
@@ -5356,6 +7607,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_close_then_late_terminal_disarms_real_settlement_path() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let admission = Arc::clone(&harness.admission);
+        harness.store.fault_hooks().arm_callback(
+            FaultPoint::AfterTerminalReceivedBeforeOriginSettle,
+            move || admission.close("test external close before late settlement"),
+        );
+        let handler = harness.handler(true, 30_000);
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        let call = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, _, _) = take_call(call);
+        harness
+            .send_terminal(&effect, "response", b"late-response".to_vec())
+            .await;
+
+        // A late real terminal after external close must settle once without resurrecting ownership.
+        assert!(matches!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(body) if body == b"late-response"
+        ));
+        assert!(harness.admission.obligations_clear());
+        assert!(harness.admission.recovery_effects().is_empty());
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "recorded"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn control_terminal_fences_generation_without_settling_the_intent() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.handler(true, 500);
+        let pump = harness.spawn_origin_pump();
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(2)).await);
+        let body = serde_json::to_vec(&subc_protocol::ErrorBody {
+            code: "fed_deadline".to_string(),
+            message: "serving deadline cannot prove non-execution".to_string(),
+        })
+        .unwrap();
+        harness.send_terminal(&effect, "error", body).await;
+
+        let outcome = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_deadline"
+        ));
+        // Control terminals are ambiguity signals: they fence and preserve recovery state.
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
+        assert!(matches!(
+            harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned")
+                .gate,
+            MutationGateState::Closed(_)
+        ));
+        pump.abort();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
     async fn terminal_before_settle_hook_prevents_local_reply() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
@@ -5535,6 +7865,27 @@ mod tests {
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "sent"
         );
+        // Local timeout is safe only because it synchronously fences the exact session and gate.
+        assert!(harness.handle.send(outbound_catalog(123)).await.is_err());
+        assert!(matches!(
+            harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned")
+                .gate,
+            MutationGateState::Closed(_)
+        ));
+        let parked = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        assert!(harness.no_call_for(Duration::from_millis(100)).await);
+        parked.abort();
         harness.cleanup();
     }
 }
