@@ -180,7 +180,8 @@ pub(crate) async fn reconcile_peer(
             incarnation: row.incarnation,
             seq: row.seq,
         };
-        let answer = match query_with_retries(&handle, &pending, &effect).await {
+        let answer = match query_with_retries(&handle, &pending, &effect, &peer_ledger_epoch).await
+        {
             Ok(answer) => answer,
             Err(result) => return result,
         };
@@ -234,7 +235,8 @@ pub(crate) async fn reconcile_peer(
             incarnation: row.incarnation.clone(),
             seq: row.seq,
         };
-        let answer = match query_with_retries(&handle, &pending, &effect).await {
+        let answer = match query_with_retries(&handle, &pending, &effect, &peer_ledger_epoch).await
+        {
             Ok(answer) => answer,
             Err(result) => return result,
         };
@@ -313,9 +315,11 @@ async fn query_with_retries(
     handle: &SessionHandle,
     pending: &PendingStatusQueries,
     effect: &EffectRef,
+    expected_ledger_epoch: &str,
 ) -> Result<StatusQueryAnswer, ReconcileResult> {
     for attempt in 1..=EFFECT_STATUS_BUSY_RETRIES {
         match query_effect_status(handle, pending, effect).await {
+            Ok(answer) if answer.ledger_epoch() != expected_ledger_epoch => return Ok(answer),
             Ok(StatusQueryAnswer::Busy { .. }) if attempt < EFFECT_STATUS_BUSY_RETRIES => {
                 sleep(EFFECT_STATUS_BUSY_BACKOFF * attempt as u32).await;
             }
@@ -573,8 +577,16 @@ mod tests {
             ledger_complete: bool,
             body: Vec<u8>,
         ) {
-            self.send_status_with_body_omitted(effect, status, k, false, ledger_complete, body)
-                .await;
+            self.send_status_at_epoch(
+                effect,
+                "peer-ledger-epoch",
+                status,
+                k,
+                false,
+                ledger_complete,
+                body,
+            )
+            .await;
         }
 
         async fn send_status_with_body_omitted(
@@ -586,10 +598,32 @@ mod tests {
             ledger_complete: bool,
             body: Vec<u8>,
         ) {
+            self.send_status_at_epoch(
+                effect,
+                "peer-ledger-epoch",
+                status,
+                k,
+                body_omitted,
+                ledger_complete,
+                body,
+            )
+            .await;
+        }
+
+        async fn send_status_at_epoch(
+            &mut self,
+            effect: &EffectRef,
+            ledger_epoch: &str,
+            status: EffectStatusKind,
+            k: Option<CallFrameKind>,
+            body_omitted: bool,
+            ledger_complete: bool,
+            body: Vec<u8>,
+        ) {
             let header = effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
-                "peer-ledger-epoch",
+                ledger_epoch,
                 status,
                 k,
                 body_omitted,
@@ -918,6 +952,38 @@ mod tests {
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "sent"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mismatched_epoch_busy_is_classified_after_one_response() {
+        let mut harness = Harness::new().await;
+        let effect = harness.insert_unsettled(45);
+        let task = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, effect);
+        harness
+            .send_status_at_epoch(
+                &effect,
+                "different-ledger-epoch",
+                EffectStatusKind::Busy,
+                None,
+                false,
+                false,
+                vec![],
+            )
+            .await;
+
+        // Epoch mismatch outranks Busy, so no retry is allowed after this one response.
+        assert_eq!(task.await.unwrap(), ReconcileResult::Complete);
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "ambiguous"
+        );
+        assert!(
+            timeout(Duration::from_millis(100), harness.next_status_query())
+                .await
+                .is_err()
         );
         harness.cleanup();
     }
