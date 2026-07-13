@@ -91,7 +91,7 @@ async fn run_module() -> Result<(), String> {
     let manifest = ModuleManifest {
         module_id: module_id.clone(),
         module_version: env!("CARGO_PKG_VERSION").to_string(),
-        protocol_ver: 1,
+        protocol_ver: subc_protocol::PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
         provides: vec![ProviderRole::ManagementSurface {
             operations: vec![ManagementOperation {

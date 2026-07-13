@@ -74,9 +74,12 @@ impl CatalogClient {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
             .expect("catalog.list serialization cannot fail");
+        // Channel 0 is the control channel; its reserved epoch is 0 (subc wire
+        // v1-final: epochs are per-route, control never rebinds).
         let frame = Frame::build(
             FrameType::Request,
             Flags::new(false, Priority::Passive, false),
+            0,
             0,
             corr,
             body,
@@ -367,6 +370,12 @@ impl LocalDispatch for PeerDispatch {
             }
             Err(CallError::SubscriptionBackpressure(e)) => {
                 DispatchOutcome::Internal(format!("unexpected subscription error: {e}"))
+            }
+            // The SDK refuses a route whose handle no longer matches the live
+            // binding BEFORE sending any frame, so this is proof of
+            // non-execution: the module never saw the call.
+            Err(CallError::StaleRouteHandle(handle)) => {
+                DispatchOutcome::Unavailable(format!("route handle went stale: {handle:?}"))
             }
         }
     }

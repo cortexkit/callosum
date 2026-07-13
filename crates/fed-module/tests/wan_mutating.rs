@@ -104,9 +104,11 @@ fn aft_text_content(frame: &SubcFrame) -> String {
 }
 
 async fn control_rpc(stream: &mut TcpStream, corr: u64, body: Value) -> SubcFrame {
+    // Channel 0 (control) carries the reserved epoch 0.
     let frame = SubcFrame::build(
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
+        0,
         0,
         corr,
         serde_json::to_vec(&body).unwrap(),
@@ -116,7 +118,12 @@ async fn control_rpc(stream: &mut TcpStream, corr: u64, body: Value) -> SubcFram
     read_terminal(stream, corr).await
 }
 
-async fn route_open(stream: &mut TcpStream, corr: u64, target: RouteTarget, session: &str) -> u16 {
+async fn route_open(
+    stream: &mut TcpStream,
+    corr: u64,
+    target: RouteTarget,
+    session: &str,
+) -> (u16, u32) {
     let project_root = std::env::temp_dir()
         .join("fed-wan-mutating-consumer")
         .join(session);
@@ -141,14 +148,24 @@ async fn route_open(stream: &mut TcpStream, corr: u64, target: RouteTarget, sess
         "route.open: {}",
         String::from_utf8_lossy(&frame.body)
     );
-    response_value(&frame)["route_channel"].as_u64().unwrap() as u16
+    let value = response_value(&frame);
+    (
+        value["route_channel"].as_u64().unwrap() as u16,
+        value["route_epoch"].as_u64().unwrap() as u32,
+    )
 }
 
-async fn route_request(stream: &mut TcpStream, route: u16, corr: u64, body: Value) -> SubcFrame {
+async fn route_request(
+    stream: &mut TcpStream,
+    route: (u16, u32),
+    corr: u64,
+    body: Value,
+) -> SubcFrame {
     let frame = SubcFrame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
-        route,
+        route.0,
+        route.1,
         corr,
         serde_json::to_vec(&body).unwrap(),
     )
@@ -159,7 +176,7 @@ async fn route_request(stream: &mut TcpStream, route: u16, corr: u64, body: Valu
 
 async fn tool_call(
     stream: &mut TcpStream,
-    route: u16,
+    route: (u16, u32),
     corr: u64,
     name: &str,
     arguments: Value,

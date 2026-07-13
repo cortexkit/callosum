@@ -203,9 +203,11 @@ async fn control_rpc(
     corr: u64,
     body: Value,
 ) -> subc_protocol::frame::Frame {
+    // Channel 0 (control) carries the reserved epoch 0.
     let frame = subc_protocol::frame::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
+        0,
         0,
         corr,
         serde_json::to_vec(&body).unwrap(),
@@ -247,7 +249,7 @@ async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration
     }
 }
 
-async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u64) -> u16 {
+async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u64) -> (u16, u32) {
     let target = RouteTarget::ToolProvider {
         module_id: module_id.to_string(),
     };
@@ -271,12 +273,15 @@ async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u64) -> u16 {
         String::from_utf8_lossy(&frame.body)
     );
     let value: Value = serde_json::from_slice(&frame.body).unwrap();
-    value["route_channel"].as_u64().unwrap() as u16
+    (
+        value["route_channel"].as_u64().unwrap() as u16,
+        value["route_epoch"].as_u64().unwrap() as u32,
+    )
 }
 
 async fn tool_call(
     stream: &mut TcpStream,
-    route_channel: u16,
+    route: (u16, u32),
     corr: u64,
     name: &str,
     arguments: Value,
@@ -284,7 +289,8 @@ async fn tool_call(
     let frame = subc_protocol::frame::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
-        route_channel,
+        route.0,
+        route.1,
         corr,
         serde_json::to_vec(&json!({ "name": name, "arguments": arguments })).unwrap(),
     )
@@ -556,7 +562,7 @@ fn path_arg(path: &Path) -> Value {
 
 async fn read_aft_file(
     consumer: &mut TcpStream,
-    route: u16,
+    route: (u16, u32),
     corr: u64,
     file: &Path,
 ) -> subc_protocol::frame::Frame {

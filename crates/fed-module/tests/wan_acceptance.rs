@@ -61,9 +61,11 @@ async fn control_rpc(
     corr: u64,
     body: Value,
 ) -> subc_protocol::frame::Frame {
+    // Channel 0 (control) carries the reserved epoch 0.
     let frame = subc_protocol::frame::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
+        0,
         0,
         corr,
         serde_json::to_vec(&body).unwrap(),
@@ -73,7 +75,7 @@ async fn control_rpc(
     read_terminal(stream, corr).await
 }
 
-async fn route_open(stream: &mut TcpStream, module_id: &str) -> u16 {
+async fn route_open(stream: &mut TcpStream, module_id: &str) -> (u16, u32) {
     let project_root = std::env::temp_dir().join("fed-wan-consumer");
     std::fs::create_dir_all(&project_root).unwrap();
     let frame = control_rpc(
@@ -96,21 +98,24 @@ async fn route_open(stream: &mut TcpStream, module_id: &str) -> u16 {
         "route.open: {}",
         String::from_utf8_lossy(&frame.body)
     );
-    serde_json::from_slice::<Value>(&frame.body).unwrap()["route_channel"]
-        .as_u64()
-        .unwrap() as u16
+    let value = serde_json::from_slice::<Value>(&frame.body).unwrap();
+    (
+        value["route_channel"].as_u64().unwrap() as u16,
+        value["route_epoch"].as_u64().unwrap() as u32,
+    )
 }
 
 async fn tool_call(
     stream: &mut TcpStream,
-    route: u16,
+    route: (u16, u32),
     corr: u64,
     name: &str,
 ) -> subc_protocol::frame::Frame {
     let frame = subc_protocol::frame::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
-        route,
+        route.0,
+        route.1,
         corr,
         serde_json::to_vec(&json!({ "name": name, "arguments": {} })).unwrap(),
     )

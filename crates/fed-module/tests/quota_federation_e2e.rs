@@ -325,9 +325,11 @@ async fn control_rpc(
     corr: u64,
     body: Value,
 ) -> subc_protocol::frame::Frame {
+    // Channel 0 (control) carries the reserved epoch 0.
     let frame = subc_protocol::frame::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
+        0,
         0,
         corr,
         serde_json::to_vec(&body).unwrap(),
@@ -369,7 +371,7 @@ async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration
     }
 }
 
-async fn route_open_management(stream: &mut TcpStream, module_id: &str, corr: u64) -> u16 {
+async fn route_open_management(stream: &mut TcpStream, module_id: &str, corr: u64) -> (u16, u32) {
     let target = RouteTarget::ManagementSurface {
         module_id: module_id.to_string(),
     };
@@ -393,19 +395,23 @@ async fn route_open_management(stream: &mut TcpStream, module_id: &str, corr: u6
         String::from_utf8_lossy(&frame.body)
     );
     let value: Value = serde_json::from_slice(&frame.body).unwrap();
-    value["route_channel"].as_u64().unwrap() as u16
+    (
+        value["route_channel"].as_u64().unwrap() as u16,
+        value["route_epoch"].as_u64().unwrap() as u32,
+    )
 }
 
 async fn management_call(
     stream: &mut TcpStream,
-    route_channel: u16,
+    route: (u16, u32),
     corr: u64,
     body: Value,
 ) -> subc_protocol::frame::Frame {
     let frame = subc_protocol::frame::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
-        route_channel,
+        route.0,
+        route.1,
         corr,
         serde_json::to_vec(&body).unwrap(),
     )
@@ -461,7 +467,7 @@ fn management_role(module: &Value) -> Value {
 
 async fn wait_for_synthetic_usage(
     stream: &mut TcpStream,
-    route_channel: u16,
+    route: (u16, u32),
     provider: &str,
 ) -> Value {
     let deadline = Instant::now() + Duration::from_secs(40);
@@ -469,7 +475,7 @@ async fn wait_for_synthetic_usage(
     loop {
         let frame = management_call(
             stream,
-            route_channel,
+            route,
             corr,
             json!({
                 "method": "usage.get",

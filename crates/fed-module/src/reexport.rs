@@ -30,7 +30,7 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     ModuleManifest {
         module_id,
         module_version: module.module_version.clone(),
-        protocol_ver: 1,
+        protocol_ver: subc_protocol::PROTOCOL_VERSION,
         // The remote's trust claims are never copied: v0 stamps untrusted.
         trust_tier: TrustTier::Untrusted,
         provides,
