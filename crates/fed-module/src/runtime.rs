@@ -298,6 +298,10 @@ impl PeerControlHandle {
     async fn send(&self, command: PeerControl) {
         let _ = self.tx.send(command).await;
     }
+
+    fn try_send(&self, command: PeerControl) {
+        let _ = self.tx.try_send(command);
+    }
 }
 
 #[derive(Debug)]
@@ -644,7 +648,8 @@ async fn apply_tombstone_inner(
         .get(&pubkey)
         .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
     if let Some((admission, _)) = target.as_ref() {
-        // Publication must revoke startup-buffered calls before control delivery can await.
+        // Publish directly so startup-buffered calls are revoked even if the
+        // best-effort control wake is dropped.
         admission.publish_tombstone();
     }
 
@@ -670,7 +675,9 @@ async fn apply_tombstone_inner(
     };
 
     if let Some((_, control)) = target {
-        control.send(PeerControl::Tombstone).await;
+        // This wake is best-effort because the durability disposition and peer
+        // refusal are already established before control-channel delivery.
+        control.try_send(PeerControl::Tombstone);
     }
     durable
 }
@@ -6834,7 +6841,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_tombstone_revokes_buffered_call_before_blocked_control_delivery() {
+    async fn apply_tombstone_returns_durable_disposition_when_control_channel_is_full() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let pending = pending_status_queries();
         let (barrier_tx, barrier_rx) = oneshot::channel();
@@ -6855,11 +6862,13 @@ mod tests {
         harness.send_mutating_call(&effect).await;
         buffered_signal.await;
 
-        let (control_tx, mut control_rx) = mpsc::channel(1);
-        control_tx
-            .send(PeerControl::CandidatesRefreshed)
-            .await
-            .unwrap();
+        let (control_tx, mut control_rx) = mpsc::channel(16);
+        for _ in 0..16 {
+            control_tx
+                .send(PeerControl::CandidatesRefreshed)
+                .await
+                .unwrap();
+        }
         let peers = Arc::new(StdMutex::new(HashMap::from([(
             harness.peer_public,
             RendezvousPeerEntry {
@@ -6877,45 +6886,39 @@ mod tests {
         let store = Arc::clone(&harness.store);
         let router = AcceptRouter::new(Arc::clone(&store));
         let shutdown = CancellationToken::new();
-        let apply = tokio::spawn({
-            let peers = Arc::clone(&peers);
-            let router = router.clone();
-            let shutdown = shutdown.clone();
-            async move { apply_tombstone_inner(&store, &peers, &router, &shutdown, &record).await }
-        });
-        timeout(Duration::from_secs(1), async {
-            while !harness
-                .store
-                .rdv_is_tombstoned(harness.peer_public)
-                .unwrap()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("tombstone was not durably appended");
-        assert!(
-            !apply.is_finished(),
-            "control delivery must still be blocked"
-        );
-        let _ = barrier_tx.send(());
 
-        // A CALL buffered by the real startup barrier must never reach Forwarder dispatch.
+        let durable = timeout(
+            Duration::from_secs(1),
+            apply_tombstone_inner(&store, &peers, &router, &shutdown, &record),
+        )
+        .await
+        .expect("a full control channel must not stall tombstone disposition");
+        assert!(durable);
+        assert!(harness.admission.is_tombstoned());
+        assert!(harness
+            .store
+            .rdv_is_tombstoned(harness.peer_public)
+            .unwrap());
+        for _ in 0..16 {
+            assert!(matches!(
+                control_rx.try_recv(),
+                Ok(PeerControl::CandidatesRefreshed)
+            ));
+        }
+        assert!(matches!(
+            control_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let _ = barrier_tx.send(());
+        // A call buffered by the real startup barrier remains refused even when
+        // the best-effort tombstone wake is dropped from the saturated channel.
         sleep(Duration::from_millis(100)).await;
         assert_eq!(dispatch.dispatched_calls(), 0);
         timeout(Duration::from_secs(1), session_task)
             .await
             .expect("tombstoned peer session did not close")
             .unwrap();
-        assert!(matches!(
-            control_rx.recv().await,
-            Some(PeerControl::CandidatesRefreshed)
-        ));
-        apply.await.unwrap();
-        assert!(matches!(
-            control_rx.recv().await,
-            Some(PeerControl::Tombstone)
-        ));
         harness.cleanup();
     }
 

@@ -722,17 +722,26 @@ fn validate_candidates(candidates: &[Candidate]) -> Result<(), MessageError> {
     let mut public = 0;
     let mut relay = 0;
     for candidate in candidates {
-        match candidate.kind {
-            CandidateKind::Lan => lan += 1,
-            CandidateKind::Public => public += 1,
-            CandidateKind::Relay => relay += 1,
+        let over_cap = match candidate.kind {
+            CandidateKind::Lan => {
+                lan += 1;
+                lan > MAX_LAN_CANDIDATES
+            }
+            CandidateKind::Public => {
+                public += 1;
+                public > MAX_PUBLIC_CANDIDATES
+            }
+            CandidateKind::Relay => {
+                relay += 1;
+                relay > MAX_RELAY_CANDIDATES
+            }
+        };
+        if over_cap {
+            return Err(MessageError::Validation(format!(
+                "candidate list allows at most {MAX_LAN_CANDIDATES} lan, {MAX_PUBLIC_CANDIDATES} public, and {MAX_RELAY_CANDIDATES} relay candidates"
+            )));
         }
         candidate.validate()?;
-    }
-    if lan > MAX_LAN_CANDIDATES || public > MAX_PUBLIC_CANDIDATES || relay > MAX_RELAY_CANDIDATES {
-        return Err(MessageError::Validation(format!(
-            "candidate list allows at most {MAX_LAN_CANDIDATES} lan, {MAX_PUBLIC_CANDIDATES} public, and {MAX_RELAY_CANDIDATES} relay candidates"
-        )));
     }
     Ok(())
 }
@@ -1165,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_row_rejects_candidate_counts_above_protocol_caps() {
+    fn registry_row_rejects_over_cap_before_validating_excess_candidate() {
         let candidate = Candidate {
             kind: CandidateKind::Lan,
             provenance: CandidateProvenance::SelfReported,
@@ -1174,7 +1183,12 @@ mod tests {
             observed_at_ms: DecimalString::from(1),
             expires_at_ms: DecimalString::from(2),
         };
-        let bytes = signed_snapshot(vec![registry_row(vec![candidate; MAX_LAN_CANDIDATES + 1])]);
+        let mut candidates = vec![candidate.clone(); MAX_LAN_CANDIDATES];
+        candidates.push(Candidate {
+            addr: Some("not-a-socket-address".to_string()),
+            ..candidate
+        });
+        let bytes = signed_snapshot(vec![registry_row(candidates)]);
         assert!(matches!(
             parse_server_message(&bytes),
             Err(MessageError::Validation(message))

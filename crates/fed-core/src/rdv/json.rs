@@ -452,25 +452,29 @@ mod tests {
     }
 
     #[test]
-    fn parser_rejects_nesting_beyond_the_fixed_limit() {
-        let at_limit = format!(
-            "{{\"nested\":{}\"leaf\"{}}}",
-            "[".repeat(MAX_NESTING_DEPTH - 1),
-            "]".repeat(MAX_NESTING_DEPTH - 1)
-        );
-        assert!(parse(at_limit.as_bytes()).is_ok());
+    fn parser_matches_shared_nesting_depth_vectors() {
+        #[derive(serde::Deserialize)]
+        struct NestingDepthVector {
+            name: String,
+            array_depth: usize,
+            valid: bool,
+        }
 
-        let beyond_limit = format!(
-            "{{\"nested\":{}\"leaf\"{}}}",
-            "[".repeat(MAX_NESTING_DEPTH),
-            "]".repeat(MAX_NESTING_DEPTH)
-        );
-        assert_eq!(
-            parse(beyond_limit.as_bytes()),
-            Err(JsonError::NestingDepthExceeded {
-                max: MAX_NESTING_DEPTH
-            })
-        );
+        let vectors = include_str!("../../../../test-vectors/rdv-wire/nesting-depth.jsonl");
+        for line in vectors.lines().filter(|line| !line.is_empty()) {
+            let vector: NestingDepthVector = serde_json::from_str(line).unwrap();
+            let raw = format!(
+                "{{\"nested\":{}\"leaf\"{}}}",
+                "[".repeat(vector.array_depth),
+                "]".repeat(vector.array_depth)
+            );
+            assert_eq!(
+                parse(raw.as_bytes()).is_ok(),
+                vector.valid,
+                "shared nesting-depth vector {} drifted",
+                vector.name
+            );
+        }
     }
 
     #[test]
