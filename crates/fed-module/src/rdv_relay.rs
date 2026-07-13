@@ -584,6 +584,7 @@ mod tests {
                 _ => "d048fd71-7a35-4569-9b42-7743da6fe1c5",
             }
             .to_string(),
+            ledger_epoch: format!("ledger-{name}"),
             device_name: name.to_string(),
             features: SUPPORTED_FEATURES
                 .iter()

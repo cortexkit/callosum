@@ -1803,6 +1803,7 @@ impl ConnectionManager {
             max_in_flight: peer.max_in_flight,
             keepalive_interval_ms: peer.keepalive_interval_ms,
             incarnation: self.runtime.shared.store.incarnation().to_string(),
+            ledger_epoch: self.runtime.shared.store.ledger_epoch().to_string(),
             device_name: hostname(),
             features: SUPPORTED_FEATURES
                 .iter()
@@ -2459,6 +2460,7 @@ impl PeerSession {
                         kind,
                         false,
                         true,
+                        false,
                     );
                     let _ = self.handle.send(OutboundFrame { header_json: header, body }).await;
                 }
@@ -2536,6 +2538,7 @@ impl PeerSession {
             k,
             body_omitted,
             ledger_complete,
+            ledger_epoch: _,
         } = &frame.header
         {
             if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -2718,6 +2721,7 @@ impl PeerSession {
                 k,
                 body_omitted,
                 ledger_complete,
+                ledger_epoch: _,
             } => {
                 if let Some(answer) = StatusQueryAnswer::from_wire(
                     status,
@@ -2764,6 +2768,7 @@ impl PeerSession {
                 let header = effect_status_result_header(
                     &effect.incarnation,
                     effect.seq,
+                    self.shared.store.ledger_epoch(),
                     EffectStatusKind::Busy,
                     None,
                     false,
@@ -2803,12 +2808,13 @@ fn effect_status_answer(
                     effect.incarnation,
                     effect.seq
                 );
-                return busy_effect_status(effect);
+                return busy_effect_status(effect, store.ledger_epoch());
             };
             let body_omitted = body.len() as u64 > peer_max_body;
             let header = effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
+                store.ledger_epoch(),
                 EffectStatusKind::Recorded,
                 Some(kind),
                 body_omitted,
@@ -2824,6 +2830,7 @@ fn effect_status_answer(
             effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
+                store.ledger_epoch(),
                 EffectStatusKind::NotFound,
                 None,
                 false,
@@ -2835,6 +2842,7 @@ fn effect_status_answer(
             effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
+                store.ledger_epoch(),
                 EffectStatusKind::Expired,
                 None,
                 false,
@@ -2848,16 +2856,17 @@ fn effect_status_answer(
                 effect.incarnation,
                 effect.seq
             );
-            busy_effect_status(effect)
+            busy_effect_status(effect, store.ledger_epoch())
         }
     }
 }
 
-fn busy_effect_status(effect: &EffectRef) -> (Vec<u8>, Vec<u8>) {
+fn busy_effect_status(effect: &EffectRef, ledger_epoch: &str) -> (Vec<u8>, Vec<u8>) {
     (
         effect_status_result_header(
             &effect.incarnation,
             effect.seq,
+            ledger_epoch,
             EffectStatusKind::Busy,
             None,
             false,
@@ -3733,7 +3742,8 @@ mod tests {
         }
 
         async fn send_terminal(&mut self, effect: &EffectRef, kind: &str, body: Vec<u8>) {
-            let header = call_frame_header(&effect.incarnation, effect.seq, kind, false, true);
+            let header =
+                call_frame_header(&effect.incarnation, effect.seq, kind, false, true, false);
             let frame = encode_frame(&header, &body);
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
@@ -3758,6 +3768,7 @@ mod tests {
             max_in_flight: 64,
             keepalive_interval_ms,
             incarnation: incarnation.to_string(),
+            ledger_epoch: format!("ledger-{name}"),
             device_name: name.to_string(),
             features: features
                 .iter()
@@ -4520,6 +4531,7 @@ mod tests {
             peer_max_in_flight: 64,
             peer_keepalive_interval_ms: 1_000,
             peer_incarnation: incarnation.to_string(),
+            peer_ledger_epoch: "peer-ledger-epoch".to_string(),
             peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
             peer_connection_attempt_id: None,
         }
@@ -4571,6 +4583,7 @@ mod tests {
                         k,
                         body_omitted,
                         ledger_complete,
+                        ledger_epoch: _,
                     } = frame.header
                     {
                         if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -4598,6 +4611,7 @@ mod tests {
         let header = effect_status_result_header(
             &effect.incarnation,
             effect.seq,
+            harness.store.ledger_epoch(),
             EffectStatusKind::NotFound,
             None,
             false,
@@ -5071,6 +5085,27 @@ mod tests {
                 ..
             }
         ));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn effect_status_answer_stamps_the_serving_store_epoch() {
+        let dir = temp_dir("effect-status-ledger-epoch");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+
+        let (header_json, body) = effect_status_answer(&store, "peer-status", &effect, 100);
+        assert!(body.is_empty());
+        assert!(matches!(
+            parse_header(&header_json).unwrap(),
+            FedHeader::EffectStatusResult { ledger_epoch, .. }
+                if ledger_epoch == store.ledger_epoch()
+        ));
+
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }

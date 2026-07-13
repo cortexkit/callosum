@@ -471,6 +471,7 @@ async fn wan_raw_retry() {
         max_in_flight: DEFAULT_MAX_IN_FLIGHT,
         keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
         incarnation,
+        ledger_epoch: "e251e9d6-f7c9-4635-8094-94360ec75451".to_string(),
         device_name: "wan-raw-retry".to_string(),
         features: SUPPORTED_FEATURES
             .iter()

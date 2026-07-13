@@ -54,6 +54,7 @@ pub struct NegotiatedSession {
     /// The peer's keepalive cadence promise: drives OUR staleness window.
     pub peer_keepalive_interval_ms: u64,
     pub peer_incarnation: String,
+    pub peer_ledger_epoch: String,
     pub peer_features: Vec<String>,
     /// Optional fed-wire r5 attempt id advertised by the peer's hello.
     pub peer_connection_attempt_id: Option<String>,
@@ -80,6 +81,7 @@ pub struct HelloParams {
     pub max_in_flight: u64,
     pub keepalive_interval_ms: u64,
     pub incarnation: String,
+    pub ledger_epoch: String,
     pub device_name: String,
     pub features: Vec<String>,
     pub connection_attempt_id: Option<String>,
@@ -87,6 +89,10 @@ pub struct HelloParams {
 
 impl HelloParams {
     fn encode(&self) -> Vec<u8> {
+        assert!(
+            !self.ledger_epoch.is_empty(),
+            "ledger_epoch must not be empty"
+        );
         // serde_json object construction preserves single-key semantics; the
         // strict parser is for INBOUND documents.
         let mut hello = serde_json::json!({
@@ -97,6 +103,7 @@ impl HelloParams {
             "max_in_flight": self.max_in_flight,
             "keepalive_interval_ms": self.keepalive_interval_ms,
             "incarnation": self.incarnation,
+            "ledger_epoch": self.ledger_epoch,
             "device_name": self.device_name,
         });
         if let Some(attempt_id) = &self.connection_attempt_id {
@@ -262,6 +269,7 @@ pub async fn exchange_hello<S: AsyncRead + AsyncWrite + Unpin>(
             peer_max_in_flight: theirs.max_in_flight,
             peer_keepalive_interval_ms: theirs.keepalive_interval_ms,
             peer_incarnation: theirs.incarnation,
+            peer_ledger_epoch: theirs.ledger_epoch,
             peer_features: theirs.features,
             peer_connection_attempt_id: theirs.connection_attempt_id,
         });
@@ -657,15 +665,22 @@ pub fn call_frame_header(
     k: &str,
     binary: bool,
     last: bool,
+    body_omitted: bool,
 ) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "type": "call_frame",
-        "effect": { "incarnation": incarnation, "seq": seq },
-        "k": k,
-        "binary": binary,
-        "last": last,
-    }))
-    .expect("call_frame header serialization cannot fail")
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "type".into(),
+        serde_json::Value::String("call_frame".into()),
+    );
+    obj.insert("effect".into(), effect_json(incarnation, seq));
+    obj.insert("k".into(), serde_json::Value::String(k.to_string()));
+    obj.insert("binary".into(), serde_json::Value::Bool(binary));
+    obj.insert("last".into(), serde_json::Value::Bool(last));
+    if body_omitted {
+        obj.insert("body_omitted".into(), serde_json::Value::Bool(true));
+    }
+    serde_json::to_vec(&serde_json::Value::Object(obj))
+        .expect("call_frame header serialization cannot fail")
 }
 
 /// Build a call_cancel header.
@@ -690,11 +705,13 @@ pub fn effect_status_header(incarnation: &str, seq: u64) -> Vec<u8> {
 pub fn effect_status_result_header(
     incarnation: &str,
     seq: u64,
+    ledger_epoch: &str,
     status: EffectStatusKind,
     k: Option<CallFrameKind>,
     body_omitted: bool,
     ledger_complete: bool,
 ) -> Vec<u8> {
+    assert!(!ledger_epoch.is_empty(), "ledger_epoch must not be empty");
     assert_eq!(
         k.is_some(),
         matches!(status, EffectStatusKind::Recorded),
@@ -727,6 +744,10 @@ pub fn effect_status_result_header(
     obj.insert(
         "ledger_complete".into(),
         serde_json::Value::Bool(ledger_complete),
+    );
+    obj.insert(
+        "ledger_epoch".into(),
+        serde_json::Value::String(ledger_epoch.to_string()),
     );
     serde_json::to_vec(&serde_json::Value::Object(obj))
         .expect("effect_status_result header serialization cannot fail")
@@ -773,6 +794,7 @@ mod tests {
             max_in_flight: 64,
             keepalive_interval_ms: 1000,
             incarnation: incarnation.to_string(),
+            ledger_epoch: format!("ledger-{name}"),
             device_name: name.to_string(),
             features: features
                 .iter()
@@ -784,6 +806,8 @@ mod tests {
 
     const INC_A: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+    const EPOCH_A: &str = "ledger-alice";
+    const EPOCH_B: &str = "ledger-bob";
 
     /// Establish two Noise-connected peers over a duplex pipe and run hello.
     async fn establish_pair(
@@ -859,8 +883,40 @@ mod tests {
             assert_eq!(rb.version, 1);
             assert_eq!(ra.peer_incarnation, INC_B);
             assert_eq!(rb.peer_incarnation, INC_A);
+            assert_eq!(ra.peer_ledger_epoch, EPOCH_B);
+            assert_eq!(rb.peer_ledger_epoch, EPOCH_A);
             assert_eq!(ra.peer_max_body_bytes, 16 * 1024 * 1024);
         }
+    }
+
+    #[tokio::test]
+    async fn hello_without_ledger_epoch_fails_negotiation_as_a_schema_violation() {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let bob_pub = bob.public();
+        let pinned = [alice.public()];
+        let (na, nb) = tokio::join!(
+            initiate(&mut a, &alice, bob_pub),
+            respond(&mut b, &bob, &pinned),
+        );
+        let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
+        let malformed = encode_frame(
+            br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":1000,"incarnation":"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e"}"#,
+            &[],
+        );
+
+        let ours = params("alice", INC_A);
+        let (result, sent) = tokio::join!(
+            exchange_hello(&mut a, &mut na, &ours),
+            send_plaintext(&mut b, &mut nb, &malformed),
+        );
+        sent.unwrap();
+        assert!(matches!(
+            result,
+            Err(HelloError::Protocol(ref message))
+                if message.contains("missing required field 'ledger_epoch'")
+        ));
     }
 
     #[tokio::test]
@@ -975,7 +1031,7 @@ mod tests {
 
             // Bob replies with a call_frame; Alice receives it.
             hb.send(OutboundFrame {
-                header_json: call_frame_header(INC_A, 1, "response", false, true),
+                header_json: call_frame_header(INC_A, 1, "response", false, true, false),
                 body: b"result".to_vec(),
             })
             .await
@@ -1225,6 +1281,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn call_frame_builder_emits_body_omitted_only_when_true() {
+        let ordinary: serde_json::Value = serde_json::from_slice(&call_frame_header(
+            INC_A, 42, "response", false, true, false,
+        ))
+        .unwrap();
+        assert!(!ordinary.as_object().unwrap().contains_key("body_omitted"));
+
+        let omitted: serde_json::Value =
+            serde_json::from_slice(&call_frame_header(INC_A, 42, "response", false, true, true))
+                .unwrap();
+        assert_eq!(
+            omitted.as_object().unwrap().get("body_omitted"),
+            Some(&serde_json::Value::Bool(true))
+        );
+    }
+
     #[tokio::test]
     async fn outbound_headers_satisfy_inbound_schema() {
         // The interop self-check: every header constructor produces bytes our
@@ -1247,13 +1320,15 @@ mod tests {
                 Some(&watermark),
                 1_000,
             ),
-            call_frame_header(INC_A, 42, "response", false, true),
-            call_frame_header(INC_A, 42, "stream_data", true, false),
+            call_frame_header(INC_A, 42, "response", false, true, false),
+            call_frame_header(INC_A, 42, "response", false, true, true),
+            call_frame_header(INC_A, 42, "stream_data", true, false, false),
             call_cancel_header(INC_A, 42),
             effect_status_header(INC_A, 42),
             effect_status_result_header(
                 INC_A,
                 42,
+                EPOCH_A,
                 EffectStatusKind::Recorded,
                 Some(CallFrameKind::Response),
                 false,
@@ -1262,12 +1337,21 @@ mod tests {
             effect_status_result_header(
                 INC_A,
                 43,
+                EPOCH_A,
                 EffectStatusKind::Recorded,
                 Some(CallFrameKind::Error),
                 true,
                 true,
             ),
-            effect_status_result_header(INC_A, 44, EffectStatusKind::Busy, None, false, false),
+            effect_status_result_header(
+                INC_A,
+                44,
+                EPOCH_A,
+                EffectStatusKind::Busy,
+                None,
+                false,
+                false,
+            ),
         ] {
             parse_header(&header).unwrap();
         }

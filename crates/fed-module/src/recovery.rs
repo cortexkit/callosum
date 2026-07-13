@@ -363,6 +363,7 @@ mod tests {
             let header = effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
+                self.store.ledger_epoch(),
                 status,
                 k,
                 false,
@@ -396,6 +397,7 @@ mod tests {
                             k,
                             body_omitted,
                             ledger_complete,
+                            ledger_epoch: _,
                         } = frame.header
                         {
                             if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -427,6 +429,7 @@ mod tests {
             max_in_flight: 64,
             keepalive_interval_ms: 1_000,
             incarnation: incarnation.to_string(),
+            ledger_epoch: format!("ledger-{name}"),
             device_name: name.to_string(),
             features: vec![FEATURE_EFFECTS_V1.to_string()],
             connection_attempt_id: None,

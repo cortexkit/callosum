@@ -160,6 +160,7 @@ pub enum FedHeader {
         kind: CallFrameKind,
         binary: bool,
         last: bool,
+        body_omitted: bool,
     },
     CallCancel {
         effect: EffectRef,
@@ -173,6 +174,7 @@ pub enum FedHeader {
         k: Option<CallFrameKind>,
         body_omitted: bool,
         ledger_complete: bool,
+        ledger_epoch: String,
     },
     /// A type this implementation does not know. Ignored per §5/§11.
     Unknown {
@@ -184,10 +186,8 @@ impl FedHeader {
     /// Whether this specific header value allows a non-empty body.
     pub fn allows_nonempty_body(&self) -> bool {
         match self {
-            Self::Catalog { .. }
-            | Self::Call { .. }
-            | Self::CallFrame { .. }
-            | Self::Unknown { .. } => true,
+            Self::Catalog { .. } | Self::Call { .. } | Self::Unknown { .. } => true,
+            Self::CallFrame { body_omitted, .. } => !*body_omitted,
             Self::EffectStatusResult {
                 status,
                 body_omitted,
@@ -207,6 +207,7 @@ pub struct HelloHeader {
     pub max_in_flight: u64,
     pub keepalive_interval_ms: u64,
     pub incarnation: String,
+    pub ledger_epoch: String,
     pub device_name: Option<String>,
     /// fed-wire r5 duplicate-session arbitration token: 16 bytes as lowercase hex.
     pub connection_attempt_id: Option<String>,
@@ -340,6 +341,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             max_in_flight: require_safe_int(obj, "max_in_flight")?,
             keepalive_interval_ms: require_safe_int(obj, "keepalive_interval_ms")?,
             incarnation: require_str(obj, "incarnation")?.to_string(),
+            ledger_epoch: require_nonempty_str(obj, "ledger_epoch")?.to_string(),
             device_name: optional_str(obj, "device_name")?.map(str::to_string),
             connection_attempt_id: optional_connection_attempt_id(obj)?,
         }),
@@ -378,6 +380,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             },
             binary: require_bool(obj, "binary")?,
             last: require_bool(obj, "last")?,
+            body_omitted: optional_bool(obj, "body_omitted")?.unwrap_or(false),
         },
         "call_cancel" => FedHeader::CallCancel {
             effect: require_effect(obj, "effect")?,
@@ -410,6 +413,7 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
                 k,
                 body_omitted: optional_bool(obj, "body_omitted")?.unwrap_or(false),
                 ledger_complete: require_bool(obj, "ledger_complete")?,
+                ledger_epoch: require_nonempty_str(obj, "ledger_epoch")?.to_string(),
             }
         }
         other => FedHeader::Unknown {
@@ -428,6 +432,14 @@ fn require_str<'a>(obj: &'a Obj, field: &'static str) -> Result<&'a str, HeaderE
     require_field(obj, field)?
         .as_str()
         .ok_or(HeaderError::FieldType { field })
+}
+
+fn require_nonempty_str<'a>(obj: &'a Obj, field: &'static str) -> Result<&'a str, HeaderError> {
+    let value = require_str(obj, field)?;
+    if value.is_empty() {
+        return Err(HeaderError::FieldRange { field });
+    }
+    Ok(value)
 }
 
 fn optional_str<'a>(obj: &'a Obj, field: &'static str) -> Result<Option<&'a str>, HeaderError> {
@@ -776,6 +788,29 @@ mod tests {
     }
 
     #[test]
+    fn f3_wire_vocabulary_vectors_are_byte_exact() {
+        let vectors: [(&[u8], [u8; 4]); 3] = [
+            (
+                br#"{"type":"hello","versions":[1],"features":["effects-v1"],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":15000,"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","ledger_epoch":"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e"}"#,
+                [0xef, 0x00, 0x00, 0x00],
+            ),
+            (
+                br#"{"type":"call_frame","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"k":"response","binary":false,"last":true,"body_omitted":true}"#,
+                [0x9b, 0x00, 0x00, 0x00],
+            ),
+            (
+                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"response","ledger_complete":true,"ledger_epoch":"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e"}"#,
+                [0xd7, 0x00, 0x00, 0x00],
+            ),
+        ];
+
+        for (header, header_len) in vectors {
+            let expected: Vec<u8> = [&header_len[..], header, &[0x00, 0x00, 0x00, 0x00]].concat();
+            assert_eq!(encode_frame(header, &[]), expected);
+        }
+    }
+
+    #[test]
     fn call_frame_round_trips_with_body() {
         let header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
         let body = br#"{"name":"stub_echo","arguments":{"text":"hi"}}"#;
@@ -899,7 +934,7 @@ mod tests {
     #[test]
     fn effect_status_result_body_rules_are_enforced_by_assembler() {
         let recorded = encode_frame(
-            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"response","ledger_complete":true}"#,
+            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"response","ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
             b"recorded-body",
         );
         let mut assembler = FrameAssembler::new(1024);
@@ -918,7 +953,7 @@ mod tests {
         ));
 
         let not_found = encode_frame(
-            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":2},"status":"not_found","ledger_complete":true}"#,
+            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":2},"status":"not_found","ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
             b"x",
         );
         let mut assembler = FrameAssembler::new(1024);
@@ -930,7 +965,7 @@ mod tests {
         );
 
         let omitted = encode_frame(
-            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":3},"status":"recorded","k":"error","body_omitted":true,"ledger_complete":true}"#,
+            br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":3},"status":"recorded","k":"error","body_omitted":true,"ledger_complete":true,"ledger_epoch":"epoch-a"}"#,
             b"x",
         );
         let mut assembler = FrameAssembler::new(1024);
@@ -938,6 +973,47 @@ mod tests {
             assembler.feed(&omitted),
             Err(FrameError::UnexpectedBody {
                 type_name: "effect_status_result".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn call_frame_body_omitted_round_trips_and_forbids_a_body() {
+        let header = br#"{"type":"call_frame","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":4},"k":"response","binary":false,"last":true,"body_omitted":true}"#;
+        let mut assembler = FrameAssembler::new(1024);
+        let frames = feed_all(&mut assembler, &encode_frame(header, &[]));
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            frames[0].header,
+            FedHeader::CallFrame {
+                body_omitted: true,
+                ..
+            }
+        ));
+        assert!(frames[0].body.is_empty());
+
+        let mut assembler = FrameAssembler::new(1024);
+        assert_eq!(
+            assembler.feed(&encode_frame(header, b"not-allowed")),
+            Err(FrameError::UnexpectedBody {
+                type_name: "call_frame".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn effect_status_result_requires_and_round_trips_ledger_epoch() {
+        let header = br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":5},"status":"recorded","k":"response","ledger_complete":true,"ledger_epoch":"epoch-a"}"#;
+        assert!(matches!(
+            parse_header(header).unwrap(),
+            FedHeader::EffectStatusResult { ledger_epoch, .. } if ledger_epoch == "epoch-a"
+        ));
+
+        let without_epoch = br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":5},"status":"recorded","k":"response","ledger_complete":true}"#;
+        assert_eq!(
+            parse_header(without_epoch),
+            Err(HeaderError::MissingField {
+                field: "ledger_epoch",
             })
         );
     }
@@ -1052,21 +1128,38 @@ mod tests {
         // A recorded effect_status_result must include the final call-frame kind field k.
         assert_eq!(
             parse_header(
-                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","ledger_complete":true}"#
+                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","ledger_complete":true,"ledger_epoch":"epoch-a"}"#
             ),
             Err(HeaderError::MissingField { field: "k" })
         );
         assert_eq!(
             parse_header(
-                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"push","ledger_complete":true}"#
+                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"recorded","k":"push","ledger_complete":true,"ledger_epoch":"epoch-a"}"#
             ),
             Err(HeaderError::FieldRange { field: "k" })
         );
         assert_eq!(
             parse_header(
-                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"expired","k":"error","ledger_complete":true}"#
+                br#"{"type":"effect_status_result","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"status":"expired","k":"error","ledger_complete":true,"ledger_epoch":"epoch-a"}"#
             ),
             Err(HeaderError::FieldRange { field: "k" })
+        );
+        // The serving-ledger proof boundary is required and cannot be empty.
+        assert_eq!(
+            parse_header(
+                br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":15000,"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42"}"#
+            ),
+            Err(HeaderError::MissingField {
+                field: "ledger_epoch",
+            })
+        );
+        assert_eq!(
+            parse_header(
+                br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":15000,"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","ledger_epoch":""}"#
+            ),
+            Err(HeaderError::FieldRange {
+                field: "ledger_epoch",
+            })
         );
         // Duplicate keys in a header are a §5.0 violation.
         assert!(matches!(
@@ -1097,6 +1190,7 @@ mod tests {
             "max_in_flight": 64,
             "keepalive_interval_ms": 15000,
             "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+            "ledger_epoch": "epoch-a",
             "device_name": "alex-laptop"
         }"#;
         let FedHeader::Hello(hello) = parse_header(bytes).expect("hello parses") else {
@@ -1119,6 +1213,7 @@ mod tests {
             "max_in_flight":64,
             "keepalive_interval_ms":15000,
             "incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+            "ledger_epoch":"epoch-a",
             "connection_attempt_id":"ABCDEF0123456789ABCDEF0123456789"
         }"#;
         let FedHeader::Hello(hello) = parse_header(bytes).expect("hello parses") else {
@@ -1137,6 +1232,7 @@ mod tests {
             "max_in_flight":64,
             "keepalive_interval_ms":15000,
             "incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+            "ledger_epoch":"epoch-a",
             "connection_attempt_id":"not-16-bytes"
         }"#;
         assert!(matches!(
@@ -1156,6 +1252,7 @@ mod tests {
             max_in_flight: 64,
             keepalive_interval_ms: 15_000,
             incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+            ledger_epoch: "epoch-a".to_string(),
             device_name: None,
             connection_attempt_id: None,
         };
