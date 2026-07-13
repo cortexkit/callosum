@@ -16,7 +16,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::store::FedStore;
+use crate::store::{FedStore, SettlementTransition};
 
 const EFFECT_STATUS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const EFFECT_STATUS_BUSY_RETRIES: usize = 3;
@@ -194,7 +194,15 @@ async fn query_effect_status(
 
 fn settle_recorded(store: &FedStore, effect: &EffectRef, kind: CallFrameKind, body: &[u8]) -> bool {
     match store.send_log_settle(effect, kind.as_str(), body) {
-        Ok(()) => true,
+        Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => true,
+        Ok(SettlementTransition::Conflict) => {
+            log::error!(
+                "send-log recovery recorded settlement conflicted for {}:{}",
+                effect.incarnation,
+                effect.seq
+            );
+            false
+        }
         Err(e) => {
             log::error!(
                 "send-log recovery recorded settlement failed for {}:{}: {e}",
@@ -208,7 +216,15 @@ fn settle_recorded(store: &FedStore, effect: &EffectRef, kind: CallFrameKind, bo
 
 fn settle_state(store: &FedStore, effect: &EffectRef, state: &str) -> bool {
     match store.send_log_settle_state(effect, state) {
-        Ok(()) => true,
+        Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => true,
+        Ok(SettlementTransition::Conflict) => {
+            log::error!(
+                "send-log recovery {state} settlement conflicted for {}:{}",
+                effect.incarnation,
+                effect.seq
+            );
+            false
+        }
         Err(e) => {
             log::error!(
                 "send-log recovery {state} settlement failed for {}:{}: {e}",
@@ -311,7 +327,14 @@ mod tests {
                 seq,
             };
             self.store
-                .send_log_intent(&self.peer_fp, &effect, "remote", "mutate")
+                .send_log_intent(
+                    &self.peer_fp,
+                    PEER_INCARNATION,
+                    "peer-ledger-epoch",
+                    &effect,
+                    "remote",
+                    "mutate",
+                )
                 .unwrap();
             self.store.send_log_mark_sent(&effect).unwrap();
             effect

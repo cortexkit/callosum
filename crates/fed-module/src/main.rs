@@ -455,7 +455,14 @@ mod tests {
             seq: 1,
         };
         store
-            .send_log_intent("peer", &unknown, "remote", "mutate")
+            .send_log_intent(
+                "peer",
+                "peer-incarnation",
+                "peer-epoch",
+                &unknown,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         assert_eq!(
             response_value(handle_local_effect_status(&store, &request(&unknown))),
@@ -467,7 +474,14 @@ mod tests {
             seq: 2,
         };
         store
-            .send_log_intent("peer", &recorded, "remote", "mutate")
+            .send_log_intent(
+                "peer",
+                "peer-incarnation",
+                "peer-epoch",
+                &recorded,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store
             .send_log_settle(&recorded, "response", br#"{"ok":true}"#)
@@ -486,7 +500,14 @@ mod tests {
             seq: 3,
         };
         store
-            .send_log_intent("peer", &not_sent, "remote", "mutate")
+            .send_log_intent(
+                "peer",
+                "peer-incarnation",
+                "peer-epoch",
+                &not_sent,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store.send_log_settle_state(&not_sent, "not_sent").unwrap();
         assert_eq!(
@@ -499,7 +520,14 @@ mod tests {
             seq: 4,
         };
         store
-            .send_log_intent("peer", &ambiguous, "remote", "mutate")
+            .send_log_intent(
+                "peer",
+                "peer-incarnation",
+                "peer-epoch",
+                &ambiguous,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store
             .send_log_settle_state(&ambiguous, "ambiguous")
@@ -521,7 +549,14 @@ mod tests {
             seq: 1,
         };
         store
-            .send_log_intent("peer", &effect, "remote", "mutate")
+            .send_log_intent(
+                "peer",
+                "peer-incarnation",
+                "peer-epoch",
+                &effect,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store
             .send_log_settle(&effect, "response", &vec![b'x'; LOCAL_STATUS_BODY_CAP + 1])

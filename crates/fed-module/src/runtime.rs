@@ -67,7 +67,7 @@ use crate::{
         StatusQueryAnswer,
     },
     reexport::{reexport_manifest, reexportable},
-    store::{FedStore, LedgerAnswer},
+    store::{FedStore, LedgerAnswer, SettlementTransition},
     subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
 };
 
@@ -2886,6 +2886,8 @@ struct ProviderSet {
     peer_max_body: u64,
     default_deadline_ms: u64,
     peer_effects_v1: bool,
+    peer_incarnation: String,
+    peer_ledger_epoch: String,
     peer_verified: bool,
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
@@ -2916,6 +2918,8 @@ impl ProviderSet {
             peer_max_body: peer.max_body_bytes,
             default_deadline_ms: peer.default_deadline_ms,
             peer_effects_v1: false,
+            peer_incarnation: String::new(),
+            peer_ledger_epoch: String::new(),
             peer_verified: peer.verified,
             mutating_lane,
             last_applied_generation: None,
@@ -2926,6 +2930,8 @@ impl ProviderSet {
     fn configure_session(&mut self, negotiated: &NegotiatedSession) {
         self.peer_max_body = negotiated.peer_max_body_bytes;
         self.peer_effects_v1 = negotiated.peer_supports_effects();
+        self.peer_incarnation = negotiated.peer_incarnation.clone();
+        self.peer_ledger_epoch = negotiated.peer_ledger_epoch.clone();
     }
 
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
@@ -3046,6 +3052,8 @@ impl ProviderSet {
             tool_modes,
             ops_modes,
             peer_effects_v1: self.peer_effects_v1,
+            peer_incarnation: self.peer_incarnation.clone(),
+            peer_ledger_epoch: self.peer_ledger_epoch.clone(),
             mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
             peer_max_body: self.peer_max_body,
@@ -3121,6 +3129,8 @@ struct ReexportHandler {
     /// peer's translated export snapshot.
     ops_modes: HashMap<String, WireOpKind>,
     peer_effects_v1: bool,
+    peer_incarnation: String,
+    peer_ledger_epoch: String,
     mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
     peer_max_body: u64,
@@ -3180,6 +3190,8 @@ impl ReexportHandler {
         if mutating {
             if let Err(e) = self.store.send_log_intent(
                 &self.peer_fp,
+                &self.peer_incarnation,
+                &self.peer_ledger_epoch,
                 &effect,
                 &self.remote_module,
                 call_name.as_deref().unwrap_or(""),
@@ -3259,11 +3271,23 @@ impl ReexportHandler {
                 .check(FaultPoint::AfterSendBeforeMarkSent);
         }
         if mutating {
-            if let Err(e) = self.store.send_log_mark_sent(&effect) {
-                // `intent` and `sent` recover identically, so a mark failure is
-                // loud but does not fabricate a local failure after bytes may
-                // have been admitted to the session.
-                log::error!("send-log mark-sent failed: {e}");
+            match self.store.send_log_mark_sent(&effect) {
+                Ok(
+                    crate::store::SentTransition::Applied
+                    | crate::store::SentTransition::AlreadySent,
+                ) => {}
+                Ok(crate::store::SentTransition::Terminal(_)) => {
+                    log::error!(
+                        "send-log row settled concurrently after bytes entered the session"
+                    );
+                }
+                Ok(crate::store::SentTransition::Missing) => {
+                    log::error!("send-log row disappeared after bytes entered the session");
+                }
+                Err(e) => {
+                    // The intent remains recoverable even when this advisory state write fails.
+                    log::error!("send-log mark-sent failed: {e}");
+                }
             }
         }
 
@@ -3391,17 +3415,28 @@ impl ReexportHandler {
         self.store
             .fault_hooks()
             .check(FaultPoint::AfterTerminalBeforeSettle);
-        if let Err(e) = self
+        match self
             .store
             .send_log_settle(effect, terminal.kind.as_str(), &terminal.body)
         {
-            log::error!("send-log settle failed: {e}");
-            return Err(self.ambiguous_error(
-                true,
-                effect,
-                "fed_internal",
-                "send-log settle failed before the terminal could be returned",
-            ));
+            Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => {}
+            Ok(SettlementTransition::Conflict) => {
+                return Err(self.ambiguous_error(
+                    true,
+                    effect,
+                    "fed_internal",
+                    "send-log settlement conflicted before the terminal could be returned",
+                ));
+            }
+            Err(e) => {
+                log::error!("send-log settle failed: {e}");
+                return Err(self.ambiguous_error(
+                    true,
+                    effect,
+                    "fed_internal",
+                    "send-log settle failed before the terminal could be returned",
+                ));
+            }
         }
         match self.store.send_log_settled_watermark(&self.peer_fp) {
             Ok(Some(watermark)) => {
@@ -3594,6 +3629,8 @@ mod tests {
                 tool_modes,
                 ops_modes: HashMap::new(),
                 peer_effects_v1,
+                peer_incarnation: "peer-incarnation".to_string(),
+                peer_ledger_epoch: "peer-ledger-epoch".to_string(),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
                 peer_max_body: 16 * 1024 * 1024,
@@ -3618,6 +3655,8 @@ mod tests {
                     ("usage.reset".to_string(), WireOpKind::Mutate),
                 ]),
                 peer_effects_v1,
+                peer_incarnation: "peer-incarnation".to_string(),
+                peer_ledger_epoch: "peer-ledger-epoch".to_string(),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
                 peer_max_body: 16 * 1024 * 1024,
@@ -4566,7 +4605,14 @@ mod tests {
         };
         harness
             .store
-            .send_log_intent(&harness.peer_fp, &effect, "remote", "mutate")
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                "peer-ledger-epoch",
+                &effect,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         harness.store.send_log_mark_sent(&effect).unwrap();
         effect

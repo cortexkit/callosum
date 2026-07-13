@@ -143,6 +143,22 @@ const MIGRATIONS: &[Migration] = &[
                 ADD COLUMN recorded_reachable_ms INTEGER NULL;
         ",
     },
+    Migration {
+        version: 6,
+        statements: "
+            ALTER TABLE send_log ADD COLUMN peer_incarnation TEXT NULL;
+            ALTER TABLE send_log ADD COLUMN peer_ledger_epoch TEXT NULL;
+            CREATE INDEX send_log_peer_epoch_recorded
+                ON send_log (peer_fp, peer_ledger_epoch, state, seq DESC);
+            CREATE TABLE peer_epoch_poison (
+                peer_fp TEXT NOT NULL,
+                peer_ledger_epoch TEXT NOT NULL,
+                poisoned_ms INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                PRIMARY KEY (peer_fp, peer_ledger_epoch)
+            );
+        ",
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -168,6 +184,9 @@ pub struct SendLogRow {
     pub incarnation: String,
     pub seq: u64,
     pub peer_fp: String,
+    /// These are nullable only for rows written before the epoch migration.
+    pub peer_incarnation: Option<String>,
+    pub peer_ledger_epoch: Option<String>,
     pub state: String,
     pub module: String,
     pub name: String,
@@ -195,6 +214,23 @@ pub enum LedgerAnswer {
     Expired,
 }
 
+/// Result of a compare-and-set settlement. Conflicts never alter the durable row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettlementTransition {
+    Applied,
+    AlreadyTerminal(Box<SendLogRow>),
+    Conflict,
+}
+
+/// Result of the unique intent-to-sent compare-and-set before transmission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SentTransition {
+    Applied,
+    AlreadySent,
+    Terminal(Box<SendLogRow>),
+    Missing,
+}
+
 /// One known origin incarnation for a peer, plus its current ledger metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerLedgerMeta {
@@ -210,6 +246,7 @@ pub struct FedStore {
     ledger_epoch: String,
     seq: Mutex<CounterState>,
     generation: Mutex<CounterState>,
+    poisoned_epochs: Mutex<BTreeSet<(String, String)>>,
     #[cfg(any(test, feature = "fault-hooks"))]
     fault_hooks: FaultHooks,
 }
@@ -268,6 +305,14 @@ impl FedStore {
 
         let seq_reserved = load_reserved(&store, "seq")?;
         let generation_reserved = load_reserved(&store, "catalog_generation")?;
+        let poisoned_epochs = store.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT peer_fp, peer_ledger_epoch FROM peer_epoch_poison")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            Ok(rows)
+        })?;
 
         Ok(Self {
             store,
@@ -281,6 +326,7 @@ impl FedStore {
                 next: generation_reserved,
                 reserved: generation_reserved,
             }),
+            poisoned_epochs: Mutex::new(poisoned_epochs),
             #[cfg(any(test, feature = "fault-hooks"))]
             fault_hooks: FaultHooks::default(),
         })
@@ -534,12 +580,13 @@ impl FedStore {
 
     /// Insert the durable origin intent before the first network write.
     ///
-    /// `cortexkit-store` exposes the same SQLite autocommit boundary used by the
-    /// audit chain and reserved counters; a successful return from `with_conn`
-    /// means the statement committed under that durability regime.
+    /// The peer identity facts come from the live negotiated session and share
+    /// the same commit as the intent, making later miss classification durable.
     pub fn send_log_intent(
         &self,
         peer_fp: &str,
+        peer_incarnation: &str,
+        peer_ledger_epoch: &str,
         effect: &EffectRef,
         module: &str,
         name: &str,
@@ -548,13 +595,16 @@ impl FedStore {
         self.store.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO send_log
-                 (incarnation, seq, peer_fp, state, module, name, mutating,
-                  outcome_kind, outcome_body, created_ms, settled_ms)
-                 VALUES (?1, ?2, ?3, 'intent', ?4, ?5, 1, NULL, NULL, ?6, NULL)",
+                 (incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
+                  state, module, name, mutating, outcome_kind, outcome_body,
+                  created_ms, settled_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'intent', ?6, ?7, 1, NULL, NULL, ?8, NULL)",
                 rusqlite::params![
                     effect.incarnation,
                     effect.seq as i64,
                     peer_fp,
+                    peer_incarnation,
+                    peer_ledger_epoch,
                     module,
                     name,
                     created_ms as i64,
@@ -564,27 +614,35 @@ impl FedStore {
         })
     }
 
-    /// Mark a mutating effect as queued to the peer. Durability is intentionally
-    /// not stronger than the normal commit because recovery treats `intent` and
-    /// `sent` identically.
-    pub fn send_log_mark_sent(&self, effect: &EffectRef) -> Result<(), StoreError> {
+    /// Atomically claim the sole right to transmit an intent row.
+    pub fn send_log_mark_sent(&self, effect: &EffectRef) -> Result<SentTransition, StoreError> {
         self.store.with_conn(|conn| {
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE send_log SET state = 'sent'
                  WHERE incarnation = ?1 AND seq = ?2 AND state = 'intent'",
                 rusqlite::params![effect.incarnation, effect.seq as i64],
             )?;
-            Ok(())
+            if changed == 1 {
+                return Ok(SentTransition::Applied);
+            }
+            let Some(row) = send_log_get_conn(conn, effect)? else {
+                return Ok(SentTransition::Missing);
+            };
+            Ok(match row.state.as_str() {
+                "sent" => SentTransition::AlreadySent,
+                "recorded" | "not_sent" | "ambiguous" => SentTransition::Terminal(Box::new(row)),
+                _ => SentTransition::Missing,
+            })
         })
     }
 
-    /// Durable terminal settlement before the local caller can observe a reply.
+    /// Durably settle a recorded outcome without overwriting another winner.
     pub fn send_log_settle(
         &self,
         effect: &EffectRef,
         outcome_kind: &str,
         outcome_body: &[u8],
-    ) -> Result<(), StoreError> {
+    ) -> Result<SettlementTransition, StoreError> {
         let settled_ms = now_unix_ms();
         self.store.with_conn(|conn| {
             let changed = conn.execute(
@@ -599,15 +657,29 @@ impl FedStore {
                     settled_ms as i64,
                 ],
             )?;
-            if changed == 0 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
+            if changed == 1 {
+                return Ok(SettlementTransition::Applied);
             }
-            Ok(())
+            let Some(row) = send_log_get_conn(conn, effect)? else {
+                return Ok(SettlementTransition::Conflict);
+            };
+            if row.state == "recorded"
+                && row.outcome_kind.as_deref() == Some(outcome_kind)
+                && row.outcome_body.as_deref() == Some(outcome_body)
+            {
+                Ok(SettlementTransition::AlreadyTerminal(Box::new(row)))
+            } else {
+                Ok(SettlementTransition::Conflict)
+            }
         })
     }
 
-    /// Durable non-recorded recovery settlement (`not_sent` or `ambiguous`).
-    pub fn send_log_settle_state(&self, effect: &EffectRef, state: &str) -> Result<(), StoreError> {
+    /// Durably settle a recovery state without overwriting another winner.
+    pub fn send_log_settle_state(
+        &self,
+        effect: &EffectRef,
+        state: &str,
+    ) -> Result<SettlementTransition, StoreError> {
         assert!(
             matches!(state, "not_sent" | "ambiguous"),
             "send-log recovery state must be not_sent or ambiguous"
@@ -625,10 +697,17 @@ impl FedStore {
                     settled_ms as i64,
                 ],
             )?;
-            if changed == 0 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
+            if changed == 1 {
+                return Ok(SettlementTransition::Applied);
             }
-            Ok(())
+            let Some(row) = send_log_get_conn(conn, effect)? else {
+                return Ok(SettlementTransition::Conflict);
+            };
+            if row.state == state {
+                Ok(SettlementTransition::AlreadyTerminal(Box::new(row)))
+            } else {
+                Ok(SettlementTransition::Conflict)
+            }
         })
     }
 
@@ -636,9 +715,10 @@ impl FedStore {
     pub fn send_log_unsettled(&self) -> Result<Vec<SendLogRow>, StoreError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT incarnation, seq, peer_fp, state, module, name, mutating,
-                        outcome_kind, outcome_body, created_ms, settled_ms
-                 FROM send_log
+                "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
+                         state, module, name, mutating, outcome_kind, outcome_body,
+                         created_ms, settled_ms
+                  FROM send_log
                  WHERE state IN ('intent', 'sent')
                  ORDER BY peer_fp ASC, incarnation ASC, seq ASC",
             )?;
@@ -656,9 +736,10 @@ impl FedStore {
     ) -> Result<Vec<SendLogRow>, StoreError> {
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT incarnation, seq, peer_fp, state, module, name, mutating,
-                        outcome_kind, outcome_body, created_ms, settled_ms
-                 FROM send_log
+                "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
+                         state, module, name, mutating, outcome_kind, outcome_body,
+                         created_ms, settled_ms
+                  FROM send_log
                  WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
                  ORDER BY seq ASC",
             )?;
@@ -670,21 +751,7 @@ impl FedStore {
     }
 
     pub fn send_log_get(&self, effect: &EffectRef) -> Result<Option<SendLogRow>, StoreError> {
-        self.store.with_conn(|conn| {
-            conn.query_row(
-                "SELECT incarnation, seq, peer_fp, state, module, name, mutating,
-                        outcome_kind, outcome_body, created_ms, settled_ms
-                 FROM send_log
-                 WHERE incarnation = ?1 AND seq = ?2",
-                rusqlite::params![effect.incarnation, effect.seq as i64],
-                row_to_send_log,
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })
-        })
+        self.store.with_conn(|conn| send_log_get_conn(conn, effect))
     }
 
     /// Highest destination-scoped settled mutating seq for the peer.
@@ -730,6 +797,70 @@ impl FedStore {
                 |r| r.get::<_, i64>(0).map(|v| v != 0),
             )
         })
+    }
+
+    /// Highest outcome-confirmed row for this exact peer ledger epoch.
+    pub fn send_log_recorded_sentinel(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+    ) -> Result<Option<SendLogRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
+                        state, module, name, mutating, outcome_kind, outcome_body,
+                        created_ms, settled_ms
+                 FROM send_log
+                 WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2 AND state = 'recorded'
+                 ORDER BY seq DESC LIMIT 1",
+                rusqlite::params![peer_fp, peer_ledger_epoch],
+                row_to_send_log,
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+    }
+
+    /// Append an epoch poison alarm. Poison history is intentionally never deleted.
+    pub fn poison_peer_epoch(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO peer_epoch_poison
+                 (peer_fp, peer_ledger_epoch, poisoned_ms, reason)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![peer_fp, peer_ledger_epoch, now_unix_ms() as i64, reason],
+            )?;
+            Ok(())
+        })?;
+        self.poisoned_epochs
+            .lock()
+            .expect("poisoned epoch lock poisoned")
+            .insert((peer_fp.to_string(), peer_ledger_epoch.to_string()));
+        Ok(())
+    }
+
+    pub fn is_peer_epoch_poisoned(&self, peer_fp: &str, peer_ledger_epoch: &str) -> bool {
+        self.poisoned_epochs
+            .lock()
+            .expect("poisoned epoch lock poisoned")
+            .contains(&(peer_fp.to_string(), peer_ledger_epoch.to_string()))
+    }
+
+    pub fn poisoned_peer_epochs(&self) -> Vec<(String, String)> {
+        self.poisoned_epochs
+            .lock()
+            .expect("poisoned epoch lock poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Read one origin incarnation's serving-side ledger metadata.
@@ -1159,19 +1290,41 @@ fn candidate_key(candidate: &Candidate) -> String {
     )
 }
 
+fn send_log_get_conn(
+    conn: &rusqlite::Connection,
+    effect: &EffectRef,
+) -> rusqlite::Result<Option<SendLogRow>> {
+    conn.query_row(
+        "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
+                state, module, name, mutating, outcome_kind, outcome_body,
+                created_ms, settled_ms
+         FROM send_log
+         WHERE incarnation = ?1 AND seq = ?2",
+        rusqlite::params![effect.incarnation, effect.seq as i64],
+        row_to_send_log,
+    )
+    .map(Some)
+    .or_else(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other),
+    })
+}
+
 fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
     Ok(SendLogRow {
         incarnation: row.get(0)?,
         seq: row.get::<_, i64>(1)? as u64,
         peer_fp: row.get(2)?,
-        state: row.get(3)?,
-        module: row.get(4)?,
-        name: row.get(5)?,
-        mutating: row.get::<_, i64>(6)? != 0,
-        outcome_kind: row.get(7)?,
-        outcome_body: row.get(8)?,
-        created_ms: row.get::<_, i64>(9)? as u64,
-        settled_ms: row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+        peer_incarnation: row.get(3)?,
+        peer_ledger_epoch: row.get(4)?,
+        state: row.get(5)?,
+        module: row.get(6)?,
+        name: row.get(7)?,
+        mutating: row.get::<_, i64>(8)? != 0,
+        outcome_kind: row.get(9)?,
+        outcome_body: row.get(10)?,
+        created_ms: row.get::<_, i64>(11)? as u64,
+        settled_ms: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
     })
 }
 
@@ -1491,6 +1644,82 @@ mod tests {
     }
 
     #[test]
+    fn epoch_poison_survives_reopen_and_does_not_poison_a_fresh_epoch() {
+        let dir = temp_dir("epoch-poison-reopen");
+        let desc = descriptor(&dir);
+        {
+            let store = FedStore::open(&desc).unwrap();
+            store
+                .poison_peer_epoch("peer-a", "epoch-a", "sentinel complete miss")
+                .unwrap();
+            assert!(store.is_peer_epoch_poisoned("peer-a", "epoch-a"));
+            assert!(!store.is_peer_epoch_poisoned("peer-a", "epoch-b"));
+        }
+
+        let reopened = FedStore::open(&desc).unwrap();
+        // Poison is durable and scoped to the presented epoch; restart cannot clear it.
+        assert!(reopened.is_peer_epoch_poisoned("peer-a", "epoch-a"));
+        assert!(!reopened.is_peer_epoch_poisoned("peer-a", "epoch-b"));
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn send_log_transitions_preserve_the_first_terminal_winner() {
+        let dir = temp_dir("send-log-transitions");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 7,
+        };
+        store
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        assert_eq!(
+            store.send_log_mark_sent(&effect).unwrap(),
+            SentTransition::Applied
+        );
+        assert_eq!(
+            store.send_log_mark_sent(&effect).unwrap(),
+            SentTransition::AlreadySent
+        );
+        assert_eq!(
+            store
+                .send_log_settle(&effect, "response", b"winner")
+                .unwrap(),
+            SettlementTransition::Applied
+        );
+        assert!(matches!(
+            store.send_log_mark_sent(&effect).unwrap(),
+            SentTransition::Terminal(_)
+        ));
+        assert_eq!(
+            store
+                .send_log_settle(&effect, "response", b"winner")
+                .unwrap(),
+            SettlementTransition::AlreadyTerminal(Box::new(
+                store.send_log_get(&effect).unwrap().unwrap()
+            ))
+        );
+        assert_eq!(
+            store.send_log_settle_state(&effect, "ambiguous").unwrap(),
+            SettlementTransition::Conflict
+        );
+        let row = store.send_log_get(&effect).unwrap().unwrap();
+        assert_eq!(row.state, "recorded");
+        assert_eq!(row.outcome_body.as_deref(), Some(b"winner".as_slice()));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn send_log_intent_survives_reopen() {
         let dir = temp_dir("send-log-reopen");
         let desc = descriptor(&dir);
@@ -1502,7 +1731,14 @@ mod tests {
         {
             let store = FedStore::open(&desc).unwrap();
             store
-                .send_log_intent("peer-a", &effect, "remote", "mutate")
+                .send_log_intent(
+                    "peer-a",
+                    "peer-incarnation",
+                    "peer-epoch",
+                    &effect,
+                    "remote",
+                    "mutate",
+                )
                 .unwrap();
         }
 
@@ -1534,14 +1770,35 @@ mod tests {
         };
 
         store
-            .send_log_intent("peer-a", &intent, "remote", "mutate")
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &intent,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store
-            .send_log_intent("peer-a", &sent, "remote", "mutate")
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &sent,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store.send_log_mark_sent(&sent).unwrap();
         store
-            .send_log_intent("peer-a", &recorded, "remote", "mutate")
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &recorded,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store.send_log_settle(&recorded, "response", b"ok").unwrap();
 
@@ -1578,17 +1835,38 @@ mod tests {
         };
 
         store
-            .send_log_intent("peer-a", &not_sent, "remote", "mutate")
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &not_sent,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store.send_log_settle_state(&not_sent, "not_sent").unwrap();
         store
-            .send_log_intent("peer-a", &ambiguous, "remote", "mutate")
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &ambiguous,
+                "remote",
+                "mutate",
+            )
             .unwrap();
         store
             .send_log_settle_state(&ambiguous, "ambiguous")
             .unwrap();
         store
-            .send_log_intent("peer-b", &other_peer, "remote", "mutate")
+            .send_log_intent(
+                "peer-b",
+                "peer-incarnation",
+                "peer-epoch",
+                &other_peer,
+                "remote",
+                "mutate",
+            )
             .unwrap();
 
         assert_eq!(
@@ -1626,7 +1904,14 @@ mod tests {
 
         for (peer, effect) in [("peer-a", &a1), ("peer-b", &b2), ("peer-a", &a3)] {
             store
-                .send_log_intent(peer, effect, "remote", "mutate")
+                .send_log_intent(
+                    peer,
+                    "peer-incarnation",
+                    "peer-epoch",
+                    effect,
+                    "remote",
+                    "mutate",
+                )
                 .unwrap();
             store.send_log_mark_sent(effect).unwrap();
             store.send_log_settle(effect, "response", b"ok").unwrap();
