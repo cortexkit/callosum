@@ -300,19 +300,10 @@ impl LedgerAdmission {
             },
             Ok(LedgerAnswer::NotFound {
                 ledger_complete: false,
-            }) => {
-                if self
-                    .store
-                    .ledger_orphans(peer_fp, &call.effect.incarnation)
-                    .is_ok_and(|orphans| orphans.contains(&call.effect.seq))
-                {
-                    return AdmissionDecision::Refuse {
-                        code: "fed_seq_fenced",
-                        message: "effect id already exists in the serving ledger".to_string(),
-                    };
-                }
-                self.inner.admit(peer_fp, call)
-            }
+            }) => AdmissionDecision::Refuse {
+                code: "fed_seq_fenced",
+                message: "effect id already exists in the serving ledger".to_string(),
+            },
             Ok(LedgerAnswer::NotFound { .. }) => self.inner.admit(peer_fp, call),
             Ok(LedgerAnswer::Expired) => AdmissionDecision::Refuse {
                 code: "fed_outcome_expired",
@@ -389,5 +380,169 @@ fn recorded_kind(kind: &str) -> Option<&'static str> {
         "response" => Some("response"),
         "error" => Some("error"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        forwarder::{CallSurfaceKind, DispatchOutcome, Forwarder, InboundCall, LocalDispatch},
+        store::FaultPoint,
+    };
+    use cortexkit_store::{StorageBackend, StorageDescriptor};
+    use fed_core::{
+        frame::{CallSurface, EffectRef},
+        profile::Profile,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const INCARNATION: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+
+    struct CountingDispatch {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for CountingDispatch {
+        async fn call(
+            &self,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _body: Vec<u8>,
+        ) -> DispatchOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            DispatchOutcome::Response(b"dispatched".to_vec())
+        }
+
+        async fn cancel(&self, _module: &str) {}
+    }
+
+    fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
+        StorageDescriptor {
+            module_id: "subc-federation".to_string(),
+            storage_namespace: "default".to_string(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        }
+    }
+
+    fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "fed-ledger-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Arc::new(FedStore::open(&descriptor(&dir)).unwrap()), dir)
+    }
+
+    fn pure_call(effect: EffectRef) -> InboundCall {
+        InboundCall {
+            effect,
+            module: "stub".to_string(),
+            surface: CallSurface::Tool,
+            mutating: Some(false),
+            peer_mgmt_v1: false,
+            deadline_ms: 5_000,
+            body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
+        }
+    }
+
+    fn exposed_profile() -> Profile {
+        let own = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public()
+            .to_hex();
+        Profile::parse(
+            &format!(
+                r#"{{
+                    "device_key_path": "/tmp/fed.key",
+                    "peers": [{{
+                        "name": "peer",
+                        "public_key_hex": "{peer}",
+                        "verified": true,
+                        "expose": [{{"module":"stub","tool":"stub_echo"}}],
+                        "bind_identity": {{"project_root":"/a","harness":"h","session":"s"}}
+                    }}]
+                }}"#
+            ),
+            own,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_admitted_effect_is_fenced_when_replayed_as_pure_without_dispatch() {
+        let (store, dir) = temp_store("live-admitted-pure");
+        let effect = EffectRef {
+            incarnation: INCARNATION.to_string(),
+            seq: 7,
+        };
+        store.ledger_admit("peer-fp", &effect, 0).unwrap();
+        assert!(store
+            .ledger_orphans("peer-fp", INCARNATION)
+            .unwrap()
+            .is_empty());
+
+        let dispatch = Arc::new(CountingDispatch {
+            calls: AtomicUsize::new(0),
+        });
+        let (out, mut incoming) = tokio::sync::mpsc::channel(1);
+        let forwarder = Forwarder::new(
+            Arc::clone(&dispatch),
+            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX)),
+            Arc::clone(&store),
+            "peer-fp".to_string(),
+            4,
+            std::time::Duration::from_secs(1),
+            u64::MAX,
+            out,
+        );
+        let profile = exposed_profile();
+        forwarder
+            .on_call(&profile.peers[0], pure_call(effect))
+            .await;
+
+        let refusal = incoming.recv().await.unwrap();
+        assert_eq!(refusal.kind, "error");
+        let body: serde_json::Value = serde_json::from_slice(&refusal.body).unwrap();
+        assert_eq!(body["code"], "fed_seq_fenced");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        drop(forwarder);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn orphan_lookup_error_cannot_fail_open_pure_admission() {
+        let (store, dir) = temp_store("orphan-error-pure");
+        let effect = EffectRef {
+            incarnation: INCARNATION.to_string(),
+            seq: 8,
+        };
+        store.ledger_admit("peer-fp", &effect, 0).unwrap();
+        store.fault_hooks().arm(FaultPoint::LedgerOrphanLookup);
+
+        let admission = LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX);
+        assert!(matches!(
+            admission.admit("peer-fp", &pure_call(effect)),
+            AdmissionDecision::Refuse {
+                code: "fed_seq_fenced",
+                ..
+            }
+        ));
+
+        store.fault_hooks().clear();
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 }
