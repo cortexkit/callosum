@@ -1678,13 +1678,14 @@ impl PeerAdmission {
     }
 
     #[cfg(test)]
-    fn provider_force_cancel_token(&self, generation: u64) -> Option<CancellationToken> {
+    fn latest_provider_generation(&self) -> Option<u64> {
         self.state
             .lock()
             .expect("peer admission lock poisoned")
             .providers
-            .get(&generation)
-            .map(|provider| provider.force_cancel.clone())
+            .keys()
+            .next_back()
+            .copied()
     }
 
     fn force_cancel_provider(&self, generation: u64) {
@@ -2522,20 +2523,63 @@ impl PeerLink {
     }
 
     #[cfg(test)]
-    fn set_provider_registration_wait(
+    fn with_provider_set(&self, apply: impl FnOnce(&ProviderSet)) {
+        let providers = self.providers.lock().expect("provider set lock poisoned");
+        apply(
+            providers
+                .as_ref()
+                .expect("provider set missing before test configuration"),
+        );
+    }
+
+    #[cfg(test)]
+    fn set_provider_attachment_wait(
         &self,
         entered: oneshot::Sender<()>,
         release: oneshot::Receiver<()>,
     ) {
-        let providers = self.providers.lock().expect("provider set lock poisoned");
-        let providers = providers
-            .as_ref()
-            .expect("provider set missing before registration");
-        *providers
-            .after_provider_registered
-            .lock()
-            .expect("provider registration hook lock poisoned") =
-            Some(TestStageWait { entered, release });
+        self.with_provider_set(|providers| {
+            *providers
+                .after_provider_attached
+                .lock()
+                .expect("provider attachment hook lock poisoned") =
+                Some(TestStageWait { entered, release });
+        });
+    }
+
+    #[cfg(test)]
+    fn set_provider_drain_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        self.with_provider_set(|providers| {
+            *providers
+                .after_provider_drain_started
+                .lock()
+                .expect("provider drain hook lock poisoned") =
+                Some(TestStageWait { entered, release });
+        });
+    }
+
+    #[cfg(test)]
+    fn enable_fake_provider_spawn(&self) {
+        self.with_provider_set(|providers| {
+            providers
+                .fake_provider_spawn
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[cfg(test)]
+    fn provider_registration_attempts(&self) -> usize {
+        let mut attempts = 0;
+        self.with_provider_set(|providers| {
+            attempts = providers
+                .registration_attempts
+                .load(std::sync::atomic::Ordering::Relaxed);
+        });
+        attempts
     }
 
     async fn reconcile_providers(&self, generation: u64, modules: Vec<RemoteModule>) {
@@ -4752,7 +4796,13 @@ struct ProviderSet {
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
     #[cfg(test)]
-    after_provider_registered: StdMutex<Option<TestStageWait>>,
+    after_provider_attached: StdMutex<Option<TestStageWait>>,
+    #[cfg(test)]
+    after_provider_drain_started: StdMutex<Option<TestStageWait>>,
+    #[cfg(test)]
+    fake_provider_spawn: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    registration_attempts: std::sync::atomic::AtomicUsize,
 }
 
 struct RemovedProviderGuard {
@@ -4814,9 +4864,13 @@ impl Drop for ProviderRegistrationGuard {
     fn drop(&mut self) {
         if !self.committed {
             if let Some(task_abort) = self.task_abort.take() {
+                self.admission.freeze_provider(self.generation);
+                self.admission.force_cancel_provider(self.generation);
                 task_abort.abort();
+                defer_provider_replacement(Arc::clone(&self.admission), self.generation);
+            } else {
+                self.admission.abandon_provider(self.generation);
             }
-            self.admission.abandon_provider(self.generation);
         }
     }
 }
@@ -4876,7 +4930,7 @@ impl<F> Drop for ProviderServeTask<F> {
 
 struct ProviderEntry {
     modules_hash: u64,
-    handle: ModuleHandle,
+    handle: Option<ModuleHandle>,
     task: tokio::task::JoinHandle<()>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
     tool_modes: HashMap<String, WireExecutionMode>,
@@ -4907,16 +4961,35 @@ impl ProviderSet {
             last_applied_generation: None,
             providers: HashMap::new(),
             #[cfg(test)]
-            after_provider_registered: StdMutex::new(None),
+            after_provider_attached: StdMutex::new(None),
+            #[cfg(test)]
+            after_provider_drain_started: StdMutex::new(None),
+            #[cfg(test)]
+            fake_provider_spawn: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            registration_attempts: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     #[cfg(test)]
-    async fn wait_after_provider_registered(&self) {
+    async fn wait_after_provider_attached(&self) {
         let wait = self
-            .after_provider_registered
+            .after_provider_attached
             .lock()
-            .expect("provider registration hook lock poisoned")
+            .expect("provider attachment hook lock poisoned")
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
+
+    #[cfg(test)]
+    async fn wait_after_provider_drain_started(&self) {
+        let wait = self
+            .after_provider_drain_started
+            .lock()
+            .expect("provider drain hook lock poisoned")
             .take();
         if let Some(wait) = wait {
             let _ = wait.entered.send(());
@@ -4931,6 +5004,7 @@ impl ProviderSet {
                 return; // stale snapshot: ignored silently (§7.1)
             }
         }
+        let mut reconciliation_succeeded = true;
         let incoming: HashMap<String, &RemoteModule> = modules
             .iter()
             .filter(|module| reexportable(self.peer_verified, module))
@@ -4984,7 +5058,13 @@ impl ProviderSet {
                     // Mutable descriptions/schema can update in place only while every
                     // captured tool and management-operation mutability stays unchanged.
                     let provides = reexport_manifest(&self.fingerprint, module).provides;
-                    match entry.handle.catalog_update(provides).await {
+                    match entry
+                        .handle
+                        .as_ref()
+                        .expect("registered provider must have a module handle")
+                        .catalog_update(provides)
+                        .await
+                    {
                         Ok(()) => {
                             self.providers.get_mut(&id).unwrap().modules_hash = hash;
                             continue;
@@ -5030,6 +5110,7 @@ impl ProviderSet {
                     spawned.registration.commit();
                 }
                 Err(e) => {
+                    reconciliation_succeeded = false;
                     log::error!(
                         "re-export provider fed:{}:{id} failed to register: {e}",
                         self.fingerprint
@@ -5037,7 +5118,9 @@ impl ProviderSet {
                 }
             }
         }
-        self.last_applied_generation = Some(generation);
+        if reconciliation_succeeded {
+            self.last_applied_generation = Some(generation);
+        }
     }
 
     /// Register one `fed:<fp>:<module>` provider connection.
@@ -5049,13 +5132,14 @@ impl ProviderSet {
         let manifest = reexport_manifest(&self.fingerprint, module);
         let (tool_modes, ops_modes) = provider_modes(module);
         let authority_generation = self.admission.register_provider();
+        #[cfg(test)]
+        self.registration_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut registration =
             ProviderRegistrationGuard::new(Arc::clone(&self.admission), authority_generation);
         if !self.admission.activate_provider(authority_generation) {
             return Err("peer authority refused provider activation".to_string());
         }
-        #[cfg(test)]
-        self.wait_after_provider_registered().await;
         let surface_kind = if module.tools.is_empty() {
             CallSurfaceKind::Management
         } else {
@@ -5067,6 +5151,35 @@ impl ProviderSet {
             }
             CallSurfaceKind::Tool
         };
+
+        #[cfg(test)]
+        if self
+            .fake_provider_spawn
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let termination = ProviderTaskTermination {
+                admission: Arc::clone(&self.admission),
+                generation: authority_generation,
+            };
+            let task = tokio::spawn(ProviderServeTask::new(
+                std::future::pending::<()>(),
+                termination,
+            ));
+            registration.attach_task(&task);
+            self.wait_after_provider_attached().await;
+            return Ok(SpawnedProvider {
+                entry: ProviderEntry {
+                    modules_hash: module_hash(module),
+                    handle: None,
+                    task,
+                    concurrency: module.concurrency,
+                    tool_modes,
+                    ops_modes,
+                    authority_generation,
+                },
+                registration,
+            });
+        }
 
         let handler = ReexportHandler {
             session: self.session.clone(),
@@ -5103,11 +5216,13 @@ impl ProviderSet {
             termination,
         ));
         registration.attach_task(&task);
+        #[cfg(test)]
+        self.wait_after_provider_attached().await;
         log::info!("re-export fed:{}:{remote_id} registered", self.fingerprint);
         Ok(SpawnedProvider {
             entry: ProviderEntry {
                 modules_hash: module_hash(module),
-                handle,
+                handle: Some(handle),
                 task,
                 concurrency: module.concurrency,
                 tool_modes,
@@ -5126,10 +5241,13 @@ impl ProviderSet {
         // Freeze time anchors the absolute drain deadline. Task abort is only a
         // request; the task-owned Drop acknowledgement records actual teardown.
         drop(entry.handle);
-        let force_cancelled = drain_provider_generation(
+        entry.task.abort();
+        drop(entry.task);
+        #[cfg(test)]
+        self.wait_after_provider_drain_started().await;
+        let force_cancelled = drain_provider_requests(
             &self.admission,
             generation,
-            entry.task,
             graceful_deadline,
             PROVIDER_FORCE_CANCEL_SETTLE_BUDGET,
         )
@@ -5169,6 +5287,7 @@ impl ProviderSet {
     }
 }
 
+#[cfg(test)]
 async fn drain_provider_generation(
     admission: &Arc<PeerAdmission>,
     generation: u64,
@@ -8954,69 +9073,8 @@ mod tests {
         second.cleanup();
     }
 
-    #[tokio::test]
-    async fn cancelled_removed_provider_hands_generation_to_retirement() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
-        let generation = harness.admission.register_provider();
-        assert!(harness.admission.activate_provider(generation));
-        let force_cancel = harness
-            .admission
-            .provider_force_cancel_token(generation)
-            .expect("registered provider must have a cancellation token");
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let (_release_tx, release_rx) = oneshot::channel::<()>();
-        let drain = tokio::spawn({
-            let admission = Arc::clone(&harness.admission);
-            async move {
-                let handoff = RemovedProviderGuard::new(Arc::clone(&admission), generation);
-                admission.freeze_provider(generation);
-                let _ = entered_tx.send(());
-                let _ = release_rx.await;
-                handoff.commit();
-            }
-        });
-        entered_rx.await.unwrap();
-        drain.abort();
-        assert!(drain.await.unwrap_err().is_cancelled());
-        assert!(
-            force_cancel.is_cancelled(),
-            "cancelling after provider removal must force-cancel the orphaned generation"
-        );
-
-        harness.admission.provider_task_terminated(generation);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while harness.admission.provider_count() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("cancelled removed generation was not retired");
-        link.teardown_providers().await;
-        assert_eq!(
-            harness
-                .admission
-                .provider_lifecycle_count(ProviderLifecycle::Draining),
-            0,
-            "teardown must leave no draining generation behind"
-        );
-        assert!(harness
-            .admission
-            .bind_session(harness.handle.clone(), &harness.negotiated, false)
-            .is_some());
-        let replacement = harness.admission.register_provider();
-        assert!(
-            harness.admission.activate_provider(replacement),
-            "the catalog replay after retirement must activate its replacement"
-        );
-        harness.cleanup();
-    }
-
-    #[tokio::test]
-    async fn cancelled_provider_registration_does_not_consume_catalog_generation() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
-        let module = RemoteModule {
+    fn provider_reconcile_test_module() -> RemoteModule {
+        RemoteModule {
             module_id: "registration-race".to_string(),
             module_version: "1".to_string(),
             concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
@@ -9027,24 +9085,97 @@ mod tests {
                 schema: serde_json::json!({"type": "object"}),
             }],
             management: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_removed_provider_hands_generation_to_retirement() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let module = provider_reconcile_test_module();
+        link.reconcile_providers(1, vec![module.clone()]).await;
+        assert_eq!(harness.admission.provider_count(), 1);
 
         let (entered_tx, entered_rx) = oneshot::channel();
         let (_release_tx, release_rx) = oneshot::channel();
-        link.set_provider_registration_wait(entered_tx, release_rx);
+        link.set_provider_drain_wait(entered_tx, release_rx);
+        let removal = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.reconcile_providers(2, Vec::new()).await }
+        });
+        entered_rx.await.unwrap();
+        removal.abort();
+        assert!(removal.await.unwrap_err().is_cancelled());
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled removed generation was not retired");
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Draining),
+            0,
+            "cancelled removal must leave no draining generation behind"
+        );
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        link.reconcile_providers(2, vec![module]).await;
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1,
+            "the same-generation replay must activate the replacement"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn cancelled_attached_registration_retires_before_same_generation_replay() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let module = provider_reconcile_test_module();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        link.set_provider_attachment_wait(entered_tx, release_rx);
         let first = tokio::spawn({
             let link = Arc::clone(&link);
             let module = module.clone();
             async move { link.reconcile_providers(1, vec![module]).await }
         });
         entered_rx.await.unwrap();
+        let generation = harness
+            .admission
+            .latest_provider_generation()
+            .expect("attached registration must have an authority generation");
+        let permit = harness
+            .admission
+            .handler_permit(generation)
+            .expect("attached provider must admit a request");
+        let force_cancel = permit.force_cancel.clone();
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
-        assert_eq!(
-            harness.admission.provider_count(),
-            0,
-            "cancelled registration must abandon its authority generation"
+        assert!(
+            force_cancel.is_cancelled(),
+            "cancelled attached registration must force-cancel accepted work"
         );
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled attached registration was not retired");
         assert_eq!(
             link.providers
                 .lock()
@@ -9056,26 +9187,46 @@ mod tests {
             "cancelled reconciliation must not consume the catalog generation"
         );
 
-        let (replay_entered_tx, replay_entered_rx) = oneshot::channel();
-        let (_replay_release_tx, replay_release_rx) = oneshot::channel();
-        link.set_provider_registration_wait(replay_entered_tx, replay_release_rx);
-        let replay = tokio::spawn({
-            let link = Arc::clone(&link);
-            async move { link.reconcile_providers(1, vec![module]).await }
-        });
-        tokio::time::timeout(Duration::from_secs(1), replay_entered_rx)
-            .await
-            .expect("the next replay was incorrectly rejected as stale")
-            .unwrap();
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        link.reconcile_providers(1, vec![module]).await;
         assert_eq!(
             harness
                 .admission
                 .provider_lifecycle_count(ProviderLifecycle::Active),
             1,
-            "the next catalog replay must activate the replacement generation"
+            "the same-generation replay must activate after attached-work retirement"
         );
-        replay.abort();
-        assert!(replay.await.unwrap_err().is_cancelled());
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn handled_spawn_failure_does_not_consume_catalog_generation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let module = provider_reconcile_test_module();
+
+        link.reconcile_providers(7, vec![module.clone()]).await;
+        assert_eq!(link.provider_registration_attempts(), 1);
+        assert_eq!(
+            link.providers
+                .lock()
+                .expect("provider set lock poisoned")
+                .as_ref()
+                .expect("provider set must remain installed")
+                .last_applied_generation,
+            None,
+            "handled provider registration failure must not consume its snapshot"
+        );
+        link.reconcile_providers(7, vec![module]).await;
+        assert_eq!(
+            link.provider_registration_attempts(),
+            2,
+            "the same catalog generation must retry after a handled spawn failure"
+        );
         assert_eq!(harness.admission.provider_count(), 0);
         harness.cleanup();
     }
