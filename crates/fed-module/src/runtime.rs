@@ -16,7 +16,7 @@
 //! session to the owning peer's runtime.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex, Weak},
     time::{Duration, Instant},
@@ -84,6 +84,14 @@ use crate::store::FaultPoint;
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const DIAL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
+/// A provider generation gets five seconds to finish requests accepted before a
+/// catalog reclassification freezes it. Expiry requests cooperative force-cancel;
+/// activation still waits for observable quiescence rather than treating the
+/// cancellation request as an acknowledgement.
+const PROVIDER_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
+const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
 
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
@@ -310,6 +318,8 @@ pub struct RendezvousRuntime {
     shared: Arc<Shared>,
     router: AcceptRouter,
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    #[cfg(test)]
+    before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
 }
 
 #[derive(Clone)]
@@ -327,6 +337,8 @@ pub struct AcceptRouter {
 
 struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
+    transient_tombstones: StdMutex<HashSet<PublicKey>>,
+    tombstone_retries: StdMutex<HashSet<PublicKey>>,
     store: Arc<FedStore>,
 }
 
@@ -335,6 +347,8 @@ impl AcceptRouter {
         Self {
             inner: Arc::new(AcceptRouterInner {
                 senders: StdMutex::new(HashMap::new()),
+                transient_tombstones: StdMutex::new(HashSet::new()),
+                tombstone_retries: StdMutex::new(HashSet::new()),
                 store,
             }),
         }
@@ -346,6 +360,46 @@ impl AcceptRouter {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, tx);
+    }
+
+    fn publish_tombstone(&self, pubkey: PublicKey) {
+        self.inner
+            .transient_tombstones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pubkey);
+    }
+
+    fn confirm_tombstone_durable(&self, pubkey: PublicKey) {
+        self.inner
+            .transient_tombstones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pubkey);
+    }
+
+    fn transiently_tombstoned(&self, pubkey: PublicKey) -> bool {
+        self.inner
+            .transient_tombstones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&pubkey)
+    }
+
+    fn begin_tombstone_retry(&self, pubkey: PublicKey) -> bool {
+        self.inner
+            .tombstone_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pubkey)
+    }
+
+    fn finish_tombstone_retry(&self, pubkey: PublicKey) {
+        self.inner
+            .tombstone_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pubkey);
     }
 
     pub fn pinned_keys(&self) -> Vec<PublicKey> {
@@ -360,6 +414,9 @@ impl AcceptRouter {
 
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
         let peer_static = session.peer_static();
+        if self.transiently_tombstoned(peer_static) {
+            return;
+        }
         match self.inner.store.rdv_is_tombstoned(peer_static) {
             Ok(true) => return,
             Ok(false) => {}
@@ -393,6 +450,28 @@ impl RendezvousRuntime {
             shared,
             router,
             peers: Arc::new(StdMutex::new(HashMap::new())),
+            #[cfg(test)]
+            before_peer_insert: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_peer_insert_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_peer_insert
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_peer_insert_hook(&self) {
+        let hook = self
+            .before_peer_insert
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -402,7 +481,12 @@ impl RendezvousRuntime {
         let (control_tx, control_rx) = mpsc::channel(16);
         let admission =
             PeerAdmission::new_for_peer(Arc::clone(&self.shared.health), peer.name.clone());
+        if self.router.transiently_tombstoned(peer.public_key) {
+            admission.publish_tombstone();
+        }
         self.router.register(peer.public_key, accepted_tx);
+        #[cfg(test)]
+        self.run_before_peer_insert_hook();
         self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(
             peer.public_key,
             RendezvousPeerEntry {
@@ -411,6 +495,23 @@ impl RendezvousRuntime {
                 control: PeerControlHandle { tx: control_tx },
             },
         );
+        // Close both creation windows without nesting the peer-map and gate
+        // locks: transient publication covers a failed append; durable lookup
+        // covers a successful append whose transient gate was already cleared.
+        let tombstoned = self.router.transiently_tombstoned(peer.public_key)
+            || match self.shared.store.rdv_is_tombstoned(peer.public_key) {
+                Ok(tombstoned) => tombstoned,
+                Err(error) => {
+                    log::error!(
+                        "tombstone lookup after peer insertion failed for {}: {error}; refusing peer",
+                        peer.public_key.fingerprint()
+                    );
+                    true
+                }
+            };
+        if tombstoned {
+            admission.publish_tombstone();
+        }
         PeerRuntime {
             shared: Arc::clone(&self.shared),
             peer,
@@ -507,13 +608,22 @@ impl RendezvousRuntime {
     }
 
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) {
-        apply_tombstone_inner(&self.shared.store, &self.peers, record).await;
+        apply_tombstone_inner(
+            &self.shared.store,
+            &self.peers,
+            &self.router,
+            &self.shared.shutdown,
+            record,
+        )
+        .await;
     }
 }
 
 async fn apply_tombstone_inner(
     store: &Arc<FedStore>,
     peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    router: &AcceptRouter,
+    shutdown: &CancellationToken,
     record: &LocalTombstoneRecord,
 ) {
     let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
@@ -523,23 +633,82 @@ async fn apply_tombstone_inner(
         );
         return;
     };
-    if let Err(error) = store.rdv_append_tombstone(record) {
-        log::error!(
-            "could not persist rendezvous tombstone for {}: {error}",
-            pubkey.fingerprint()
-        );
-        return;
-    }
+    // Refusal is published synchronously before storage I/O. A failed append
+    // therefore leaves both accepted and future peer authorities fail-closed.
+    router.publish_tombstone(pubkey);
     let target = peers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&pubkey)
         .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
-    if let Some((admission, control)) = target {
+    if let Some((admission, _)) = target.as_ref() {
         // Publication must revoke startup-buffered calls before control delivery can await.
         admission.publish_tombstone();
+    }
+
+    match store.rdv_append_tombstone(record) {
+        Ok(()) => router.confirm_tombstone_durable(pubkey),
+        Err(error) => {
+            log::error!(
+                "could not persist rendezvous tombstone for {}: {error}; refusal remains active and durable retry is armed",
+                pubkey.fingerprint()
+            );
+            spawn_tombstone_retry(
+                Arc::clone(store),
+                router.clone(),
+                shutdown.clone(),
+                pubkey,
+                record.clone(),
+            );
+        }
+    }
+
+    if let Some((_, control)) = target {
         control.send(PeerControl::Tombstone).await;
     }
+}
+
+fn spawn_tombstone_retry(
+    store: Arc<FedStore>,
+    router: AcceptRouter,
+    shutdown: CancellationToken,
+    pubkey: PublicKey,
+    record: LocalTombstoneRecord,
+) {
+    if !router.begin_tombstone_retry(pubkey) {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut backoff = TOMBSTONE_RETRY_INITIAL;
+        loop {
+            tokio::select! {
+                () = sleep(backoff) => {}
+                () = shutdown.cancelled() => {
+                    router.finish_tombstone_retry(pubkey);
+                    return;
+                }
+            }
+            match store.rdv_append_tombstone(&record) {
+                Ok(()) => {
+                    router.confirm_tombstone_durable(pubkey);
+                    router.finish_tombstone_retry(pubkey);
+                    log::info!(
+                        "rendezvous tombstone retry persisted {}",
+                        pubkey.fingerprint()
+                    );
+                    return;
+                }
+                Err(error) => {
+                    log::error!(
+                        "rendezvous tombstone retry for {} failed: {error}; retrying in {:?}",
+                        pubkey.fingerprint(),
+                        (backoff * 2).min(TOMBSTONE_RETRY_CAP)
+                    );
+                    backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
+                }
+            }
+        }
+    });
 }
 
 /// Build one runtime per profile peer plus the accept router.
@@ -938,10 +1107,23 @@ impl CarrierKind {
     }
 }
 
+#[cfg(test)]
+type OneShotTestHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+struct TestStageWait {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
 #[derive(Clone)]
 struct PeerLinkHandle {
     state: Arc<StdMutex<PeerLinkState>>,
     changed: Arc<Notify>,
+    #[cfg(test)]
+    after_snapshot: Arc<StdMutex<Option<OneShotTestHook>>>,
+    #[cfg(test)]
+    install_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 enum PeerLinkState {
@@ -991,6 +1173,10 @@ impl PeerLinkHandle {
         Self {
             state: Arc::new(StdMutex::new(PeerLinkState::Down)),
             changed: Arc::new(Notify::new()),
+            #[cfg(test)]
+            after_snapshot: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            install_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -1001,7 +1187,36 @@ impl PeerLinkHandle {
         link
     }
 
+    #[cfg(test)]
+    fn set_after_snapshot_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_after_snapshot_hook(&self) {
+        let hook = self
+            .after_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn install_count(&self) -> usize {
+        self.install_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn install(&self, handle: SessionHandle) {
+        #[cfg(test)]
+        self.install_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.state.lock().expect("peer link session slot poisoned") =
             PeerLinkState::Active(handle);
         self.changed.notify_waiters();
@@ -1049,6 +1264,10 @@ impl PeerLinkHandle {
         let wait_deadline = Instant::now() + wait_budget;
         let mut parked_permit = None;
         loop {
+            // Register before observing state: notify_waiters does not retain a
+            // permit for a waiter created after the state transition.
+            let changed = Arc::clone(&self.changed);
+            let notified = changed.notified();
             let snapshot = {
                 let state = self.state.lock().expect("peer link session slot poisoned");
                 match &*state {
@@ -1057,6 +1276,8 @@ impl PeerLinkHandle {
                     PeerLinkState::Dormant(gate) => PeerLinkSnapshot::Dormant(Arc::clone(gate)),
                 }
             };
+            #[cfg(test)]
+            self.run_after_snapshot_hook();
 
             match snapshot {
                 PeerLinkSnapshot::Active(handle) => {
@@ -1084,9 +1305,8 @@ impl PeerLinkHandle {
                             Err(PeerLinkSendError::Busy)
                         };
                     }
-                    let changed = Arc::clone(&self.changed);
                     tokio::select! {
-                        () = changed.notified() => {},
+                        () = notified => {},
                         () = sleep(effective_deadline.saturating_duration_since(now)) => {
                             return if gate.deadline <= wait_deadline {
                                 Err(PeerLinkSendError::Closed)
@@ -1136,6 +1356,20 @@ struct GenerationObligations {
     recovery_owned: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderLifecycle {
+    Registering,
+    Active,
+    Draining,
+}
+
+struct ProviderGeneration {
+    lifecycle: ProviderLifecycle,
+    accepted_futures: usize,
+    serve_terminated: bool,
+    force_cancel: CancellationToken,
+}
+
 struct PeerAdmissionState {
     tombstoned: bool,
     tombstone_token: CancellationToken,
@@ -1146,6 +1380,8 @@ struct PeerAdmissionState {
     demand_generation: u64,
     demand_capacity: Arc<Semaphore>,
     generations: BTreeMap<u64, GenerationObligations>,
+    next_provider_generation: u64,
+    providers: BTreeMap<u64, ProviderGeneration>,
     next_guard_id: u64,
     guards: BTreeMap<u64, GuardEntry>,
     inbound_dispatches: usize,
@@ -1172,6 +1408,8 @@ impl PeerAdmission {
                 demand_generation: 0,
                 demand_capacity: Arc::new(Semaphore::new(1)),
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
+                next_provider_generation: 1,
+                providers: BTreeMap::new(),
                 next_guard_id: 1,
                 guards: BTreeMap::new(),
                 inbound_dispatches: 0,
@@ -1330,6 +1568,13 @@ impl PeerAdmission {
         self.changed.notify_waiters();
     }
 
+    fn is_tombstoned(&self) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstoned
+    }
+
     fn tombstone_token(&self) -> CancellationToken {
         self.state
             .lock()
@@ -1338,7 +1583,196 @@ impl PeerAdmission {
             .clone()
     }
 
-    fn mint_guard_locked(state: &mut PeerAdmissionState, generation: u64) -> u64 {
+    fn register_provider(&self) -> u64 {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let generation = state.next_provider_generation;
+        state.next_provider_generation = state.next_provider_generation.wrapping_add(1);
+        state.providers.insert(
+            generation,
+            ProviderGeneration {
+                lifecycle: ProviderLifecycle::Registering,
+                accepted_futures: 0,
+                serve_terminated: false,
+                force_cancel: CancellationToken::new(),
+            },
+        );
+        generation
+    }
+
+    fn activate_provider(&self, generation: u64) -> bool {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let old_generations_clear = state.providers.iter().all(|(old_generation, provider)| {
+            *old_generation == generation
+                || provider.lifecycle != ProviderLifecycle::Draining
+                || (provider.serve_terminated
+                    && Self::provider_quiescent_locked(&state, *old_generation))
+        });
+        let valid = !state.tombstoned
+            && old_generations_clear
+            && state
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.fence.is_cancelled());
+        if valid {
+            if let Some(provider) = state.providers.get_mut(&generation) {
+                if provider.lifecycle == ProviderLifecycle::Registering {
+                    provider.lifecycle = ProviderLifecycle::Active;
+                    drop(state);
+                    self.changed.notify_waiters();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn abandon_provider(&self, generation: u64) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state
+            .providers
+            .get(&generation)
+            .is_some_and(|provider| provider.accepted_futures == 0)
+        {
+            state.providers.remove(&generation);
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn freeze_provider(&self, generation: u64) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if let Some(provider) = state.providers.get_mut(&generation) {
+            provider.lifecycle = ProviderLifecycle::Draining;
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn provider_task_terminated(&self, generation: u64) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if let Some(provider) = state.providers.get_mut(&generation) {
+            provider.serve_terminated = true;
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    #[cfg(test)]
+    fn provider_lifecycle_count(&self, lifecycle: ProviderLifecycle) -> usize {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .providers
+            .values()
+            .filter(|provider| provider.lifecycle == lifecycle)
+            .count()
+    }
+
+    #[cfg(test)]
+    fn provider_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .providers
+            .len()
+    }
+
+    #[cfg(test)]
+    fn latest_provider_generation(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .providers
+            .keys()
+            .next_back()
+            .copied()
+    }
+
+    fn force_cancel_provider(&self, generation: u64) {
+        let token = self
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .providers
+            .get(&generation)
+            .map(|provider| provider.force_cancel.clone());
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn provider_quiescent_locked(state: &PeerAdmissionState, generation: u64) -> bool {
+        let accepted_clear = state
+            .providers
+            .get(&generation)
+            .is_none_or(|provider| provider.accepted_futures == 0);
+        let guards_clear = state.guards.values().all(|guard| {
+            guard.provider_generation != Some(generation)
+                || guard.state == MutationGuardState::Disarmed
+        });
+        accepted_clear && guards_clear
+    }
+
+    fn provider_fully_quiescent(&self, generation: u64) -> bool {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        state
+            .providers
+            .get(&generation)
+            .is_none_or(|provider| provider.serve_terminated)
+            && Self::provider_quiescent_locked(&state, generation)
+    }
+
+    async fn wait_provider_fully_quiescent(&self, generation: u64) {
+        loop {
+            let notified = self.changed.notified();
+            if self.provider_fully_quiescent(generation) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn retire_provider(&self, generation: u64) -> bool {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let fully_quiescent = state
+            .providers
+            .get(&generation)
+            .is_none_or(|provider| provider.serve_terminated)
+            && Self::provider_quiescent_locked(&state, generation);
+        if !fully_quiescent {
+            return false;
+        }
+        state.providers.remove(&generation);
+        true
+    }
+
+    fn handler_permit(self: &Arc<Self>, generation: u64) -> Option<HandlerPermit> {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state.tombstoned {
+            return None;
+        }
+        let facts = state
+            .session
+            .as_ref()
+            .and_then(|session| (!session.fence.is_cancelled()).then(|| session.facts.clone()))?;
+        let provider = state.providers.get_mut(&generation)?;
+        if provider.lifecycle != ProviderLifecycle::Active {
+            return None;
+        }
+        provider.accepted_futures += 1;
+        Some(HandlerPermit {
+            authority: Arc::clone(self),
+            provider_generation: generation,
+            force_cancel: provider.force_cancel.clone(),
+            facts,
+        })
+    }
+
+    fn mint_guard_locked(
+        state: &mut PeerAdmissionState,
+        generation: u64,
+        provider_generation: Option<u64>,
+    ) -> u64 {
         let id = state.next_guard_id;
         state.next_guard_id = state.next_guard_id.wrapping_add(1);
         state.generations.entry(generation).or_default().committing += 1;
@@ -1346,6 +1780,7 @@ impl PeerAdmission {
             id,
             GuardEntry {
                 generation,
+                provider_generation,
                 effect: None,
                 state: MutationGuardState::Committing,
                 local_live: true,
@@ -1357,7 +1792,7 @@ impl PeerAdmission {
     #[allow(dead_code)]
     fn mint_guard(self: &Arc<Self>, generation: u64) -> MutationGuard {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        let id = Self::mint_guard_locked(&mut state, generation);
+        let id = Self::mint_guard_locked(&mut state, generation, None);
         MutationGuard {
             authority: Arc::clone(self),
             id,
@@ -1367,6 +1802,7 @@ impl PeerAdmission {
     async fn begin_mutation(
         self: &Arc<Self>,
         lane: Arc<Mutex<()>>,
+        provider_generation: Option<u64>,
     ) -> Result<MutationAdmission, MutationAdmissionError> {
         loop {
             let (demand_generation, capacity) = {
@@ -1418,7 +1854,8 @@ impl PeerAdmission {
                         }
                         let generation = session.generation;
                         let facts = session.facts.clone();
-                        let guard_id = Self::mint_guard_locked(&mut state, generation);
+                        let guard_id =
+                            Self::mint_guard_locked(&mut state, generation, provider_generation);
                         let guard = MutationGuard {
                             authority: Arc::clone(self),
                             id: guard_id,
@@ -1604,9 +2041,32 @@ enum MutationGuardState {
 
 struct GuardEntry {
     generation: u64,
+    provider_generation: Option<u64>,
     effect: Option<EffectRef>,
     state: MutationGuardState,
     local_live: bool,
+}
+
+struct HandlerPermit {
+    authority: Arc<PeerAdmission>,
+    provider_generation: u64,
+    force_cancel: CancellationToken,
+    facts: SessionFacts,
+}
+
+impl Drop for HandlerPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        if let Some(provider) = state.providers.get_mut(&self.provider_generation) {
+            provider.accepted_futures = provider.accepted_futures.saturating_sub(1);
+        }
+        drop(state);
+        self.authority.changed.notify_waiters();
+    }
 }
 
 struct MutationAdmission {
@@ -1967,13 +2427,55 @@ impl Drop for MutationGuard {
     }
 }
 
+struct ProviderSetSlotGuard<'a> {
+    slot: &'a StdMutex<Option<ProviderSet>>,
+    providers: Option<ProviderSet>,
+}
+
+impl<'a> ProviderSetSlotGuard<'a> {
+    fn take(slot: &'a StdMutex<Option<ProviderSet>>) -> Self {
+        let providers = slot
+            .lock()
+            .expect("provider set lock poisoned")
+            .take()
+            .expect("provider set missing during serialized operation");
+        Self {
+            slot,
+            providers: Some(providers),
+        }
+    }
+
+    fn providers_mut(&mut self) -> &mut ProviderSet {
+        self.providers
+            .as_mut()
+            .expect("provider set guard already committed")
+    }
+
+    fn commit(mut self) {
+        self.restore();
+    }
+
+    fn restore(&mut self) {
+        let Some(providers) = self.providers.take() else {
+            return;
+        };
+        *self.slot.lock().expect("provider set lock poisoned") = Some(providers);
+    }
+}
+
+impl Drop for ProviderSetSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 struct PeerLink {
     peer_fp: String,
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
-    providers: Mutex<ProviderSet>,
+    providers: StdMutex<Option<ProviderSet>>,
     recovery_lock: Arc<Mutex<()>>,
 }
 
@@ -1998,7 +2500,7 @@ impl PeerLink {
             admission,
             outbound,
             pending_status: pending_status_queries(),
-            providers: Mutex::new(providers),
+            providers: StdMutex::new(Some(providers)),
             recovery_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -2020,6 +2522,81 @@ impl PeerLink {
         self.session.enter_dormant(deadline, queue_capacity)
     }
 
+    #[cfg(test)]
+    fn with_provider_set(&self, apply: impl FnOnce(&ProviderSet)) {
+        let providers = self.providers.lock().expect("provider set lock poisoned");
+        apply(
+            providers
+                .as_ref()
+                .expect("provider set missing before test configuration"),
+        );
+    }
+
+    #[cfg(test)]
+    fn set_provider_attachment_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        self.with_provider_set(|providers| {
+            *providers
+                .after_provider_attached
+                .lock()
+                .expect("provider attachment hook lock poisoned") =
+                Some(TestStageWait { entered, release });
+        });
+    }
+
+    #[cfg(test)]
+    fn set_provider_drain_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        self.with_provider_set(|providers| {
+            *providers
+                .after_provider_drain_started
+                .lock()
+                .expect("provider drain hook lock poisoned") =
+                Some(TestStageWait { entered, release });
+        });
+    }
+
+    #[cfg(test)]
+    fn enable_fake_provider_spawn(&self) {
+        self.with_provider_set(|providers| {
+            providers
+                .fake_provider_spawn
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[cfg(test)]
+    fn provider_registration_attempts(&self) -> usize {
+        let mut attempts = 0;
+        self.with_provider_set(|providers| {
+            attempts = providers
+                .registration_attempts
+                .load(std::sync::atomic::Ordering::Relaxed);
+        });
+        attempts
+    }
+
+    async fn reconcile_providers(&self, generation: u64, modules: Vec<RemoteModule>) {
+        let mut providers = ProviderSetSlotGuard::take(&self.providers);
+        providers
+            .providers_mut()
+            .reconcile(generation, modules)
+            .await;
+        providers.commit();
+    }
+
+    async fn teardown_providers(&self) {
+        let mut providers = ProviderSetSlotGuard::take(&self.providers);
+        providers.providers_mut().teardown_all().await;
+        providers.commit();
+    }
+
     async fn teardown_reachable_close(&self) {
         self.admission.down("peer session closed");
         self.session.clear();
@@ -2039,7 +2616,7 @@ impl PeerLink {
         }
         drop(pending);
         self.pending_status.lock().await.clear();
-        self.providers.lock().await.teardown_all().await;
+        self.teardown_providers().await;
     }
 }
 
@@ -2050,6 +2627,10 @@ struct ConnectionManager {
     live_offers: Vec<Candidate>,
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
+    #[cfg(test)]
+    before_hello: StdMutex<Option<TestStageWait>>,
+    #[cfg(test)]
+    before_recovery: StdMutex<Option<TestStageWait>>,
 }
 
 fn link_has_live_session_without_manager_owner(
@@ -2075,6 +2656,58 @@ impl ConnectionManager {
             live_offers: Vec::new(),
             winning_transport: None,
             has_connected_before: false,
+            #[cfg(test)]
+            before_hello: StdMutex::new(None),
+            #[cfg(test)]
+            before_recovery: StdMutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_hello_wait(&self, entered: oneshot::Sender<()>, release: oneshot::Receiver<()>) {
+        *self
+            .before_hello
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestStageWait { entered, release });
+    }
+
+    #[cfg(test)]
+    async fn wait_before_hello(&self) {
+        let wait = self
+            .before_hello
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_recovery_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        *self
+            .before_recovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestStageWait { entered, release });
+    }
+
+    #[cfg(test)]
+    async fn wait_before_recovery(&self) {
+        let wait = self
+            .before_recovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
         }
     }
 
@@ -2090,7 +2723,7 @@ impl ConnectionManager {
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
-            if Self::is_tombstoned(&self.runtime.shared.store, peer) {
+            if Self::is_tombstoned(&self.runtime.shared.store, peer, &self.runtime.admission) {
                 self.close_active_for_tombstone(&mut active, &mut dormant)
                     .await;
                 self.runtime
@@ -2226,7 +2859,10 @@ impl ConnectionManager {
         &self.runtime.peer
     }
 
-    fn is_tombstoned(store: &FedStore, peer: &Peer) -> bool {
+    fn is_tombstoned(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> bool {
+        if admission.is_tombstoned() {
+            return true;
+        }
         match store.rdv_is_tombstoned(peer.public_key) {
             Ok(tombstoned) => tombstoned,
             Err(e) => {
@@ -2415,9 +3051,19 @@ impl ConnectionManager {
         dormant: DormantPeerState,
         raw: RawConnection,
     ) -> DormantTransition {
-        let Some(prepared) = self.prepare_session(raw).await else {
-            return DormantTransition::Remain(dormant);
-        };
+        let prepared =
+            match tokio::time::timeout_at(dormant.deadline.into(), self.prepare_session(raw)).await
+            {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) if Instant::now() < dormant.deadline => {
+                    return DormantTransition::Remain(dormant);
+                }
+                Ok(None) | Err(_) => {
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    return DormantTransition::Cleared;
+                }
+            };
         self.promote_dormant(dormant, prepared).await
     }
 
@@ -2426,32 +3072,65 @@ impl ConnectionManager {
         dormant: DormantPeerState,
         prepared: PreparedSession,
     ) -> DormantTransition {
+        if Instant::now() >= dormant.deadline {
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return DormantTransition::Cleared;
+        }
+
         match dormant_reconnect_recovery_mode(
             &dormant.negotiated.peer_ledger_epoch,
             &prepared.negotiated,
         ) {
-            ActivationRecovery::SynchronousDormant => match self
-                .activate_prepared_with_recovery(prepared, ActivationRecovery::SynchronousDormant)
-                .await
-            {
-                Some(active) => DormantTransition::Promoted(active),
-                None => DormantTransition::Remain(dormant),
-            },
+            ActivationRecovery::SynchronousDormant => {
+                let active = self
+                    .activate_prepared_with_recovery(
+                        prepared,
+                        ActivationRecovery::SynchronousDormant,
+                        Some(dormant.deadline),
+                    )
+                    .await;
+                if Instant::now() >= dormant.deadline {
+                    if let Some(active) = active {
+                        active.task.abort();
+                        let _ = active.task.await;
+                    }
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    DormantTransition::Cleared
+                } else {
+                    match active {
+                        Some(active) => DormantTransition::Promoted(active),
+                        None => DormantTransition::Remain(dormant),
+                    }
+                }
+            }
             ActivationRecovery::SynchronousReconnect => {
                 log::warn!(
                     "peer {} changed ledger epoch during dormant reconnect; settling old rows before activation",
                     self.peer().name
                 );
                 self.link.teardown_reachable_close().await;
-                match self
+                let active = self
                     .activate_prepared_with_recovery(
                         prepared,
                         ActivationRecovery::SynchronousReconnect,
+                        Some(dormant.deadline),
                     )
-                    .await
-                {
-                    Some(active) => DormantTransition::Promoted(active),
-                    None => DormantTransition::Cleared,
+                    .await;
+                if Instant::now() >= dormant.deadline {
+                    if let Some(active) = active {
+                        active.task.abort();
+                        let _ = active.task.await;
+                    }
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    DormantTransition::Cleared
+                } else {
+                    match active {
+                        Some(active) => DormantTransition::Promoted(active),
+                        None => DormantTransition::Cleared,
+                    }
                 }
             }
             ActivationRecovery::Background => {
@@ -2738,7 +3417,7 @@ impl ConnectionManager {
 
     async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let peer = self.peer();
-        if Self::is_tombstoned(&self.runtime.shared.store, peer) {
+        if Self::is_tombstoned(&self.runtime.shared.store, peer, &self.runtime.admission) {
             return None;
         }
         let ours = HelloParams {
@@ -2755,6 +3434,8 @@ impl ConnectionManager {
             connection_attempt_id: raw.local_attempt_id.clone(),
         };
 
+        #[cfg(test)]
+        self.wait_before_hello().await;
         let negotiated = match exchange_hello(&mut raw.stream, &mut raw.noise, &ours).await {
             Ok(n) => n,
             Err(e) => {
@@ -2889,7 +3570,7 @@ impl ConnectionManager {
             sentinel_present,
             self.link.admission.obligations_clear(),
         );
-        self.activate_prepared_with_recovery(prepared, recovery)
+        self.activate_prepared_with_recovery(prepared, recovery, None)
             .await
     }
 
@@ -2897,6 +3578,7 @@ impl ConnectionManager {
         &mut self,
         prepared: PreparedSession,
         recovery: ActivationRecovery,
+        activation_deadline: Option<Instant>,
     ) -> Option<ActivePeerSession> {
         let peer = self.peer();
         let peer_fp = peer.public_key.fingerprint();
@@ -3007,8 +3689,22 @@ impl ConnectionManager {
 
         let reconciliation = match recovery {
             ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
-                self.recovery_barrier(&peer_fp, &negotiated, Some(handle.clone()))
-                    .await
+                let recovery =
+                    self.synchronous_recovery_barrier(&peer_fp, &negotiated, handle.clone());
+                match activation_deadline {
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(deadline.into(), recovery).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                task.abort();
+                                let _ = task.await;
+                                driver_abort.abort();
+                                return None;
+                            }
+                        }
+                    }
+                    None => recovery.await,
+                }
             }
             ActivationRecovery::Background => {
                 self.recovery_barrier(&peer_fp, &negotiated, None).await
@@ -3027,11 +3723,19 @@ impl ConnectionManager {
             let _ = handle.bye("fed_recovery_incomplete").await;
             self.link.admission.close("session recovery incomplete");
             task.abort();
+            let _ = task.await;
+            driver_abort.abort();
+            return None;
+        }
+        if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            task.abort();
+            let _ = task.await;
             driver_abort.abort();
             return None;
         }
         if !self.link.activate_session(admission_generation).await {
             task.abort();
+            let _ = task.await;
             driver_abort.abort();
             return None;
         }
@@ -3053,6 +3757,18 @@ impl ConnectionManager {
             carrier,
             negotiated,
         })
+    }
+
+    async fn synchronous_recovery_barrier(
+        &self,
+        peer_fp: &str,
+        negotiated: &NegotiatedSession,
+        handle: SessionHandle,
+    ) -> ReconcileResult {
+        #[cfg(test)]
+        self.wait_before_recovery().await;
+        self.recovery_barrier(peer_fp, negotiated, Some(handle))
+            .await
     }
 
     async fn recovery_barrier(
@@ -3885,12 +4601,7 @@ impl PeerSession {
             }
             FedHeader::Catalog { generation } => match translate_snapshot(&frame.body) {
                 Ok(modules) => {
-                    self.link
-                        .providers
-                        .lock()
-                        .await
-                        .reconcile(generation, modules)
-                        .await;
+                    self.link.reconcile_providers(generation, modules).await;
                 }
                 Err(e) => {
                     log::warn!("peer snapshot rejected: {e}");
@@ -4084,13 +4795,147 @@ struct ProviderSet {
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
+    #[cfg(test)]
+    after_provider_attached: StdMutex<Option<TestStageWait>>,
+    #[cfg(test)]
+    after_provider_drain_started: StdMutex<Option<TestStageWait>>,
+    #[cfg(test)]
+    fake_provider_spawn: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    registration_attempts: std::sync::atomic::AtomicUsize,
+}
+
+struct RemovedProviderGuard {
+    admission: Arc<PeerAdmission>,
+    generation: u64,
+    armed: bool,
+}
+
+impl RemovedProviderGuard {
+    fn new(admission: Arc<PeerAdmission>, generation: u64) -> Self {
+        Self {
+            admission,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemovedProviderGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.admission.force_cancel_provider(self.generation);
+            defer_provider_replacement(Arc::clone(&self.admission), self.generation);
+        }
+    }
+}
+
+struct ProviderRegistrationGuard {
+    admission: Arc<PeerAdmission>,
+    generation: u64,
+    task_abort: Option<tokio::task::AbortHandle>,
+    committed: bool,
+}
+
+impl ProviderRegistrationGuard {
+    fn new(admission: Arc<PeerAdmission>, generation: u64) -> Self {
+        Self {
+            admission,
+            generation,
+            task_abort: None,
+            committed: false,
+        }
+    }
+
+    fn attach_task(&mut self, task: &tokio::task::JoinHandle<()>) {
+        self.task_abort = Some(task.abort_handle());
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ProviderRegistrationGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(task_abort) = self.task_abort.take() {
+                self.admission.freeze_provider(self.generation);
+                self.admission.force_cancel_provider(self.generation);
+                task_abort.abort();
+                defer_provider_replacement(Arc::clone(&self.admission), self.generation);
+            } else {
+                self.admission.abandon_provider(self.generation);
+            }
+        }
+    }
+}
+
+struct SpawnedProvider {
+    entry: ProviderEntry,
+    registration: ProviderRegistrationGuard,
+}
+
+struct ProviderTaskTermination {
+    admission: Arc<PeerAdmission>,
+    generation: u64,
+}
+
+impl Drop for ProviderTaskTermination {
+    fn drop(&mut self) {
+        self.admission.provider_task_terminated(self.generation);
+    }
+}
+
+struct ProviderServeTask<F> {
+    inner: Option<std::pin::Pin<Box<F>>>,
+    termination: Option<ProviderTaskTermination>,
+}
+
+impl<F> ProviderServeTask<F> {
+    fn new(inner: F, termination: ProviderTaskTermination) -> Self {
+        Self {
+            inner: Some(Box::pin(inner)),
+            termination: Some(termination),
+        }
+    }
+}
+
+impl<F: std::future::Future<Output = ()>> std::future::Future for ProviderServeTask<F> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.inner
+            .as_mut()
+            .expect("provider task polled after completion")
+            .as_mut()
+            .poll(context)
+    }
+}
+
+impl<F> Drop for ProviderServeTask<F> {
+    fn drop(&mut self) {
+        // Drop the serve future before acknowledging termination to the authority.
+        self.inner.take();
+        self.termination.take();
+    }
 }
 
 struct ProviderEntry {
     modules_hash: u64,
-    handle: ModuleHandle,
+    handle: Option<ModuleHandle>,
     task: tokio::task::JoinHandle<()>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
+    tool_modes: HashMap<String, WireExecutionMode>,
+    ops_modes: HashMap<String, WireOpKind>,
+    authority_generation: u64,
 }
 
 impl ProviderSet {
@@ -4115,6 +4960,40 @@ impl ProviderSet {
             mutating_lane,
             last_applied_generation: None,
             providers: HashMap::new(),
+            #[cfg(test)]
+            after_provider_attached: StdMutex::new(None),
+            #[cfg(test)]
+            after_provider_drain_started: StdMutex::new(None),
+            #[cfg(test)]
+            fake_provider_spawn: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            registration_attempts: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    async fn wait_after_provider_attached(&self) {
+        let wait = self
+            .after_provider_attached
+            .lock()
+            .expect("provider attachment hook lock poisoned")
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
+
+    #[cfg(test)]
+    async fn wait_after_provider_drain_started(&self) {
+        let wait = self
+            .after_provider_drain_started
+            .lock()
+            .expect("provider drain hook lock poisoned")
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
         }
     }
 
@@ -4125,8 +5004,7 @@ impl ProviderSet {
                 return; // stale snapshot: ignored silently (§7.1)
             }
         }
-        self.last_applied_generation = Some(generation);
-
+        let mut reconciliation_succeeded = true;
         let incoming: HashMap<String, &RemoteModule> = modules
             .iter()
             .filter(|module| reexportable(self.peer_verified, module))
@@ -4141,23 +5019,52 @@ impl ProviderSet {
             .cloned()
             .collect();
         for id in removed {
-            if let Some(entry) = self.providers.remove(&id) {
-                entry.task.abort();
-                log::info!(
-                    "re-export fed:{}:{id} withdrawn (module gone)",
-                    self.fingerprint
-                );
-            }
+            let generation = self.providers[&id].authority_generation;
+            let handoff = RemovedProviderGuard::new(Arc::clone(&self.admission), generation);
+            let entry = self
+                .providers
+                .remove(&id)
+                .expect("removed provider must still be present");
+            self.drain_provider(&id, entry, "module gone").await;
+            handoff.commit();
+            log::info!(
+                "re-export fed:{}:{id} withdrawn (module gone)",
+                self.fingerprint
+            );
         }
 
         for (id, module) in incoming {
             let hash = module_hash(module);
             match self.providers.get(&id) {
-                Some(entry) if entry.modules_hash == hash => continue, // unchanged
-                Some(entry) if module.concurrency == entry.concurrency => {
-                    // provides changed, concurrency same → P1 catalog.update
+                Some(entry)
+                    if provider_snapshot_unchanged(
+                        entry.modules_hash,
+                        &entry.tool_modes,
+                        &entry.ops_modes,
+                        hash,
+                        module,
+                    ) =>
+                {
+                    continue;
+                }
+                Some(entry)
+                    if module.concurrency == entry.concurrency
+                        && provider_modes_unchanged(
+                            &entry.tool_modes,
+                            &entry.ops_modes,
+                            module,
+                        ) =>
+                {
+                    // Mutable descriptions/schema can update in place only while every
+                    // captured tool and management-operation mutability stays unchanged.
                     let provides = reexport_manifest(&self.fingerprint, module).provides;
-                    match entry.handle.catalog_update(provides).await {
+                    match entry
+                        .handle
+                        .as_ref()
+                        .expect("registered provider must have a module handle")
+                        .catalog_update(provides)
+                        .await
+                    {
                         Ok(()) => {
                             self.providers.get_mut(&id).unwrap().modules_hash = hash;
                             continue;
@@ -4173,21 +5080,46 @@ impl ProviderSet {
                 }
                 _ => {}
             }
-            // New module, frozen-field change, or update failure: (re)connect.
-            if let Some(old) = self.providers.remove(&id) {
-                old.task.abort();
+            // New module, frozen-field change, mutability reclassification, or
+            // update failure: freeze the old generation before re-registering.
+            if let Some(generation) = self
+                .providers
+                .get(&id)
+                .map(|entry| entry.authority_generation)
+            {
+                let handoff = RemovedProviderGuard::new(Arc::clone(&self.admission), generation);
+                let old = self
+                    .providers
+                    .remove(&id)
+                    .expect("replacement provider must still be present");
+                let drained = self
+                    .drain_provider(&id, old, "catalog re-registration")
+                    .await;
+                handoff.commit();
+                if !drained {
+                    log::warn!(
+                        "re-export fed:{}:{id} remains deferred until old-generation recovery quiesces",
+                        self.fingerprint
+                    );
+                    continue;
+                }
             }
             match self.spawn_provider(&id, module).await {
-                Ok(entry) => {
-                    self.providers.insert(id, entry);
+                Ok(spawned) => {
+                    self.providers.insert(id, spawned.entry);
+                    spawned.registration.commit();
                 }
                 Err(e) => {
+                    reconciliation_succeeded = false;
                     log::error!(
                         "re-export provider fed:{}:{id} failed to register: {e}",
                         self.fingerprint
                     );
                 }
             }
+        }
+        if reconciliation_succeeded {
+            self.last_applied_generation = Some(generation);
         }
     }
 
@@ -4196,24 +5128,18 @@ impl ProviderSet {
         &self,
         remote_id: &str,
         module: &RemoteModule,
-    ) -> Result<ProviderEntry, subc_client_rs::SubcModuleError> {
+    ) -> Result<SpawnedProvider, String> {
         let manifest = reexport_manifest(&self.fingerprint, module);
-        let tool_modes = module
-            .tools
-            .iter()
-            .map(|tool| (tool.name.clone(), tool.execution_mode))
-            .collect();
-        let ops_modes = module
-            .management
-            .as_ref()
-            .map(|management| {
-                management
-                    .operations
-                    .iter()
-                    .map(|operation| (operation.name.clone(), operation.kind))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (tool_modes, ops_modes) = provider_modes(module);
+        let authority_generation = self.admission.register_provider();
+        #[cfg(test)]
+        self.registration_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut registration =
+            ProviderRegistrationGuard::new(Arc::clone(&self.admission), authority_generation);
+        if !self.admission.activate_provider(authority_generation) {
+            return Err("peer authority refused provider activation".to_string());
+        }
         let surface_kind = if module.tools.is_empty() {
             CallSurfaceKind::Management
         } else {
@@ -4226,6 +5152,35 @@ impl ProviderSet {
             CallSurfaceKind::Tool
         };
 
+        #[cfg(test)]
+        if self
+            .fake_provider_spawn
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let termination = ProviderTaskTermination {
+                admission: Arc::clone(&self.admission),
+                generation: authority_generation,
+            };
+            let task = tokio::spawn(ProviderServeTask::new(
+                std::future::pending::<()>(),
+                termination,
+            ));
+            registration.attach_task(&task);
+            self.wait_after_provider_attached().await;
+            return Ok(SpawnedProvider {
+                entry: ProviderEntry {
+                    modules_hash: module_hash(module),
+                    handle: None,
+                    task,
+                    concurrency: module.concurrency,
+                    tool_modes,
+                    ops_modes,
+                    authority_generation,
+                },
+                registration,
+            });
+        }
+
         let handler = ReexportHandler {
             session: self.session.clone(),
             admission: Arc::clone(&self.admission),
@@ -4236,31 +5191,93 @@ impl ProviderSet {
             peer_fp: self.fingerprint.clone(),
             remote_module: remote_id.to_string(),
             surface_kind,
-            tool_modes,
-            ops_modes,
+            tool_modes: tool_modes.clone(),
+            ops_modes: ops_modes.clone(),
             mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
+            provider_generation: authority_generation,
         };
 
         let (handle, serve_future) =
-            serve_with_handle(&self.shared.connection_file, manifest, handler).await?;
-        let task = tokio::spawn(async move {
-            if let Err(e) = serve_future.await {
-                log::warn!("re-export provider serve loop ended: {e}");
-            }
-        });
+            match serve_with_handle(&self.shared.connection_file, manifest, handler).await {
+                Ok(provider) => provider,
+                Err(error) => return Err(error.to_string()),
+            };
+        let termination = ProviderTaskTermination {
+            admission: Arc::clone(&self.admission),
+            generation: authority_generation,
+        };
+        let task = tokio::spawn(ProviderServeTask::new(
+            async move {
+                if let Err(e) = serve_future.await {
+                    log::warn!("re-export provider serve loop ended: {e}");
+                }
+            },
+            termination,
+        ));
+        registration.attach_task(&task);
+        #[cfg(test)]
+        self.wait_after_provider_attached().await;
         log::info!("re-export fed:{}:{remote_id} registered", self.fingerprint);
-        Ok(ProviderEntry {
-            modules_hash: module_hash(module),
-            handle,
-            task,
-            concurrency: module.concurrency,
+        Ok(SpawnedProvider {
+            entry: ProviderEntry {
+                modules_hash: module_hash(module),
+                handle: Some(handle),
+                task,
+                concurrency: module.concurrency,
+                tool_modes,
+                ops_modes,
+                authority_generation,
+            },
+            registration,
         })
+    }
+
+    async fn drain_provider(&self, remote_id: &str, entry: ProviderEntry, reason: &str) -> bool {
+        let generation = entry.authority_generation;
+        let graceful_deadline = Instant::now() + PROVIDER_DRAIN_DEADLINE;
+        self.admission.freeze_provider(generation);
+
+        // Freeze time anchors the absolute drain deadline. Task abort is only a
+        // request; the task-owned Drop acknowledgement records actual teardown.
+        drop(entry.handle);
+        entry.task.abort();
+        drop(entry.task);
+        #[cfg(test)]
+        self.wait_after_provider_drain_started().await;
+        let force_cancelled = drain_provider_requests(
+            &self.admission,
+            generation,
+            graceful_deadline,
+            PROVIDER_FORCE_CANCEL_SETTLE_BUDGET,
+        )
+        .await;
+        if force_cancelled.is_none() {
+            defer_provider_replacement(Arc::clone(&self.admission), generation);
+            return false;
+        }
+        if force_cancelled == Some(true) {
+            log::warn!(
+                "re-export fed:{}:{remote_id} drain deadline elapsed during {reason}; accepted handlers were force-cancelled",
+                self.fingerprint
+            );
+        }
+        self.admission.retire_provider(generation)
     }
 
     async fn teardown_all(&mut self) {
         for (id, entry) in self.providers.drain() {
+            let generation = entry.authority_generation;
+            self.admission.freeze_provider(generation);
+            self.admission.force_cancel_provider(generation);
             entry.task.abort();
+            drop(entry.task);
+            drop(entry.handle);
+            let admission = Arc::clone(&self.admission);
+            tokio::spawn(async move {
+                admission.wait_provider_fully_quiescent(generation).await;
+                let _ = admission.retire_provider(generation);
+            });
             log::info!(
                 "re-export fed:{}:{id} torn down (session loss)",
                 self.fingerprint
@@ -4268,6 +5285,102 @@ impl ProviderSet {
         }
         self.last_applied_generation = None;
     }
+}
+
+#[cfg(test)]
+async fn drain_provider_generation(
+    admission: &Arc<PeerAdmission>,
+    generation: u64,
+    task: tokio::task::JoinHandle<()>,
+    graceful_deadline: Instant,
+    forced_budget: Duration,
+) -> Option<bool> {
+    task.abort();
+    drop(task);
+    drain_provider_requests(admission, generation, graceful_deadline, forced_budget).await
+}
+
+/// Wait for accepted handlers and mutation guards to drain. `None` means a
+/// force-cancel request did not reach observable quiescence within the bounded
+/// acknowledgement budget, so the caller must defer fresh-provider exposure.
+fn defer_provider_replacement(admission: Arc<PeerAdmission>, generation: u64) {
+    tokio::spawn(async move {
+        admission.wait_provider_fully_quiescent(generation).await;
+        if admission.retire_provider(generation) {
+            // Fence only after retirement. The next session's catalog replay can
+            // then activate instead of being consumed by the draining generation.
+            admission.close("provider drain quiesced; catalog replay required");
+        }
+    });
+}
+
+async fn drain_provider_requests(
+    admission: &Arc<PeerAdmission>,
+    generation: u64,
+    graceful_deadline: Instant,
+    forced_budget: Duration,
+) -> Option<bool> {
+    if tokio::time::timeout_at(
+        graceful_deadline.into(),
+        admission.wait_provider_fully_quiescent(generation),
+    )
+    .await
+    .is_ok()
+    {
+        return Some(false);
+    }
+    admission.force_cancel_provider(generation);
+    tokio::time::timeout(
+        forced_budget,
+        admission.wait_provider_fully_quiescent(generation),
+    )
+    .await
+    .ok()
+    .map(|()| true)
+}
+
+fn provider_modes(
+    module: &RemoteModule,
+) -> (
+    HashMap<String, WireExecutionMode>,
+    HashMap<String, WireOpKind>,
+) {
+    let tool_modes = module
+        .tools
+        .iter()
+        .map(|tool| (tool.name.clone(), tool.execution_mode))
+        .collect();
+    let ops_modes = module
+        .management
+        .as_ref()
+        .map(|management| {
+            management
+                .operations
+                .iter()
+                .map(|operation| (operation.name.clone(), operation.kind))
+                .collect()
+        })
+        .unwrap_or_default();
+    (tool_modes, ops_modes)
+}
+
+fn provider_snapshot_unchanged(
+    old_hash: u64,
+    old_tool_modes: &HashMap<String, WireExecutionMode>,
+    old_ops_modes: &HashMap<String, WireOpKind>,
+    new_hash: u64,
+    module: &RemoteModule,
+) -> bool {
+    old_hash == new_hash && provider_modes_unchanged(old_tool_modes, old_ops_modes, module)
+}
+
+fn provider_modes_unchanged(
+    old_tool_modes: &HashMap<String, WireExecutionMode>,
+    old_ops_modes: &HashMap<String, WireOpKind>,
+    module: &RemoteModule,
+) -> bool {
+    let (tool_modes, ops_modes) = provider_modes(module);
+    *old_tool_modes == tool_modes && *old_ops_modes == ops_modes
 }
 
 fn module_hash(module: &RemoteModule) -> u64 {
@@ -4316,20 +5429,33 @@ struct ReexportHandler {
     ops_modes: HashMap<String, WireOpKind>,
     mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
+    provider_generation: u64,
 }
 
 impl ReexportHandler {
+    #[cfg(test)]
     async fn handle_request(
         &self,
         cancellation: CancellationToken,
         body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        self.handle_request_with_provider(cancellation, body, None, None)
+            .await
+    }
+
+    async fn handle_request_with_provider(
+        &self,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+        provider_generation: Option<u64>,
+        provider_facts: Option<SessionFacts>,
     ) -> subc_client_rs::HandlerOutcome {
         let (call_name, mutating) = self.origin_call_mutability(&body);
         let mut mutation = if mutating {
             self.session.notify_demand();
             match self
                 .admission
-                .begin_mutation(Arc::clone(&self.mutating_lane))
+                .begin_mutation(Arc::clone(&self.mutating_lane), provider_generation)
                 .await
             {
                 Ok(admission) => Some(admission),
@@ -4358,6 +5484,7 @@ impl ReexportHandler {
         let facts = mutation
             .as_ref()
             .map(|admission| admission.facts.clone())
+            .or(provider_facts)
             .or_else(|| self.admission.pure_facts());
         let Some(facts) = facts else {
             if let Some(admission) = mutation.as_mut() {
@@ -4618,6 +5745,34 @@ impl ReexportHandler {
         }
     }
 
+    async fn handle_provider_request(
+        &self,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "re-export provider generation is not active".to_string(),
+            };
+        };
+        let force_cancel = permit.force_cancel.clone();
+        let facts = permit.facts.clone();
+        tokio::select! {
+            biased;
+            () = force_cancel.cancelled() => subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "re-export provider generation was force-cancelled during drain".to_string(),
+            },
+            outcome = self.handle_request_with_provider(
+                cancellation,
+                body,
+                Some(permit.provider_generation),
+                Some(facts),
+            ) => outcome,
+        }
+    }
+
     fn origin_call_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
         let name_field = match self.surface_kind {
             CallSurfaceKind::Tool => "name",
@@ -4856,7 +6011,8 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_request(ctx.cancellation_token(), body).await
+        self.handle_provider_request(ctx.cancellation_token(), body)
+            .await
     }
 }
 
@@ -5363,7 +6519,18 @@ mod tests {
                 ops_modes: HashMap::new(),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
+                provider_generation: 0,
             })
+        }
+
+        fn provider_handler(&self, deadline_ms: u64) -> Arc<ReexportHandler> {
+            let generation = self.admission.register_provider();
+            assert!(self.admission.activate_provider(generation));
+            let mut handler = self.handler(true, deadline_ms);
+            Arc::get_mut(&mut handler)
+                .expect("new handler has one owner")
+                .provider_generation = generation;
+            handler
         }
 
         fn management_handler(
@@ -5388,6 +6555,7 @@ mod tests {
                 ]),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
+                provider_generation: 0,
             })
         }
 
@@ -5696,9 +6864,13 @@ mod tests {
             issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
         };
         let store = Arc::clone(&harness.store);
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let shutdown = CancellationToken::new();
         let apply = tokio::spawn({
             let peers = Arc::clone(&peers);
-            async move { apply_tombstone_inner(&store, &peers, &record).await }
+            let router = router.clone();
+            let shutdown = shutdown.clone();
+            async move { apply_tombstone_inner(&store, &peers, &router, &shutdown, &record).await }
         });
         timeout(Duration::from_secs(1), async {
             while !harness
@@ -5736,6 +6908,164 @@ mod tests {
         harness.cleanup();
     }
 
+    async fn run_peer_insert_tombstone_race(fail_append: bool) {
+        let root = temp_dir("peer-insert-tombstone-race");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let profile = Profile::parse(
+            r#"{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "peers": []
+            }"#,
+            local_key.public(),
+        )
+        .unwrap();
+        let shutdown = CancellationToken::new();
+        let health = Arc::new(HealthState::default());
+        let shared = Arc::new(Shared {
+            keypair: local_key,
+            profile,
+            store: Arc::clone(&store),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-test".to_string(),
+            health,
+            shutdown: shutdown.clone(),
+        });
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let control = RendezvousRuntime::new(shared, router.clone());
+        let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let record = LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.public_key.to_hex(),
+            enrollment_id: "insert-race".to_string(),
+            generation: fed_core::rdv::DecimalString::new("3").unwrap(),
+            issued_at_ms: fed_core::rdv::DecimalString::new("3").unwrap(),
+        };
+        if fail_append {
+            store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        control.set_before_peer_insert_hook(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let add = tokio::task::spawn_blocking({
+            let control = control.clone();
+            move || control.add_peer_runtime(peer)
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        apply_tombstone_inner(&store, &control.peers, &router, &shutdown, &record).await;
+        assert_eq!(
+            store
+                .rdv_is_tombstoned(PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap())
+                .unwrap(),
+            !fail_append,
+            "test setup must exercise the selected append disposition"
+        );
+        release_tx.send(()).unwrap();
+
+        let runtime = add.await.unwrap();
+        assert!(
+            runtime.admission.is_tombstoned(),
+            "post-insert checks must revoke an admission created during publication"
+        );
+        shutdown.cancel();
+        drop(runtime);
+        drop(control);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_insert_rechecks_transient_tombstone_after_failed_append() {
+        run_peer_insert_tombstone_race(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_insert_rechecks_durable_tombstone_after_successful_append() {
+        run_peer_insert_tombstone_race(false).await;
+    }
+
+    #[tokio::test]
+    async fn tombstone_append_failure_refuses_immediately_and_retry_persists_the_row() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let peers = Arc::new(StdMutex::new(HashMap::from([(
+            harness.peer_public,
+            RendezvousPeerEntry {
+                peer: Arc::new(peer_for_tombstone_test(harness.peer_public)),
+                admission: Arc::clone(&harness.admission),
+                control: PeerControlHandle { tx: control_tx },
+            },
+        )])));
+        let record = LocalTombstoneRecord {
+            x25519_pubkey_hex: harness.peer_public.to_hex(),
+            enrollment_id: "append-failure".to_string(),
+            generation: fed_core::rdv::DecimalString::new("2").unwrap(),
+            issued_at_ms: fed_core::rdv::DecimalString::new("2").unwrap(),
+        };
+        let router = AcceptRouter::new(Arc::clone(&harness.store));
+        let shutdown = CancellationToken::new();
+        harness
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::RdvAppendTombstone);
+
+        apply_tombstone_inner(&harness.store, &peers, &router, &shutdown, &record).await;
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(PeerControl::Tombstone)
+        ));
+        assert!(
+            !harness
+                .store
+                .rdv_is_tombstoned(harness.peer_public)
+                .unwrap(),
+            "the injected first append must leave no durable tombstone"
+        );
+        assert!(router.transiently_tombstoned(harness.peer_public));
+        assert!(
+            harness.admission.is_tombstoned(),
+            "the peer authority must be revoked before the failed append returns"
+        );
+        let outcome = harness
+            .handler(true, 30_000)
+            .handle_request(CancellationToken::new(), call_body("mutate"))
+            .await;
+        assert_eq!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_tombstoned".to_string(),
+                message: "peer admission was revoked".to_string(),
+            },
+            "a failed tombstone write must still revoke mutation admission"
+        );
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if harness
+                    .store
+                    .rdv_is_tombstoned(harness.peer_public)
+                    .unwrap()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bounded-backoff retry did not persist the tombstone");
+        assert!(!router.transiently_tombstoned(harness.peer_public));
+        harness.cleanup();
+    }
+
     #[test]
     fn connection_manager_tombstone_lookup_error_fails_closed() {
         let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
@@ -5747,7 +7077,7 @@ mod tests {
 
         // Invariant: a tombstone lookup error fails closed, so the peer is refused.
         assert!(
-            ConnectionManager::is_tombstoned(&store, &peer),
+            ConnectionManager::is_tombstoned(&store, &peer, &PeerAdmission::new()),
             "a lookup error must refuse a possibly-revoked peer"
         );
 
@@ -6921,6 +8251,313 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dormant_deadline_cancels_a_blocked_hello_and_partitions_promptly() {
+        let root = temp_dir("dormant-hello-deadline");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let local_public = local_key.public();
+        let peer_public = peer_key.public();
+        let raw_profile = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "peers": [{{
+                "name": "peer",
+                "public_key_hex": "{}",
+                "verified": true,
+                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "bind_identity": {{
+                  "project_root": ".",
+                  "harness": "fed-test",
+                  "session": "dormant-hello"
+                }}
+              }}]
+            }}"#,
+            peer_public.to_hex()
+        );
+        let profile = Profile::parse(&raw_profile, local_public).unwrap();
+        let peer = Arc::new(
+            Profile::parse(&raw_profile, local_public)
+                .unwrap()
+                .peers
+                .into_iter()
+                .next()
+                .unwrap(),
+        );
+        let health = Arc::new(HealthState::default());
+        let shutdown = CancellationToken::new();
+        let shared = Arc::new(Shared {
+            keypair: Arc::clone(&local_key),
+            profile,
+            store: Arc::clone(&store),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-test".to_string(),
+            health: Arc::clone(&health),
+            shutdown: shutdown.clone(),
+        });
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let mut manager = ConnectionManager::new(PeerRuntime {
+            shared,
+            peer,
+            admission: PeerAdmission::new_for_peer(Arc::clone(&health), "peer".to_string()),
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        });
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let noise = respond(&mut stream, &peer_key, &[local_public])
+                .await
+                .unwrap();
+            (stream, noise)
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let noise = initiate(&mut stream, &local_key, peer_public)
+                .await
+                .unwrap();
+            (stream, noise)
+        };
+        let ((stream, noise), peer_side) = tokio::join!(dial, accept);
+        let peer_hold = tokio::spawn(async move {
+            let _peer_side = peer_side;
+            std::future::pending::<()>().await;
+        });
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let dormant = DormantPeerState {
+            since: Instant::now(),
+            deadline,
+            negotiated: NegotiatedSession {
+                version: 4,
+                peer_max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                peer_max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+                peer_keepalive_interval_ms: 1_000,
+                peer_incarnation: INC_B.to_string(),
+                peer_ledger_epoch: "peer-ledger-epoch".to_string(),
+                peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
+                peer_connection_attempt_id: None,
+            },
+            demand_gate: manager.link.enter_dormant(deadline, 1),
+        };
+        let raw = RawConnection {
+            stream: Box::new(stream),
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        manager.set_before_hello_wait(entered_tx, release_rx);
+        let transition =
+            tokio::spawn(async move { manager.prepare_and_promote_dormant(dormant, raw).await });
+        entered_rx.await.unwrap();
+        let transition = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+            transition,
+        )
+        .await
+        .expect("blocked HELLO continuation did not stop at the grace deadline")
+        .unwrap();
+        assert!(matches!(transition, DormantTransition::Cleared));
+        assert_eq!(
+            health.snapshot()["peers"]["peer"]["tunnel"],
+            "closed:dormant_grace_elapsed"
+        );
+
+        peer_hold.abort();
+        shutdown.cancel();
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dormant_deadline_covers_recovery_and_prevents_late_install() {
+        let root = temp_dir("dormant-recovery-deadline");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let local_public = local_key.public();
+        let peer_public = peer_key.public();
+        let raw_profile = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "peers": [{{
+                "name": "peer",
+                "public_key_hex": "{}",
+                "verified": true,
+                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "bind_identity": {{
+                  "project_root": ".",
+                  "harness": "fed-test",
+                  "session": "dormant-deadline"
+                }}
+              }}]
+            }}"#,
+            peer_public.to_hex()
+        );
+        let profile = Profile::parse(&raw_profile, local_public).unwrap();
+        let peer = Arc::new(
+            Profile::parse(&raw_profile, local_public)
+                .unwrap()
+                .peers
+                .into_iter()
+                .next()
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer_hello = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
+        let local_hello = params(
+            "local",
+            "1777d7c4-4245-476a-b5b0-658f375c8df6",
+            &[FEATURE_EFFECTS_V1],
+            1_000,
+        );
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut noise = respond(&mut stream, &peer_key, &[local_public])
+                .await
+                .unwrap();
+            let negotiated = exchange_hello(&mut stream, &mut noise, &peer_hello)
+                .await
+                .unwrap();
+            (tokio::spawn(close_task_from_driver(
+                Box::new(stream),
+                noise,
+                negotiated,
+                peer_hello,
+            )),)
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut noise = initiate(&mut stream, &local_key, peer_public)
+                .await
+                .unwrap();
+            let negotiated = exchange_hello(&mut stream, &mut noise, &local_hello)
+                .await
+                .unwrap();
+            (stream, noise, negotiated)
+        };
+        let ((stream, noise, negotiated), (peer_task,)) = tokio::join!(dial, accept);
+
+        let health = Arc::new(HealthState::default());
+        let shutdown = CancellationToken::new();
+        let shared = Arc::new(Shared {
+            keypair: local_key,
+            profile,
+            store: Arc::clone(&store),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-test".to_string(),
+            health: Arc::clone(&health),
+            shutdown: shutdown.clone(),
+        });
+        let (accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let admission = PeerAdmission::new_for_peer(Arc::clone(&health), peer.name.clone());
+        let runtime = PeerRuntime {
+            shared,
+            peer,
+            admission,
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        };
+        let mut manager = ConnectionManager::new(runtime);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let demand_gate = manager.link.enter_dormant(deadline, 1);
+        let dormant = DormantPeerState {
+            since: Instant::now(),
+            deadline,
+            negotiated: negotiated.clone(),
+            demand_gate,
+        };
+        let prepared = PreparedSession {
+            stream: Box::new(stream),
+            noise,
+            negotiated,
+            ours: local_hello,
+            candidate: SessionCandidate {
+                is_rekey_replacement: false,
+                connection_attempt_id_hex: None,
+                initiator_pubkey: local_public,
+            },
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        manager.set_before_recovery_wait(entered_tx, release_rx);
+        let retained_link = Arc::clone(&manager.link);
+        let promotion =
+            tokio::spawn(async move { manager.promote_dormant(dormant, prepared).await });
+        entered_rx.await.unwrap();
+
+        let transition = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+            promotion,
+        )
+        .await
+        .expect("dormant recovery did not stop at the grace deadline")
+        .unwrap();
+        assert!(matches!(transition, DormantTransition::Cleared));
+        assert!(retained_link.session.current().is_none());
+        assert_eq!(
+            retained_link.session.install_count(),
+            0,
+            "an expired dormant continuation must never reach final session install"
+        );
+        let snapshot = health.snapshot();
+        assert_eq!(
+            snapshot["peers"]["peer"]["tunnel"],
+            "closed:dormant_grace_elapsed"
+        );
+
+        drop(accepted_tx);
+        drop(control_tx);
+        shutdown.cancel();
+        peer_task.abort();
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn dormant_send_registers_waiter_before_observing_the_link_state() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let link = PeerLinkHandle::new();
+        link.enter_dormant(Instant::now() + Duration::from_secs(2), 1);
+        link.set_after_snapshot_hook({
+            let link = link.clone();
+            let handle = harness.handle.clone();
+            move || link.install(handle)
+        });
+
+        link.send_with_deadline(outbound_catalog(302), Duration::from_millis(250))
+            .await
+            .expect("install notification between state-check and await must not be lost");
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::Catalog { generation: 302 }
+        ));
+        harness.cleanup();
+    }
+
     #[tokio::test]
     async fn dormant_peer_link_parks_demand_and_caps_queue() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -7434,6 +9071,356 @@ mod tests {
 
         first.cleanup();
         second.cleanup();
+    }
+
+    fn provider_reconcile_test_module() -> RemoteModule {
+        RemoteModule {
+            module_id: "registration-race".to_string(),
+            module_version: "1".to_string(),
+            concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
+            tools: vec![fed_core::catalog::RemoteTool {
+                name: "read".to_string(),
+                description: None,
+                execution_mode: WireExecutionMode::Pure,
+                schema: serde_json::json!({"type": "object"}),
+            }],
+            management: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_removed_provider_hands_generation_to_retirement() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let module = provider_reconcile_test_module();
+        link.reconcile_providers(1, vec![module.clone()]).await;
+        assert_eq!(harness.admission.provider_count(), 1);
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        link.set_provider_drain_wait(entered_tx, release_rx);
+        let removal = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.reconcile_providers(2, Vec::new()).await }
+        });
+        entered_rx.await.unwrap();
+        removal.abort();
+        assert!(removal.await.unwrap_err().is_cancelled());
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled removed generation was not retired");
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Draining),
+            0,
+            "cancelled removal must leave no draining generation behind"
+        );
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        link.reconcile_providers(2, vec![module]).await;
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1,
+            "the same-generation replay must activate the replacement"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn cancelled_attached_registration_retires_before_same_generation_replay() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let module = provider_reconcile_test_module();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        link.set_provider_attachment_wait(entered_tx, release_rx);
+        let first = tokio::spawn({
+            let link = Arc::clone(&link);
+            let module = module.clone();
+            async move { link.reconcile_providers(1, vec![module]).await }
+        });
+        entered_rx.await.unwrap();
+        let generation = harness
+            .admission
+            .latest_provider_generation()
+            .expect("attached registration must have an authority generation");
+        let permit = harness
+            .admission
+            .handler_permit(generation)
+            .expect("attached provider must admit a request");
+        let force_cancel = permit.force_cancel.clone();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(
+            force_cancel.is_cancelled(),
+            "cancelled attached registration must force-cancel accepted work"
+        );
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled attached registration was not retired");
+        assert_eq!(
+            link.providers
+                .lock()
+                .expect("provider set lock poisoned")
+                .as_ref()
+                .expect("provider set must be restored")
+                .last_applied_generation,
+            None,
+            "cancelled reconciliation must not consume the catalog generation"
+        );
+
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        link.reconcile_providers(1, vec![module]).await;
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1,
+            "the same-generation replay must activate after attached-work retirement"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn handled_spawn_failure_does_not_consume_catalog_generation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let module = provider_reconcile_test_module();
+
+        link.reconcile_providers(7, vec![module.clone()]).await;
+        assert_eq!(link.provider_registration_attempts(), 1);
+        assert_eq!(
+            link.providers
+                .lock()
+                .expect("provider set lock poisoned")
+                .as_ref()
+                .expect("provider set must remain installed")
+                .last_applied_generation,
+            None,
+            "handled provider registration failure must not consume its snapshot"
+        );
+        link.reconcile_providers(7, vec![module]).await;
+        assert_eq!(
+            link.provider_registration_attempts(),
+            2,
+            "the same catalog generation must retry after a handled spawn failure"
+        );
+        assert_eq!(harness.admission.provider_count(), 0);
+        harness.cleanup();
+    }
+
+    #[test]
+    fn mixed_management_mutability_flip_is_not_an_unchanged_provider_snapshot() {
+        fn mixed_module(kind: WireOpKind) -> RemoteModule {
+            RemoteModule {
+                module_id: "mixed".to_string(),
+                module_version: "1".to_string(),
+                concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
+                tools: vec![fed_core::catalog::RemoteTool {
+                    name: "read".to_string(),
+                    description: None,
+                    execution_mode: WireExecutionMode::Pure,
+                    schema: serde_json::json!({"type": "object"}),
+                }],
+                management: Some(fed_core::catalog::ManagementSurface {
+                    operations: vec![fed_core::catalog::ManagementOp {
+                        name: "admin.write".to_string(),
+                        kind,
+                    }],
+                    config_schema: serde_json::json!({"type": "object"}),
+                }),
+            }
+        }
+
+        let old = mixed_module(WireOpKind::Query);
+        let new = mixed_module(WireOpKind::Mutate);
+        let (tool_modes, ops_modes) = provider_modes(&old);
+        assert_eq!(
+            module_hash(&old),
+            module_hash(&new),
+            "the legacy mixed-module hash intentionally demonstrates the masked flip"
+        );
+        assert!(
+            !provider_snapshot_unchanged(
+                module_hash(&old),
+                &tool_modes,
+                &ops_modes,
+                module_hash(&new),
+                &new,
+            ),
+            "a management Query-to-Mutate flip must take provider re-registration"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_task_termination_and_deferred_replay_are_bounded() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness.admission.register_provider();
+        assert!(harness.admission.activate_provider(generation));
+        struct BlockingDropFuture {
+            polled: Option<std::sync::mpsc::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::future::Future for BlockingDropFuture {
+            type Output = ();
+
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                _context: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                if let Some(polled) = self.polled.take() {
+                    polled.send(()).unwrap();
+                }
+                std::task::Poll::Pending
+            }
+        }
+        impl Drop for BlockingDropFuture {
+            fn drop(&mut self) {
+                self.release.recv().unwrap();
+            }
+        }
+
+        let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let termination = ProviderTaskTermination {
+            admission: Arc::clone(&harness.admission),
+            generation,
+        };
+        let blocked_task = tokio::spawn(ProviderServeTask::new(
+            BlockingDropFuture {
+                polled: Some(polled_tx),
+                release: release_rx,
+            },
+            termination,
+        ));
+        tokio::task::spawn_blocking(move || polled_rx.recv().unwrap())
+            .await
+            .unwrap();
+        harness.admission.freeze_provider(generation);
+        let started = Instant::now();
+        let drained = tokio::time::timeout(
+            Duration::from_millis(250),
+            drain_provider_generation(
+                &harness.admission,
+                generation,
+                blocked_task,
+                started + Duration::from_millis(25),
+                Duration::from_millis(25),
+            ),
+        )
+        .await
+        .expect("serve-task termination exceeded the freeze-time drain bound");
+        assert_eq!(
+            drained, None,
+            "an unacknowledged serve-task abort must exhaust the bounded drain"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "serve-task termination must be governed by the freeze-time deadline"
+        );
+
+        defer_provider_replacement(Arc::clone(&harness.admission), generation);
+        assert!(
+            harness.admission.pure_facts().is_some(),
+            "deferred replacement must not fence before the old generation is quiescent"
+        );
+        let premature_generation = harness.admission.register_provider();
+        assert!(
+            !harness.admission.activate_provider(premature_generation),
+            "a premature catalog replay must remain blocked by the draining generation"
+        );
+        harness.admission.abandon_provider(premature_generation);
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.pure_facts().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retirement completion did not re-fence for catalog replay");
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        let replay_generation = harness.admission.register_provider();
+        assert!(
+            harness.admission.activate_provider(replay_generation),
+            "post-quiescence catalog replay must activate the replacement"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn provider_drain_force_cancels_accepted_future_before_fresh_activation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.provider_handler(300_000);
+        let old_generation = handler.provider_generation;
+        let request = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_provider_request(CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, mutating, _) = take_call(frame);
+        assert_eq!(mutating, Some(false));
+        assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+
+        harness.admission.freeze_provider(old_generation);
+        harness.admission.provider_task_terminated(old_generation);
+        let fresh_generation = harness.admission.register_provider();
+        assert!(
+            !harness.admission.activate_provider(fresh_generation),
+            "a fresh provider must remain frozen while an old accepted future is live"
+        );
+
+        let forced = drain_provider_requests(
+            &harness.admission,
+            old_generation,
+            Instant::now() + Duration::from_millis(25),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(forced, Some(true), "drain expiry must request force-cancel");
+        assert_eq!(
+            request.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "re-export provider generation was force-cancelled during drain"
+                    .to_string(),
+            }
+        );
+        assert!(
+            harness.admission.activate_provider(fresh_generation),
+            "fresh activation is allowed only after old-generation quiescence"
+        );
+        assert!(harness.admission.retire_provider(old_generation));
+        harness.cleanup();
     }
 
     #[tokio::test]

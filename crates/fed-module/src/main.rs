@@ -17,8 +17,9 @@ use std::sync::Arc;
 use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
+use fed_core::rdv::LocalTombstoneRecord;
 use fed_module::cli;
-use fed_module::rdv_control::spawn_control_client;
+use fed_module::rdv_control::{load_credential, spawn_control_client};
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
     build_runtimes_with_control, run_listener, HealthState, RendezvousHealth, Shared,
@@ -38,6 +39,41 @@ const FED_PROFILE_ENV: &str = "FED_PROFILE";
 
 const MODULE_ID: &str = "subc-federation";
 const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
+
+#[cfg(test)]
+static STARTUP_REPLAY_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+async fn replay_tombstones_then_bind(
+    store: &Arc<FedStore>,
+    tombstones: &[LocalTombstoneRecord],
+    listen_addr: Option<&str>,
+) -> Result<Option<tokio::net::TcpListener>, String> {
+    for record in tombstones {
+        #[cfg(test)]
+        if let Some(hook) = STARTUP_REPLAY_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            hook();
+        }
+        store.rdv_append_tombstone(record).map_err(|error| {
+            format!(
+                "startup tombstone replay for {} failed: {error}",
+                record.x25519_pubkey_hex
+            )
+        })?;
+    }
+
+    match listen_addr {
+        Some(address) => tokio::net::TcpListener::bind(address)
+            .await
+            .map(Some)
+            .map_err(|error| format!("listen on {address}: {error}")),
+        None => Ok(None),
+    }
+}
 
 fn main() -> ExitCode {
     // This one binary plays both roles by argv. subc supervises it with
@@ -161,6 +197,16 @@ async fn run_module() -> Result<(), String> {
     } else {
         RendezvousHealth::Disabled
     });
+    let startup_tombstones = match profile.rendezvous.as_ref() {
+        Some(config) => load_credential(&config.device_token_path)?.tombstones,
+        None => Vec::new(),
+    };
+    // Credential replay is the crash-durability backstop for a tombstone whose
+    // prior append failed. The socket is not bound and peer runtimes do not
+    // exist until every replay row is durably present.
+    let listener =
+        replay_tombstones_then_bind(&store, &startup_tombstones, profile.listen_addr.as_deref())
+            .await?;
 
     let shutdown = CancellationToken::new();
     let (relay_control, relay_requests) = relay_control_channel();
@@ -177,7 +223,7 @@ async fn run_module() -> Result<(), String> {
             .map_err(|e| format!("consumer connect: {e}"))?,
         connection_file: connection_file.clone(),
         own_module_id: module_id,
-        store,
+        store: Arc::clone(&store),
         profile,
         relay_control,
         health: Arc::clone(&health),
@@ -189,11 +235,14 @@ async fn run_module() -> Result<(), String> {
     // provides a listen address.
     let (runtimes, router, rendezvous_runtime) = build_runtimes_with_control(Arc::clone(&shared));
     let router = Arc::new(router);
-    if let Some(listen_addr) = shared.profile.listen_addr.clone() {
-        let listener = tokio::net::TcpListener::bind(&listen_addr)
-            .await
-            .map_err(|e| format!("listen on {listen_addr}: {e}"))?;
-        log::info!("fed listener on {listen_addr}");
+    if let Some(listener) = listener {
+        log::info!(
+            "fed listener on {}",
+            listener
+                .local_addr()
+                .map(|address| address.to_string())
+                .unwrap_or_else(|_| "<unknown>".to_string())
+        );
         tokio::spawn(run_listener(
             listener,
             Arc::clone(&keypair),
@@ -417,6 +466,58 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listener_is_not_bound_until_startup_tombstone_replay_completes() {
+        let root = temp_dir("replay-before-listen");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let key = DeviceKeypair::generate().unwrap().public();
+        let record = LocalTombstoneRecord {
+            x25519_pubkey_hex: key.to_hex(),
+            enrollment_id: "startup-replay".to_string(),
+            generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
+        };
+        let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *STARTUP_REPLAY_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        let replay = tokio::spawn({
+            let store = Arc::clone(&store);
+            let record = record.clone();
+            async move {
+                replay_tombstones_then_bind(&store, &[record], Some(&address.to_string())).await
+            }
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let pre_replay_connect = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tokio::net::TcpStream::connect(address),
+        )
+        .await;
+        assert!(
+            !matches!(pre_replay_connect, Ok(Ok(_))),
+            "the WAN socket must remain unbound while replay is blocked"
+        );
+        release_tx.send(()).unwrap();
+
+        let listener = replay.await.unwrap().unwrap().unwrap();
+        assert_eq!(listener.local_addr().unwrap(), address);
+        assert!(store.rdv_is_tombstoned(key).unwrap());
+        drop(listener);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn request(effect: &EffectRef) -> Vec<u8> {
