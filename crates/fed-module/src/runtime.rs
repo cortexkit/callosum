@@ -213,6 +213,14 @@ impl HealthState {
         }
     }
 
+    fn set_gate_open(&self, peer_name: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.gate_closed = false;
+            entry.gate_closed_reason = None;
+        }
+    }
+
     fn set_poisoned_epoch(&self, peer_name: &str, epoch: Option<String>) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(peer_name) {
@@ -1131,6 +1139,7 @@ struct PeerAdmissionState {
 pub(crate) struct PeerAdmission {
     state: StdMutex<PeerAdmissionState>,
     changed: Notify,
+    health: Option<(Arc<HealthState>, String)>,
 }
 
 impl PeerAdmission {
@@ -1150,7 +1159,26 @@ impl PeerAdmission {
                 guards: BTreeMap::new(),
             }),
             changed: Notify::new(),
+            health: None,
         })
+    }
+
+    fn new_for_peer(health: Arc<HealthState>, peer_name: String) -> Arc<Self> {
+        let mut authority = Self::new();
+        Arc::get_mut(&mut authority)
+            .expect("new authority has one owner")
+            .health = Some((health, peer_name));
+        authority
+    }
+
+    fn mirror_gate(&self, gate: &MutationGateState) {
+        let Some((health, peer_name)) = self.health.as_ref() else {
+            return;
+        };
+        match gate {
+            MutationGateState::Open => health.set_gate_open(peer_name),
+            MutationGateState::Closed(reason) => health.set_gate_closed(peer_name, reason),
+        }
     }
 
     fn bind_session(
@@ -1194,7 +1222,9 @@ impl PeerAdmission {
         } else {
             "session recovery has not completed".to_string()
         });
+        let gate = state.gate.clone();
         drop(state);
+        self.mirror_gate(&gate);
         self.changed.notify_waiters();
         Some((generation, fence))
     }
@@ -1227,7 +1257,9 @@ impl PeerAdmission {
         state.gate = MutationGateState::Open;
         state.generations.entry(generation).or_default().minting = true;
         slot.install(exact_handle);
+        let gate = state.gate.clone();
         drop(state);
+        self.mirror_gate(&gate);
         self.changed.notify_waiters();
         true
     }
@@ -1236,14 +1268,18 @@ impl PeerAdmission {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         Self::close_locked(&mut state, reason);
         state.session = None;
+        let gate = state.gate.clone();
         drop(state);
+        self.mirror_gate(&gate);
         self.changed.notify_waiters();
     }
 
     fn close(&self, reason: &str) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         Self::close_locked(&mut state, reason);
+        let gate = state.gate.clone();
         drop(state);
+        self.mirror_gate(&gate);
         self.changed.notify_waiters();
     }
 
@@ -1252,7 +1288,27 @@ impl PeerAdmission {
         state.tombstoned = true;
         state.tombstone_token.cancel();
         Self::close_locked(&mut state, "peer tombstoned");
+        let gate = state.gate.clone();
         drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
+    fn poison_epoch(&self, epoch: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.facts.peer_ledger_epoch == epoch)
+        {
+            Self::close_locked(&mut state, "peer ledger epoch is poisoned");
+        }
+        let gate = state.gate.clone();
+        drop(state);
+        if let Some((health, peer_name)) = self.health.as_ref() {
+            health.set_poisoned_epoch(peer_name, Some(epoch.to_string()));
+        }
+        self.mirror_gate(&gate);
         self.changed.notify_waiters();
     }
 
@@ -1371,7 +1427,9 @@ impl PeerAdmission {
             .is_some_and(|session| session.generation == generation)
         {
             Self::close_locked(&mut state, reason);
+            let gate = state.gate.clone();
             drop(state);
+            self.mirror_gate(&gate);
             self.changed.notify_waiters();
         }
     }
@@ -1416,6 +1474,18 @@ impl PeerAdmission {
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         (!state.tombstoned && !session.fence.is_cancelled()).then(|| session.facts.clone())
+    }
+
+    fn owns_recovery(&self, effect: &EffectRef) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .guards
+            .values()
+            .any(|entry| {
+                entry.state == MutationGuardState::HandedOff
+                    && entry.effect.as_ref() == Some(effect)
+            })
     }
 
     fn recovery_effects(&self) -> Vec<EffectRef> {
@@ -1745,7 +1815,9 @@ impl MutationGuard {
         }
         state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::HandedOff;
         PeerAdmission::close_locked(&mut state, reason);
+        let gate = state.gate.clone();
         drop(state);
+        self.authority.mirror_gate(&gate);
         self.authority.changed.notify_waiters();
     }
 
@@ -1841,6 +1913,7 @@ impl Drop for MutationGuard {
 }
 
 struct PeerLink {
+    peer_fp: String,
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
@@ -1851,8 +1924,12 @@ struct PeerLink {
 
 impl PeerLink {
     fn new(runtime: &PeerRuntime) -> Self {
+        let peer_fp = runtime.peer.public_key.fingerprint();
         let session = PeerLinkHandle::new();
-        let admission = PeerAdmission::new();
+        let admission = PeerAdmission::new_for_peer(
+            Arc::clone(&runtime.shared.health),
+            runtime.peer.name.clone(),
+        );
         let outbound = Arc::new(Mutex::new(HashMap::new()));
         let providers = ProviderSet::new(
             Arc::clone(&runtime.shared),
@@ -1864,6 +1941,7 @@ impl PeerLink {
             runtime.peer.as_ref(),
         );
         Self {
+            peer_fp,
             session,
             admission,
             outbound,
@@ -1875,6 +1953,7 @@ impl PeerLink {
 
     fn recovery_owner(&self) -> RecoveryOwner {
         RecoveryOwner {
+            peer_fp: self.peer_fp.clone(),
             admission: Arc::clone(&self.admission),
             outbound: Arc::clone(&self.outbound),
         }
@@ -3255,6 +3334,7 @@ impl EffectStatusLimiter {
 /// State for one in-flight OUTBOUND effect (a local consumer's call we
 /// forwarded to the peer).
 struct OutboundEffect {
+    peer_fp: String,
     reply: oneshot::Sender<OutboundReply>,
     mutating: bool,
 }
@@ -3273,23 +3353,48 @@ enum OutboundReply {
 
 #[derive(Clone)]
 pub(crate) struct RecoveryOwner {
+    peer_fp: String,
     admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
 }
 
 impl RecoveryOwner {
+    pub(crate) fn matches_peer(&self, peer_fp: &str) -> bool {
+        self.peer_fp == peer_fp
+    }
+
     pub(crate) fn effects(&self) -> Vec<EffectRef> {
         self.admission.recovery_effects()
     }
 
     pub(crate) fn resolve_vacuous(&self, effect: &EffectRef) {
-        self.admission.resolve_recovery(effect);
+        if self.admission.owns_recovery(effect) {
+            self.admission.resolve_recovery(effect);
+        }
+    }
+
+    pub(crate) fn poison_epoch(&self, epoch: &str) {
+        self.admission.poison_epoch(epoch);
     }
 
     pub(crate) async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {
+        if !self.admission.owns_recovery(effect) {
+            return;
+        }
+        let waiter = {
+            let mut outbound = self.outbound.lock().await;
+            match outbound.remove(effect) {
+                Some(waiter) if waiter.peer_fp == self.peer_fp => Some(waiter),
+                Some(waiter) => {
+                    outbound.insert(effect.clone(), waiter);
+                    return;
+                }
+                None => None,
+            }
+        };
         // Recovery owns and disarms the obligation before making completion observable.
         self.admission.resolve_recovery(effect);
-        if let Some(waiter) = self.outbound.lock().await.remove(effect) {
+        if let Some(waiter) = waiter {
             let _ = waiter.reply.send(OutboundReply::Recovery(settlement));
         }
     }
@@ -4240,6 +4345,7 @@ impl ReexportHandler {
         self.outbound.lock().await.insert(
             effect.clone(),
             OutboundEffect {
+                peer_fp: self.peer_fp.clone(),
                 reply: reply_tx,
                 mutating,
             },
@@ -4873,6 +4979,7 @@ mod tests {
         handle: SessionHandle,
         link_handle: PeerLinkHandle,
         admission: Arc<PeerAdmission>,
+        health: Arc<HealthState>,
         events: Option<mpsc::Receiver<SessionEvent>>,
         outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         lane: Arc<Mutex<()>>,
@@ -4915,7 +5022,9 @@ mod tests {
             );
             let driver_task = tokio::spawn(driver.run());
             let link_handle = PeerLinkHandle::with_session(handle.clone());
-            let admission = PeerAdmission::new();
+            let health = Arc::new(HealthState::default());
+            health.set_established("peer", CarrierKind::Tcp);
+            let admission = PeerAdmission::new_for_peer(Arc::clone(&health), "peer".to_string());
             let (generation, _) = admission
                 .bind_session(handle.clone(), &origin_negotiated, false)
                 .expect("test peer is not tombstoned");
@@ -4928,6 +5037,7 @@ mod tests {
                 handle,
                 link_handle,
                 admission,
+                health,
                 events: Some(events),
                 outbound: Arc::new(Mutex::new(HashMap::new())),
                 lane: Arc::new(Mutex::new(())),
@@ -4949,7 +5059,7 @@ mod tests {
             Arc::new(ReexportHandler {
                 session: self.link_handle.clone(),
                 admission: Arc::clone(&self.admission),
-                health: Arc::new(HealthState::default()),
+                health: Arc::clone(&self.health),
                 peer_name: "peer".to_string(),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
@@ -4971,7 +5081,7 @@ mod tests {
             Arc::new(ReexportHandler {
                 session: self.link_handle.clone(),
                 admission: Arc::clone(&self.admission),
-                health: Arc::new(HealthState::default()),
+                health: Arc::clone(&self.health),
                 peer_name: "peer".to_string(),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
@@ -6056,20 +6166,85 @@ mod tests {
 
     #[test]
     fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
-        let health = HealthState::default();
-        health.set("peer-a", "dialing");
-        health.set_poisoned_epoch("peer-a", Some("epoch-a".to_string()));
-        let snapshot = health.snapshot();
+        let health = Arc::new(HealthState::default());
+        health.set_established("peer-a", CarrierKind::Tcp);
+        let authority = PeerAdmission::new_for_peer(Arc::clone(&health), "peer-a".to_string());
 
+        // The operator view must change in the same synchronous transition that closes the gate.
+        authority.close("recovery incomplete");
+        authority.poison_epoch("poisoned-epoch");
+        let snapshot = health.snapshot();
         assert_eq!(snapshot["peers"]["peer-a"]["gate_closed"], true);
         assert_eq!(
             snapshot["peers"]["peer-a"]["gate_closed_reason"],
-            "peer ledger epoch is poisoned"
+            "recovery incomplete"
         );
         assert_eq!(
             snapshot["peers"]["peer-a"]["poisoned_ledger_epoch"],
-            "epoch-a"
+            "poisoned-epoch"
         );
+    }
+
+    #[tokio::test]
+    async fn sentinel_poison_immediately_fences_live_authority_and_health() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: harness.store.next_seq().unwrap(),
+        };
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                "ledger-peer",
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", b"recorded")
+            .unwrap();
+        let pending = pending_status_queries();
+        let pump = spawn_status_result_pump(
+            harness.events.take().expect("events not yet taken"),
+            Arc::clone(&pending),
+        );
+        let owner = RecoveryOwner {
+            peer_fp: harness.peer_fp.clone(),
+            admission: Arc::clone(&harness.admission),
+            outbound: Arc::clone(&harness.outbound),
+        };
+        let recovery = spawn_test_reconciliation(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            "ledger-peer".to_string(),
+            harness.handle.clone(),
+            pending,
+            Some(owner),
+        );
+        assert_eq!(
+            match harness.next_peer_frame(Duration::from_secs(1)).await.header {
+                FedHeader::EffectStatus { effect } => effect,
+                other => panic!("expected sentinel query, got {other:?}"),
+            },
+            effect
+        );
+        send_not_found_status_at_epoch(&mut harness, &effect, "ledger-peer", true).await;
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+
+        // Durable poison publication must synchronously revoke the carrying session and status.
+        assert!(harness.handle.send(outbound_catalog(99)).await.is_err());
+        let snapshot = harness.health.snapshot();
+        assert_eq!(snapshot["peers"]["peer"]["gate_closed"], true);
+        assert_eq!(
+            snapshot["peers"]["peer"]["poisoned_ledger_epoch"],
+            "ledger-peer"
+        );
+        pump.abort();
+        harness.cleanup();
     }
 
     #[test]
@@ -6367,6 +6542,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_owner_rejects_same_effect_waiter_from_another_peer() {
+        let admission_a = PeerAdmission::new();
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 700,
+        };
+        {
+            let mut guard = admission_a.mint_guard(0);
+            guard.set_effect(effect.clone());
+        }
+        let outbound_b = Arc::new(Mutex::new(HashMap::new()));
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        outbound_b.lock().await.insert(
+            effect.clone(),
+            OutboundEffect {
+                peer_fp: "peer-b".to_string(),
+                reply: reply_tx,
+                mutating: true,
+            },
+        );
+        let owner_a = RecoveryOwner {
+            peer_fp: "peer-a".to_string(),
+            admission: Arc::clone(&admission_a),
+            outbound: Arc::clone(&outbound_b),
+        };
+
+        // Matching effect IDs cannot cross peer identity when recovery delivers settlement.
+        owner_a
+            .deliver(&effect, RecoverySettlement::Ambiguous)
+            .await;
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(outbound_b.lock().await.contains_key(&effect));
+        assert!(!admission_a.obligations_clear());
+        admission_a.resolve_recovery(&effect);
+    }
+
+    #[tokio::test]
     async fn recovery_vacuously_resolves_prewrite_guard_without_wire_query() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let effect = EffectRef {
@@ -6379,6 +6594,7 @@ mod tests {
             // Drop models a panic before the intent write became durable.
         }
         let owner = RecoveryOwner {
+            peer_fp: harness.peer_fp.clone(),
             admission: Arc::clone(&harness.admission),
             outbound: Arc::clone(&harness.outbound),
         };
@@ -6427,12 +6643,14 @@ mod tests {
         harness.outbound.lock().await.insert(
             effect.clone(),
             OutboundEffect {
+                peer_fp: harness.peer_fp.clone(),
                 reply: reply_tx,
                 mutating: true,
             },
         );
         harness.admission.close("test session loss");
         let owner = RecoveryOwner {
+            peer_fp: harness.peer_fp.clone(),
             admission: Arc::clone(&harness.admission),
             outbound: Arc::clone(&harness.outbound),
         };

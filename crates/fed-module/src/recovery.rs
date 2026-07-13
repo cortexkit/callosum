@@ -130,6 +130,10 @@ pub(crate) async fn reconcile_peer(
     _permit: &RecoveryPermit,
 ) -> ReconcileResult {
     if let Some(owner) = owner.as_ref() {
+        if !owner.matches_peer(&peer_fp) {
+            log::error!("recovery owner peer does not match reconciliation target {peer_fp}");
+            return ReconcileResult::Incomplete;
+        }
         for effect in owner.effects() {
             match store.send_log_get(&effect) {
                 Ok(None) => owner.resolve_vacuous(&effect),
@@ -207,6 +211,8 @@ pub(crate) async fn reconcile_peer(
                 );
                 if let Err(error) = store.poison_peer_epoch(&peer_fp, &peer_ledger_epoch, &reason) {
                     log::error!("failed to persist epoch poison for peer {peer_fp}: {error}");
+                } else if let Some(owner) = owner.as_ref() {
+                    owner.poison_epoch(&peer_ledger_epoch);
                 }
                 log::error!(
                     "FED_LEDGER_EPOCH_POISON peer={peer_fp} epoch={peer_ledger_epoch}: {reason}"
