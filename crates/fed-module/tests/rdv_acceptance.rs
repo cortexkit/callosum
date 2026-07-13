@@ -132,6 +132,7 @@ fn hello_params(name: &str, incarnation: &str) -> HelloParams {
         max_in_flight: DEFAULT_MAX_IN_FLIGHT,
         keepalive_interval_ms: KEEPALIVE_MS,
         incarnation: incarnation.to_string(),
+        ledger_epoch: format!("ledger-{name}"),
         device_name: name.to_string(),
         features: SUPPORTED_FEATURES
             .iter()
