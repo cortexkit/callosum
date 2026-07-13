@@ -1919,7 +1919,20 @@ impl Drop for MutationGuard {
             Some(MutationGuardState::Armed) => {
                 self.handoff("mutation task ended before durable settlement");
             }
-            Some(MutationGuardState::HandedOff | MutationGuardState::Disarmed) | None => {}
+            Some(MutationGuardState::HandedOff) => {
+                let has_effect = self
+                    .authority
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned")
+                    .guards
+                    .get(&self.id)
+                    .is_some_and(|entry| entry.effect.is_some());
+                if !has_effect {
+                    self.disarm();
+                }
+            }
+            Some(MutationGuardState::Disarmed) | None => {}
         }
         let mut state = self
             .authority
@@ -4849,6 +4862,15 @@ mod tests {
         assert!(pre_intent.obligations_clear());
         assert!(pre_intent.recovery_effects().is_empty());
 
+        let externally_closed_pre_intent = PeerAdmission::new();
+        let guard = externally_closed_pre_intent.mint_guard(0);
+        externally_closed_pre_intent.close("test pre-intent close");
+        drop(guard);
+        assert!(
+            externally_closed_pre_intent.obligations_clear(),
+            "a handed-off guard with no possible effect identity is vacuous"
+        );
+
         let maybe_committed = PeerAdmission::new();
         {
             let mut guard = maybe_committed.mint_guard(0);
@@ -4887,7 +4909,7 @@ mod tests {
 
     #[tokio::test]
     async fn transmit_decision_never_swaps_sessions_after_the_sent_cas() {
-        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let effect = EffectRef {
             incarnation: harness.store.incarnation().to_string(),
             seq: harness.store.next_seq().unwrap(),
@@ -4925,6 +4947,7 @@ mod tests {
             .send(outbound_catalog(7), Duration::from_millis(100))
             .await
             .is_err());
+        assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "sent"
@@ -5323,7 +5346,7 @@ mod tests {
                         let frames = self.peer_assembler.feed(&plaintext).unwrap();
                         self.peer_pending.extend(frames);
                     }
-                    Ok(Err(_)) => return false,
+                    Ok(Err(_)) => return true,
                 }
             }
         }
@@ -7474,6 +7497,27 @@ mod tests {
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "sent"
         );
+        // Local timeout is safe only because it synchronously fences the exact session and gate.
+        assert!(harness.handle.send(outbound_catalog(123)).await.is_err());
+        assert!(matches!(
+            harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned")
+                .gate,
+            MutationGateState::Closed(_)
+        ));
+        let parked = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        assert!(harness.no_call_for(Duration::from_millis(100)).await);
+        parked.abort();
         harness.cleanup();
     }
 }
