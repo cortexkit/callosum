@@ -313,9 +313,11 @@ impl LedgerAdmission {
                 }
                 self.inner.admit(peer_fp, call)
             }
-            Ok(LedgerAnswer::NotFound { .. }) | Ok(LedgerAnswer::Expired) => {
-                self.inner.admit(peer_fp, call)
-            }
+            Ok(LedgerAnswer::NotFound { .. }) => self.inner.admit(peer_fp, call),
+            Ok(LedgerAnswer::Expired) => AdmissionDecision::Refuse {
+                code: "fed_outcome_expired",
+                message: "outcome expired from the serving ledger".to_string(),
+            },
             Err(error) => AdmissionDecision::Refuse {
                 code: "fed_internal",
                 message: format!("serving ledger lookup failed: {error}"),

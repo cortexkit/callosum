@@ -31,6 +31,7 @@ use crate::store::FaultPoint;
 
 /// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
 const SETTLED_RING: usize = 4096;
+const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
 
 /// The loopback route surface the forwarder dispatches to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +96,12 @@ pub enum DispatchOutcome {
     /// Pre-dispatch local failure, module down/unroutable class. The detail
     /// stays in local logs; the wire gets sanitized `fed_target_unavailable`.
     Unavailable(String),
-    /// Anything else local. Sanitized to `fed_internal`.
+    /// A local failure that is proven to have happened before execution.
+    /// Sanitized to `fed_internal`.
     Internal(String),
+    /// Dispatch may have reached the module, but no definitive outcome is known.
+    /// This is a non-settling advisory for ledgered effects.
+    Ambiguous(String),
 }
 
 /// The loopback dispatch the forwarder drives. One call = one unary route
@@ -215,6 +220,8 @@ pub struct OutboundCallFrame {
     pub effect: EffectRef,
     pub kind: &'static str,
     pub body: Vec<u8>,
+    /// A replay omitted its stored body because the current peer cap is smaller.
+    pub body_omitted: bool,
 }
 
 impl OutboundCallFrame {
@@ -227,6 +234,7 @@ impl OutboundCallFrame {
                 "message": message,
             }))
             .expect("error body serialization cannot fail"),
+            body_omitted: false,
         }
     }
 }
@@ -241,6 +249,7 @@ pub struct Forwarder<D> {
     peer_fingerprint: String,
     max_in_flight: usize,
     ledger_dispatch_max: Duration,
+    peer_max_body_bytes: u64,
     /// One lock keeps duplicate checks, settled-ring updates, and in-flight
     /// registration atomic with respect to one another.
     state: Arc<Mutex<ForwarderState>>,
@@ -265,6 +274,9 @@ pub struct InboundCall {
 }
 
 impl<D: LocalDispatch> Forwarder<D> {
+    // Each argument is an independently configured serving boundary; grouping
+    // them would hide which negotiated values are bound to this forwarder.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         dispatch: Arc<D>,
         admission: Arc<dyn EffectAdmission>,
@@ -272,6 +284,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         peer_fingerprint: String,
         max_in_flight: usize,
         ledger_dispatch_max: Duration,
+        peer_max_body_bytes: u64,
         out: mpsc::Sender<OutboundCallFrame>,
     ) -> Self {
         Self {
@@ -281,6 +294,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             peer_fingerprint,
             max_in_flight,
             ledger_dispatch_max,
+            peer_max_body_bytes,
             state: Arc::new(Mutex::new(ForwarderState {
                 in_flight: HashMap::new(),
             })),
@@ -351,10 +365,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                 Some("fed_internal"),
                 None,
             );
-            let _ = self
-                .out
-                .send(OutboundCallFrame::error(&effect, "fed_internal", &message))
-                .await;
+            let (frame, _) = cap_compliant_terminal(
+                OutboundCallFrame::error(&effect, "fed_internal", &message),
+                "fed_internal",
+                self.peer_max_body_bytes,
+            );
+            let _ = self.out.send(frame).await;
             return;
         }
         #[cfg(any(test, feature = "fault-hooks"))]
@@ -453,6 +469,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let call_name = canonical.name.clone();
         let deadline = Duration::from_millis(call.deadline_ms);
         let ledger_dispatch_max = self.ledger_dispatch_max;
+        let peer_max_body_bytes = self.peer_max_body_bytes;
         let ledgered = matches!(call.mutating, Some(true));
         let settle_call = InboundCall {
             body: Vec::new(),
@@ -469,29 +486,62 @@ impl<D: LocalDispatch> Forwarder<D> {
                     () = shutdown.cancelled() => TerminalChoice::Shutdown,
                 };
 
-                let (frame, outcome_code) = match outcome {
+                let dispatch_frame = match outcome {
                     TerminalChoice::Dispatched(outcome) => {
                         dispatch_outcome_to_frame(&effect, &module, outcome)
                     }
                     TerminalChoice::Deadline => {
                         dispatch.cancel(&module).await;
-                        control_terminal(&effect, "fed_deadline", "deadline exceeded")
+                        let (frame, outcome_code) =
+                            control_terminal(&effect, "fed_deadline", "deadline exceeded");
+                        DispatchFrame::Terminal {
+                            frame,
+                            outcome_code,
+                        }
                     }
                     TerminalChoice::Cancelled => {
                         dispatch.cancel(&module).await;
-                        control_terminal(&effect, "fed_cancelled", "cancelled")
+                        let (frame, outcome_code) =
+                            control_terminal(&effect, "fed_cancelled", "cancelled");
+                        DispatchFrame::Terminal {
+                            frame,
+                            outcome_code,
+                        }
                     }
                     TerminalChoice::Shutdown => {
                         dispatch.cancel(&module).await;
-                        control_terminal(&effect, "fed_shutdown", "serving side closing")
+                        let (frame, outcome_code) =
+                            control_terminal(&effect, "fed_shutdown", "serving side closing");
+                        DispatchFrame::Terminal {
+                            frame,
+                            outcome_code,
+                        }
                     }
                     TerminalChoice::BoundExpired => {
                         unreachable!("non-ledgered calls do not watch the bound")
                     }
                 };
+                let (frame, outcome_code, should_settle) = match dispatch_frame {
+                    DispatchFrame::Terminal {
+                        frame,
+                        outcome_code,
+                    } => {
+                        let (frame, outcome_code) =
+                            cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
+                        (frame, outcome_code, true)
+                    }
+                    DispatchFrame::Ambiguous => {
+                        let (frame, outcome_code) = control_terminal(
+                            &effect,
+                            FED_DISPATCH_AMBIGUOUS,
+                            "local dispatch outcome is unknown",
+                        );
+                        (frame, outcome_code, false)
+                    }
+                };
 
                 let mut forwarder_state = state.lock().await;
-                if forwarder_state.in_flight.remove(&effect).is_some() {
+                if forwarder_state.in_flight.remove(&effect).is_some() && should_settle {
                     if let Err(error) =
                         admission.settle(&peer_fingerprint, &settle_call, frame.kind, &frame.body)
                     {
@@ -546,10 +596,27 @@ impl<D: LocalDispatch> Forwarder<D> {
 
             match outcome {
                 TerminalChoice::Dispatched(outcome) => {
-                    let (frame, outcome_code) =
-                        dispatch_outcome_to_frame(&effect, &module, outcome);
+                    let dispatch_frame = dispatch_outcome_to_frame(&effect, &module, outcome);
+                    let (frame, outcome_code, should_settle) = match dispatch_frame {
+                        DispatchFrame::Terminal {
+                            frame,
+                            outcome_code,
+                        } => {
+                            let (frame, outcome_code) =
+                                cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
+                            (frame, outcome_code, true)
+                        }
+                        DispatchFrame::Ambiguous => {
+                            let (frame, outcome_code) = control_terminal(
+                                &effect,
+                                FED_DISPATCH_AMBIGUOUS,
+                                "local dispatch outcome is unknown",
+                            );
+                            (frame, outcome_code, false)
+                        }
+                    };
                     let mut forwarder_state = state.lock().await;
-                    if forwarder_state.in_flight.remove(&effect).is_some() {
+                    if forwarder_state.in_flight.remove(&effect).is_some() && should_settle {
                         if let Err(error) = admission.settle(
                             &peer_fingerprint,
                             &settle_call,
@@ -567,9 +634,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                     drop(forwarder_state);
                     #[cfg(any(test, feature = "fault-hooks"))]
-                    store
-                        .fault_hooks()
-                        .check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
+                    if should_settle {
+                        store
+                            .fault_hooks()
+                            .check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
+                    }
 
                     let duration_ms = started.elapsed().as_millis() as u64;
                     append_settled_audit(
@@ -621,21 +690,39 @@ impl<D: LocalDispatch> Forwarder<D> {
                         () = &mut bound_sleep => None,
                     } {
                         Some(outcome) => {
-                            if let Some((frame, _outcome_code)) =
-                                late_joined_dispatch_frame(&effect, &module, outcome)
-                            {
-                                if let Err(error) = admission.settle(
-                                    &peer_fingerprint,
-                                    &settle_call,
-                                    frame.kind,
-                                    &frame.body,
-                                ) {
-                                    log::error!(
-                                        "late serving ledger settle failed for {}:{}: {error}",
-                                        effect.incarnation,
-                                        effect.seq
+                            match late_joined_dispatch_frame(&effect, &module, outcome) {
+                                Some(DispatchFrame::Terminal {
+                                    frame,
+                                    outcome_code,
+                                }) => {
+                                    let (frame, _outcome_code) = cap_compliant_terminal(
+                                        frame,
+                                        outcome_code,
+                                        peer_max_body_bytes,
                                     );
+                                    if let Err(error) = admission.settle(
+                                        &peer_fingerprint,
+                                        &settle_call,
+                                        frame.kind,
+                                        &frame.body,
+                                    ) {
+                                        log::error!(
+                                            "late serving ledger settle failed for {}:{}: {error}",
+                                            effect.incarnation,
+                                            effect.seq
+                                        );
+                                    }
                                 }
+                                Some(DispatchFrame::Ambiguous) => append_settled_audit(
+                                    &store,
+                                    &peer_fingerprint,
+                                    &effect,
+                                    &module,
+                                    &call_name,
+                                    FED_DISPATCH_AMBIGUOUS,
+                                    started.elapsed().as_millis() as u64,
+                                ),
+                                None => {}
                             }
                         }
                         None => {
@@ -680,10 +767,12 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// a ledger/ring refusal): audit + typed error frame, nothing else.
     async fn refuse(&self, effect: &EffectRef, call: &InboundCall, code: &str, message: &str) {
         self.audit(effect, &call.module, "", code, Some(code), None);
-        let _ = self
-            .out
-            .send(OutboundCallFrame::error(effect, code, message))
-            .await;
+        let (frame, _) = cap_compliant_terminal(
+            OutboundCallFrame::error(effect, code, message),
+            "fed_internal",
+            self.peer_max_body_bytes,
+        );
+        let _ = self.out.send(frame).await;
     }
 
     async fn replay_recorded(
@@ -694,12 +783,14 @@ impl<D: LocalDispatch> Forwarder<D> {
         body: Vec<u8>,
     ) {
         self.audit(effect, &call.module, "", "replayed", Some(kind), None);
+        let body_omitted = body.len() as u64 > self.peer_max_body_bytes;
         let _ = self
             .out
             .send(OutboundCallFrame {
                 effect: effect.clone(),
                 kind,
-                body,
+                body: if body_omitted { Vec::new() } else { body },
+                body_omitted,
             })
             .await;
     }
@@ -715,6 +806,13 @@ impl<D: LocalDispatch> Forwarder<D> {
         message: &str,
     ) {
         let frame = OutboundCallFrame::error(effect, code, message);
+        let body_was_oversized = frame.body.len() as u64 > self.peer_max_body_bytes;
+        let (frame, _) = cap_compliant_terminal(frame, "fed_internal", self.peer_max_body_bytes);
+        let outcome_code = if body_was_oversized {
+            "fed_body_too_large"
+        } else {
+            code
+        };
         let mut state = self.state.lock().await;
         if state.in_flight.remove(effect).is_some() {
             if let Err(error) =
@@ -731,7 +829,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         }
         drop(state);
-        self.audit(effect, &call.module, "", code, Some(code), None);
+        self.audit(
+            effect,
+            &call.module,
+            "",
+            outcome_code,
+            Some(outcome_code),
+            None,
+        );
         let _ = self.out.send(frame).await;
     }
 
@@ -771,12 +876,20 @@ enum TerminalChoice {
     BoundExpired,
 }
 
+enum DispatchFrame {
+    Terminal {
+        frame: OutboundCallFrame,
+        outcome_code: &'static str,
+    },
+    Ambiguous,
+}
+
 fn joined_dispatch_outcome(
     outcome: Result<DispatchOutcome, tokio::task::JoinError>,
 ) -> DispatchOutcome {
     match outcome {
         Ok(outcome) => outcome,
-        Err(error) => DispatchOutcome::Internal(format!("dispatch task failed: {error}")),
+        Err(error) => DispatchOutcome::Ambiguous(format!("dispatch task failed: {error}")),
     }
 }
 
@@ -784,18 +897,17 @@ fn late_joined_dispatch_frame(
     effect: &EffectRef,
     module: &str,
     outcome: Result<DispatchOutcome, tokio::task::JoinError>,
-) -> Option<(OutboundCallFrame, &'static str)> {
+) -> Option<DispatchFrame> {
     match outcome {
         Ok(outcome) => Some(dispatch_outcome_to_frame(effect, module, outcome)),
         Err(error) if error.is_cancelled() => None,
-        Err(error) => {
-            log::warn!(
-                "late dispatch task for {}:{} failed after a wire terminal: {error}",
-                effect.incarnation,
-                effect.seq
-            );
-            None
-        }
+        Err(error) => Some(dispatch_outcome_to_frame(
+            effect,
+            module,
+            DispatchOutcome::Ambiguous(format!(
+                "late dispatch task failed after a wire terminal: {error}"
+            )),
+        )),
     }
 }
 
@@ -803,13 +915,14 @@ fn dispatch_outcome_to_frame(
     effect: &EffectRef,
     module: &str,
     outcome: DispatchOutcome,
-) -> (OutboundCallFrame, &'static str) {
-    match outcome {
+) -> DispatchFrame {
+    let (frame, outcome_code) = match outcome {
         DispatchOutcome::Response(bytes) => (
             OutboundCallFrame {
                 effect: effect.clone(),
                 kind: "response",
                 body: bytes,
+                body_omitted: false,
             },
             "response",
         ),
@@ -818,6 +931,7 @@ fn dispatch_outcome_to_frame(
                 effect: effect.clone(),
                 kind: "error",
                 body: bytes,
+                body_omitted: false,
             },
             "module_error",
         ),
@@ -839,7 +953,38 @@ fn dispatch_outcome_to_frame(
                 "fed_internal",
             )
         }
+        DispatchOutcome::Ambiguous(detail) => {
+            log::warn!("dispatch outcome ambiguous for {module}: {detail}");
+            return DispatchFrame::Ambiguous;
+        }
+    };
+    DispatchFrame::Terminal {
+        frame,
+        outcome_code,
     }
+}
+
+fn cap_compliant_terminal(
+    frame: OutboundCallFrame,
+    outcome_code: &'static str,
+    peer_max_body_bytes: u64,
+) -> (OutboundCallFrame, &'static str) {
+    let body_len = frame.body.len() as u64;
+    if body_len <= peer_max_body_bytes {
+        return (frame, outcome_code);
+    }
+
+    let effect = frame.effect.clone();
+    (
+        OutboundCallFrame::error(
+            &effect,
+            "fed_body_too_large",
+            &format!(
+                "result ({body_len} bytes) exceeds the peer's advertised cap ({peer_max_body_bytes})"
+            ),
+        ),
+        "fed_body_too_large",
+    )
 }
 
 fn control_terminal(
@@ -959,6 +1104,7 @@ mod tests {
     enum DispatchPlan {
         Finish(DispatchOutcome),
         Never,
+        Panic,
     }
 
     /// Scripted dispatch: counts calls, optionally delays, and can either
@@ -1006,6 +1152,17 @@ mod tests {
             }
         }
 
+        fn panics() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                cancels: AtomicUsize::new(0),
+                completed: AtomicBool::new(false),
+                observed: StdMutex::new(Vec::new()),
+                delay: Duration::ZERO,
+                plan: DispatchPlan::Panic,
+            }
+        }
+
         fn observed(&self) -> Vec<(String, CallSurfaceKind, Vec<u8>)> {
             self.observed
                 .lock()
@@ -1040,6 +1197,7 @@ mod tests {
                     outcome.clone()
                 }
                 DispatchPlan::Never => std::future::pending().await,
+                DispatchPlan::Panic => panic!("scripted dispatch task panic"),
             }
         }
 
@@ -1155,6 +1313,7 @@ mod tests {
                 "fp".to_string(),
                 max_in_flight,
                 Duration::from_secs(30),
+                u64::MAX,
                 tx,
             ),
             rx,
@@ -1169,6 +1328,26 @@ mod tests {
         max_bytes: u64,
         ledger_dispatch_max: Duration,
     ) -> (Forwarder<D>, mpsc::Receiver<OutboundCallFrame>) {
+        ledger_forwarder_with_cap(
+            dispatch,
+            store,
+            max_in_flight,
+            max_rows,
+            max_bytes,
+            ledger_dispatch_max,
+            u64::MAX,
+        )
+    }
+
+    fn ledger_forwarder_with_cap<D: LocalDispatch>(
+        dispatch: Arc<D>,
+        store: Arc<FedStore>,
+        max_in_flight: usize,
+        max_rows: u64,
+        max_bytes: u64,
+        ledger_dispatch_max: Duration,
+        peer_max_body_bytes: u64,
+    ) -> (Forwarder<D>, mpsc::Receiver<OutboundCallFrame>) {
         let (tx, rx) = mpsc::channel(64);
         (
             Forwarder::new(
@@ -1182,6 +1361,7 @@ mod tests {
                 "fp".to_string(),
                 max_in_flight,
                 ledger_dispatch_max,
+                peer_max_body_bytes,
                 tx,
             ),
             rx,
@@ -1673,6 +1853,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_mutating_effect_resent_as_pure_is_refused_without_dispatch() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("ledger-expired-pure");
+        let expired_effect = effect(3);
+
+        store.ledger_admit("fp", &expired_effect, 0).unwrap();
+        store
+            .ledger_record("fp", &expired_effect, "response", b"ok", 0)
+            .unwrap();
+        store
+            .ledger_note_confirmed_watermark("fp", &expired_effect)
+            .unwrap();
+        store
+            .ledger_prune("fp", &expired_effect.incarnation, expired_effect.seq, 0)
+            .unwrap();
+
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        fwd.on_call(peer, effects_call(3, "stub", "stub_echo", false))
+            .await;
+
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_outcome_expired");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn lower_unseen_mutating_seq_is_fenced_above_the_floor() {
         let profile = test_peer();
         let peer = &profile.peers[0];
@@ -1888,6 +2103,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ambiguous_dispatch_keeps_admitted_row_and_fences_retry() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Ambiguous(
+            "response channel closed after send".to_string(),
+        )));
+        let (store, dir) = temp_store("ledger-dispatch-ambiguous");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(
+            error_code(&rx.recv().await.unwrap()),
+            FED_DISPATCH_AMBIGUOUS
+        );
+        assert_eq!(fwd.in_flight().await, 0);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_seq_fenced");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn dispatch_task_panic_keeps_admitted_row_and_fences_retry() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::panics());
+        let (store, dir) = temp_store("ledger-dispatch-panic");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(
+            error_code(&rx.recv().await.unwrap()),
+            FED_DISPATCH_AMBIGUOUS
+        );
+        assert_eq!(fwd.in_flight().await, 0);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_seq_fenced");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn late_ambiguous_dispatch_after_deadline_keeps_admitted_row() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Ambiguous("response lost after execution".to_string()),
+            Duration::from_millis(120),
+        ));
+        let (store, dir) = temp_store("ledger-late-dispatch-ambiguous");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let mut inbound = effects_call(1, "stub", "stub_echo", true);
+        inbound.deadline_ms = 20;
+        fwd.on_call(peer, inbound).await;
+
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_deadline");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dispatch.completed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "a late ambiguous outcome must not emit a second terminal"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn dispatch_bound_expiry_leaves_an_orphan_and_releases_in_flight_state() {
         let profile = test_peer();
         let peer = &profile.peers[0];
@@ -1918,6 +2265,106 @@ mod tests {
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::NotFound {
                 ledger_complete: false,
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn oversized_module_response_is_replaced_before_ledger_settlement() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let module_body = vec![b'x'; 5_000];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            module_body.clone(),
+        )));
+        let (store, dir) = temp_store("ledger-oversized-response");
+        let (fwd, mut rx) = ledger_forwarder_with_cap(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+            4_096,
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let transmitted = rx.recv().await.unwrap();
+        assert_eq!(error_code(&transmitted), "fed_body_too_large");
+        assert_ne!(transmitted.body, module_body);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "error".to_string(),
+                body: transmitted.body,
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn replay_omits_body_only_when_current_peer_cap_is_too_small() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("ledger-replay-body-cap");
+        let recorded_body = vec![b'r'; 5_000];
+        let recorded_effect = effect(1);
+        store.ledger_admit("fp", &recorded_effect, 0).unwrap();
+        store
+            .ledger_record("fp", &recorded_effect, "response", &recorded_body, 0)
+            .unwrap();
+
+        let (small_cap_forwarder, mut small_cap_rx) = ledger_forwarder_with_cap(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+            4_096,
+        );
+        small_cap_forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let omitted = small_cap_rx.recv().await.unwrap();
+        assert_eq!(omitted.kind, "response");
+        assert!(omitted.body_omitted);
+        assert!(omitted.body.is_empty());
+        assert_eq!(
+            store.ledger_lookup("fp", &recorded_effect).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: recorded_body.clone(),
+            }
+        );
+        drop(small_cap_forwarder);
+        drop(small_cap_rx);
+
+        let (large_cap_forwarder, mut large_cap_rx) = ledger_forwarder_with_cap(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+            8_192,
+        );
+        large_cap_forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let replay = large_cap_rx.recv().await.unwrap();
+        assert_eq!(replay.kind, "response");
+        assert!(!replay.body_omitted);
+        assert_eq!(replay.body, recorded_body);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.ledger_lookup("fp", &recorded_effect).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: replay.body,
             }
         );
         std::fs::remove_dir_all(&dir).ok();

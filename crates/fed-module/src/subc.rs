@@ -366,7 +366,7 @@ impl LocalDispatch for PeerDispatch {
             // Proof of non-execution: module down/unroutable class.
             Err(CallError::NotSent(e)) => DispatchOutcome::Unavailable(e.to_string()),
             Err(CallError::OutcomeUnknown(e)) => {
-                DispatchOutcome::Internal(format!("outcome unknown after send: {e}"))
+                DispatchOutcome::Ambiguous(format!("outcome unknown after send: {e}"))
             }
             Err(CallError::SubscriptionBackpressure(e)) => {
                 DispatchOutcome::Internal(format!("unexpected subscription error: {e}"))
