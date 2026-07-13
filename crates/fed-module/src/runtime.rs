@@ -973,6 +973,14 @@ impl PeerLinkHandle {
         }
     }
 
+    fn notify_demand(&self) {
+        if let PeerLinkState::Dormant(gate) =
+            &*self.state.lock().expect("peer link session slot poisoned")
+        {
+            gate.demand.notify_one();
+        }
+    }
+
     async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
         self.send_with_deadline(frame, Duration::ZERO)
             .await
@@ -1089,6 +1097,7 @@ struct PeerAdmissionState {
     session: Option<AdmissionSession>,
     session_generation: u64,
     demand_generation: u64,
+    demand_capacity: Arc<Semaphore>,
     generations: BTreeMap<u64, GenerationObligations>,
     recovery_registry: HashMap<EffectRef, u64>,
 }
@@ -1111,6 +1120,7 @@ impl PeerAdmission {
                 session: None,
                 session_generation: 0,
                 demand_generation: 0,
+                demand_capacity: Arc::new(Semaphore::new(1)),
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
                 recovery_registry: HashMap::new(),
             }),
@@ -1134,6 +1144,11 @@ impl PeerAdmission {
         state.session_generation = state.session_generation.wrapping_add(1);
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
+        state.demand_capacity = Arc::new(Semaphore::new(
+            usize::try_from(negotiated.peer_max_in_flight)
+                .unwrap_or(usize::MAX)
+                .max(1),
+        ));
         let generation = state.session_generation;
         state.generations.entry(generation).or_default().minting = !poisoned;
         let fence = CancellationToken::new();
@@ -1191,6 +1206,14 @@ impl PeerAdmission {
         true
     }
 
+    fn down(&self, reason: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        Self::close_locked(&mut state, reason);
+        state.session = None;
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
     fn close(&self, reason: &str) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         Self::close_locked(&mut state, reason);
@@ -1225,6 +1248,87 @@ impl PeerAdmission {
             effect: None,
             state: MutationGuardState::Committing,
         }
+    }
+
+    async fn begin_mutation(
+        self: &Arc<Self>,
+        lane: Arc<Mutex<()>>,
+    ) -> Result<MutationAdmission, MutationAdmissionError> {
+        loop {
+            let (demand_generation, capacity) = {
+                let state = self.state.lock().expect("peer admission lock poisoned");
+                if state.tombstoned {
+                    return Err(MutationAdmissionError::Tombstoned);
+                }
+                (state.demand_generation, Arc::clone(&state.demand_capacity))
+            };
+            let permit = capacity
+                .try_acquire_owned()
+                .map_err(|_| MutationAdmissionError::Busy)?;
+            loop {
+                let notified = self.changed.notified();
+                let ready = {
+                    let state = self.state.lock().expect("peer admission lock poisoned");
+                    if state.tombstoned {
+                        return Err(MutationAdmissionError::Tombstoned);
+                    }
+                    if state.demand_generation != demand_generation {
+                        None
+                    } else if matches!(state.gate, MutationGateState::Open) {
+                        Some(true)
+                    } else if state.session.is_none() {
+                        return Err(MutationAdmissionError::Closed);
+                    } else {
+                        Some(false)
+                    }
+                };
+                match ready {
+                    None => break,
+                    Some(false) => notified.await,
+                    Some(true) => {
+                        let lane_guard = Arc::clone(&lane).lock_owned().await;
+                        let mut state = self.state.lock().expect("peer admission lock poisoned");
+                        let Some(session) = state.session.as_ref() else {
+                            drop(state);
+                            drop(lane_guard);
+                            break;
+                        };
+                        if state.tombstoned
+                            || state.demand_generation != demand_generation
+                            || !matches!(state.gate, MutationGateState::Open)
+                            || session.fence.is_cancelled()
+                        {
+                            drop(state);
+                            drop(lane_guard);
+                            break;
+                        }
+                        let generation = session.generation;
+                        let facts = session.facts.clone();
+                        state.generations.entry(generation).or_default().committing += 1;
+                        let guard = MutationGuard {
+                            authority: Arc::clone(self),
+                            generation,
+                            effect: None,
+                            state: MutationGuardState::Committing,
+                        };
+                        drop(state);
+                        return Ok(MutationAdmission {
+                            facts,
+                            guard,
+                            _capacity: permit,
+                            _lane: lane_guard,
+                        });
+                    }
+                }
+            }
+            drop(permit);
+        }
+    }
+
+    fn pure_facts(&self) -> Option<SessionFacts> {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        let session = state.session.as_ref()?;
+        (!state.tombstoned && !session.fence.is_cancelled()).then(|| session.facts.clone())
     }
 
     #[allow(dead_code)]
@@ -1271,6 +1375,20 @@ enum MutationGuardState {
     Armed,
     HandedOff,
     Disarmed,
+}
+
+struct MutationAdmission {
+    facts: SessionFacts,
+    guard: MutationGuard,
+    _capacity: tokio::sync::OwnedSemaphorePermit,
+    _lane: tokio::sync::OwnedMutexGuard<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationAdmissionError {
+    Busy,
+    Closed,
+    Tombstoned,
 }
 
 #[allow(dead_code)]
@@ -1413,6 +1531,7 @@ impl PeerLink {
             Arc::clone(&runtime.shared),
             runtime.peer.public_key.fingerprint(),
             session.clone(),
+            Arc::clone(&admission),
             Arc::clone(&outbound),
             Arc::clone(&runtime.mutating_lane),
             runtime.peer.as_ref(),
@@ -1427,8 +1546,7 @@ impl PeerLink {
         }
     }
 
-    async fn activate_session(&self, negotiated: &NegotiatedSession, generation: u64) -> bool {
-        self.providers.lock().await.configure_session(negotiated);
+    async fn activate_session(&self, generation: u64) -> bool {
         self.admission.final_install(generation, &self.session)
     }
 
@@ -1438,7 +1556,7 @@ impl PeerLink {
     }
 
     async fn teardown_reachable_close(&self) {
-        self.admission.close("peer session closed");
+        self.admission.down("peer session closed");
         self.session.clear();
         let mut pending = self.outbound.lock().await;
         for (_, effect) in pending.drain() {
@@ -2357,11 +2475,7 @@ impl ConnectionManager {
                 self.recovery_barrier(&peer_fp, &negotiated, None).await;
             }
         }
-        if !self
-            .link
-            .activate_session(&negotiated, admission_generation)
-            .await
-        {
+        if !self.link.activate_session(admission_generation).await {
             task.abort();
             driver_abort.abort();
             return None;
@@ -3267,12 +3381,9 @@ struct ProviderSet {
     shared: Arc<Shared>,
     fingerprint: String,
     session: PeerLinkHandle,
+    admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
-    peer_max_body: u64,
     default_deadline_ms: u64,
-    peer_effects_v1: bool,
-    peer_incarnation: String,
-    peer_ledger_epoch: String,
     peer_verified: bool,
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
@@ -3291,6 +3402,7 @@ impl ProviderSet {
         shared: Arc<Shared>,
         fingerprint: String,
         session: PeerLinkHandle,
+        admission: Arc<PeerAdmission>,
         outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         mutating_lane: Arc<Mutex<()>>,
         peer: &Peer,
@@ -3299,24 +3411,14 @@ impl ProviderSet {
             shared,
             fingerprint,
             session,
+            admission,
             outbound,
-            peer_max_body: peer.max_body_bytes,
             default_deadline_ms: peer.default_deadline_ms,
-            peer_effects_v1: false,
-            peer_incarnation: String::new(),
-            peer_ledger_epoch: String::new(),
             peer_verified: peer.verified,
             mutating_lane,
             last_applied_generation: None,
             providers: HashMap::new(),
         }
-    }
-
-    fn configure_session(&mut self, negotiated: &NegotiatedSession) {
-        self.peer_max_body = negotiated.peer_max_body_bytes;
-        self.peer_effects_v1 = negotiated.peer_supports_effects();
-        self.peer_incarnation = negotiated.peer_incarnation.clone();
-        self.peer_ledger_epoch = negotiated.peer_ledger_epoch.clone();
     }
 
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
@@ -3429,6 +3531,7 @@ impl ProviderSet {
 
         let handler = ReexportHandler {
             session: self.session.clone(),
+            admission: Arc::clone(&self.admission),
             outbound: Arc::clone(&self.outbound),
             store: Arc::clone(&self.shared.store),
             peer_fp: self.fingerprint.clone(),
@@ -3436,12 +3539,8 @@ impl ProviderSet {
             surface_kind,
             tool_modes,
             ops_modes,
-            peer_effects_v1: self.peer_effects_v1,
-            peer_incarnation: self.peer_incarnation.clone(),
-            peer_ledger_epoch: self.peer_ledger_epoch.clone(),
             mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
-            peer_max_body: self.peer_max_body,
         };
 
         let (handle, serve_future) =
@@ -3499,6 +3598,7 @@ fn module_hash(module: &RemoteModule) -> u64 {
 /// on `fed:<fp>:<module>` becomes an outbound `call` (§8.1).
 struct ReexportHandler {
     session: PeerLinkHandle,
+    admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     store: Arc<FedStore>,
     peer_fp: String,
@@ -3513,12 +3613,8 @@ struct ReexportHandler {
     /// Operation kinds for re-exported management calls, copied from the
     /// peer's translated export snapshot.
     ops_modes: HashMap<String, WireOpKind>,
-    peer_effects_v1: bool,
-    peer_incarnation: String,
-    peer_ledger_epoch: String,
     mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
-    peer_max_body: u64,
 }
 
 impl ReexportHandler {
@@ -3527,20 +3623,58 @@ impl ReexportHandler {
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        // §6 sender-side cap: never transmit over the peer's advertised cap.
-        if body.len() as u64 > self.peer_max_body {
+        let (call_name, mutating) = self.origin_call_mutability(&body);
+        let mut mutation = if mutating {
+            self.session.notify_demand();
+            match self
+                .admission
+                .begin_mutation(Arc::clone(&self.mutating_lane))
+                .await
+            {
+                Ok(admission) => Some(admission),
+                Err(MutationAdmissionError::Busy) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_busy".to_string(),
+                        message: "peer mutation admission queue is full".to_string(),
+                    };
+                }
+                Err(MutationAdmissionError::Closed) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_partition".to_string(),
+                        message: "peer has no mutation-capable session".to_string(),
+                    };
+                }
+                Err(MutationAdmissionError::Tombstoned) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_tombstoned".to_string(),
+                        message: "peer admission was revoked".to_string(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        let facts = mutation
+            .as_ref()
+            .map(|admission| admission.facts.clone())
+            .or_else(|| self.admission.pure_facts());
+        let Some(facts) = facts else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "session to peer is down".to_string(),
+            };
+        };
+        if body.len() as u64 > facts.peer_max_body {
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_body_too_large".to_string(),
                 message: format!(
                     "call body ({} bytes) exceeds the peer's advertised cap ({})",
                     body.len(),
-                    self.peer_max_body
+                    facts.peer_max_body
                 ),
             };
         }
-
-        let (call_name, mutating) = self.origin_call_mutability(&body);
-        if mutating && !self.peer_effects_v1 {
+        if mutating && !facts.peer_effects_v1 {
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_effects_unsupported".to_string(),
                 message: "peer did not negotiate effects-v1 for a mutating federated call"
@@ -3548,19 +3682,10 @@ impl ReexportHandler {
             };
         }
 
-        let _lane = if mutating {
-            Some(Arc::clone(&self.mutating_lane).lock_owned().await)
-        } else {
-            None
-        };
-
-        // Assign sequence numbers for mutating operations only after taking the
-        // per-peer serialization lane, so concurrent requests are sent in the
-        // same order as their sequence numbers.
         let seq = match self.store.next_seq() {
-            Ok(s) => s,
-            Err(e) => {
-                log::error!("seq mint failed: {e}");
+            Ok(sequence) => sequence,
+            Err(error) => {
+                log::error!("seq mint failed: {error}");
                 return subc_client_rs::HandlerOutcome::Error {
                     code: "fed_internal".to_string(),
                     message: "effect id mint failed".to_string(),
@@ -3571,17 +3696,18 @@ impl ReexportHandler {
             incarnation: self.store.incarnation().to_string(),
             seq,
         };
-
-        if mutating {
-            if let Err(e) = self.store.send_log_intent(
+        if let Some(admission) = mutation.as_mut() {
+            admission.guard.set_effect(effect.clone());
+            if let Err(error) = self.store.send_log_intent(
                 &self.peer_fp,
-                &self.peer_incarnation,
-                &self.peer_ledger_epoch,
+                &facts.peer_incarnation,
+                &facts.peer_ledger_epoch,
                 &effect,
                 &self.remote_module,
                 call_name.as_deref().unwrap_or(""),
             ) {
-                log::error!("send-log intent failed: {e}");
+                admission.guard.commit_failed();
+                log::error!("send-log intent failed: {error}");
                 return subc_client_rs::HandlerOutcome::Error {
                     code: "fed_internal".to_string(),
                     message: "send-log intent failed".to_string(),
@@ -3591,28 +3717,29 @@ impl ReexportHandler {
             self.store
                 .fault_hooks()
                 .check(FaultPoint::AfterIntentFsyncBeforeSend);
+            if !admission.guard.commit_succeeded() {
+                return self.ambiguous_error(
+                    true,
+                    &effect,
+                    "fed_partition",
+                    "session changed while the durable intent was committing",
+                );
+            }
         }
 
-        // Register the reply slot BEFORE sending (no answer-before-register race).
         let (reply_tx, reply_rx) = oneshot::channel();
         self.outbound
             .lock()
             .await
             .insert(effect.clone(), OutboundEffect { reply: reply_tx });
-
         let watermark = if mutating {
             match self.store.send_log_settled_watermark(&self.peer_fp) {
                 Ok(watermark) => watermark,
-                Err(e) => {
-                    log::error!("send-log watermark read failed: {e}");
+                Err(error) => {
+                    log::error!("send-log watermark read failed: {error}");
                     None
                 }
             }
-        } else {
-            None
-        };
-        let mutating_header = if self.peer_effects_v1 {
-            Some(mutating)
         } else {
             None
         };
@@ -3625,7 +3752,7 @@ impl ReexportHandler {
             effect.seq,
             &self.remote_module,
             Some(&surface),
-            mutating_header,
+            facts.peer_effects_v1.then_some(mutating),
             watermark.as_ref(),
             self.deadline_ms,
         );
@@ -3641,6 +3768,9 @@ impl ReexportHandler {
             .await
         {
             self.outbound.lock().await.remove(&effect);
+            if let Some(admission) = mutation.as_mut() {
+                admission.guard.handoff("first wire write did not complete");
+            }
             let (code, message) = match error {
                 PeerLinkSendError::Closed => ("fed_partition", "session to peer is down"),
                 PeerLinkSendError::Busy => {
@@ -3669,14 +3799,10 @@ impl ReexportHandler {
                 Ok(crate::store::SentTransition::Missing) => {
                     log::error!("send-log row disappeared after bytes entered the session");
                 }
-                Err(e) => {
-                    // The intent remains recoverable even when this advisory state write fails.
-                    log::error!("send-log mark-sent failed: {e}");
-                }
+                Err(error) => log::error!("send-log mark-sent failed: {error}"),
             }
         }
-
-        self.await_outcome(effect, mutating, reply_rx, cancellation)
+        self.await_outcome(effect, mutating, reply_rx, cancellation, mutation.as_mut())
             .await
     }
 
@@ -3720,9 +3846,8 @@ impl ReexportHandler {
         mutating: bool,
         mut reply_rx: oneshot::Receiver<OutboundReply>,
         cancellation: CancellationToken,
+        mut mutation: Option<&mut MutationAdmission>,
     ) -> subc_client_rs::HandlerOutcome {
-        // Serving side enforces the real call deadline; +5s is the existing
-        // origin-side ambiguity backstop for a missing terminal.
         let backstop = sleep(Duration::from_millis(self.deadline_ms) + Duration::from_secs(5));
         tokio::pin!(backstop);
         let mut cancel_sent = false;
@@ -3732,38 +3857,35 @@ impl ReexportHandler {
                     let reply = match result {
                         Ok(reply) => reply,
                         Err(_) => {
-                            return self.ambiguous_error(
-                                mutating,
-                                &effect,
-                                "fed_partition",
-                                "session lost before terminal",
-                            );
+                            if let Some(admission) = mutation.as_mut() {
+                                admission.guard.handoff("session lost before terminal");
+                            }
+                            return self.ambiguous_error(mutating, &effect, "fed_partition", "session lost before terminal");
                         }
                     };
                     return match reply {
                         OutboundReply::Terminal(terminal) => {
-                            if let Err(error) = self.settle_terminal(&effect, mutating, &terminal).await {
-                                return error;
+                            if let Some(admission) = mutation.as_mut() {
+                                if let Err(error) = self.settle_terminal(&effect, &terminal, &mut admission.guard).await {
+                                    return error;
+                                }
                             }
                             terminal_to_handler_outcome(terminal)
                         }
-                        OutboundReply::LocalError(error_body) => self.ambiguous_error(
-                            mutating,
-                            &effect,
-                            &error_body.code,
-                            &error_body.message,
-                        ),
+                        OutboundReply::LocalError(error_body) => {
+                            if let Some(admission) = mutation.as_mut() {
+                                admission.guard.handoff("local session error before terminal");
+                            }
+                            self.ambiguous_error(mutating, &effect, &error_body.code, &error_body.message)
+                        }
                     };
                 }
                 () = cancellation.cancelled(), if !cancel_sent => {
                     cancel_sent = true;
-                    let _ = self
-                        .session
-                        .send(OutboundFrame {
-                            header_json: call_cancel_header(&effect.incarnation, effect.seq),
-                            body: Vec::new(),
-                        })
-                        .await;
+                    let _ = self.session.send(OutboundFrame {
+                        header_json: call_cancel_header(&effect.incarnation, effect.seq),
+                        body: Vec::new(),
+                    }).await;
                     if !mutating {
                         self.outbound.lock().await.remove(&effect);
                         return subc_client_rs::HandlerOutcome::Error {
@@ -3771,17 +3893,13 @@ impl ReexportHandler {
                             message: "cancelled by local consumer".to_string(),
                         };
                     }
-                    // Ledgered cancels do not prove non-execution. Keep the
-                    // mutating lane held until a terminal or the backstop.
                 }
                 () = &mut backstop => {
                     self.outbound.lock().await.remove(&effect);
-                    return self.ambiguous_error(
-                        mutating,
-                        &effect,
-                        "fed_deadline",
-                        "no terminal from serving peer within deadline",
-                    );
+                    if let Some(admission) = mutation.as_mut() {
+                        admission.guard.handoff("no terminal arrived before ambiguity backstop");
+                    }
+                    return self.ambiguous_error(mutating, &effect, "fed_deadline", "no terminal from serving peer within deadline");
                 }
             }
         }
@@ -3790,12 +3908,9 @@ impl ReexportHandler {
     async fn settle_terminal(
         &self,
         effect: &EffectRef,
-        mutating: bool,
         terminal: &OutboundTerminal,
+        guard: &mut MutationGuard,
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
-        if !mutating {
-            return Ok(());
-        }
         #[cfg(any(test, feature = "fault-hooks"))]
         self.store
             .fault_hooks()
@@ -3806,6 +3921,7 @@ impl ReexportHandler {
         {
             Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => {}
             Ok(SettlementTransition::Conflict) => {
+                guard.handoff("durable terminal conflicted with an existing settlement");
                 return Err(self.ambiguous_error(
                     true,
                     effect,
@@ -3813,8 +3929,9 @@ impl ReexportHandler {
                     "send-log settlement conflicted before the terminal could be returned",
                 ));
             }
-            Err(e) => {
-                log::error!("send-log settle failed: {e}");
+            Err(error) => {
+                guard.handoff("durable terminal settlement failed");
+                log::error!("send-log settle failed: {error}");
                 return Err(self.ambiguous_error(
                     true,
                     effect,
@@ -3823,12 +3940,14 @@ impl ReexportHandler {
                 ));
             }
         }
+        // Disarm before watermark publication performs an await.
+        guard.disarm();
         match self.store.send_log_settled_watermark(&self.peer_fp) {
             Ok(Some(watermark)) => {
                 let _ = self.session.set_watermark(watermark).await;
             }
             Ok(None) => {}
-            Err(e) => log::error!("send-log watermark advance failed: {e}"),
+            Err(error) => log::error!("send-log watermark advance failed: {error}"),
         }
         Ok(())
     }
@@ -4010,6 +4129,7 @@ mod tests {
         store: Arc<FedStore>,
         handle: SessionHandle,
         link_handle: PeerLinkHandle,
+        admission: Arc<PeerAdmission>,
         events: Option<mpsc::Receiver<SessionEvent>>,
         outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         lane: Arc<Mutex<()>>,
@@ -4043,14 +4163,20 @@ mod tests {
                 exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
                 exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
             );
+            let origin_negotiated = origin_negotiated.unwrap();
             let (driver, handle, events) = SessionDriver::new(
                 origin_stream,
                 origin_noise,
-                origin_negotiated.unwrap(),
+                origin_negotiated.clone(),
                 origin_params,
             );
             let driver_task = tokio::spawn(driver.run());
             let link_handle = PeerLinkHandle::with_session(handle.clone());
+            let admission = PeerAdmission::new();
+            let (generation, _) = admission
+                .bind_session(handle.clone(), &origin_negotiated, false)
+                .expect("test peer is not tombstoned");
+            assert!(admission.final_install(generation, &link_handle));
             let peer_negotiated = peer_negotiated.unwrap();
 
             Self {
@@ -4058,6 +4184,7 @@ mod tests {
                 store,
                 handle,
                 link_handle,
+                admission,
                 events: Some(events),
                 outbound: Arc::new(Mutex::new(HashMap::new())),
                 lane: Arc::new(Mutex::new(())),
@@ -4070,7 +4197,7 @@ mod tests {
             }
         }
 
-        fn handler(&self, peer_effects_v1: bool, deadline_ms: u64) -> Arc<ReexportHandler> {
+        fn handler(&self, _peer_effects_v1: bool, deadline_ms: u64) -> Arc<ReexportHandler> {
             let tool_modes = HashMap::from([
                 ("pure".to_string(), WireExecutionMode::Pure),
                 ("mutate".to_string(), WireExecutionMode::Mutating),
@@ -4078,6 +4205,7 @@ mod tests {
             ]);
             Arc::new(ReexportHandler {
                 session: self.link_handle.clone(),
+                admission: Arc::clone(&self.admission),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
@@ -4085,22 +4213,19 @@ mod tests {
                 surface_kind: CallSurfaceKind::Tool,
                 tool_modes,
                 ops_modes: HashMap::new(),
-                peer_effects_v1,
-                peer_incarnation: "peer-incarnation".to_string(),
-                peer_ledger_epoch: "peer-ledger-epoch".to_string(),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
-                peer_max_body: 16 * 1024 * 1024,
             })
         }
 
         fn management_handler(
             &self,
-            peer_effects_v1: bool,
+            _peer_effects_v1: bool,
             deadline_ms: u64,
         ) -> Arc<ReexportHandler> {
             Arc::new(ReexportHandler {
                 session: self.link_handle.clone(),
+                admission: Arc::clone(&self.admission),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
@@ -4111,12 +4236,8 @@ mod tests {
                     ("usage.get".to_string(), WireOpKind::Query),
                     ("usage.reset".to_string(), WireOpKind::Mutate),
                 ]),
-                peer_effects_v1,
-                peer_incarnation: "peer-incarnation".to_string(),
-                peer_ledger_epoch: "peer-ledger-epoch".to_string(),
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
-                peer_max_body: 16 * 1024 * 1024,
             })
         }
 
