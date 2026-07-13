@@ -88,6 +88,9 @@ pub fn classify_candidate(
             let Ok(socket) = SocketAddr::from_str(addr) else {
                 return CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress);
             };
+            if socket.port() == 0 {
+                return CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress);
+            }
             if !is_private_lan_ip(socket.ip()) {
                 return CandidateDisposition::Rejected(CandidateRejectReason::NotPrivateLan);
             }
@@ -110,6 +113,9 @@ pub fn classify_candidate(
             let Ok(socket) = SocketAddr::from_str(addr) else {
                 return CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress);
             };
+            if socket.port() == 0 {
+                return CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress);
+            }
             if !is_global_unicast(socket.ip()) {
                 return CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast);
             }
@@ -301,69 +307,56 @@ fn is_private_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+// IANA IPv4/IPv6 Special-Purpose Address Registries. Public rendezvous
+// candidates must stay outside every listed prefix.
+const IANA_SPECIAL_USE_IPV4: &[(Ipv4Addr, u8)] = &[
+    (Ipv4Addr::new(0, 0, 0, 0), 8),
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
+    (Ipv4Addr::new(192, 0, 2, 0), 24),
+    (Ipv4Addr::new(192, 31, 196, 0), 24),
+    (Ipv4Addr::new(192, 52, 193, 0), 24),
+    (Ipv4Addr::new(192, 88, 99, 0), 24),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(192, 175, 48, 0), 24),
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
+    (Ipv4Addr::new(198, 51, 100, 0), 24),
+    (Ipv4Addr::new(203, 0, 113, 0), 24),
+    (Ipv4Addr::new(224, 0, 0, 0), 4),
+    (Ipv4Addr::new(240, 0, 0, 0), 4),
+];
+
+const IANA_SPECIAL_USE_IPV6: &[(Ipv6Addr, u8)] = &[
+    (Ipv6Addr::UNSPECIFIED, 128),
+    (Ipv6Addr::LOCALHOST, 128),
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+    (Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+    (Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
+    (Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0), 64),
+    (Ipv6Addr::new(0x100, 0, 0, 1, 0, 0, 0, 0), 64),
+    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
+    (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32),
+    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+    (Ipv6Addr::new(0x2620, 0x004f, 0x8000, 0, 0, 0, 0, 0), 48),
+    (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+    (Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 0), 16),
+    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+    (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
+];
+
 pub fn is_global_unicast(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => ![
-            (Ipv4Addr::new(0, 0, 0, 0), 8),
-            (Ipv4Addr::new(10, 0, 0, 0), 8),
-            (Ipv4Addr::new(100, 64, 0, 0), 10),
-            (Ipv4Addr::new(127, 0, 0, 0), 8),
-            (Ipv4Addr::new(169, 254, 0, 0), 16),
-            (Ipv4Addr::new(172, 16, 0, 0), 12),
-            (Ipv4Addr::new(192, 0, 0, 0), 24),
-            (Ipv4Addr::new(192, 0, 2, 0), 24),
-            (Ipv4Addr::new(192, 88, 99, 0), 24),
-            (Ipv4Addr::new(192, 168, 0, 0), 16),
-            (Ipv4Addr::new(198, 18, 0, 0), 15),
-            (Ipv4Addr::new(198, 51, 100, 0), 24),
-            (Ipv4Addr::new(203, 0, 113, 0), 24),
-            (Ipv4Addr::new(224, 0, 0, 0), 4),
-            (Ipv4Addr::new(240, 0, 0, 0), 4),
-        ]
-        .iter()
-        .any(|(network, prefix)| ipv4_in(ip, *network, *prefix)),
-        IpAddr::V6(ip) => ![
-            (Ipv6Addr::UNSPECIFIED, 128),
-            (Ipv6Addr::LOCALHOST, 128),
-            (
-                Ipv6Addr::from(0x0000_0000_0000_0000_0000_ffff_0000_0000u128),
-                96,
-            ),
-            (
-                Ipv6Addr::from(0x0064_ff9b_0000_0000_0000_0000_0000_0000u128),
-                96,
-            ),
-            (
-                Ipv6Addr::from(0x0064_ff9b_0001_0000_0000_0000_0000_0000u128),
-                48,
-            ),
-            (
-                Ipv6Addr::from(0x0100_0000_0000_0000_0000_0000_0000_0000u128),
-                64,
-            ),
-            (
-                Ipv6Addr::from(0x2001_0000_0000_0000_0000_0000_0000_0000u128),
-                23,
-            ),
-            (
-                Ipv6Addr::from(0x2001_0db8_0000_0000_0000_0000_0000_0000u128),
-                32,
-            ),
-            (
-                Ipv6Addr::from(0xfc00_0000_0000_0000_0000_0000_0000_0000u128),
-                7,
-            ),
-            (
-                Ipv6Addr::from(0xfe80_0000_0000_0000_0000_0000_0000_0000u128),
-                10,
-            ),
-            (
-                Ipv6Addr::from(0xff00_0000_0000_0000_0000_0000_0000_0000u128),
-                8,
-            ),
-        ]
-        .iter()
-        .any(|(network, prefix)| ipv6_in(ip, *network, *prefix)),
+        IpAddr::V4(ip) => !IANA_SPECIAL_USE_IPV4
+            .iter()
+            .any(|(network, prefix)| ipv4_in(ip, *network, *prefix)),
+        IpAddr::V6(ip) => !IANA_SPECIAL_USE_IPV6
+            .iter()
+            .any(|(network, prefix)| ipv6_in(ip, *network, *prefix)),
     }
 }
 
@@ -417,4 +410,76 @@ fn ipv4_in(ip: Ipv4Addr, network: Ipv4Addr, prefix_len: u8) -> bool {
 
 fn ipv6_in(ip: Ipv6Addr, network: Ipv6Addr, prefix_len: u8) -> bool {
     mask_v6(u128::from(ip), prefix_len) == mask_v6(u128::from(network), prefix_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDED_SPECIAL_USE_IPV4: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(192, 31, 196, 0), 24),
+        (Ipv4Addr::new(192, 52, 193, 0), 24),
+        (Ipv4Addr::new(192, 175, 48, 0), 24),
+    ];
+    const ADDED_SPECIAL_USE_IPV6: &[(Ipv6Addr, u8)] = &[
+        (Ipv6Addr::new(0x100, 0, 0, 1, 0, 0, 0, 0), 64),
+        (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+        (Ipv6Addr::new(0x2620, 0x004f, 0x8000, 0, 0, 0, 0, 0), 48),
+        (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+        (Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 0), 16),
+    ];
+
+    fn public_candidate(addr: String) -> Candidate {
+        Candidate {
+            kind: CandidateKind::Public,
+            provenance: CandidateProvenance::Observed,
+            addr: Some(addr),
+            generation: DecimalString::from(1),
+            observed_at_ms: DecimalString::from(1),
+            expires_at_ms: DecimalString::from(2),
+        }
+    }
+
+    fn assert_public_rejected(ip: IpAddr) {
+        let addr = match ip {
+            IpAddr::V4(ip) => format!("{ip}:7841"),
+            IpAddr::V6(ip) => format!("[{ip}]:7841"),
+        };
+        assert_eq!(
+            classify_candidate(&public_candidate(addr), true, None),
+            CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast),
+            "special-use address {ip} was accepted as public"
+        );
+    }
+
+    #[test]
+    fn added_iana_special_use_prefix_boundaries_are_not_public() {
+        for &(network, prefix_len) in ADDED_SPECIAL_USE_IPV4 {
+            let first = u32::from(network);
+            let host_mask = u32::MAX >> prefix_len;
+            let last = first | host_mask;
+            let interior = first + (host_mask / 2).max(1);
+            for value in [first, interior, last] {
+                assert_public_rejected(IpAddr::V4(Ipv4Addr::from(value)));
+            }
+        }
+
+        for &(network, prefix_len) in ADDED_SPECIAL_USE_IPV6 {
+            let first = u128::from(network);
+            let host_mask = u128::MAX >> prefix_len;
+            let last = first | host_mask;
+            let interior = first + (host_mask / 2).max(1);
+            for value in [first, interior, last] {
+                assert_public_rejected(IpAddr::V6(Ipv6Addr::from(value)));
+            }
+        }
+    }
+
+    #[test]
+    fn public_candidate_rejects_port_zero() {
+        assert_eq!(
+            classify_candidate(&public_candidate("203.1.1.1:0".to_string()), true, None),
+            CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress)
+        );
+    }
 }
