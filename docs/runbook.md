@@ -486,3 +486,72 @@ metering.
   relay GA capacity/limits) is Phase-3b, not covered here. CKCRED account
   integration (real login, the account-linking token audience check — note #543)
   is likewise out of scope for the fed drills.
+
+
+## 12. F3 exactly-once drills (Wave E)
+
+Prereqs: both ends on the SAME fed master (≥ `ab3216b`) and the subconscious
+frozen rev (`f4c66051`, wire v2) — release builds of `fed-module` and `ck-subc`
+on box and laptop. Fresh stores + fresh enrollment on both ends (the send_log
+epoch columns and the required HELLO `ledger_epoch` want a known-clean state;
+wipe `<rig>/data`, re-enroll a fresh account per §10's procedure). Dev
+rendezvous worker unchanged (F3 never touched `workers/`). Box: `ufw allow
+7841/tcp` for direct-path drills; port re-closed at teardown.
+
+Evidence sources per drill: origin `send_log` (`state`, `peer_ledger_epoch`
+columns), serving `dedup_ledger` + `ledger_meta` (epoch), `peer_epoch_poison`
+table, `fed_audit`, daemon logs (`RUST_LOG=fed_module=debug`), and
+`subc-probe --health-probe subc-federation` for gate/poison health.
+
+**E1 — store-recreation honesty (audit finding I-1).** Establish, run a few
+mutating edits, arm a partition (box outbound 443 drop for relay, or 7841
+iptables for direct) mid-effect so one effect lands `sent`-unsettled. Stop the
+box daemon, DELETE the box store.db (recreation → fresh epoch), restart,
+release the partition, reconnect. PASS: origin classifies the outstanding
+effect `ambiguous` (send_log state), NEVER `not_sent`; health shows the
+mutating gate closed until reconcile completes; a fresh mutating call then
+flows. (Pre-F3 behavior: false `not_sent` — double-execution on caller retry.)
+
+**E2 — rollback poison tripwire (design §9.3).** Establish, run mutating
+edits to seq N, `cp` the box store.db aside, run more edits to seq N+k
+(settled, watermark advanced), stop the box daemon, restore the OLD store.db
+(same epoch, missing N+1..N+k), restart, reconnect. PASS: origin sentinel
+query hits a same-epoch complete-miss → `FED_LEDGER_EPOCH_POISON` log line,
+row in origin `peer_epoch_poison` (survives an origin daemon restart —
+assert), misses classify ambiguous, watermark does NOT advance past the
+contradiction, health shows the poisoned epoch. Then: wipe the box store
+fully (fresh epoch) → reconnect → traffic resumes (poison keys the OLD epoch
+only).
+
+**E3 — deadline-mid-mutation truth (audit finding H-3).** Issue a mutating
+call with a small `deadline_ms` against a serving op that takes longer (big
+aft edit, or a near-cap body). PASS: origin consumer receives `fed_deadline`
+WITH effect id; origin send_log row stays `sent` (unsettled), watermark
+unmoved; serving keeps the dispatch to its own terminal and records it;
+after reconnect/reconcile, `fed.effect_status` serves the REAL outcome and
+the row settles `recorded`. (Pre-F3: the fed_deadline terminal durably
+settled the row and advanced the watermark — divergence.)
+
+**E4 — dormancy × gate flapping (regression + gate cycling).** §10 drill-3
+rig (worker `RELAY_IDLE_TIMEOUT_MS=4s` < keepalive 5s) for ~15 min of
+continuous 4000-idle flaps with a mutating probe stream. PASS: exactly-once
+matrix holds (0 double-allocations, dedup rows exact, file marker single),
+zero stuck send_log rows, zero orphaned-guard log lines, gate
+closes/reopens per flap without wedging (health never stuck closed after
+recovery completes).
+
+**E5 — no-regression matrix (§9/§10 re-run).** The phase-2 exactly-once
+drill unchanged: latency ledger (pure vs mutating medians — expect the
+~9-11 ms premium, no F3 regression), partition-mid-effect →
+reconcile-on-restore → cross-carrier byte-identical dedup replay (md5 +
+mtime + audit chain 1 allowed/1 settled/1 replayed).
+
+**E6 — revoke + replay-before-listen (write-path live).** §10 R4 re-run
+(revoke mid-dormancy → tombstone lands, re-export withdrawn,
+reachable-but-refused, refusal survives origin restart) + the restart
+barrier: with a credential carrying the tombstone, restart the origin daemon
+and assert (log order) the tombstone replay completes before the WAN
+listener binds.
+
+Teardown per §8 + re-close 7841; revert any worker idle-timeout override to
+the committed 10-minute build.
