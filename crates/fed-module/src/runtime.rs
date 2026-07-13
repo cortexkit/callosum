@@ -1052,8 +1052,169 @@ enum PeerLinkSnapshot {
     Dormant(Arc<DormantDemandGate>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MutationGateState {
+    Open,
+    Closed(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionFacts {
+    pub peer_incarnation: String,
+    pub peer_ledger_epoch: String,
+    pub peer_effects_v1: bool,
+    pub peer_max_body: u64,
+}
+
+struct AdmissionSession {
+    handle: SessionHandle,
+    generation: u64,
+    facts: SessionFacts,
+    fence: CancellationToken,
+}
+
+struct PeerAdmissionState {
+    tombstoned: bool,
+    tombstone_token: CancellationToken,
+    gate: MutationGateState,
+    gate_generation: u64,
+    session: Option<AdmissionSession>,
+    session_generation: u64,
+    demand_generation: u64,
+}
+
+/// Synchronous authority for privileges tied to one peer session.
+/// The lock protects only in-memory state and is never held across I/O or await.
+pub(crate) struct PeerAdmission {
+    state: StdMutex<PeerAdmissionState>,
+    changed: Notify,
+}
+
+impl PeerAdmission {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(PeerAdmissionState {
+                tombstoned: false,
+                tombstone_token: CancellationToken::new(),
+                gate: MutationGateState::Closed("no active session".to_string()),
+                gate_generation: 0,
+                session: None,
+                session_generation: 0,
+                demand_generation: 0,
+            }),
+            changed: Notify::new(),
+        })
+    }
+
+    fn bind_session(
+        &self,
+        handle: SessionHandle,
+        negotiated: &NegotiatedSession,
+        poisoned: bool,
+    ) -> Option<(u64, CancellationToken)> {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state.tombstoned {
+            return None;
+        }
+        if let Some(previous) = state.session.take() {
+            previous.fence.cancel();
+        }
+        state.session_generation = state.session_generation.wrapping_add(1);
+        state.gate_generation = state.gate_generation.wrapping_add(1);
+        state.demand_generation = state.demand_generation.wrapping_add(1);
+        let generation = state.session_generation;
+        let fence = CancellationToken::new();
+        state.session = Some(AdmissionSession {
+            handle,
+            generation,
+            facts: SessionFacts {
+                peer_incarnation: negotiated.peer_incarnation.clone(),
+                peer_ledger_epoch: negotiated.peer_ledger_epoch.clone(),
+                peer_effects_v1: negotiated.peer_supports_effects(),
+                peer_max_body: negotiated.peer_max_body_bytes,
+            },
+            fence: fence.clone(),
+        });
+        state.gate = MutationGateState::Closed(if poisoned {
+            "peer ledger epoch is poisoned".to_string()
+        } else {
+            "session recovery has not completed".to_string()
+        });
+        drop(state);
+        self.changed.notify_waiters();
+        Some((generation, fence))
+    }
+
+    fn final_install(&self, generation: u64, slot: &PeerLinkHandle) -> bool {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let valid = !state.tombstoned
+            && state.session.as_ref().is_some_and(|session| {
+                session.generation == generation && !session.fence.is_cancelled()
+            })
+            && !matches!(
+                state.gate,
+                MutationGateState::Closed(ref reason) if reason == "peer ledger epoch is poisoned"
+            );
+        if !valid {
+            return false;
+        }
+        let session = state
+            .session
+            .as_ref()
+            .expect("validated session disappeared");
+        log::trace!(
+            "opening peer admission generation {generation}: incarnation={}, epoch={}, effects_v1={}, body_cap={}",
+            session.facts.peer_incarnation,
+            session.facts.peer_ledger_epoch,
+            session.facts.peer_effects_v1,
+            session.facts.peer_max_body,
+        );
+        let exact_handle = session.handle.clone();
+        state.gate = MutationGateState::Open;
+        slot.install(exact_handle);
+        drop(state);
+        self.changed.notify_waiters();
+        true
+    }
+
+    fn close(&self, reason: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.gate = MutationGateState::Closed(reason.to_string());
+        state.gate_generation = state.gate_generation.wrapping_add(1);
+        state.demand_generation = state.demand_generation.wrapping_add(1);
+        if let Some(session) = state.session.as_ref() {
+            session.fence.cancel();
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn publish_tombstone(&self) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.tombstoned = true;
+        state.tombstone_token.cancel();
+        state.gate = MutationGateState::Closed("peer tombstoned".to_string());
+        state.gate_generation = state.gate_generation.wrapping_add(1);
+        state.demand_generation = state.demand_generation.wrapping_add(1);
+        if let Some(session) = state.session.as_ref() {
+            session.fence.cancel();
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn tombstone_token(&self) -> CancellationToken {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstone_token
+            .clone()
+    }
+}
+
 struct PeerLink {
     session: PeerLinkHandle,
+    admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
     providers: Mutex<ProviderSet>,
@@ -1063,6 +1224,7 @@ struct PeerLink {
 impl PeerLink {
     fn new(runtime: &PeerRuntime) -> Self {
         let session = PeerLinkHandle::new();
+        let admission = PeerAdmission::new();
         let outbound = Arc::new(Mutex::new(HashMap::new()));
         let providers = ProviderSet::new(
             Arc::clone(&runtime.shared),
@@ -1074,6 +1236,7 @@ impl PeerLink {
         );
         Self {
             session,
+            admission,
             outbound,
             pending_status: pending_status_queries(),
             providers: Mutex::new(providers),
@@ -1081,16 +1244,18 @@ impl PeerLink {
         }
     }
 
-    async fn activate_session(&self, handle: SessionHandle, negotiated: &NegotiatedSession) {
+    async fn activate_session(&self, negotiated: &NegotiatedSession, generation: u64) -> bool {
         self.providers.lock().await.configure_session(negotiated);
-        self.session.install(handle);
+        self.admission.final_install(generation, &self.session)
     }
 
     fn enter_dormant(&self, deadline: Instant, queue_capacity: usize) -> Arc<DormantDemandGate> {
+        self.admission.close("peer entered dormant state");
         self.session.enter_dormant(deadline, queue_capacity)
     }
 
     async fn teardown_reachable_close(&self) {
+        self.admission.close("peer session closed");
         self.session.clear();
         let mut pending = self.outbound.lock().await;
         for (_, effect) in pending.drain() {
@@ -1927,6 +2092,19 @@ impl ConnectionManager {
             prepared.ours,
         );
         let driver_task = tokio::spawn(driver.run());
+        let poisoned = self
+            .runtime
+            .shared
+            .store
+            .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
+        let Some((admission_generation, session_fence)) =
+            self.link
+                .admission
+                .bind_session(handle.clone(), &negotiated, poisoned)
+        else {
+            driver_task.abort();
+            return None;
+        };
         match self
             .runtime
             .shared
@@ -1966,6 +2144,7 @@ impl ConnectionManager {
                 None
             };
 
+        let driver_abort = driver_task.abort_handle();
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
             peer: Arc::clone(&self.runtime.peer),
@@ -1973,6 +2152,8 @@ impl ConnectionManager {
             handle: handle.clone(),
             link: Arc::clone(&self.link),
             startup_barrier,
+            session_fence,
+            tombstone_token: self.link.admission.tombstone_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
         };
         let task = tokio::spawn(async move {
@@ -1993,9 +2174,15 @@ impl ConnectionManager {
                 self.recovery_barrier(&peer_fp, &negotiated, None).await;
             }
         }
-        self.link
-            .activate_session(handle.clone(), &negotiated)
-            .await;
+        if !self
+            .link
+            .activate_session(&negotiated, admission_generation)
+            .await
+        {
+            task.abort();
+            driver_abort.abort();
+            return None;
+        }
         if let Some(tx) = barrier_tx {
             let _ = tx.send(());
         }
@@ -2108,6 +2295,7 @@ impl ConnectionManager {
                 }
             }
             PeerControl::Tombstone => {
+                self.link.admission.publish_tombstone();
                 self.close_active_for_tombstone(active, dormant).await;
                 let name = self.peer().name.clone();
                 self.runtime.shared.health.set(&name, "closed:tombstoned");
@@ -2261,6 +2449,8 @@ struct PeerSession {
     handle: SessionHandle,
     link: Arc<PeerLink>,
     startup_barrier: Option<StartupBarrier>,
+    session_fence: CancellationToken,
+    tombstone_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
 }
 
@@ -2460,6 +2650,18 @@ impl PeerSession {
                 _ = catalog_tick.tick() => {
                     self.send_snapshot(&mut last_sent_generation).await;
                     retention.prune_due();
+                }
+                () = self.session_fence.cancelled() => {
+                    close_reason = CloseReason::LocalBye {
+                        code: "fed_admission_fenced".to_string(),
+                    };
+                    break;
+                }
+                () = self.tombstone_token.cancelled() => {
+                    close_reason = CloseReason::LocalBye {
+                        code: TOMBSTONE_BYE.to_string(),
+                    };
+                    break;
                 }
                 () = self.shared.shutdown.cancelled() => {
                     let _ = self.handle.bye(SHUTDOWN_BYE).await;
