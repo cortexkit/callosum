@@ -1331,6 +1331,20 @@ impl PeerAdmission {
         }
     }
 
+    fn inbound_permit(&self, generation: u64) -> Option<InboundAdmissionPermit> {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        let session = state.session.as_ref()?;
+        (!state.tombstoned
+            && session.generation == generation
+            && !session.fence.is_cancelled()
+            && !state.tombstone_token.is_cancelled())
+        .then(|| InboundAdmissionPermit {
+            generation,
+            tombstone: state.tombstone_token.clone(),
+            fence: session.fence.clone(),
+        })
+    }
+
     fn provisional_transmit(&self, generation: u64) -> bool {
         let state = self.state.lock().expect("peer admission lock poisoned");
         !state.tombstoned
@@ -1417,6 +1431,25 @@ enum MutationAdmissionError {
     Busy,
     Closed,
     Tombstoned,
+}
+
+struct InboundAdmissionPermit {
+    generation: u64,
+    tombstone: CancellationToken,
+    fence: CancellationToken,
+}
+
+impl InboundAdmissionPermit {
+    fn revoked(&self) -> bool {
+        let revoked = self.tombstone.is_cancelled() || self.fence.is_cancelled();
+        if revoked {
+            log::debug!(
+                "rejecting inbound call for fenced session generation {}",
+                self.generation
+            );
+        }
+        revoked
+    }
 }
 
 struct TransmitToken {
@@ -2512,6 +2545,7 @@ impl ConnectionManager {
             handle: handle.clone(),
             link: Arc::clone(&self.link),
             startup_barrier,
+            admission_generation,
             session_fence,
             tombstone_token: self.link.admission.tombstone_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
@@ -2805,6 +2839,7 @@ struct PeerSession {
     handle: SessionHandle,
     link: Arc<PeerLink>,
     startup_barrier: Option<StartupBarrier>,
+    admission_generation: u64,
     session_fence: CancellationToken,
     tombstone_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
@@ -3207,6 +3242,19 @@ impl PeerSession {
                         self.peer().name
                     );
                     let _ = self.handle.bye("fed_protocol_violation").await;
+                    return;
+                }
+                let Some(permit) = self
+                    .link
+                    .admission
+                    .inbound_permit(self.admission_generation)
+                else {
+                    let _ = self.handle.bye("fed_admission_fenced").await;
+                    return;
+                };
+                // Recheck the synchronous permit immediately before dispatch.
+                if permit.revoked() {
+                    let _ = self.handle.bye("fed_admission_fenced").await;
                     return;
                 }
                 if let Some(watermark) = confirmed_watermark.as_ref() {
@@ -4305,6 +4353,27 @@ mod tests {
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "sent"
         );
+    }
+
+    #[tokio::test]
+    async fn tombstone_revokes_existing_and_future_inbound_permits() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let permit = harness
+            .admission
+            .inbound_permit(generation)
+            .expect("active session admits inbound calls");
+
+        // Publication revokes a previously minted permit and forbids replacement permits.
+        harness.admission.publish_tombstone();
+        assert!(permit.revoked());
+        assert!(harness.admission.inbound_permit(generation).is_none());
+        harness.cleanup();
     }
 
     #[test]
