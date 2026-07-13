@@ -1045,13 +1045,6 @@ impl PeerLinkHandle {
             }
         }
     }
-
-    async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
-        match self.current() {
-            Some(handle) => handle.set_watermark(watermark).await,
-            None => Err(SessionClosed),
-        }
-    }
 }
 
 enum PeerLinkSnapshot {
@@ -1325,6 +1318,19 @@ impl PeerAdmission {
         }
     }
 
+    fn fence_generation(&self, generation: u64, reason: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.generation == generation)
+        {
+            Self::close_locked(&mut state, reason);
+            drop(state);
+            self.changed.notify_waiters();
+        }
+    }
+
     fn provisional_transmit(&self, generation: u64) -> bool {
         let state = self.state.lock().expect("peer admission lock poisoned");
         !state.tombstoned
@@ -1427,6 +1433,10 @@ impl TransmitToken {
         tokio::time::timeout(deadline, self.handle.send(frame))
             .await
             .map_err(|_| SessionClosed)?
+    }
+
+    async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
+        self.handle.set_watermark(watermark).await
     }
 }
 
@@ -2867,6 +2877,7 @@ struct OutboundEffect {
 struct OutboundTerminal {
     kind: CallFrameKind,
     body: Vec<u8>,
+    body_omitted: bool,
 }
 
 enum OutboundReply {
@@ -3219,7 +3230,12 @@ impl PeerSession {
             FedHeader::CallCancel { effect } => {
                 forwarder.on_cancel(&effect).await;
             }
-            FedHeader::CallFrame { effect, kind, .. } => {
+            FedHeader::CallFrame {
+                effect,
+                kind,
+                body_omitted,
+                ..
+            } => {
                 // Phase 1: unary only — push/stream frames before the
                 // terminal are relayed as-is? No consumer path exists for
                 // them (the local unary caller sees only the terminal), so
@@ -3236,6 +3252,7 @@ impl PeerSession {
                 let _ = entry.reply.send(OutboundReply::Terminal(OutboundTerminal {
                     kind,
                     body: frame.body,
+                    body_omitted,
                 }));
             }
             FedHeader::Catalog { generation } => match translate_snapshot(&frame.body) {
@@ -3886,7 +3903,11 @@ impl ReexportHandler {
                     .and_then(terminal_kind_from_store),
                 row.outcome_body,
             ) {
-                return terminal_to_handler_outcome(OutboundTerminal { kind, body });
+                return terminal_to_handler_outcome(OutboundTerminal {
+                    kind,
+                    body,
+                    body_omitted: false,
+                });
             }
         }
         self.ambiguous_error(
@@ -4017,12 +4038,36 @@ impl ReexportHandler {
         }
     }
 
+    fn nonsettling_terminal(terminal: &OutboundTerminal) -> Option<(String, String)> {
+        if terminal.body_omitted {
+            return Some((
+                "fed_dispatch_ambiguous".to_string(),
+                "peer replay omitted the terminal body".to_string(),
+            ));
+        }
+        if terminal.kind != CallFrameKind::Error {
+            return None;
+        }
+        let error = serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body).ok()?;
+        matches!(
+            error.code.as_str(),
+            "fed_deadline" | "fed_cancelled" | "fed_shutdown" | "fed_dispatch_ambiguous"
+        )
+        .then(|| (error.code, error.message))
+    }
+
     async fn settle_terminal(
         &self,
         effect: &EffectRef,
         terminal: &OutboundTerminal,
         guard: &mut MutationGuard,
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
+        if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
+            self.admission
+                .fence_generation(guard.generation(), "peer returned a non-settling terminal");
+            guard.handoff("non-settling terminal requires recovery");
+            return Err(self.ambiguous_error(true, effect, &code, &message));
+        }
         #[cfg(any(test, feature = "fault-hooks"))]
         self.store
             .fault_hooks()
@@ -4053,10 +4098,13 @@ impl ReexportHandler {
             }
         }
         // Disarm before watermark publication performs an await.
+        let generation = guard.generation();
         guard.disarm();
         match self.store.send_log_settled_watermark(&self.peer_fp) {
             Ok(Some(watermark)) => {
-                let _ = self.session.set_watermark(watermark).await;
+                if let Some(permit) = self.admission.mint_transmit_token(generation) {
+                    let _ = permit.set_watermark(watermark).await;
+                }
             }
             Ok(None) => {}
             Err(error) => log::error!("send-log watermark advance failed: {error}"),
@@ -4399,7 +4447,13 @@ mod tests {
                 while let Some(event) = events.recv().await {
                     match event {
                         SessionEvent::Frame(frame) => {
-                            if let FedHeader::CallFrame { effect, kind, .. } = frame.header {
+                            if let FedHeader::CallFrame {
+                                effect,
+                                kind,
+                                body_omitted,
+                                ..
+                            } = frame.header
+                            {
                                 if !kind.is_terminal() {
                                     continue;
                                 }
@@ -4409,6 +4463,7 @@ mod tests {
                                         OutboundTerminal {
                                             kind,
                                             body: frame.body,
+                                            body_omitted,
                                         },
                                     ));
                                 }
@@ -6127,6 +6182,50 @@ mod tests {
                 confirmed_watermark: Some(effect)
             }
         );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn control_terminal_fences_generation_without_settling_the_intent() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.handler(true, 500);
+        let pump = harness.spawn_origin_pump();
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(2)).await);
+        let body = serde_json::to_vec(&subc_protocol::ErrorBody {
+            code: "fed_deadline".to_string(),
+            message: "serving deadline cannot prove non-execution".to_string(),
+        })
+        .unwrap();
+        harness.send_terminal(&effect, "error", body).await;
+
+        let outcome = timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_deadline"
+        ));
+        // Control terminals are ambiguity signals: they fence and preserve recovery state.
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "sent"
+        );
+        assert!(matches!(
+            harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned")
+                .gate,
+            MutationGateState::Closed(_)
+        ));
+        pump.abort();
         harness.cleanup();
     }
 
