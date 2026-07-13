@@ -6,7 +6,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hmac::{Hmac, Mac};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{
+    de::{self, DeserializeOwned},
+    Deserialize, Serialize,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -21,19 +24,28 @@ const PIPE_TOKEN_DOMAIN: &[u8] = b"rdv-v1 pipe-token";
 const PIPE_TOKEN_LAYOUT_VERSION: u8 = 0x01;
 const PIPE_TOKEN_BODY_LEN: usize = 92;
 const PIPE_TOKEN_TOTAL_LEN: usize = PIPE_TOKEN_BODY_LEN + 32;
+const MAX_REGISTRY_DEVICES: usize = 50;
+const MAX_LAN_CANDIDATES: usize = 4;
+const MAX_PUBLIC_CANDIDATES: usize = 4;
+const MAX_RELAY_CANDIDATES: usize = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct DecimalString(String);
 
 impl DecimalString {
     pub fn new(raw: impl Into<String>) -> Result<Self, MessageError> {
         let raw = raw.into();
-        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let bytes = raw.as_bytes();
+        let valid = bytes == b"0"
+            || matches!(bytes.first(), Some(b'1'..=b'9'))
+                && bytes[1..].iter().all(u8::is_ascii_digit);
+        if valid {
             Ok(Self(raw))
         } else {
             Err(MessageError::Validation(
-                "decimal-string field must contain only ASCII digits".into(),
+                "decimal-string field must be '0' or a non-zero digit followed by ASCII digits"
+                    .into(),
             ))
         }
     }
@@ -46,6 +58,16 @@ impl DecimalString {
         self.0
             .parse::<u64>()
             .map_err(|e| MessageError::Validation(format!("decimal-string out of range: {e}")))
+    }
+}
+
+impl<'de> Deserialize<'de> for DecimalString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(de::Error::custom)
     }
 }
 
@@ -195,10 +217,7 @@ pub struct RegistryRow {
 
 impl RegistryRow {
     fn validate(&self) -> Result<(), MessageError> {
-        for candidate in &self.candidates {
-            candidate.validate()?;
-        }
-        Ok(())
+        validate_candidates(&self.candidates)
     }
 }
 
@@ -548,6 +567,11 @@ impl SignedPayload {
     fn validate(&self) -> Result<(), MessageError> {
         match self {
             Self::RegistrySnapshot(snapshot) => {
+                if snapshot.devices.len() > MAX_REGISTRY_DEVICES {
+                    return Err(MessageError::Validation(format!(
+                        "registry_snapshot allows at most {MAX_REGISTRY_DEVICES} devices"
+                    )));
+                }
                 for device in &snapshot.devices {
                     device.validate()?;
                 }
@@ -694,8 +718,21 @@ fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, MessageError> {
 }
 
 fn validate_candidates(candidates: &[Candidate]) -> Result<(), MessageError> {
+    let mut lan = 0;
+    let mut public = 0;
+    let mut relay = 0;
     for candidate in candidates {
+        match candidate.kind {
+            CandidateKind::Lan => lan += 1,
+            CandidateKind::Public => public += 1,
+            CandidateKind::Relay => relay += 1,
+        }
         candidate.validate()?;
+    }
+    if lan > MAX_LAN_CANDIDATES || public > MAX_PUBLIC_CANDIDATES || relay > MAX_RELAY_CANDIDATES {
+        return Err(MessageError::Validation(format!(
+            "candidate list allows at most {MAX_LAN_CANDIDATES} lan, {MAX_PUBLIC_CANDIDATES} public, and {MAX_RELAY_CANDIDATES} relay candidates"
+        )));
     }
     Ok(())
 }
@@ -1071,3 +1108,77 @@ impl fmt::Display for EnvelopeVerificationError {
 }
 
 impl Error for EnvelopeVerificationError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry_row(candidates: Vec<Candidate>) -> RegistryRow {
+        RegistryRow {
+            x25519_pubkey_hex: "11".repeat(32),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: "device".to_string(),
+            platform: "test".to_string(),
+            candidates,
+            last_seen_ms: DecimalString::from(1),
+            online: true,
+            reenrolled_after_tombstone: false,
+        }
+    }
+
+    fn signed_snapshot(devices: Vec<RegistryRow>) -> Vec<u8> {
+        let payload = SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices,
+        });
+        let message = ServerMessage::Signed(RawSignedEnvelope {
+            key_id: "test-key".to_string(),
+            payload: serde_json::to_value(payload).unwrap(),
+            sig_hex: "00".repeat(64),
+        });
+        canonical_json(&message).unwrap().into_bytes()
+    }
+
+    #[test]
+    fn server_message_parse_reports_the_json_depth_limit() {
+        let deeply_nested = format!(
+            "{{\"deep\":{}\"leaf\"{}}}",
+            "[".repeat(json::MAX_NESTING_DEPTH),
+            "]".repeat(json::MAX_NESTING_DEPTH)
+        );
+        assert_eq!(
+            parse_server_message(deeply_nested.as_bytes()),
+            Err(MessageError::Json(json::JsonError::NestingDepthExceeded {
+                max: json::MAX_NESTING_DEPTH
+            }))
+        );
+    }
+
+    #[test]
+    fn registry_snapshot_rejects_more_than_fifty_devices() {
+        let bytes = signed_snapshot(vec![registry_row(Vec::new()); MAX_REGISTRY_DEVICES + 1]);
+        assert!(matches!(
+            parse_server_message(&bytes),
+            Err(MessageError::Validation(message))
+                if message == "registry_snapshot allows at most 50 devices"
+        ));
+    }
+
+    #[test]
+    fn registry_row_rejects_candidate_counts_above_protocol_caps() {
+        let candidate = Candidate {
+            kind: CandidateKind::Lan,
+            provenance: CandidateProvenance::SelfReported,
+            addr: Some("192.168.1.10:7841".to_string()),
+            generation: DecimalString::from(1),
+            observed_at_ms: DecimalString::from(1),
+            expires_at_ms: DecimalString::from(2),
+        };
+        let bytes = signed_snapshot(vec![registry_row(vec![candidate; MAX_LAN_CANDIDATES + 1])]);
+        assert!(matches!(
+            parse_server_message(&bytes),
+            Err(MessageError::Validation(message))
+                if message.contains("at most 4 lan")
+        ));
+    }
+}

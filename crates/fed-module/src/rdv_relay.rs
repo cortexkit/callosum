@@ -1,6 +1,9 @@
 //! Client-side relay data-plane helpers for rdv-wire relay pipes.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
@@ -19,12 +22,17 @@ use tokio::{
 };
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{client::IntoClientRequest, http::header::AUTHORIZATION, Message},
+    tungstenite::{
+        client::IntoClientRequest,
+        http::{header::AUTHORIZATION, Uri},
+        Message,
+    },
     MaybeTlsStream, WebSocketStream,
 };
 
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const RELAY_POP_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_READY_TIMEOUT_CAP: Duration = Duration::from_secs(60);
 
 pub type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type RelayCarrier = WsCarrier<RelayWebSocket>;
@@ -32,6 +40,8 @@ pub type RelayCarrier = WsCarrier<RelayWebSocket>;
 #[derive(Debug, Clone)]
 pub struct RelayGrantTicket {
     pub account_id: String,
+    pub relay_base_url: String,
+    pub allow_insecure_relay: bool,
     pub grant: RelayGrant,
 }
 
@@ -174,11 +184,133 @@ pub async fn connect_relay_noise(
     Ok((carrier, noise))
 }
 
+fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialError> {
+    let pinned: Uri = ticket
+        .relay_base_url
+        .parse()
+        .map_err(|e| RelayDialError::BadGrant(format!("bad pinned relay base URL: {e}")))?;
+    let granted: Uri = ticket
+        .grant
+        .relay_url
+        .parse()
+        .map_err(|e| RelayDialError::BadGrant(format!("bad relay_url: {e}")))?;
+
+    let pinned_scheme = pinned
+        .scheme_str()
+        .ok_or_else(|| RelayDialError::BadGrant("pinned relay base has no scheme".to_string()))?;
+    let pinned_authority = pinned.authority().ok_or_else(|| {
+        RelayDialError::BadGrant("pinned relay base has no authority".to_string())
+    })?;
+    let base_path = pinned
+        .path_and_query()
+        .map(|path| path.as_str())
+        .unwrap_or("/");
+    if base_path != "/" {
+        return Err(RelayDialError::BadGrant(
+            "pinned relay base must be an origin without a path or query".to_string(),
+        ));
+    }
+    if pinned_authority.as_str().contains('@') {
+        return Err(RelayDialError::BadGrant(
+            "pinned relay base must not contain userinfo".to_string(),
+        ));
+    }
+    match pinned_scheme {
+        "wss" => {}
+        "ws" if ticket.allow_insecure_relay => {}
+        "ws" => {
+            return Err(RelayDialError::BadGrant(
+                "insecure relay URL requires allow_insecure_relay".to_string(),
+            ));
+        }
+        _ => {
+            return Err(RelayDialError::BadGrant(
+                "relay URL scheme must be wss".to_string(),
+            ));
+        }
+    }
+
+    let granted_scheme = granted
+        .scheme_str()
+        .ok_or_else(|| RelayDialError::BadGrant("relay_url has no scheme".to_string()))?;
+    let granted_authority = granted
+        .authority()
+        .ok_or_else(|| RelayDialError::BadGrant("relay_url has no authority".to_string()))?;
+    if !same_relay_origin(
+        pinned_scheme,
+        pinned_authority,
+        granted_scheme,
+        granted_authority,
+    ) {
+        return Err(RelayDialError::BadGrant(
+            "relay_url origin does not match the pinned relay origin".to_string(),
+        ));
+    }
+
+    if ticket.grant.pipe_id.len() != 26
+        || !ticket
+            .grant
+            .pipe_id
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return Err(RelayDialError::BadGrant(
+            "pipe_id must be a 26-character uppercase alphanumeric identifier".to_string(),
+        ));
+    }
+
+    Ok(format!(
+        "{pinned_scheme}://{pinned_authority}/v1/pipe/{}",
+        ticket.grant.pipe_id
+    ))
+}
+
+fn same_relay_origin(
+    left_scheme: &str,
+    left: &tokio_tungstenite::tungstenite::http::uri::Authority,
+    right_scheme: &str,
+    right: &tokio_tungstenite::tungstenite::http::uri::Authority,
+) -> bool {
+    if !left_scheme.eq_ignore_ascii_case(right_scheme)
+        || !left.host().eq_ignore_ascii_case(right.host())
+    {
+        return false;
+    }
+    let default_port = |scheme: &str| match scheme {
+        "wss" => Some(443),
+        "ws" => Some(80),
+        _ => None,
+    };
+    left.port_u16().or_else(|| default_port(left_scheme))
+        == right.port_u16().or_else(|| default_port(right_scheme))
+}
+
 async fn connect_relay_carrier(
     keypair: &DeviceKeypair,
     ticket: &RelayGrantTicket,
 ) -> Result<RelayCarrier, RelayDialError> {
-    connect_relay_carrier_with_ready_timeout(keypair, ticket, RELAY_POP_TIMEOUT).await
+    let ready_timeout = remaining_ready_timeout(ticket)?;
+    connect_relay_carrier_with_ready_timeout(keypair, ticket, ready_timeout).await
+}
+
+fn remaining_ready_timeout(ticket: &RelayGrantTicket) -> Result<Duration, RelayDialError> {
+    let expires_at_ms = ticket
+        .grant
+        .expires_at_ms
+        .parse_u64()
+        .map_err(|e| RelayDialError::BadGrant(format!("invalid expires_at_ms: {e}")))?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| RelayDialError::BadGrant(format!("system clock before Unix epoch: {e}")))?
+        .as_millis();
+    let remaining_ms = u128::from(expires_at_ms).saturating_sub(now_ms);
+    if remaining_ms == 0 {
+        return Err(RelayDialError::BadGrant(
+            "relay grant expired before redemption".to_string(),
+        ));
+    }
+    let remaining_ms = u64::try_from(remaining_ms).unwrap_or(u64::MAX);
+    Ok(Duration::from_millis(remaining_ms).min(RELAY_READY_TIMEOUT_CAP))
 }
 
 async fn connect_relay_carrier_with_ready_timeout(
@@ -186,12 +318,10 @@ async fn connect_relay_carrier_with_ready_timeout(
     ticket: &RelayGrantTicket,
     ready_timeout: Duration,
 ) -> Result<RelayCarrier, RelayDialError> {
-    let mut request = ticket
-        .grant
-        .relay_url
-        .as_str()
+    let relay_pipe_url = relay_pipe_url(ticket)?;
+    let mut request = relay_pipe_url
         .into_client_request()
-        .map_err(|e| RelayDialError::BadGrant(format!("bad relay_url: {e}")))?;
+        .map_err(|e| RelayDialError::BadGrant(format!("bad constructed relay URL: {e}")))?;
     request.headers_mut().insert(
         AUTHORIZATION,
         format!("Bearer {}", ticket.grant.pipe_token)
@@ -335,6 +465,32 @@ mod tests {
     // MUST be reflected through those types (and will break this test if it is
     // not) — keep it that way.
     #[tokio::test]
+    async fn mismatched_relay_origin_is_rejected_before_connect() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        ticket.relay_base_url = "ws://127.0.0.1:1".to_string();
+
+        let error = match connect_relay_carrier(&client, &ticket).await {
+            Ok(_) => panic!("mismatched relay origin unexpectedly connected"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            RelayDialError::BadGrant(message)
+                if message == "relay_url origin does not match the pinned relay origin"
+        ));
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "a mismatched grant origin must be rejected before any connection reaches it"
+        );
+    }
+
+    #[tokio::test]
     async fn relay_grant_connects_redeems_pop_and_carries_noise() {
         let client = DeviceKeypair::generate().unwrap();
         let peer = DeviceKeypair::generate().unwrap();
@@ -415,6 +571,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(server_ticket.grant.pipe_id, PIPE_ID);
+    }
+
+    #[tokio::test]
+    async fn relay_ready_after_pop_timeout_still_uses_remaining_grant_ttl() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        let expires_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            + 7_000;
+        ticket.grant.expires_at_ms = DecimalString::new(expires_at_ms.to_string()).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let challenge = RelayChallenge {
+                challenge_id: "01JCHALLENGE000000000000004".to_string(),
+                nonce: "88".repeat(32),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+            };
+            ws.send(Message::Text(
+                canonical_json(&ServerMessage::RelayChallenge(challenge))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            let bytes = match hello {
+                Message::Text(text) => text.to_string().into_bytes(),
+                other => panic!("expected relay_hello, got {other:?}"),
+            };
+            assert!(matches!(
+                parse_client_message(&bytes).unwrap(),
+                ClientMessage::RelayHello(_)
+            ));
+            sleep(Duration::from_millis(5_200)).await;
+            ws.send(Message::Text(
+                canonical_json(&ServerMessage::RelayReady(RelayReady {
+                    server_seq: Some(DecimalString::from(2)),
+                }))
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let carrier = connect_relay_carrier(&client, &ticket)
+            .await
+            .expect("relay_ready within the remaining grant TTL must be accepted");
+        drop(carrier);
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -558,8 +772,15 @@ mod tests {
         relay_url: String,
     ) -> RelayGrantTicket {
         let token = URL_SAFE_NO_PAD.encode(b"pipe-token");
+        let relay_base_url = relay_url
+            .split("/v1/pipe/")
+            .next()
+            .expect("test relay URL has a base origin")
+            .to_string();
         RelayGrantTicket {
             account_id: "acct-test".to_string(),
+            relay_base_url,
+            allow_insecure_relay: true,
             grant: RelayGrant {
                 server_seq: DecimalString::new("1").unwrap(),
                 pipe_id: PIPE_ID.to_string(),

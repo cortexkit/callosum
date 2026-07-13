@@ -66,6 +66,8 @@ pub struct Profile {
 pub struct RendezvousConfig {
     pub account: bool,
     pub control_url: String,
+    pub relay_base_url: String,
+    pub allow_insecure_relay: bool,
     pub device_token_path: PathBuf,
 }
 
@@ -175,6 +177,9 @@ struct RawRendezvousConfig {
     #[serde(default)]
     account: bool,
     control_url: String,
+    relay_base_url: String,
+    #[serde(default)]
+    allow_insecure_relay: bool,
     device_token_path: String,
 }
 
@@ -453,6 +458,11 @@ impl Profile {
                         "rendezvous.control_url must be non-empty",
                     ));
                 }
+                if config.relay_base_url.is_empty() {
+                    return Err(ProfileError::Rendezvous(
+                        "rendezvous.relay_base_url must be non-empty",
+                    ));
+                }
                 if config.device_token_path.is_empty() {
                     return Err(ProfileError::Rendezvous(
                         "rendezvous.device_token_path must be non-empty",
@@ -461,6 +471,8 @@ impl Profile {
                 Some(RendezvousConfig {
                     account: config.account,
                     control_url: config.control_url,
+                    relay_base_url: config.relay_base_url,
+                    allow_insecure_relay: config.allow_insecure_relay,
                     device_token_path: PathBuf::from(config.device_token_path),
                 })
             }
@@ -657,6 +669,7 @@ mod tests {
               "rendezvous": {
                 "account": true,
                 "control_url": "wss://rdv.example/v1/ws",
+                "relay_base_url": "wss://relay.example",
                 "device_token_path": "/tmp/fed.token"
               },"#,
         );
@@ -664,6 +677,8 @@ mod tests {
         let rdv = profile.rendezvous.as_ref().unwrap();
         assert!(rdv.account);
         assert_eq!(rdv.control_url, "wss://rdv.example/v1/ws");
+        assert_eq!(rdv.relay_base_url, "wss://relay.example");
+        assert!(!rdv.allow_insecure_relay);
         assert_eq!(rdv.device_token_path, PathBuf::from("/tmp/fed.token"));
         assert_eq!(profile.peers.len(), 1);
         assert!(profile.peers[0].verified);

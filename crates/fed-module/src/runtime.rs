@@ -309,7 +309,7 @@ enum PeerControl {
     /// from the store on its next loop turn; this only wakes a parked dial loop
     /// that would otherwise sit in `awaiting_dial` until a keepalive or offer.
     CandidatesRefreshed,
-    RelayGrant(RelayGrantTicket),
+    RelayGrant(Box<RelayGrantTicket>),
     Tombstone,
 }
 
@@ -601,13 +601,15 @@ impl RendezvousRuntime {
             .get(&pubkey)
             .map(|entry| entry.control.clone());
         if let Some(control) = control {
-            control.send(PeerControl::RelayGrant(ticket)).await;
+            control
+                .send(PeerControl::RelayGrant(Box::new(ticket)))
+                .await;
         } else {
             log::warn!("relay_grant for unknown peer {}", pubkey.fingerprint());
         }
     }
 
-    pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) {
+    pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) -> bool {
         apply_tombstone_inner(
             &self.shared.store,
             &self.peers,
@@ -615,7 +617,7 @@ impl RendezvousRuntime {
             &self.shared.shutdown,
             record,
         )
-        .await;
+        .await
     }
 }
 
@@ -625,13 +627,13 @@ async fn apply_tombstone_inner(
     router: &AcceptRouter,
     shutdown: &CancellationToken,
     record: &LocalTombstoneRecord,
-) {
+) -> bool {
     let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
         log::warn!(
             "rendezvous tombstone with invalid X25519 key ignored: {}",
             record.x25519_pubkey_hex
         );
-        return;
+        return false;
     };
     // Refusal is published synchronously before storage I/O. A failed append
     // therefore leaves both accepted and future peer authorities fail-closed.
@@ -646,8 +648,11 @@ async fn apply_tombstone_inner(
         admission.publish_tombstone();
     }
 
-    match store.rdv_append_tombstone(record) {
-        Ok(()) => router.confirm_tombstone_durable(pubkey),
+    let durable = match store.rdv_append_tombstone(record) {
+        Ok(()) => {
+            router.confirm_tombstone_durable(pubkey);
+            true
+        }
         Err(error) => {
             log::error!(
                 "could not persist rendezvous tombstone for {}: {error}; refusal remains active and durable retry is armed",
@@ -660,12 +665,14 @@ async fn apply_tombstone_inner(
                 pubkey,
                 record.clone(),
             );
+            false
         }
-    }
+    };
 
     if let Some((_, control)) = target {
         control.send(PeerControl::Tombstone).await;
     }
+    durable
 }
 
 fn spawn_tombstone_retry(
@@ -983,7 +990,7 @@ enum DialAttempt {
 }
 
 enum DialControlAction {
-    ConnectRelay(RelayGrantTicket),
+    ConnectRelay(Box<RelayGrantTicket>),
     Retry(PeerControl),
 }
 
@@ -3249,7 +3256,7 @@ impl ConnectionManager {
     async fn handle_dial_control(&mut self, command: PeerControl) -> DialAttempt {
         match classify_dial_control(command) {
             DialControlAction::ConnectRelay(ticket) => self
-                .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
                 .await
                 .map_or(DialAttempt::Backoff, |raw| {
                     DialAttempt::Connected(Box::new(raw))
@@ -3353,11 +3360,11 @@ impl ConnectionManager {
                 }
                 Ok(Err(e)) => {
                     log::warn!(
-                        "Noise handshake to {} via {} failed: {e}; stopping candidate plan",
+                        "Noise handshake to {} via {} failed: {e}; trying next candidate",
                         peer_name,
                         addr
                     );
-                    return None;
+                    continue;
                 }
                 Err(_) => {
                     log::debug!(
@@ -3859,7 +3866,7 @@ impl ConnectionManager {
             PeerControl::RelayGrant(ticket) => {
                 if let Some(dormant_state) = dormant.take() {
                     match self
-                        .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                        .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
                         .await
                     {
                         Some(raw) => {
@@ -3875,7 +3882,7 @@ impl ConnectionManager {
                 }
 
                 if let Some(raw) = self
-                    .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                    .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
                     .await
                 {
                     if let Some(prepared) = self.prepare_session(raw).await {
@@ -3945,7 +3952,7 @@ impl ConnectionManager {
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 match command {
                     Some(PeerControl::RelayGrant(ticket)) => {
-                        self.relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer).await
+                        self.relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer).await
                     }
                     Some(command) => {
                         // In this retry path, only a relay-grant message can
@@ -6065,7 +6072,11 @@ mod tests {
 
     use crate::store::LedgerMeta;
     use std::{collections::VecDeque, path::PathBuf};
-    use tokio::{io::DuplexStream, net::TcpListener, time::timeout};
+    use tokio::{
+        io::{AsyncWriteExt, DuplexStream},
+        net::TcpListener,
+        time::timeout,
+    };
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
@@ -7556,6 +7567,61 @@ mod tests {
         ));
         // Static profile addresses are always dialable (phase-2 parity).
         assert!(dial_permitted(DirectCandidateKind::StaticProfile, false));
+    }
+
+    #[tokio::test]
+    async fn remote_noise_error_falls_through_to_later_valid_candidate() {
+        let local = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer = DeviceKeypair::generate().unwrap();
+        let peer_key = peer.public();
+
+        let garbage_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let garbage_addr = garbage_listener.local_addr().unwrap();
+        let garbage_server = tokio::spawn(async move {
+            let (mut stream, _) = garbage_listener.accept().await.unwrap();
+            stream.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+        });
+
+        let valid_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let valid_addr = valid_listener.local_addr().unwrap();
+        let local_public = local.public();
+        let valid_server = tokio::spawn(async move {
+            let (mut stream, _) = valid_listener.accept().await.unwrap();
+            respond(&mut stream, &peer, &[local_public]).await.unwrap()
+        });
+
+        let candidates = vec![
+            DirectCandidate {
+                kind: DirectCandidateKind::Rendezvous(CandidateKind::Public),
+                provenance: Some(CandidateProvenance::Observed),
+                addr: Some(garbage_addr.to_string()),
+                source: CandidateSource::LiveOffer,
+            },
+            DirectCandidate {
+                kind: DirectCandidateKind::Rendezvous(CandidateKind::Public),
+                provenance: Some(CandidateProvenance::Observed),
+                addr: Some(valid_addr.to_string()),
+                source: CandidateSource::LiveOffer,
+            },
+        ];
+        let raw = timeout(
+            Duration::from_secs(2),
+            ConnectionManager::dial_candidates_with(
+                local,
+                peer_key,
+                "noise-fallback-peer".to_string(),
+                &candidates,
+                None,
+            ),
+        )
+        .await
+        .expect("candidate plan timed out");
+        assert!(raw.is_some(), "the later valid endpoint must establish");
+        garbage_server.await.unwrap();
+        timeout(Duration::from_secs(1), valid_server)
+            .await
+            .expect("the later valid endpoint was not contacted")
+            .unwrap();
     }
 
     #[test]
