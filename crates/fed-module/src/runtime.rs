@@ -268,6 +268,7 @@ fn unix_now_ms() -> u64 {
 pub struct PeerRuntime {
     shared: Arc<Shared>,
     peer: Arc<Peer>,
+    admission: Arc<PeerAdmission>,
     /// One mutating network-admission lane per peer. The current runtime has at
     /// most one live session per peer, so this single lane is the cross-session
     /// drain rule in fed-wire §8.8; future overlap/rekey support can batch here
@@ -314,6 +315,7 @@ pub struct RendezvousRuntime {
 #[derive(Clone)]
 struct RendezvousPeerEntry {
     peer: Arc<Peer>,
+    admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
 }
 
@@ -398,17 +400,21 @@ impl RendezvousRuntime {
         let peer = Arc::new(peer);
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
+        let admission =
+            PeerAdmission::new_for_peer(Arc::clone(&self.shared.health), peer.name.clone());
         self.router.register(peer.public_key, accepted_tx);
         self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(
             peer.public_key,
             RendezvousPeerEntry {
                 peer: Arc::clone(&peer),
+                admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
             },
         );
         PeerRuntime {
             shared: Arc::clone(&self.shared),
             peer,
+            admission,
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
             control_rx,
@@ -501,28 +507,38 @@ impl RendezvousRuntime {
     }
 
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) {
-        let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
-            log::warn!(
-                "rendezvous tombstone with invalid X25519 key ignored: {}",
-                record.x25519_pubkey_hex
-            );
-            return;
-        };
-        if let Err(e) = self.shared.store.rdv_append_tombstone(record) {
-            log::error!(
-                "could not persist rendezvous tombstone for {}: {e}",
-                pubkey.fingerprint()
-            );
-        }
-        let control = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|entry| entry.control.clone());
-        if let Some(control) = control {
-            control.send(PeerControl::Tombstone).await;
-        }
+        apply_tombstone_inner(&self.shared.store, &self.peers, record).await;
+    }
+}
+
+async fn apply_tombstone_inner(
+    store: &Arc<FedStore>,
+    peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    record: &LocalTombstoneRecord,
+) {
+    let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
+        log::warn!(
+            "rendezvous tombstone with invalid X25519 key ignored: {}",
+            record.x25519_pubkey_hex
+        );
+        return;
+    };
+    if let Err(error) = store.rdv_append_tombstone(record) {
+        log::error!(
+            "could not persist rendezvous tombstone for {}: {error}",
+            pubkey.fingerprint()
+        );
+        return;
+    }
+    let target = peers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&pubkey)
+        .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
+    if let Some((admission, control)) = target {
+        // Publication must revoke startup-buffered calls before control delivery can await.
+        admission.publish_tombstone();
+        control.send(PeerControl::Tombstone).await;
     }
 }
 
@@ -1965,10 +1981,7 @@ impl PeerLink {
     fn new(runtime: &PeerRuntime) -> Self {
         let peer_fp = runtime.peer.public_key.fingerprint();
         let session = PeerLinkHandle::new();
-        let admission = PeerAdmission::new_for_peer(
-            Arc::clone(&runtime.shared.health),
-            runtime.peer.name.clone(),
-        );
+        let admission = Arc::clone(&runtime.admission);
         let outbound = Arc::new(Mutex::new(HashMap::new()));
         let providers = ProviderSet::new(
             Arc::clone(&runtime.shared),
