@@ -495,9 +495,21 @@ impl RendezvousRuntime {
                 control: PeerControlHandle { tx: control_tx },
             },
         );
-        // Close the window where publication can happen after the first gate
-        // check but before this admission becomes discoverable in `peers`.
-        if self.router.transiently_tombstoned(peer.public_key) {
+        // Close both creation windows without nesting the peer-map and gate
+        // locks: transient publication covers a failed append; durable lookup
+        // covers a successful append whose transient gate was already cleared.
+        let tombstoned = self.router.transiently_tombstoned(peer.public_key)
+            || match self.shared.store.rdv_is_tombstoned(peer.public_key) {
+                Ok(tombstoned) => tombstoned,
+                Err(error) => {
+                    log::error!(
+                        "tombstone lookup after peer insertion failed for {}: {error}; refusing peer",
+                        peer.public_key.fingerprint()
+                    );
+                    true
+                }
+            };
+        if tombstoned {
             admission.publish_tombstone();
         }
         PeerRuntime {
@@ -2384,6 +2396,48 @@ impl Drop for MutationGuard {
     }
 }
 
+struct ProviderSetSlotGuard<'a> {
+    slot: &'a StdMutex<Option<ProviderSet>>,
+    providers: Option<ProviderSet>,
+}
+
+impl<'a> ProviderSetSlotGuard<'a> {
+    fn take(slot: &'a StdMutex<Option<ProviderSet>>) -> Self {
+        let providers = slot
+            .lock()
+            .expect("provider set lock poisoned")
+            .take()
+            .expect("provider set missing during serialized operation");
+        Self {
+            slot,
+            providers: Some(providers),
+        }
+    }
+
+    fn providers_mut(&mut self) -> &mut ProviderSet {
+        self.providers
+            .as_mut()
+            .expect("provider set guard already committed")
+    }
+
+    fn commit(mut self) {
+        self.restore();
+    }
+
+    fn restore(&mut self) {
+        let Some(providers) = self.providers.take() else {
+            return;
+        };
+        *self.slot.lock().expect("provider set lock poisoned") = Some(providers);
+    }
+}
+
+impl Drop for ProviderSetSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 struct PeerLink {
     peer_fp: String,
     session: PeerLinkHandle,
@@ -2437,26 +2491,33 @@ impl PeerLink {
         self.session.enter_dormant(deadline, queue_capacity)
     }
 
-    async fn reconcile_providers(&self, generation: u64, modules: Vec<RemoteModule>) {
-        let mut providers = self
-            .providers
+    #[cfg(test)]
+    fn set_provider_reconcile_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        self.providers
             .lock()
             .expect("provider set lock poisoned")
-            .take()
-            .expect("provider set missing during serialized operation");
-        providers.reconcile(generation, modules).await;
-        *self.providers.lock().expect("provider set lock poisoned") = Some(providers);
+            .as_mut()
+            .expect("provider set missing before reconcile")
+            .before_reconcile = Some(TestStageWait { entered, release });
+    }
+
+    async fn reconcile_providers(&self, generation: u64, modules: Vec<RemoteModule>) {
+        let mut providers = ProviderSetSlotGuard::take(&self.providers);
+        providers
+            .providers_mut()
+            .reconcile(generation, modules)
+            .await;
+        providers.commit();
     }
 
     async fn teardown_providers(&self) {
-        let mut providers = self
-            .providers
-            .lock()
-            .expect("provider set lock poisoned")
-            .take()
-            .expect("provider set missing during serialized operation");
-        providers.teardown_all().await;
-        *self.providers.lock().expect("provider set lock poisoned") = Some(providers);
+        let mut providers = ProviderSetSlotGuard::take(&self.providers);
+        providers.providers_mut().teardown_all().await;
+        providers.commit();
     }
 
     async fn teardown_reachable_close(&self) {
@@ -2955,6 +3016,7 @@ impl ConnectionManager {
                 if Instant::now() >= dormant.deadline {
                     if let Some(active) = active {
                         active.task.abort();
+                        let _ = active.task.await;
                     }
                     self.partition_dormant("dormant reconnect grace elapsed")
                         .await;
@@ -2982,6 +3044,7 @@ impl ConnectionManager {
                 if Instant::now() >= dormant.deadline {
                     if let Some(active) = active {
                         active.task.abort();
+                        let _ = active.task.await;
                     }
                     self.partition_dormant("dormant reconnect grace elapsed")
                         .await;
@@ -3557,6 +3620,7 @@ impl ConnectionManager {
                             Ok(result) => result,
                             Err(_) => {
                                 task.abort();
+                                let _ = task.await;
                                 driver_abort.abort();
                                 return None;
                             }
@@ -3582,16 +3646,19 @@ impl ConnectionManager {
             let _ = handle.bye("fed_recovery_incomplete").await;
             self.link.admission.close("session recovery incomplete");
             task.abort();
+            let _ = task.await;
             driver_abort.abort();
             return None;
         }
         if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             task.abort();
+            let _ = task.await;
             driver_abort.abort();
             return None;
         }
         if !self.link.activate_session(admission_generation).await {
             task.abort();
+            let _ = task.await;
             driver_abort.abort();
             return None;
         }
@@ -4651,6 +4718,8 @@ struct ProviderSet {
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
+    #[cfg(test)]
+    before_reconcile: Option<TestStageWait>,
 }
 
 struct ProviderTaskTermination {
@@ -4733,11 +4802,23 @@ impl ProviderSet {
             mutating_lane,
             last_applied_generation: None,
             providers: HashMap::new(),
+            #[cfg(test)]
+            before_reconcile: None,
+        }
+    }
+
+    #[cfg(test)]
+    async fn wait_before_reconcile(&mut self) {
+        if let Some(wait) = self.before_reconcile.take() {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
         }
     }
 
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
     async fn reconcile(&mut self, generation: u64, modules: Vec<RemoteModule>) {
+        #[cfg(test)]
+        self.wait_before_reconcile().await;
         if let Some(last) = self.last_applied_generation {
             if generation <= last {
                 return; // stale snapshot: ignored silently (§7.1)
@@ -4978,16 +5059,14 @@ async fn drain_provider_generation(
 /// force-cancel request did not reach observable quiescence within the bounded
 /// acknowledgement budget, so the caller must defer fresh-provider exposure.
 fn defer_provider_replacement(admission: Arc<PeerAdmission>, generation: u64) {
-    let retirement_admission = Arc::clone(&admission);
     tokio::spawn(async move {
-        retirement_admission
-            .wait_provider_fully_quiescent(generation)
-            .await;
-        let _ = retirement_admission.retire_provider(generation);
+        admission.wait_provider_fully_quiescent(generation).await;
+        if admission.retire_provider(generation) {
+            // Fence only after retirement. The next session's catalog replay can
+            // then activate instead of being consumed by the draining generation.
+            admission.close("provider drain quiesced; catalog replay required");
+        }
     });
-    // This catalog generation is already observed. Fencing forces the peer to
-    // replay its snapshot instead of consuming the only replacement snapshot.
-    admission.close("provider drain did not quiesce; catalog replay required");
 }
 
 async fn drain_provider_requests(
@@ -6584,8 +6663,7 @@ mod tests {
         harness.cleanup();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn peer_insert_rechecks_tombstone_published_during_creation() {
+    async fn run_peer_insert_tombstone_race(fail_append: bool) {
         let root = temp_dir("peer-insert-tombstone-race");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         let local_key = Arc::new(DeviceKeypair::generate().unwrap());
@@ -6621,7 +6699,9 @@ mod tests {
             generation: fed_core::rdv::DecimalString::new("3").unwrap(),
             issued_at_ms: fed_core::rdv::DecimalString::new("3").unwrap(),
         };
-        store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
+        if fail_append {
+            store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
+        }
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -6637,21 +6717,35 @@ mod tests {
             .await
             .unwrap();
         apply_tombstone_inner(&store, &control.peers, &router, &shutdown, &record).await;
-        assert!(!store
-            .rdv_is_tombstoned(PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap())
-            .unwrap());
+        assert_eq!(
+            store
+                .rdv_is_tombstoned(PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap())
+                .unwrap(),
+            !fail_append,
+            "test setup must exercise the selected append disposition"
+        );
         release_tx.send(()).unwrap();
 
         let runtime = add.await.unwrap();
         assert!(
             runtime.admission.is_tombstoned(),
-            "post-insert gate recheck must revoke an admission created during publication"
+            "post-insert checks must revoke an admission created during publication"
         );
         shutdown.cancel();
         drop(runtime);
         drop(control);
         drop(store);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_insert_rechecks_transient_tombstone_after_failed_append() {
+        run_peer_insert_tombstone_race(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_insert_rechecks_durable_tombstone_after_successful_append() {
+        run_peer_insert_tombstone_race(false).await;
     }
 
     #[tokio::test]
@@ -8734,6 +8828,35 @@ mod tests {
         second.cleanup();
     }
 
+    #[tokio::test]
+    async fn aborting_catalog_reconcile_restores_provider_set_before_teardown() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        link.set_provider_reconcile_wait(entered_tx, release_rx);
+
+        let reconcile = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.reconcile_providers(1, Vec::new()).await }
+        });
+        entered_rx.await.unwrap();
+        reconcile.abort();
+        assert!(reconcile.await.unwrap_err().is_cancelled());
+
+        tokio::time::timeout(Duration::from_secs(1), link.teardown_providers())
+            .await
+            .expect("provider teardown blocked after cancelled reconciliation");
+        assert!(
+            link.providers
+                .lock()
+                .expect("provider set lock poisoned")
+                .is_some(),
+            "cancelled reconciliation must restore the provider set slot"
+        );
+        harness.cleanup();
+    }
+
     #[test]
     fn mixed_management_mutability_flip_is_not_an_unchanged_provider_snapshot() {
         fn mixed_module(kind: WireOpKind) -> RemoteModule {
@@ -8821,6 +8944,7 @@ mod tests {
         tokio::task::spawn_blocking(move || polled_rx.recv().unwrap())
             .await
             .unwrap();
+        harness.admission.freeze_provider(generation);
         let started = Instant::now();
         let drained = tokio::time::timeout(
             Duration::from_millis(250),
@@ -8845,16 +8969,33 @@ mod tests {
 
         defer_provider_replacement(Arc::clone(&harness.admission), generation);
         assert!(
-            harness.admission.pure_facts().is_none(),
-            "deferred replacement must fence the session so its catalog is replayed"
+            harness.admission.pure_facts().is_some(),
+            "deferred replacement must not fence before the old generation is quiescent"
         );
+        let premature_generation = harness.admission.register_provider();
+        assert!(
+            !harness.admission.activate_provider(premature_generation),
+            "a premature catalog replay must remain blocked by the draining generation"
+        );
+        harness.admission.abandon_provider(premature_generation);
+
         release_tx.send(()).unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            harness.admission.wait_provider_fully_quiescent(generation),
-        )
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.pure_facts().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
         .await
-        .expect("released serve task did not acknowledge termination");
+        .expect("retirement completion did not re-fence for catalog replay");
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_some());
+        let replay_generation = harness.admission.register_provider();
+        assert!(
+            harness.admission.activate_provider(replay_generation),
+            "post-quiescence catalog replay must activate the replacement"
+        );
         harness.cleanup();
     }
 
