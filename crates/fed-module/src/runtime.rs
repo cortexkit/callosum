@@ -318,6 +318,8 @@ pub struct RendezvousRuntime {
     shared: Arc<Shared>,
     router: AcceptRouter,
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    #[cfg(test)]
+    before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
 }
 
 #[derive(Clone)]
@@ -448,6 +450,28 @@ impl RendezvousRuntime {
             shared,
             router,
             peers: Arc::new(StdMutex::new(HashMap::new())),
+            #[cfg(test)]
+            before_peer_insert: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_peer_insert_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_peer_insert
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_peer_insert_hook(&self) {
+        let hook = self
+            .before_peer_insert
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -461,6 +485,8 @@ impl RendezvousRuntime {
             admission.publish_tombstone();
         }
         self.router.register(peer.public_key, accepted_tx);
+        #[cfg(test)]
+        self.run_before_peer_insert_hook();
         self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(
             peer.public_key,
             RendezvousPeerEntry {
@@ -469,6 +495,11 @@ impl RendezvousRuntime {
                 control: PeerControlHandle { tx: control_tx },
             },
         );
+        // Close the window where publication can happen after the first gate
+        // check but before this admission becomes discoverable in `peers`.
+        if self.router.transiently_tombstoned(peer.public_key) {
+            admission.publish_tombstone();
+        }
         PeerRuntime {
             shared: Arc::clone(&self.shared),
             peer,
@@ -1067,6 +1098,12 @@ impl CarrierKind {
 #[cfg(test)]
 type OneShotTestHook = Box<dyn FnOnce() + Send>;
 
+#[cfg(test)]
+struct TestStageWait {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
 #[derive(Clone)]
 struct PeerLinkHandle {
     state: Arc<StdMutex<PeerLinkState>>,
@@ -1633,15 +1670,19 @@ impl PeerAdmission {
         accepted_clear && guards_clear
     }
 
-    fn provider_quiescent(&self, generation: u64) -> bool {
+    fn provider_fully_quiescent(&self, generation: u64) -> bool {
         let state = self.state.lock().expect("peer admission lock poisoned");
-        Self::provider_quiescent_locked(&state, generation)
+        state
+            .providers
+            .get(&generation)
+            .is_none_or(|provider| provider.serve_terminated)
+            && Self::provider_quiescent_locked(&state, generation)
     }
 
-    async fn wait_provider_quiescent(&self, generation: u64) {
+    async fn wait_provider_fully_quiescent(&self, generation: u64) {
         loop {
             let notified = self.changed.notified();
-            if self.provider_quiescent(generation) {
+            if self.provider_fully_quiescent(generation) {
                 return;
             }
             notified.await;
@@ -1650,7 +1691,12 @@ impl PeerAdmission {
 
     fn retire_provider(&self, generation: u64) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        if !Self::provider_quiescent_locked(&state, generation) {
+        let fully_quiescent = state
+            .providers
+            .get(&generation)
+            .is_none_or(|provider| provider.serve_terminated)
+            && Self::provider_quiescent_locked(&state, generation);
+        if !fully_quiescent {
             return false;
         }
         state.providers.remove(&generation);
@@ -2344,7 +2390,7 @@ struct PeerLink {
     admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
-    providers: Mutex<ProviderSet>,
+    providers: StdMutex<Option<ProviderSet>>,
     recovery_lock: Arc<Mutex<()>>,
 }
 
@@ -2369,7 +2415,7 @@ impl PeerLink {
             admission,
             outbound,
             pending_status: pending_status_queries(),
-            providers: Mutex::new(providers),
+            providers: StdMutex::new(Some(providers)),
             recovery_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -2391,6 +2437,28 @@ impl PeerLink {
         self.session.enter_dormant(deadline, queue_capacity)
     }
 
+    async fn reconcile_providers(&self, generation: u64, modules: Vec<RemoteModule>) {
+        let mut providers = self
+            .providers
+            .lock()
+            .expect("provider set lock poisoned")
+            .take()
+            .expect("provider set missing during serialized operation");
+        providers.reconcile(generation, modules).await;
+        *self.providers.lock().expect("provider set lock poisoned") = Some(providers);
+    }
+
+    async fn teardown_providers(&self) {
+        let mut providers = self
+            .providers
+            .lock()
+            .expect("provider set lock poisoned")
+            .take()
+            .expect("provider set missing during serialized operation");
+        providers.teardown_all().await;
+        *self.providers.lock().expect("provider set lock poisoned") = Some(providers);
+    }
+
     async fn teardown_reachable_close(&self) {
         self.admission.down("peer session closed");
         self.session.clear();
@@ -2410,7 +2478,7 @@ impl PeerLink {
         }
         drop(pending);
         self.pending_status.lock().await.clear();
-        self.providers.lock().await.teardown_all().await;
+        self.teardown_providers().await;
     }
 }
 
@@ -2422,7 +2490,9 @@ struct ConnectionManager {
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
     #[cfg(test)]
-    before_recovery: StdMutex<Option<OneShotTestHook>>,
+    before_hello: StdMutex<Option<TestStageWait>>,
+    #[cfg(test)]
+    before_recovery: StdMutex<Option<TestStageWait>>,
 }
 
 fn link_has_live_session_without_manager_owner(
@@ -2449,27 +2519,57 @@ impl ConnectionManager {
             winning_transport: None,
             has_connected_before: false,
             #[cfg(test)]
+            before_hello: StdMutex::new(None),
+            #[cfg(test)]
             before_recovery: StdMutex::new(None),
         }
     }
 
     #[cfg(test)]
-    fn set_before_recovery_hook(&self, hook: impl FnOnce() + Send + 'static) {
+    fn set_before_hello_wait(&self, entered: oneshot::Sender<()>, release: oneshot::Receiver<()>) {
         *self
-            .before_recovery
+            .before_hello
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestStageWait { entered, release });
     }
 
     #[cfg(test)]
-    fn run_before_recovery_hook(&self) {
-        let hook = self
+    async fn wait_before_hello(&self) {
+        let wait = self
+            .before_hello
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_recovery_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        *self
+            .before_recovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestStageWait { entered, release });
+    }
+
+    #[cfg(test)]
+    async fn wait_before_recovery(&self) {
+        let wait = self
             .before_recovery
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some(hook) = hook {
-            hook();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
         }
     }
 
@@ -2813,9 +2913,19 @@ impl ConnectionManager {
         dormant: DormantPeerState,
         raw: RawConnection,
     ) -> DormantTransition {
-        let Some(prepared) = self.prepare_session(raw).await else {
-            return DormantTransition::Remain(dormant);
-        };
+        let prepared =
+            match tokio::time::timeout_at(dormant.deadline.into(), self.prepare_session(raw)).await
+            {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) if Instant::now() < dormant.deadline => {
+                    return DormantTransition::Remain(dormant);
+                }
+                Ok(None) | Err(_) => {
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    return DormantTransition::Cleared;
+                }
+            };
         self.promote_dormant(dormant, prepared).await
     }
 
@@ -3184,6 +3294,8 @@ impl ConnectionManager {
             connection_attempt_id: raw.local_attempt_id.clone(),
         };
 
+        #[cfg(test)]
+        self.wait_before_hello().await;
         let negotiated = match exchange_hello(&mut raw.stream, &mut raw.noise, &ours).await {
             Ok(n) => n,
             Err(e) => {
@@ -3435,12 +3547,23 @@ impl ConnectionManager {
             reason
         });
 
-        #[cfg(test)]
-        self.run_before_recovery_hook();
         let reconciliation = match recovery {
             ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
-                self.recovery_barrier(&peer_fp, &negotiated, Some(handle.clone()))
-                    .await
+                let recovery =
+                    self.synchronous_recovery_barrier(&peer_fp, &negotiated, handle.clone());
+                match activation_deadline {
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(deadline.into(), recovery).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                task.abort();
+                                driver_abort.abort();
+                                return None;
+                            }
+                        }
+                    }
+                    None => recovery.await,
+                }
             }
             ActivationRecovery::Background => {
                 self.recovery_barrier(&peer_fp, &negotiated, None).await
@@ -3490,6 +3613,18 @@ impl ConnectionManager {
             carrier,
             negotiated,
         })
+    }
+
+    async fn synchronous_recovery_barrier(
+        &self,
+        peer_fp: &str,
+        negotiated: &NegotiatedSession,
+        handle: SessionHandle,
+    ) -> ReconcileResult {
+        #[cfg(test)]
+        self.wait_before_recovery().await;
+        self.recovery_barrier(peer_fp, negotiated, Some(handle))
+            .await
     }
 
     async fn recovery_barrier(
@@ -4322,12 +4457,7 @@ impl PeerSession {
             }
             FedHeader::Catalog { generation } => match translate_snapshot(&frame.body) {
                 Ok(modules) => {
-                    self.link
-                        .providers
-                        .lock()
-                        .await
-                        .reconcile(generation, modules)
-                        .await;
+                    self.link.reconcile_providers(generation, modules).await;
                 }
                 Err(e) => {
                     log::warn!("peer snapshot rejected: {e}");
@@ -4523,6 +4653,54 @@ struct ProviderSet {
     providers: HashMap<String, ProviderEntry>,
 }
 
+struct ProviderTaskTermination {
+    admission: Arc<PeerAdmission>,
+    generation: u64,
+}
+
+impl Drop for ProviderTaskTermination {
+    fn drop(&mut self) {
+        self.admission.provider_task_terminated(self.generation);
+    }
+}
+
+struct ProviderServeTask<F> {
+    inner: Option<std::pin::Pin<Box<F>>>,
+    termination: Option<ProviderTaskTermination>,
+}
+
+impl<F> ProviderServeTask<F> {
+    fn new(inner: F, termination: ProviderTaskTermination) -> Self {
+        Self {
+            inner: Some(Box::pin(inner)),
+            termination: Some(termination),
+        }
+    }
+}
+
+impl<F: std::future::Future<Output = ()>> std::future::Future for ProviderServeTask<F> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.inner
+            .as_mut()
+            .expect("provider task polled after completion")
+            .as_mut()
+            .poll(context)
+    }
+}
+
+impl<F> Drop for ProviderServeTask<F> {
+    fn drop(&mut self) {
+        // Drop the serve future before acknowledging termination to the authority.
+        self.inner.take();
+        self.termination.take();
+    }
+}
+
 struct ProviderEntry {
     modules_hash: u64,
     handle: ModuleHandle,
@@ -4593,10 +4771,24 @@ impl ProviderSet {
         for (id, module) in incoming {
             let hash = module_hash(module);
             match self.providers.get(&id) {
-                Some(entry) if entry.modules_hash == hash => continue, // unchanged
+                Some(entry)
+                    if provider_snapshot_unchanged(
+                        entry.modules_hash,
+                        &entry.tool_modes,
+                        &entry.ops_modes,
+                        hash,
+                        module,
+                    ) =>
+                {
+                    continue;
+                }
                 Some(entry)
                     if module.concurrency == entry.concurrency
-                        && provider_modes_unchanged(entry, module) =>
+                        && provider_modes_unchanged(
+                            &entry.tool_modes,
+                            &entry.ops_modes,
+                            module,
+                        ) =>
                 {
                     // Mutable descriptions/schema can update in place only while every
                     // captured tool and management-operation mutability stays unchanged.
@@ -4695,11 +4887,18 @@ impl ProviderSet {
                     return Err(error.to_string());
                 }
             };
-        let task = tokio::spawn(async move {
-            if let Err(e) = serve_future.await {
-                log::warn!("re-export provider serve loop ended: {e}");
-            }
-        });
+        let termination = ProviderTaskTermination {
+            admission: Arc::clone(&self.admission),
+            generation: authority_generation,
+        };
+        let task = tokio::spawn(ProviderServeTask::new(
+            async move {
+                if let Err(e) = serve_future.await {
+                    log::warn!("re-export provider serve loop ended: {e}");
+                }
+            },
+            termination,
+        ));
         log::info!("re-export fed:{}:{remote_id} registered", self.fingerprint);
         Ok(ProviderEntry {
             modules_hash: module_hash(module),
@@ -4714,24 +4913,22 @@ impl ProviderSet {
 
     async fn drain_provider(&self, remote_id: &str, entry: ProviderEntry, reason: &str) -> bool {
         let generation = entry.authority_generation;
+        let graceful_deadline = Instant::now() + PROVIDER_DRAIN_DEADLINE;
         self.admission.freeze_provider(generation);
 
-        // Aborting the serve loop only requests provider-connection shutdown;
-        // awaiting the join observes its actual termination. Already accepted
-        // handlers are detached by subc and remain counted by HandlerPermit.
-        entry.task.abort();
-        let _ = entry.task.await;
+        // Freeze time anchors the absolute drain deadline. Task abort is only a
+        // request; the task-owned Drop acknowledgement records actual teardown.
         drop(entry.handle);
-        self.admission.provider_task_terminated(generation);
-
-        let force_cancelled = drain_provider_requests(
+        let force_cancelled = drain_provider_generation(
             &self.admission,
             generation,
-            PROVIDER_DRAIN_DEADLINE,
+            entry.task,
+            graceful_deadline,
             PROVIDER_FORCE_CANCEL_SETTLE_BUDGET,
         )
         .await;
         if force_cancelled.is_none() {
+            defer_provider_replacement(Arc::clone(&self.admission), generation);
             return false;
         }
         if force_cancelled == Some(true) {
@@ -4749,10 +4946,13 @@ impl ProviderSet {
             self.admission.freeze_provider(generation);
             self.admission.force_cancel_provider(generation);
             entry.task.abort();
-            let _ = entry.task.await;
+            drop(entry.task);
             drop(entry.handle);
-            self.admission.provider_task_terminated(generation);
-            let _ = self.admission.retire_provider(generation);
+            let admission = Arc::clone(&self.admission);
+            tokio::spawn(async move {
+                admission.wait_provider_fully_quiescent(generation).await;
+                let _ = admission.retire_provider(generation);
+            });
             log::info!(
                 "re-export fed:{}:{id} torn down (session loss)",
                 self.fingerprint
@@ -4762,18 +4962,43 @@ impl ProviderSet {
     }
 }
 
+async fn drain_provider_generation(
+    admission: &Arc<PeerAdmission>,
+    generation: u64,
+    task: tokio::task::JoinHandle<()>,
+    graceful_deadline: Instant,
+    forced_budget: Duration,
+) -> Option<bool> {
+    task.abort();
+    drop(task);
+    drain_provider_requests(admission, generation, graceful_deadline, forced_budget).await
+}
+
 /// Wait for accepted handlers and mutation guards to drain. `None` means a
 /// force-cancel request did not reach observable quiescence within the bounded
 /// acknowledgement budget, so the caller must defer fresh-provider exposure.
+fn defer_provider_replacement(admission: Arc<PeerAdmission>, generation: u64) {
+    let retirement_admission = Arc::clone(&admission);
+    tokio::spawn(async move {
+        retirement_admission
+            .wait_provider_fully_quiescent(generation)
+            .await;
+        let _ = retirement_admission.retire_provider(generation);
+    });
+    // This catalog generation is already observed. Fencing forces the peer to
+    // replay its snapshot instead of consuming the only replacement snapshot.
+    admission.close("provider drain did not quiesce; catalog replay required");
+}
+
 async fn drain_provider_requests(
     admission: &Arc<PeerAdmission>,
     generation: u64,
-    graceful_budget: Duration,
+    graceful_deadline: Instant,
     forced_budget: Duration,
 ) -> Option<bool> {
-    if tokio::time::timeout(
-        graceful_budget,
-        admission.wait_provider_quiescent(generation),
+    if tokio::time::timeout_at(
+        graceful_deadline.into(),
+        admission.wait_provider_fully_quiescent(generation),
     )
     .await
     .is_ok()
@@ -4781,10 +5006,13 @@ async fn drain_provider_requests(
         return Some(false);
     }
     admission.force_cancel_provider(generation);
-    tokio::time::timeout(forced_budget, admission.wait_provider_quiescent(generation))
-        .await
-        .ok()
-        .map(|()| true)
+    tokio::time::timeout(
+        forced_budget,
+        admission.wait_provider_fully_quiescent(generation),
+    )
+    .await
+    .ok()
+    .map(|()| true)
 }
 
 fn provider_modes(
@@ -4812,9 +5040,23 @@ fn provider_modes(
     (tool_modes, ops_modes)
 }
 
-fn provider_modes_unchanged(entry: &ProviderEntry, module: &RemoteModule) -> bool {
+fn provider_snapshot_unchanged(
+    old_hash: u64,
+    old_tool_modes: &HashMap<String, WireExecutionMode>,
+    old_ops_modes: &HashMap<String, WireOpKind>,
+    new_hash: u64,
+    module: &RemoteModule,
+) -> bool {
+    old_hash == new_hash && provider_modes_unchanged(old_tool_modes, old_ops_modes, module)
+}
+
+fn provider_modes_unchanged(
+    old_tool_modes: &HashMap<String, WireExecutionMode>,
+    old_ops_modes: &HashMap<String, WireOpKind>,
+    module: &RemoteModule,
+) -> bool {
     let (tool_modes, ops_modes) = provider_modes(module);
-    entry.tool_modes == tool_modes && entry.ops_modes == ops_modes
+    *old_tool_modes == tool_modes && *old_ops_modes == ops_modes
 }
 
 fn module_hash(module: &RemoteModule) -> u64 {
@@ -6342,6 +6584,76 @@ mod tests {
         harness.cleanup();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_insert_rechecks_tombstone_published_during_creation() {
+        let root = temp_dir("peer-insert-tombstone-race");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let profile = Profile::parse(
+            r#"{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "peers": []
+            }"#,
+            local_key.public(),
+        )
+        .unwrap();
+        let shutdown = CancellationToken::new();
+        let health = Arc::new(HealthState::default());
+        let shared = Arc::new(Shared {
+            keypair: local_key,
+            profile,
+            store: Arc::clone(&store),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-test".to_string(),
+            health,
+            shutdown: shutdown.clone(),
+        });
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let control = RendezvousRuntime::new(shared, router.clone());
+        let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let record = LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.public_key.to_hex(),
+            enrollment_id: "insert-race".to_string(),
+            generation: fed_core::rdv::DecimalString::new("3").unwrap(),
+            issued_at_ms: fed_core::rdv::DecimalString::new("3").unwrap(),
+        };
+        store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        control.set_before_peer_insert_hook(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let add = tokio::task::spawn_blocking({
+            let control = control.clone();
+            move || control.add_peer_runtime(peer)
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        apply_tombstone_inner(&store, &control.peers, &router, &shutdown, &record).await;
+        assert!(!store
+            .rdv_is_tombstoned(PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap())
+            .unwrap());
+        release_tx.send(()).unwrap();
+
+        let runtime = add.await.unwrap();
+        assert!(
+            runtime.admission.is_tombstoned(),
+            "post-insert gate recheck must revoke an admission created during publication"
+        );
+        shutdown.cancel();
+        drop(runtime);
+        drop(control);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[tokio::test]
     async fn tombstone_append_failure_refuses_immediately_and_retry_persists_the_row() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -7601,6 +7913,135 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dormant_deadline_cancels_a_blocked_hello_and_partitions_promptly() {
+        let root = temp_dir("dormant-hello-deadline");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let local_public = local_key.public();
+        let peer_public = peer_key.public();
+        let raw_profile = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "peers": [{{
+                "name": "peer",
+                "public_key_hex": "{}",
+                "verified": true,
+                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "bind_identity": {{
+                  "project_root": ".",
+                  "harness": "fed-test",
+                  "session": "dormant-hello"
+                }}
+              }}]
+            }}"#,
+            peer_public.to_hex()
+        );
+        let profile = Profile::parse(&raw_profile, local_public).unwrap();
+        let peer = Arc::new(
+            Profile::parse(&raw_profile, local_public)
+                .unwrap()
+                .peers
+                .into_iter()
+                .next()
+                .unwrap(),
+        );
+        let health = Arc::new(HealthState::default());
+        let shutdown = CancellationToken::new();
+        let shared = Arc::new(Shared {
+            keypair: Arc::clone(&local_key),
+            profile,
+            store: Arc::clone(&store),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-test".to_string(),
+            health: Arc::clone(&health),
+            shutdown: shutdown.clone(),
+        });
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let mut manager = ConnectionManager::new(PeerRuntime {
+            shared,
+            peer,
+            admission: PeerAdmission::new_for_peer(Arc::clone(&health), "peer".to_string()),
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        });
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let noise = respond(&mut stream, &peer_key, &[local_public])
+                .await
+                .unwrap();
+            (stream, noise)
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let noise = initiate(&mut stream, &local_key, peer_public)
+                .await
+                .unwrap();
+            (stream, noise)
+        };
+        let ((stream, noise), peer_side) = tokio::join!(dial, accept);
+        let peer_hold = tokio::spawn(async move {
+            let _peer_side = peer_side;
+            std::future::pending::<()>().await;
+        });
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let dormant = DormantPeerState {
+            since: Instant::now(),
+            deadline,
+            negotiated: NegotiatedSession {
+                version: 4,
+                peer_max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                peer_max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+                peer_keepalive_interval_ms: 1_000,
+                peer_incarnation: INC_B.to_string(),
+                peer_ledger_epoch: "peer-ledger-epoch".to_string(),
+                peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
+                peer_connection_attempt_id: None,
+            },
+            demand_gate: manager.link.enter_dormant(deadline, 1),
+        };
+        let raw = RawConnection {
+            stream: Box::new(stream),
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        manager.set_before_hello_wait(entered_tx, release_rx);
+        let transition =
+            tokio::spawn(async move { manager.prepare_and_promote_dormant(dormant, raw).await });
+        entered_rx.await.unwrap();
+        let transition = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+            transition,
+        )
+        .await
+        .expect("blocked HELLO continuation did not stop at the grace deadline")
+        .unwrap();
+        assert!(matches!(transition, DormantTransition::Cleared));
+        assert_eq!(
+            health.snapshot()["peers"]["peer"]["tunnel"],
+            "closed:dormant_grace_elapsed"
+        );
+
+        peer_hold.abort();
+        shutdown.cancel();
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dormant_deadline_covers_recovery_and_prevents_late_install() {
         let root = temp_dir("dormant-recovery-deadline");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
@@ -7720,22 +8161,21 @@ mod tests {
             carrier: CarrierKind::Tcp,
         };
 
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        manager.set_before_recovery_hook(move || {
-            entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        manager.set_before_recovery_wait(entered_tx, release_rx);
         let retained_link = Arc::clone(&manager.link);
         let promotion =
             tokio::spawn(async move { manager.promote_dormant(dormant, prepared).await });
-        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
-            .await
-            .unwrap();
-        sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10)).await;
-        release_tx.send(()).unwrap();
+        entered_rx.await.unwrap();
 
-        let transition = promotion.await.unwrap();
+        let transition = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+            promotion,
+        )
+        .await
+        .expect("dormant recovery did not stop at the grace deadline")
+        .unwrap();
         assert!(matches!(transition, DormantTransition::Cleared));
         assert!(retained_link.session.current().is_none());
         assert_eq!(
@@ -8294,6 +8734,130 @@ mod tests {
         second.cleanup();
     }
 
+    #[test]
+    fn mixed_management_mutability_flip_is_not_an_unchanged_provider_snapshot() {
+        fn mixed_module(kind: WireOpKind) -> RemoteModule {
+            RemoteModule {
+                module_id: "mixed".to_string(),
+                module_version: "1".to_string(),
+                concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
+                tools: vec![fed_core::catalog::RemoteTool {
+                    name: "read".to_string(),
+                    description: None,
+                    execution_mode: WireExecutionMode::Pure,
+                    schema: serde_json::json!({"type": "object"}),
+                }],
+                management: Some(fed_core::catalog::ManagementSurface {
+                    operations: vec![fed_core::catalog::ManagementOp {
+                        name: "admin.write".to_string(),
+                        kind,
+                    }],
+                    config_schema: serde_json::json!({"type": "object"}),
+                }),
+            }
+        }
+
+        let old = mixed_module(WireOpKind::Query);
+        let new = mixed_module(WireOpKind::Mutate);
+        let (tool_modes, ops_modes) = provider_modes(&old);
+        assert_eq!(
+            module_hash(&old),
+            module_hash(&new),
+            "the legacy mixed-module hash intentionally demonstrates the masked flip"
+        );
+        assert!(
+            !provider_snapshot_unchanged(
+                module_hash(&old),
+                &tool_modes,
+                &ops_modes,
+                module_hash(&new),
+                &new,
+            ),
+            "a management Query-to-Mutate flip must take provider re-registration"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_task_termination_and_deferred_replay_are_bounded() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness.admission.register_provider();
+        assert!(harness.admission.activate_provider(generation));
+        struct BlockingDropFuture {
+            polled: Option<std::sync::mpsc::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl std::future::Future for BlockingDropFuture {
+            type Output = ();
+
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                _context: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                if let Some(polled) = self.polled.take() {
+                    polled.send(()).unwrap();
+                }
+                std::task::Poll::Pending
+            }
+        }
+        impl Drop for BlockingDropFuture {
+            fn drop(&mut self) {
+                self.release.recv().unwrap();
+            }
+        }
+
+        let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let termination = ProviderTaskTermination {
+            admission: Arc::clone(&harness.admission),
+            generation,
+        };
+        let blocked_task = tokio::spawn(ProviderServeTask::new(
+            BlockingDropFuture {
+                polled: Some(polled_tx),
+                release: release_rx,
+            },
+            termination,
+        ));
+        tokio::task::spawn_blocking(move || polled_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let drained = tokio::time::timeout(
+            Duration::from_millis(250),
+            drain_provider_generation(
+                &harness.admission,
+                generation,
+                blocked_task,
+                started + Duration::from_millis(25),
+                Duration::from_millis(25),
+            ),
+        )
+        .await
+        .expect("serve-task termination exceeded the freeze-time drain bound");
+        assert_eq!(
+            drained, None,
+            "an unacknowledged serve-task abort must exhaust the bounded drain"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "serve-task termination must be governed by the freeze-time deadline"
+        );
+
+        defer_provider_replacement(Arc::clone(&harness.admission), generation);
+        assert!(
+            harness.admission.pure_facts().is_none(),
+            "deferred replacement must fence the session so its catalog is replayed"
+        );
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            harness.admission.wait_provider_fully_quiescent(generation),
+        )
+        .await
+        .expect("released serve task did not acknowledge termination");
+        harness.cleanup();
+    }
+
     #[tokio::test]
     async fn provider_drain_force_cancels_accepted_future_before_fresh_activation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -8323,7 +8887,7 @@ mod tests {
         let forced = drain_provider_requests(
             &harness.admission,
             old_generation,
-            Duration::from_millis(25),
+            Instant::now() + Duration::from_millis(25),
             Duration::from_secs(1),
         )
         .await;

@@ -49,16 +49,15 @@ async fn replay_tombstones_then_bind(
     tombstones: &[LocalTombstoneRecord],
     listen_addr: Option<&str>,
 ) -> Result<Option<tokio::net::TcpListener>, String> {
-    #[cfg(test)]
-    if let Some(hook) = STARTUP_REPLAY_HOOK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    {
-        hook();
-    }
-
     for record in tombstones {
+        #[cfg(test)]
+        if let Some(hook) = STARTUP_REPLAY_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            hook();
+        }
         store.rdv_append_tombstone(record).map_err(|error| {
             format!(
                 "startup tombstone replay for {} failed: {error}",
