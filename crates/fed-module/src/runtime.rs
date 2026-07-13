@@ -18,7 +18,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -1132,6 +1132,7 @@ struct PeerAdmissionState {
     generations: BTreeMap<u64, GenerationObligations>,
     next_guard_id: u64,
     guards: BTreeMap<u64, GuardEntry>,
+    inbound_dispatches: usize,
 }
 
 /// Synchronous authority for privileges tied to one peer session.
@@ -1157,6 +1158,7 @@ impl PeerAdmission {
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
                 next_guard_id: 1,
                 guards: BTreeMap::new(),
+                inbound_dispatches: 0,
             }),
             changed: Notify::new(),
             health: None,
@@ -1434,7 +1436,7 @@ impl PeerAdmission {
         }
     }
 
-    fn inbound_permit(&self, generation: u64) -> Option<InboundAdmissionPermit> {
+    fn inbound_permit(self: &Arc<Self>, generation: u64) -> Option<InboundAdmissionPermit> {
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         (!state.tombstoned
@@ -1442,9 +1444,8 @@ impl PeerAdmission {
             && !session.fence.is_cancelled()
             && !state.tombstone_token.is_cancelled())
         .then(|| InboundAdmissionPermit {
+            authority: Arc::downgrade(self),
             generation,
-            tombstone: state.tombstone_token.clone(),
-            fence: session.fence.clone(),
         })
     }
 
@@ -1607,21 +1608,46 @@ enum MutationAdmissionError {
 }
 
 struct InboundAdmissionPermit {
+    authority: Weak<PeerAdmission>,
     generation: u64,
-    tombstone: CancellationToken,
-    fence: CancellationToken,
+}
+
+struct InboundDispatchGuard {
+    authority: Weak<PeerAdmission>,
 }
 
 impl InboundAdmissionPermit {
-    fn revoked(&self) -> bool {
-        let revoked = self.tombstone.is_cancelled() || self.fence.is_cancelled();
-        if revoked {
-            log::debug!(
-                "rejecting inbound call for fenced session generation {}",
-                self.generation
-            );
+    fn admit_dispatch(&self) -> Option<InboundDispatchGuard> {
+        let authority = self.authority.upgrade()?;
+        let mut state = authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let admitted = !state.tombstoned
+            && state.session.as_ref().is_some_and(|session| {
+                session.generation == self.generation && !session.fence.is_cancelled()
+            })
+            && !state.tombstone_token.is_cancelled();
+        if !admitted {
+            return None;
         }
-        revoked
+        state.inbound_dispatches += 1;
+        Some(InboundDispatchGuard {
+            authority: Arc::downgrade(&authority),
+        })
+    }
+}
+
+impl Drop for InboundDispatchGuard {
+    fn drop(&mut self) {
+        let Some(authority) = self.authority.upgrade() else {
+            return;
+        };
+        let mut state = authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        state.inbound_dispatches -= 1;
     }
 }
 
@@ -3733,14 +3759,14 @@ impl PeerSession {
                     let _ = self.handle.bye("fed_admission_fenced").await;
                     return;
                 };
-                // Recheck the synchronous permit immediately before dispatch.
-                if permit.revoked() {
-                    let _ = self.handle.bye("fed_admission_fenced").await;
-                    return;
-                }
                 if let Some(watermark) = confirmed_watermark.as_ref() {
                     retention.note_watermark(watermark);
                 }
+                // Linearize publication versus dispatch under the authority immediately before use.
+                let Some(_dispatch_guard) = permit.admit_dispatch() else {
+                    let _ = self.handle.bye("fed_admission_fenced").await;
+                    return;
+                };
                 forwarder
                     .on_call(
                         self.peer(),
@@ -4378,9 +4404,9 @@ impl ReexportHandler {
             match self.transmit_decision(&effect, admission.guard.generation()) {
                 Ok(TransmitDecision::TransmitToken(token)) => Some(token),
                 Ok(TransmitDecision::Terminal(row)) => {
-                    admission.guard.disarm();
-                    self.outbound.lock().await.remove(&effect);
-                    return self.terminal_row_outcome(*row);
+                    return self
+                        .finish_terminal_decision(&effect, &mut admission.guard, *row)
+                        .await;
                 }
                 Ok(TransmitDecision::AlreadySent) => {
                     admission
@@ -4452,6 +4478,18 @@ impl ReexportHandler {
             exact_session,
         )
         .await
+    }
+
+    async fn finish_terminal_decision(
+        &self,
+        effect: &EffectRef,
+        guard: &mut MutationGuard,
+        row: SendLogRow,
+    ) -> subc_client_rs::HandlerOutcome {
+        // Clear authority ownership before waiting on unrelated outbound bookkeeping.
+        guard.disarm();
+        self.outbound.lock().await.remove(effect);
+        self.terminal_row_outcome(row)
     }
 
     fn terminal_row_outcome(&self, row: SendLogRow) -> subc_client_rs::HandlerOutcome {
@@ -4894,6 +4932,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_cas_disarms_before_outbound_cleanup_can_block() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: harness.store.next_seq().unwrap(),
+        };
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                "peer-ledger-epoch",
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", b"done")
+            .unwrap();
+        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let mut guard = harness.admission.mint_guard(generation);
+        guard.set_effect(effect.clone());
+        assert!(guard.commit_succeeded());
+        let outbound_lock = harness.outbound.lock().await;
+        let handler = harness.handler(true, 1_000);
+        let task_effect = effect.clone();
+        let task = tokio::spawn(async move {
+            handler
+                .finish_terminal_decision(&task_effect, &mut guard, row)
+                .await
+        });
+        for _ in 0..100 {
+            if harness.admission.obligations_clear() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Settlement ownership clears even while unrelated cleanup remains blocked.
+        assert!(harness.admission.obligations_clear());
+        drop(outbound_lock);
+        assert!(matches!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(body) if body == b"done"
+        ));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
     async fn mutating_cancel_stays_on_the_transmitted_session_after_slot_swap() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -4950,9 +5045,13 @@ mod tests {
             .inbound_permit(generation)
             .expect("active session admits inbound calls");
 
-        // Publication revokes a previously minted permit and forbids replacement permits.
+        // Publication between permit mint and dispatch must win the authority linearization.
         harness.admission.publish_tombstone();
-        assert!(permit.revoked());
+        let dispatch_count = StdMutex::new(0usize);
+        if let Some(_dispatch) = permit.admit_dispatch() {
+            *dispatch_count.lock().unwrap() += 1;
+        }
+        assert_eq!(*dispatch_count.lock().unwrap(), 0);
         assert!(harness.admission.inbound_permit(generation).is_none());
         harness.cleanup();
     }
