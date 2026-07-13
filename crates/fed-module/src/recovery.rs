@@ -580,10 +580,7 @@ mod tests {
             self.send_status_at_epoch(
                 effect,
                 "peer-ledger-epoch",
-                status,
-                k,
-                false,
-                ledger_complete,
+                (status, k, false, ledger_complete),
                 body,
             )
             .await;
@@ -601,10 +598,7 @@ mod tests {
             self.send_status_at_epoch(
                 effect,
                 "peer-ledger-epoch",
-                status,
-                k,
-                body_omitted,
-                ledger_complete,
+                (status, k, body_omitted, ledger_complete),
                 body,
             )
             .await;
@@ -614,12 +608,10 @@ mod tests {
             &mut self,
             effect: &EffectRef,
             ledger_epoch: &str,
-            status: EffectStatusKind,
-            k: Option<CallFrameKind>,
-            body_omitted: bool,
-            ledger_complete: bool,
+            status: (EffectStatusKind, Option<CallFrameKind>, bool, bool),
             body: Vec<u8>,
         ) {
+            let (status, k, body_omitted, ledger_complete) = status;
             let header = effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
@@ -966,10 +958,7 @@ mod tests {
             .send_status_at_epoch(
                 &effect,
                 "different-ledger-epoch",
-                EffectStatusKind::Busy,
-                None,
-                false,
-                false,
+                (EffectStatusKind::Busy, None, false, false),
                 vec![],
             )
             .await;
