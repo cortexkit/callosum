@@ -1164,6 +1164,7 @@ impl PeerAdmission {
             return None;
         }
         if let Some(previous) = state.session.take() {
+            previous.handle.fence();
             previous.fence.cancel();
         }
         state.session_generation = state.session_generation.wrapping_add(1);
@@ -1486,6 +1487,7 @@ impl PeerAdmission {
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
         if let Some(session) = state.session.as_ref() {
+            session.handle.fence();
             session.fence.cancel();
             if let Some(generation) = state.generations.get_mut(&session.generation) {
                 generation.minting = false;
@@ -1558,18 +1560,41 @@ struct TransmitToken {
     generation: u64,
 }
 
+struct ExactSession {
+    handle: SessionHandle,
+    generation: u64,
+}
+
+impl ExactSession {
+    async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
+        log::trace!(
+            "sending follow-up through peer session generation {}",
+            self.generation
+        );
+        self.handle.send(frame).await
+    }
+}
+
 impl TransmitToken {
-    async fn send(&self, frame: OutboundFrame, deadline: Duration) -> Result<(), SessionClosed> {
+    async fn send(
+        self,
+        frame: OutboundFrame,
+        deadline: Duration,
+    ) -> Result<ExactSession, SessionClosed> {
         log::trace!(
             "transmitting through peer session generation {}",
             self.generation
         );
         tokio::time::timeout(deadline, self.handle.send(frame))
             .await
-            .map_err(|_| SessionClosed)?
+            .map_err(|_| SessionClosed)??;
+        Ok(ExactSession {
+            handle: self.handle,
+            generation: self.generation,
+        })
     }
 
-    async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
+    async fn set_watermark(self, watermark: EffectRef) -> Result<(), SessionClosed> {
         self.handle.set_watermark(watermark).await
     }
 }
@@ -4250,24 +4275,28 @@ impl ReexportHandler {
             header_json: header,
             body,
         };
-        let send_result = match transmit_token.as_ref() {
-            Some(token) => token
+        let (send_result, exact_session) = match transmit_token {
+            Some(token) => match token
                 .send(frame, Duration::from_millis(self.deadline_ms))
                 .await
-                .map_err(|_| PeerLinkSendError::Closed),
-            None => {
+            {
+                Ok(session) => (Ok(()), Some(session)),
+                Err(_) => (Err(PeerLinkSendError::Closed), None),
+            },
+            None => (
                 self.session
                     .send_with_deadline(frame, Duration::from_millis(self.deadline_ms))
-                    .await
-            }
+                    .await,
+                None,
+            ),
         };
         if let Err(error) = send_result {
-            self.outbound.lock().await.remove(&effect);
             if let Some(admission) = mutation.as_mut() {
                 admission
                     .guard
                     .handoff("exact session write did not complete");
             }
+            self.outbound.lock().await.remove(&effect);
             let (code, message) = match error {
                 PeerLinkSendError::Closed => ("fed_partition", "session to peer is down"),
                 PeerLinkSendError::Busy => {
@@ -4282,8 +4311,15 @@ impl ReexportHandler {
                 .fault_hooks()
                 .check(FaultPoint::AfterSendBeforeMarkSent);
         }
-        self.await_outcome(effect, mutating, reply_rx, cancellation, mutation.as_mut())
-            .await
+        self.await_outcome(
+            effect,
+            mutating,
+            reply_rx,
+            cancellation,
+            mutation.as_mut(),
+            exact_session,
+        )
+        .await
     }
 
     fn terminal_row_outcome(&self, row: SendLogRow) -> subc_client_rs::HandlerOutcome {
@@ -4375,6 +4411,7 @@ impl ReexportHandler {
         mut reply_rx: oneshot::Receiver<OutboundReply>,
         cancellation: CancellationToken,
         mut mutation: Option<&mut MutationAdmission>,
+        exact_session: Option<ExactSession>,
     ) -> subc_client_rs::HandlerOutcome {
         let backstop = sleep(Duration::from_millis(self.deadline_ms) + Duration::from_secs(5));
         tokio::pin!(backstop);
@@ -4437,10 +4474,15 @@ impl ReexportHandler {
                 }
                 () = cancellation.cancelled(), if !cancel_sent => {
                     cancel_sent = true;
-                    let _ = self.session.send(OutboundFrame {
+                    let cancel = OutboundFrame {
                         header_json: call_cancel_header(&effect.incarnation, effect.seq),
                         body: Vec::new(),
-                    }).await;
+                    };
+                    if let Some(session) = exact_session.as_ref() {
+                        let _ = session.send(cancel).await;
+                    } else {
+                        let _ = self.session.send(cancel).await;
+                    }
                     if !mutating {
                         self.outbound.lock().await.remove(&effect);
                         return subc_client_rs::HandlerOutcome::Error {
@@ -4450,10 +4492,10 @@ impl ReexportHandler {
                     }
                 }
                 () = &mut backstop => {
-                    self.outbound.lock().await.remove(&effect);
                     if let Some(admission) = mutation.as_mut() {
                         admission.guard.handoff("no terminal arrived before ambiguity backstop");
                     }
+                    self.outbound.lock().await.remove(&effect);
                     return self.ambiguous_error(mutating, &effect, "fed_deadline", "no terminal from serving peer within deadline");
                 }
             }
@@ -4698,18 +4740,68 @@ mod tests {
             .expect("peer admission lock poisoned")
             .session_generation;
 
-        // Once the CAS claims the row, a generation change must leave it for recovery.
+        // A token minted before a generation fence must still fail when used afterward.
         assert!(harness.admission.provisional_transmit(generation));
         assert_eq!(
             harness.store.send_log_mark_sent(&effect).unwrap(),
             SentTransition::Applied
         );
+        let token = harness
+            .admission
+            .mint_transmit_token(generation)
+            .expect("active generation mints an exact-session token");
         harness.admission.close("test generation fence");
-        assert!(harness.admission.mint_transmit_token(generation).is_none());
+        assert!(token
+            .send(outbound_catalog(7), Duration::from_millis(100))
+            .await
+            .is_err());
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "sent"
         );
+    }
+
+    #[tokio::test]
+    async fn mutating_cancel_stays_on_the_transmitted_session_after_slot_swap() {
+        let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = first
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let token = first
+            .admission
+            .mint_transmit_token(generation)
+            .expect("active generation mints a token");
+        let exact = token
+            .send(outbound_catalog(9), Duration::from_secs(1))
+            .await
+            .expect("initial exact-session send succeeds");
+        let _ = first.next_peer_frame(Duration::from_secs(1)).await;
+
+        first.link_handle.install(second.handle.clone());
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 17,
+        };
+        // Cancellation must follow the transmitted call's capability, never the swapped slot.
+        exact
+            .send(OutboundFrame {
+                header_json: call_cancel_header(&effect.incarnation, effect.seq),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let cancel = first.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            cancel.header,
+            FedHeader::CallCancel { effect: ref received } if received == &effect
+        ));
+        assert!(second.no_peer_frame_for(Duration::from_millis(100)).await);
+        first.cleanup();
+        second.cleanup();
     }
 
     #[tokio::test]
@@ -4965,7 +5057,7 @@ mod tests {
                     self.peer_pending.extend(frames);
                     false
                 }
-                Ok(Err(_)) => false,
+                Ok(Err(_)) => true,
             }
         }
 
@@ -6247,10 +6339,14 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_settles_retained_waiter_without_a_second_store_write() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut recovery_session = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let pending = pending_status_queries();
         let pump = spawn_status_result_pump(
-            harness.events.take().expect("events not yet taken"),
+            recovery_session
+                .events
+                .take()
+                .expect("events not yet taken"),
             Arc::clone(&pending),
         );
         let effect = insert_sent_effect(&harness, 77);
@@ -6280,12 +6376,16 @@ mod tests {
             Arc::clone(&harness.store),
             harness.peer_fp.clone(),
             "peer-ledger-epoch".to_string(),
-            harness.handle.clone(),
+            recovery_session.handle.clone(),
             Arc::clone(&pending),
             Some(owner),
         ));
         assert_eq!(
-            match harness.next_peer_frame(Duration::from_secs(1)).await.header {
+            match recovery_session
+                .next_peer_frame(Duration::from_secs(1))
+                .await
+                .header
+            {
                 FedHeader::EffectStatus { effect } => effect,
                 other => panic!("expected effect_status, got {other:?}"),
             },
@@ -6302,9 +6402,9 @@ mod tests {
             true,
         );
         let frame = encode_frame(&header, &body);
-        harness
+        recovery_session
             .peer_noise
-            .send_all(&mut harness.peer_stream, &frame)
+            .send_all(&mut recovery_session.peer_stream, &frame)
             .await
             .unwrap();
 
@@ -6324,6 +6424,7 @@ mod tests {
         );
         pump.abort();
         harness.cleanup();
+        recovery_session.cleanup();
     }
 
     #[tokio::test]
