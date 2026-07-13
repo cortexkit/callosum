@@ -16,7 +16,7 @@
 //! session to the owning peer's runtime.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -1073,6 +1073,14 @@ struct AdmissionSession {
     fence: CancellationToken,
 }
 
+#[derive(Default)]
+struct GenerationObligations {
+    minting: bool,
+    committing: usize,
+    armed: usize,
+    recovery_owned: usize,
+}
+
 struct PeerAdmissionState {
     tombstoned: bool,
     tombstone_token: CancellationToken,
@@ -1081,6 +1089,8 @@ struct PeerAdmissionState {
     session: Option<AdmissionSession>,
     session_generation: u64,
     demand_generation: u64,
+    generations: BTreeMap<u64, GenerationObligations>,
+    recovery_registry: HashMap<EffectRef, u64>,
 }
 
 /// Synchronous authority for privileges tied to one peer session.
@@ -1101,6 +1111,8 @@ impl PeerAdmission {
                 session: None,
                 session_generation: 0,
                 demand_generation: 0,
+                generations: BTreeMap::from([(0, GenerationObligations::default())]),
+                recovery_registry: HashMap::new(),
             }),
             changed: Notify::new(),
         })
@@ -1123,6 +1135,7 @@ impl PeerAdmission {
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
         let generation = state.session_generation;
+        state.generations.entry(generation).or_default().minting = !poisoned;
         let fence = CancellationToken::new();
         state.session = Some(AdmissionSession {
             handle,
@@ -1171,6 +1184,7 @@ impl PeerAdmission {
         );
         let exact_handle = session.handle.clone();
         state.gate = MutationGateState::Open;
+        state.generations.entry(generation).or_default().minting = true;
         slot.install(exact_handle);
         drop(state);
         self.changed.notify_waiters();
@@ -1179,12 +1193,7 @@ impl PeerAdmission {
 
     fn close(&self, reason: &str) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        state.gate = MutationGateState::Closed(reason.to_string());
-        state.gate_generation = state.gate_generation.wrapping_add(1);
-        state.demand_generation = state.demand_generation.wrapping_add(1);
-        if let Some(session) = state.session.as_ref() {
-            session.fence.cancel();
-        }
+        Self::close_locked(&mut state, reason);
         drop(state);
         self.changed.notify_waiters();
     }
@@ -1193,12 +1202,7 @@ impl PeerAdmission {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         state.tombstoned = true;
         state.tombstone_token.cancel();
-        state.gate = MutationGateState::Closed("peer tombstoned".to_string());
-        state.gate_generation = state.gate_generation.wrapping_add(1);
-        state.demand_generation = state.demand_generation.wrapping_add(1);
-        if let Some(session) = state.session.as_ref() {
-            session.fence.cancel();
-        }
+        Self::close_locked(&mut state, "peer tombstoned");
         drop(state);
         self.changed.notify_waiters();
     }
@@ -1209,6 +1213,185 @@ impl PeerAdmission {
             .expect("peer admission lock poisoned")
             .tombstone_token
             .clone()
+    }
+
+    #[allow(dead_code)]
+    fn mint_guard(self: &Arc<Self>, generation: u64) -> MutationGuard {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.generations.entry(generation).or_default().committing += 1;
+        MutationGuard {
+            authority: Arc::clone(self),
+            generation,
+            effect: None,
+            state: MutationGuardState::Committing,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn obligations_clear(&self) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .generations
+            .values()
+            .all(|generation| {
+                generation.committing == 0
+                    && generation.armed == 0
+                    && generation.recovery_owned == 0
+            })
+    }
+
+    fn close_locked(state: &mut PeerAdmissionState, reason: &str) {
+        state.gate = MutationGateState::Closed(reason.to_string());
+        state.gate_generation = state.gate_generation.wrapping_add(1);
+        state.demand_generation = state.demand_generation.wrapping_add(1);
+        if let Some(session) = state.session.as_ref() {
+            session.fence.cancel();
+            if let Some(generation) = state.generations.get_mut(&session.generation) {
+                generation.minting = false;
+            }
+        }
+    }
+
+    fn retire_generations(state: &mut PeerAdmissionState) {
+        let current = state.session_generation;
+        state.generations.retain(|generation, obligations| {
+            *generation == current
+                || obligations.minting
+                || obligations.committing != 0
+                || obligations.armed != 0
+                || obligations.recovery_owned != 0
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationGuardState {
+    Committing,
+    Armed,
+    HandedOff,
+    Disarmed,
+}
+
+#[allow(dead_code)]
+struct MutationGuard {
+    authority: Arc<PeerAdmission>,
+    generation: u64,
+    effect: Option<EffectRef>,
+    state: MutationGuardState,
+}
+
+#[allow(dead_code)]
+impl MutationGuard {
+    fn set_effect(&mut self, effect: EffectRef) {
+        self.effect = Some(effect);
+    }
+
+    fn commit_succeeded(&mut self) -> bool {
+        debug_assert_eq!(self.state, MutationGuardState::Committing);
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let current = state.session.as_ref().is_some_and(|session| {
+            session.generation == self.generation && !session.fence.is_cancelled()
+        }) && matches!(state.gate, MutationGateState::Open);
+        let obligations = state
+            .generations
+            .get_mut(&self.generation)
+            .expect("guard generation must remain tracked");
+        obligations.committing -= 1;
+        if current {
+            obligations.armed += 1;
+            self.state = MutationGuardState::Armed;
+            true
+        } else {
+            obligations.recovery_owned += 1;
+            if let Some(effect) = self.effect.clone() {
+                state.recovery_registry.insert(effect, self.generation);
+            }
+            PeerAdmission::close_locked(&mut state, "intent committed on a stale session");
+            self.state = MutationGuardState::HandedOff;
+            false
+        }
+    }
+
+    fn commit_failed(&mut self) {
+        debug_assert_eq!(self.state, MutationGuardState::Committing);
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        state
+            .generations
+            .get_mut(&self.generation)
+            .expect("guard generation must remain tracked")
+            .committing -= 1;
+        PeerAdmission::retire_generations(&mut state);
+        self.state = MutationGuardState::Disarmed;
+    }
+
+    fn handoff(&mut self, reason: &str) {
+        if !matches!(
+            self.state,
+            MutationGuardState::Committing | MutationGuardState::Armed
+        ) {
+            return;
+        }
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let obligations = state
+            .generations
+            .get_mut(&self.generation)
+            .expect("guard generation must remain tracked");
+        match self.state {
+            MutationGuardState::Committing => obligations.committing -= 1,
+            MutationGuardState::Armed => obligations.armed -= 1,
+            MutationGuardState::HandedOff | MutationGuardState::Disarmed => unreachable!(),
+        }
+        obligations.recovery_owned += 1;
+        if let Some(effect) = self.effect.clone() {
+            state.recovery_registry.insert(effect, self.generation);
+        }
+        PeerAdmission::close_locked(&mut state, reason);
+        self.state = MutationGuardState::HandedOff;
+        drop(state);
+        self.authority.changed.notify_waiters();
+    }
+
+    fn disarm(&mut self) {
+        debug_assert_eq!(self.state, MutationGuardState::Armed);
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        state
+            .generations
+            .get_mut(&self.generation)
+            .expect("guard generation must remain tracked")
+            .armed -= 1;
+        PeerAdmission::retire_generations(&mut state);
+        self.state = MutationGuardState::Disarmed;
+    }
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        match self.state {
+            MutationGuardState::Committing => {
+                self.handoff("mutation task ended during intent commit");
+            }
+            MutationGuardState::Armed => {
+                self.handoff("mutation task ended before durable settlement");
+            }
+            MutationGuardState::HandedOff | MutationGuardState::Disarmed => {}
+        }
     }
 }
 
@@ -3733,6 +3916,78 @@ mod tests {
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    #[test]
+    fn mutation_guard_drop_paths_keep_exactly_one_obligation_owner() {
+        fn effect(seq: u64) -> EffectRef {
+            EffectRef {
+                incarnation: INC_B.to_string(),
+                seq,
+            }
+        }
+
+        let committing_authority = PeerAdmission::new();
+        {
+            let mut guard = committing_authority.mint_guard(0);
+            guard.set_effect(effect(1));
+            // Dropping during the intent write must transfer, not erase, ownership.
+        }
+        let state = committing_authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        assert_eq!(state.generations[&0].committing, 0);
+        assert_eq!(state.generations[&0].recovery_owned, 1);
+        assert_eq!(state.recovery_registry.get(&effect(1)), Some(&0));
+        drop(state);
+
+        let armed_authority = PeerAdmission::new();
+        {
+            let mut guard = armed_authority.mint_guard(0);
+            guard.set_effect(effect(2));
+            {
+                let mut state = armed_authority
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned");
+                state.generations.get_mut(&0).unwrap().committing = 0;
+                state.generations.get_mut(&0).unwrap().armed = 1;
+            }
+            guard.state = MutationGuardState::Armed;
+            // Dropping after intent commit must hand the armed effect to recovery.
+        }
+        let state = armed_authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        assert_eq!(state.generations[&0].armed, 0);
+        assert_eq!(state.generations[&0].recovery_owned, 1);
+        assert_eq!(state.recovery_registry.get(&effect(2)), Some(&0));
+        drop(state);
+
+        let disarmed_authority = PeerAdmission::new();
+        {
+            let mut guard = disarmed_authority.mint_guard(0);
+            guard.commit_failed();
+            // A proven failed intent write leaves no recovery obligation on Drop.
+        }
+        assert!(disarmed_authority.obligations_clear());
+
+        let handed_off_authority = PeerAdmission::new();
+        {
+            let mut guard = handed_off_authority.mint_guard(0);
+            guard.set_effect(effect(3));
+            assert!(!guard.commit_succeeded());
+            assert_eq!(guard.state, MutationGuardState::HandedOff);
+            // Dropping a handed-off shell must not release recovery's ownership.
+        }
+        let state = handed_off_authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        assert_eq!(state.generations[&0].recovery_owned, 1);
+        assert_eq!(state.recovery_registry.get(&effect(3)), Some(&0));
+    }
 
     #[test]
     fn serving_replay_header_marks_an_omitted_body() {
