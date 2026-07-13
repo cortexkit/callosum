@@ -52,6 +52,13 @@ struct RejectVector {
 }
 
 #[derive(Debug, Deserialize)]
+struct DecimalStringVector {
+    name: String,
+    value: String,
+    valid: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct SignedFixtureLine {
     name: String,
     key_id: String,
@@ -132,6 +139,14 @@ fn canonical_vectors() -> Vec<CanonicalVector> {
 
 fn reject_vectors() -> Vec<RejectVector> {
     fs::read_to_string(vectors_dir().join("parse-reject.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn decimal_string_vectors() -> Vec<DecimalStringVector> {
+    fs::read_to_string(vectors_dir().join("decimal-string.jsonl"))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -316,6 +331,20 @@ fn sample_signed_payloads() -> Vec<SignedPayload> {
             server_seq: DecimalString::from(15),
         }),
     ]
+}
+
+#[test]
+fn decimal_string_vectors_match_rust_deserialization() {
+    for vector in decimal_string_vectors() {
+        let encoded = serde_json::to_string(&vector.value).unwrap();
+        let parsed = serde_json::from_str::<DecimalString>(&encoded);
+        assert_eq!(
+            parsed.is_ok(),
+            vector.valid,
+            "decimal-string vector {} drifted",
+            vector.name
+        );
+    }
 }
 
 #[test]

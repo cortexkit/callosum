@@ -6,7 +6,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hmac::{Hmac, Mac};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{
+    de::{self, DeserializeOwned},
+    Deserialize, Serialize,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -26,18 +29,23 @@ const MAX_LAN_CANDIDATES: usize = 4;
 const MAX_PUBLIC_CANDIDATES: usize = 4;
 const MAX_RELAY_CANDIDATES: usize = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct DecimalString(String);
 
 impl DecimalString {
     pub fn new(raw: impl Into<String>) -> Result<Self, MessageError> {
         let raw = raw.into();
-        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let bytes = raw.as_bytes();
+        let valid = bytes == b"0"
+            || matches!(bytes.first(), Some(b'1'..=b'9'))
+                && bytes[1..].iter().all(u8::is_ascii_digit);
+        if valid {
             Ok(Self(raw))
         } else {
             Err(MessageError::Validation(
-                "decimal-string field must contain only ASCII digits".into(),
+                "decimal-string field must be '0' or a non-zero digit followed by ASCII digits"
+                    .into(),
             ))
         }
     }
@@ -50,6 +58,16 @@ impl DecimalString {
         self.0
             .parse::<u64>()
             .map_err(|e| MessageError::Validation(format!("decimal-string out of range: {e}")))
+    }
+}
+
+impl<'de> Deserialize<'de> for DecimalString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(de::Error::custom)
     }
 }
 
