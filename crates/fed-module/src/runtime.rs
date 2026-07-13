@@ -3696,12 +3696,22 @@ impl PeerSession {
         }
     }
 
+    async fn clear_pending_on_session_end(
+        event: &Option<SessionEvent>,
+        pending_status: &PendingStatusQueries,
+    ) {
+        if matches!(event, Some(SessionEvent::Closed(_)) | None) {
+            pending_status.lock().await.clear();
+        }
+    }
+
     async fn handle_session_event(
         &self,
         event: Option<SessionEvent>,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
     ) -> Option<CloseReason> {
+        Self::clear_pending_on_session_end(&event, &self.link.pending_status).await;
         match event {
             Some(SessionEvent::Frame(frame)) => {
                 self.on_frame(frame, forwarder, retention).await;
@@ -3722,19 +3732,15 @@ impl PeerSession {
                 None
             }
             Some(SessionEvent::Closed(reason)) => {
-                self.link.pending_status.lock().await.clear();
                 log::info!("session with {} closed: {reason:?}", self.peer().name);
                 self.shared
                     .health
                     .set(&self.peer().name, format!("closed:{reason:?}"));
                 Some(reason)
             }
-            None => {
-                self.link.pending_status.lock().await.clear();
-                Some(CloseReason::LocalBye {
-                    code: SHUTDOWN_BYE.to_string(),
-                })
-            }
+            None => Some(CloseReason::LocalBye {
+                code: SHUTDOWN_BYE.to_string(),
+            }),
         }
     }
 
@@ -6566,6 +6572,25 @@ mod tests {
     // traffic behind the SynchronousReconnect startup barrier; that ordering
     // path needs Shared plus a live daemon and is covered by the H
     // settle-on-reconnect drill.
+    #[tokio::test]
+    async fn peer_session_close_event_cancels_pending_status_query() {
+        let pending: PendingStatusQueries = Arc::new(Mutex::new(HashMap::new()));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 71,
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        pending.lock().await.insert(effect, reply_tx);
+        let event = Some(SessionEvent::Closed(CloseReason::Transport {
+            what: "test external close".to_string(),
+        }));
+
+        // The production PeerSession close wiring must wake a synchronous reconcile immediately.
+        PeerSession::clear_pending_on_session_end(&event, &pending).await;
+        assert!(reply_rx.await.is_err());
+        assert!(pending.lock().await.is_empty());
+    }
+
     #[tokio::test]
     async fn reconcile_peer_emits_effect_status_query_for_unsettled_rows() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
