@@ -4983,7 +4983,7 @@ mod tests {
             .handle_request(CancellationToken::new(), call_body("mutate"))
             .await;
 
-        // The real F-B path must leave the claimed row for recovery and emit no CALL.
+        // The real intent-to-sent transition must leave the claimed row for recovery and emit no CALL.
         assert!(matches!(
             outcome,
             subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_partition"
