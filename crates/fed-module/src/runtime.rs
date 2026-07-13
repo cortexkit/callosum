@@ -4587,11 +4587,16 @@ impl ReexportHandler {
             return Err("session changed before intent-to-sent claim".to_string());
         }
         match self.store.send_log_mark_sent(effect) {
-            Ok(SentTransition::Applied) => self
-                .admission
-                .mint_transmit_token(generation)
-                .map(TransmitDecision::TransmitToken)
-                .ok_or_else(|| "session changed after intent-to-sent claim".to_string()),
+            Ok(SentTransition::Applied) => {
+                #[cfg(any(test, feature = "fault-hooks"))]
+                self.store
+                    .fault_hooks()
+                    .check(FaultPoint::AfterSentCasBeforeTokenMint);
+                self.admission
+                    .mint_transmit_token(generation)
+                    .map(TransmitDecision::TransmitToken)
+                    .ok_or_else(|| "session changed after intent-to-sent claim".to_string())
+            }
             Ok(SentTransition::AlreadySent) => Ok(TransmitDecision::AlreadySent),
             Ok(SentTransition::Terminal(row)) => Ok(TransmitDecision::Terminal(row)),
             Ok(SentTransition::Missing) => Err("durable intent disappeared".to_string()),
@@ -4659,6 +4664,10 @@ impl ReexportHandler {
                     };
                     return match reply {
                         OutboundReply::Terminal(terminal) => {
+                            #[cfg(any(test, feature = "fault-hooks"))]
+                            self.store
+                                .fault_hooks()
+                                .check(FaultPoint::AfterTerminalReceivedBeforeOriginSettle);
                             if let Some(admission) = mutation.as_mut() {
                                 if let Err(error) = self.settle_terminal(&effect, &terminal, &mut admission.guard).await {
                                     return error;
@@ -4956,48 +4965,32 @@ mod tests {
     #[tokio::test]
     async fn transmit_decision_never_swaps_sessions_after_the_sent_cas() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let effect = EffectRef {
-            incarnation: harness.store.incarnation().to_string(),
-            seq: harness.store.next_seq().unwrap(),
-        };
+        let admission = Arc::clone(&harness.admission);
         harness
             .store
-            .send_log_intent(
-                &harness.peer_fp,
-                "peer-incarnation",
-                "peer-ledger-epoch",
-                &effect,
-                "remote",
-                "mutate",
-            )
-            .unwrap();
-        let generation = harness
-            .admission
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .session_generation;
+            .fault_hooks()
+            .arm_callback(FaultPoint::AfterSentCasBeforeTokenMint, move || {
+                admission.close("test generation bump after sent CAS")
+            });
+        let handler = harness.handler(true, 1_000);
+        let outcome = handler
+            .handle_request(CancellationToken::new(), call_body("mutate"))
+            .await;
 
-        // A token minted before a generation fence must still fail when used afterward.
-        assert!(harness.admission.provisional_transmit(generation));
-        assert_eq!(
-            harness.store.send_log_mark_sent(&effect).unwrap(),
-            SentTransition::Applied
-        );
-        let token = harness
-            .admission
-            .mint_transmit_token(generation)
-            .expect("active generation mints an exact-session token");
-        harness.admission.close("test generation fence");
-        assert!(token
-            .send(outbound_catalog(7), Duration::from_millis(100))
-            .await
-            .is_err());
+        // The real F-B path must leave the claimed row for recovery and emit no CALL.
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_partition"
+        ));
         assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
-        assert_eq!(
-            harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
-        );
+        let rows = harness
+            .store
+            .send_log_unsettled_for_peer(&harness.peer_fp)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "sent");
+        assert_eq!(harness.admission.recovery_effects().len(), 1);
+        harness.cleanup();
     }
 
     #[tokio::test]
@@ -5061,41 +5054,44 @@ mod tests {
     async fn mutating_cancel_stays_on_the_transmitted_session_after_slot_swap() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let generation = first
-            .admission
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .session_generation;
-        let token = first
-            .admission
-            .mint_transmit_token(generation)
-            .expect("active generation mints a token");
-        let exact = token
-            .send(outbound_catalog(9), Duration::from_secs(1))
-            .await
-            .expect("initial exact-session send succeeds");
-        let _ = first.next_peer_frame(Duration::from_secs(1)).await;
-
+        let _pump = first.spawn_origin_pump();
+        let handler = first.handler(true, 30_000);
+        let cancellation = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancellation = cancellation.clone();
+            async move {
+                handler
+                    .handle_request(cancellation, call_body("mutate"))
+                    .await
+            }
+        });
+        let call = first.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, _, _) = take_call(call);
         first.link_handle.install(second.handle.clone());
-        let effect = EffectRef {
-            incarnation: INC_B.to_string(),
-            seq: 17,
-        };
-        // Cancellation must follow the transmitted call's capability, never the swapped slot.
-        exact
-            .send(OutboundFrame {
-                header_json: call_cancel_header(&effect.incarnation, effect.seq),
-                body: Vec::new(),
-            })
-            .await
-            .unwrap();
+        cancellation.cancel();
+
+        // Real await_outcome cancellation must follow the CALL's exact session, not the slot.
         let cancel = first.next_peer_frame(Duration::from_secs(1)).await;
         assert!(matches!(
             cancel.header,
             FedHeader::CallCancel { effect: ref received } if received == &effect
         ));
         assert!(second.no_peer_frame_for(Duration::from_millis(100)).await);
+        first
+            .send_terminal(
+                &effect,
+                "error",
+                serde_json::to_vec(&subc_protocol::ErrorBody {
+                    code: "fed_cancelled".to_string(),
+                    message: "serving side acknowledged cancellation".to_string(),
+                })
+                .unwrap(),
+            )
+            .await;
+        assert!(matches!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_cancelled"
+        ));
         first.cleanup();
         second.cleanup();
     }
@@ -5497,6 +5493,63 @@ mod tests {
         )
         .unwrap();
         (root, Arc::new(FedStore::open(&store_descriptor).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn apply_tombstone_revokes_buffered_call_before_blocked_control_delivery() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let peer_key = DeviceKeypair::generate().unwrap().public();
+        let peer = Arc::new(peer_for_tombstone_test(peer_key));
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        control_tx
+            .send(PeerControl::CandidatesRefreshed)
+            .await
+            .unwrap();
+        let peers = Arc::new(StdMutex::new(HashMap::from([(
+            peer_key,
+            RendezvousPeerEntry {
+                peer,
+                admission: Arc::clone(&harness.admission),
+                control: PeerControlHandle { tx: control_tx },
+            },
+        )])));
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let buffered_call_permit = harness
+            .admission
+            .inbound_permit(generation)
+            .expect("call arrived before tombstone publication");
+        let record = LocalTombstoneRecord {
+            x25519_pubkey_hex: peer_key.to_hex(),
+            enrollment_id: "enrollment".to_string(),
+            generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
+        };
+        let store = Arc::clone(&harness.store);
+        let apply = tokio::spawn({
+            let peers = Arc::clone(&peers);
+            async move { apply_tombstone_inner(&store, &peers, &record).await }
+        });
+        harness.admission.tombstone_token().cancelled().await;
+
+        // Real durable publication wins while control delivery is still blocked by its queue.
+        assert!(buffered_call_permit.admit_dispatch().is_none());
+        assert!(harness.admission.inbound_permit(generation).is_none());
+        assert!(!apply.is_finished());
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(PeerControl::CandidatesRefreshed)
+        ));
+        apply.await.unwrap();
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(PeerControl::Tombstone)
+        ));
+        harness.cleanup();
     }
 
     #[test]
@@ -7315,6 +7368,41 @@ mod tests {
             FedHeader::Keepalive {
                 confirmed_watermark: Some(effect)
             }
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn external_close_then_late_terminal_disarms_real_settlement_path() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let admission = Arc::clone(&harness.admission);
+        harness.store.fault_hooks().arm_callback(
+            FaultPoint::AfterTerminalReceivedBeforeOriginSettle,
+            move || admission.close("test external close before late settlement"),
+        );
+        let handler = harness.handler(true, 30_000);
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        let call = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, _, _) = take_call(call);
+        harness
+            .send_terminal(&effect, "response", b"late-response".to_vec())
+            .await;
+
+        // A late real terminal after external close must settle once without resurrecting ownership.
+        assert!(matches!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(body) if body == b"late-response"
+        ));
+        assert!(harness.admission.obligations_clear());
+        assert!(harness.admission.recovery_effects().is_empty());
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "recorded"
         );
         harness.cleanup();
     }

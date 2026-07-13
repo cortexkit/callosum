@@ -1368,6 +1368,8 @@ fn hash_row(prev_hash: &str, event: &AuditEvent) -> String {
 pub enum FaultPoint {
     AfterIntentFsyncBeforeSend,
     AfterSendBeforeMarkSent,
+    AfterSentCasBeforeTokenMint,
+    AfterTerminalReceivedBeforeOriginSettle,
     AfterTerminalBeforeSettle,
     AfterAdmittedFsyncBeforeDispatch,
     AfterOutcomeFsyncBeforeTerminalSend,
@@ -1377,6 +1379,7 @@ pub enum FaultPoint {
 #[derive(Default)]
 pub struct FaultHooks {
     registry: Mutex<std::collections::HashSet<FaultPoint>>,
+    callbacks: Mutex<std::collections::HashMap<FaultPoint, Box<dyn FnOnce() + Send + 'static>>>,
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
@@ -1393,9 +1396,29 @@ impl FaultHooks {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        self.callbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub fn arm_callback(&self, point: FaultPoint, callback: impl FnOnce() + Send + 'static) {
+        self.callbacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(point, Box::new(callback));
     }
 
     pub fn check(&self, point: FaultPoint) {
+        if let Some(callback) = self
+            .callbacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&point)
+        {
+            callback();
+            return;
+        }
         let armed = self
             .registry
             .lock()
