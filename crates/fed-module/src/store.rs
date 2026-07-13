@@ -265,7 +265,6 @@ pub struct FedStore {
     seq: Mutex<CounterState>,
     generation: Mutex<CounterState>,
     poisoned_epochs: Mutex<BTreeSet<(String, String)>>,
-    ledger_orphans: BTreeSet<(String, String, u64)>,
     #[cfg(any(test, feature = "fault-hooks"))]
     fault_hooks: FaultHooks,
 }
@@ -332,17 +331,6 @@ impl FedStore {
                 .collect::<rusqlite::Result<BTreeSet<_>>>()?;
             Ok(rows)
         })?;
-        let ledger_orphans = store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT peer_fp, incarnation, seq FROM dedup_ledger WHERE state = 'admitted'",
-            )?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64))
-                })?
-                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-            Ok(rows)
-        })?;
 
         Ok(Self {
             store,
@@ -357,7 +345,6 @@ impl FedStore {
                 reserved: generation_reserved,
             }),
             poisoned_epochs: Mutex::new(poisoned_epochs),
-            ledger_orphans,
             #[cfg(any(test, feature = "fault-hooks"))]
             fault_hooks: FaultHooks::default(),
         })
@@ -999,8 +986,8 @@ impl FedStore {
         })
     }
 
-    /// Exact admitted rows found while opening the store are serving-side
-    /// orphans. Rows admitted by this live process are deliberately excluded.
+    /// Exact admitted rows are serving-side orphans after a restart. They must
+    /// remain queryable so recovery can answer `ledger_complete:false` honestly.
     pub fn ledger_orphans(
         &self,
         peer_fp: &str,
@@ -1012,13 +999,19 @@ impl FedStore {
                 "fault hook rejected serving-ledger orphan lookup".to_string(),
             ));
         }
-        Ok(self
-            .ledger_orphans
-            .iter()
-            .filter_map(|(row_peer, row_incarnation, seq)| {
-                (row_peer == peer_fp && row_incarnation == incarnation).then_some(*seq)
-            })
-            .collect())
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq FROM dedup_ledger
+                 WHERE peer_fp = ?1 AND incarnation = ?2 AND state = 'admitted'
+                 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![peer_fp, incarnation], |row| {
+                    row.get::<_, i64>(0).map(|seq| seq as u64)
+                })?
+                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            Ok(rows)
+        })
     }
 
     /// Durable admitted row before serving-side dispatch.

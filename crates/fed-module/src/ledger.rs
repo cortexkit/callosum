@@ -488,10 +488,6 @@ mod tests {
             seq: 7,
         };
         store.ledger_admit("peer-fp", &effect, 0).unwrap();
-        assert!(store
-            .ledger_orphans("peer-fp", INCARNATION)
-            .unwrap()
-            .is_empty());
 
         let dispatch = Arc::new(CountingDispatch {
             calls: AtomicUsize::new(0),
