@@ -371,6 +371,7 @@ async fn run_control_session(
                 let context = ControlSessionContext {
                     shared: &shared,
                     runtime: &runtime,
+                    config,
                     credential: &credential,
                     claims: &claims,
                 };
@@ -389,6 +390,7 @@ async fn run_control_session(
 struct ControlSessionContext<'a> {
     shared: &'a Arc<Shared>,
     runtime: &'a Arc<RendezvousRuntime>,
+    config: &'a fed_core::profile::RendezvousConfig,
     credential: &'a RendezvousCredential,
     claims: &'a DeviceTokenClaims,
 }
@@ -436,6 +438,8 @@ where
         ServerMessage::RelayGrant(grant) => {
             let ticket = RelayGrantTicket {
                 account_id: context.claims.account_id.clone(),
+                relay_base_url: context.config.relay_base_url.clone(),
+                allow_insecure_relay: context.config.allow_insecure_relay,
                 grant,
             };
             if let Some(ticket) = pending_relay.grant(ticket) {
@@ -920,9 +924,17 @@ mod tests {
             token_version: "1".to_string(),
             expires_at_ms: DecimalString::new("4102444800000").unwrap(),
         };
+        let config = fed_core::profile::RendezvousConfig {
+            account: true,
+            control_url: "wss://control.example/v1/ws".to_string(),
+            relay_base_url: "wss://relay.example".to_string(),
+            allow_insecure_relay: false,
+            device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
+        };
         let context = ControlSessionContext {
             shared,
             runtime,
+            config: &config,
             credential: &credential,
             claims: &claims,
         };

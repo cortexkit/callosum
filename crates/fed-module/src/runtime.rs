@@ -309,7 +309,7 @@ enum PeerControl {
     /// from the store on its next loop turn; this only wakes a parked dial loop
     /// that would otherwise sit in `awaiting_dial` until a keepalive or offer.
     CandidatesRefreshed,
-    RelayGrant(RelayGrantTicket),
+    RelayGrant(Box<RelayGrantTicket>),
     Tombstone,
 }
 
@@ -601,7 +601,9 @@ impl RendezvousRuntime {
             .get(&pubkey)
             .map(|entry| entry.control.clone());
         if let Some(control) = control {
-            control.send(PeerControl::RelayGrant(ticket)).await;
+            control
+                .send(PeerControl::RelayGrant(Box::new(ticket)))
+                .await;
         } else {
             log::warn!("relay_grant for unknown peer {}", pubkey.fingerprint());
         }
@@ -988,7 +990,7 @@ enum DialAttempt {
 }
 
 enum DialControlAction {
-    ConnectRelay(RelayGrantTicket),
+    ConnectRelay(Box<RelayGrantTicket>),
     Retry(PeerControl),
 }
 
@@ -3254,7 +3256,7 @@ impl ConnectionManager {
     async fn handle_dial_control(&mut self, command: PeerControl) -> DialAttempt {
         match classify_dial_control(command) {
             DialControlAction::ConnectRelay(ticket) => self
-                .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
                 .await
                 .map_or(DialAttempt::Backoff, |raw| {
                     DialAttempt::Connected(Box::new(raw))
@@ -3864,7 +3866,7 @@ impl ConnectionManager {
             PeerControl::RelayGrant(ticket) => {
                 if let Some(dormant_state) = dormant.take() {
                     match self
-                        .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                        .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
                         .await
                     {
                         Some(raw) => {
@@ -3880,7 +3882,7 @@ impl ConnectionManager {
                 }
 
                 if let Some(raw) = self
-                    .relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer)
+                    .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
                     .await
                 {
                     if let Some(prepared) = self.prepare_session(raw).await {
@@ -3950,7 +3952,7 @@ impl ConnectionManager {
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 match command {
                     Some(PeerControl::RelayGrant(ticket)) => {
-                        self.relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer).await
+                        self.relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer).await
                     }
                     Some(command) => {
                         // In this retry path, only a relay-grant message can
