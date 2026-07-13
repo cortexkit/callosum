@@ -806,35 +806,41 @@ impl FedStore {
         peer_fp: &str,
     ) -> Result<Option<EffectRef>, StoreError> {
         self.store.with_conn(|conn| {
-            let first_unsettled = conn
-                .query_row(
+            let first_unsettled = {
+                let mut stmt = conn.prepare_cached(
                     "SELECT seq FROM send_log
                      WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
                      ORDER BY seq ASC LIMIT 1",
-                    rusqlite::params![peer_fp],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map(Some)
-                .or_else(|error| match error {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(other),
-                })?;
+                )?;
+                stmt.query_row(rusqlite::params![peer_fp], |row| row.get::<_, i64>(0))
+                    .map(Some)
+                    .or_else(|error| match error {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                        other => Err(other),
+                    })?
+            };
 
             let row = match first_unsettled {
-                Some(seq) => conn.query_row(
-                    "SELECT incarnation, seq FROM send_log
-                     WHERE peer_fp = ?1 AND mutating = 1 AND seq < ?2
-                     ORDER BY seq DESC LIMIT 1",
-                    rusqlite::params![peer_fp, seq],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                ),
-                None => conn.query_row(
-                    "SELECT incarnation, seq FROM send_log
-                     WHERE peer_fp = ?1 AND mutating = 1
-                     ORDER BY seq DESC LIMIT 1",
-                    rusqlite::params![peer_fp],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                ),
+                Some(seq) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT incarnation, seq FROM send_log
+                         WHERE peer_fp = ?1 AND mutating = 1 AND seq < ?2
+                         ORDER BY seq DESC LIMIT 1",
+                    )?;
+                    stmt.query_row(rusqlite::params![peer_fp, seq], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })
+                }
+                None => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT incarnation, seq FROM send_log
+                         WHERE peer_fp = ?1 AND mutating = 1
+                         ORDER BY seq DESC LIMIT 1",
+                    )?;
+                    stmt.query_row(rusqlite::params![peer_fp], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })
+                }
             }
             .map(Some)
             .or_else(|error| match error {
@@ -993,12 +999,6 @@ impl FedStore {
         peer_fp: &str,
         incarnation: &str,
     ) -> Result<BTreeSet<u64>, StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
-        if self.fault_hooks.fail(FaultPoint::LedgerOrphanLookup) {
-            return Err(StoreError::Backend(
-                "fault hook rejected serving-ledger orphan lookup".to_string(),
-            ));
-        }
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT seq FROM dedup_ledger
@@ -1467,7 +1467,6 @@ pub enum FaultPoint {
     AfterTerminalBeforeSettle,
     AfterAdmittedFsyncBeforeDispatch,
     AfterOutcomeFsyncBeforeTerminalSend,
-    LedgerOrphanLookup,
     RdvAppendTombstone,
 }
 
@@ -1844,6 +1843,10 @@ mod tests {
 
     #[test]
     fn audit_hash_migration_keeps_legacy_rows_verifiable() {
+        // This frozen v1 hash is the regression anchor for the legacy encoding.
+        const LEGACY_ROW_HASH: &str =
+            "c09e5efd6c4facd53f86d3c8cffb5c8076dd417aa5ea3a3e070dc4141677b57d";
+
         let dir = temp_dir("audit-legacy-hash");
         let desc = descriptor(&dir);
         let event = AuditEvent {
@@ -1861,6 +1864,7 @@ mod tests {
             let legacy_store = open_sqlite(&desc).unwrap();
             legacy_store.migrate("fed", &MIGRATIONS[..7]).unwrap();
             let row_hash = hash_row(GENESIS_HASH, &event, LEGACY_AUDIT_HASH_VERSION);
+            assert_eq!(row_hash, LEGACY_ROW_HASH);
             legacy_store
                 .with_conn(|conn| {
                     conn.execute(
