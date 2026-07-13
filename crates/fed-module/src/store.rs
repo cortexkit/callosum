@@ -24,6 +24,7 @@ use fed_core::{
     frame::EffectRef,
     identity::PublicKey,
     rdv::{Candidate, LocalTombstoneRecord},
+    strict_json::MAX_SAFE_INT,
 };
 
 /// Counter block size: one durable write per 1024 mints.
@@ -157,6 +158,23 @@ const MIGRATIONS: &[Migration] = &[
                 reason TEXT NOT NULL,
                 PRIMARY KEY (peer_fp, peer_ledger_epoch)
             );
+        ",
+    },
+    Migration {
+        version: 7,
+        statements: "
+            CREATE INDEX IF NOT EXISTS send_log_mutating_peer_seq
+                ON send_log (peer_fp, seq) WHERE mutating = 1;
+            CREATE INDEX IF NOT EXISTS send_log_mutating_unsettled_peer_seq
+                ON send_log (peer_fp, seq)
+                WHERE mutating = 1 AND state IN ('intent', 'sent');
+        ",
+    },
+    Migration {
+        version: 8,
+        statements: "
+            ALTER TABLE fed_audit
+                ADD COLUMN hash_version INTEGER NOT NULL DEFAULT 1;
         ",
     },
 ];
@@ -481,12 +499,25 @@ impl FedStore {
 
     fn mint(&self, counter: &Mutex<CounterState>, name: &str) -> Result<u64, StoreError> {
         let mut state = counter.lock().unwrap_or_else(|p| p.into_inner());
+        if state.next > MAX_SAFE_INT {
+            return Err(StoreError::Backend(format!(
+                "counter '{name}' reached the fed-wire safe-integer ceiling"
+            )));
+        }
         if state.next >= state.reserved {
-            // Reserve the next block DURABLY before minting from it.
+            // `reserved` is an exclusive high-water, so MAX_SAFE_INT + 1 permits
+            // minting MAX_SAFE_INT itself without ever exposing the larger value.
+            let reservation_limit = MAX_SAFE_INT + 1;
             let new_reserved = state
                 .reserved
                 .checked_add(BLOCK)
-                .ok_or_else(|| StoreError::Backend("counter overflow".to_string()))?;
+                .ok_or_else(|| StoreError::Backend("counter overflow".to_string()))?
+                .min(reservation_limit);
+            if new_reserved <= state.reserved {
+                return Err(StoreError::Backend(format!(
+                    "counter '{name}' reached the fed-wire safe-integer ceiling"
+                )));
+            }
             self.store.with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO fed_counters (name, reserved) VALUES (?1, ?2)
@@ -515,12 +546,12 @@ impl FedStore {
                     rusqlite::Error::QueryReturnedNoRows => Ok(GENESIS_HASH.to_string()),
                     other => Err(other),
                 })?;
-            let row_hash = hash_row(&prev_hash, event);
+            let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
             conn.execute(
                 "INSERT INTO fed_audit
                  (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
-                  decision, outcome, duration_ms, prev_hash, row_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  decision, outcome, duration_ms, prev_hash, row_hash, hash_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 rusqlite::params![
                     event.ts_unix_ms as i64,
                     event.peer_fingerprint,
@@ -533,6 +564,7 @@ impl FedStore {
                     event.duration_ms.map(|d| d as i64),
                     prev_hash,
                     row_hash,
+                    AUDIT_HASH_VERSION,
                 ],
             )?;
             Ok(())
@@ -546,7 +578,7 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
-                        tool, decision, outcome, duration_ms, prev_hash, row_hash
+                        tool, decision, outcome, duration_ms, prev_hash, row_hash, hash_version
                  FROM fed_audit ORDER BY row_id ASC",
             )?;
             let mut rows = stmt.query([])?;
@@ -566,7 +598,11 @@ impl FedStore {
                 };
                 let prev_hash: String = row.get(10)?;
                 let row_hash: String = row.get(11)?;
-                if prev_hash != expected_prev || row_hash != hash_row(&prev_hash, &event) {
+                let hash_version: i64 = row.get(12)?;
+                if !matches!(hash_version, LEGACY_AUDIT_HASH_VERSION | AUDIT_HASH_VERSION)
+                    || prev_hash != expected_prev
+                    || row_hash != hash_row(&prev_hash, &event, hash_version)
+                {
                     return Ok(Some(row_id));
                 }
                 expected_prev = row_hash;
@@ -762,33 +798,54 @@ impl FedStore {
 
     /// Highest destination-scoped settled mutating seq for the peer.
     ///
-    /// The sequence counter is global, so gaps for other peers are irrelevant:
-    /// among this peer's send-log rows, the watermark advances through the
-    /// ordered terminal prefix and stops at the first non-terminal row.
+    /// The sequence counter is global, so gaps for other peers are irrelevant.
+    /// The two indexed seeks find the first unsettled row and its predecessor;
+    /// later terminal rows cannot advance the watermark past that gap.
     pub fn send_log_settled_watermark(
         &self,
         peer_fp: &str,
     ) -> Result<Option<EffectRef>, StoreError> {
         self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT incarnation, seq, state
-                 FROM send_log
-                 WHERE peer_fp = ?1 AND mutating = 1
-                 ORDER BY seq ASC",
-            )?;
-            let mut rows = stmt.query(rusqlite::params![peer_fp])?;
-            let mut watermark: Option<EffectRef> = None;
-            while let Some(row) = rows.next()? {
-                let state: String = row.get(2)?;
-                if !is_terminal_send_log_state(&state) {
-                    break;
-                }
-                watermark = Some(EffectRef {
-                    incarnation: row.get(0)?,
-                    seq: row.get::<_, i64>(1)? as u64,
-                });
+            let first_unsettled = conn
+                .query_row(
+                    "SELECT seq FROM send_log
+                     WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
+                     ORDER BY seq ASC LIMIT 1",
+                    rusqlite::params![peer_fp],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+
+            let row = match first_unsettled {
+                Some(seq) => conn.query_row(
+                    "SELECT incarnation, seq FROM send_log
+                     WHERE peer_fp = ?1 AND mutating = 1 AND seq < ?2
+                     ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![peer_fp, seq],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                ),
+                None => conn.query_row(
+                    "SELECT incarnation, seq FROM send_log
+                     WHERE peer_fp = ?1 AND mutating = 1
+                     ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![peer_fp],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                ),
             }
-            Ok(watermark)
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+
+            Ok(row.map(|(incarnation, seq)| EffectRef {
+                incarnation,
+                seq: seq as u64,
+            }))
         })
     }
 
@@ -936,6 +993,12 @@ impl FedStore {
         peer_fp: &str,
         incarnation: &str,
     ) -> Result<BTreeSet<u64>, StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::LedgerOrphanLookup) {
+            return Err(StoreError::Backend(
+                "fault hook rejected serving-ledger orphan lookup".to_string(),
+            ));
+        }
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT seq FROM dedup_ledger
@@ -1041,10 +1104,21 @@ impl FedStore {
                 })?;
             if let Some((state, kind, body)) = &row {
                 if state == "recorded" {
-                    return Ok(LedgerAnswer::Recorded {
-                        kind: kind.clone().expect("recorded row must carry outcome_kind"),
-                        body: body.clone().unwrap_or_default(),
-                    });
+                    let kind = kind.clone().ok_or_else(|| {
+                        rusqlite::Error::InvalidColumnType(
+                            1,
+                            "outcome_kind".to_string(),
+                            rusqlite::types::Type::Null,
+                        )
+                    })?;
+                    let body = body.clone().ok_or_else(|| {
+                        rusqlite::Error::InvalidColumnType(
+                            2,
+                            "outcome_body".to_string(),
+                            rusqlite::types::Type::Null,
+                        )
+                    })?;
+                    return Ok(LedgerAnswer::Recorded { kind, body });
                 }
             }
 
@@ -1190,20 +1264,14 @@ fn load_reserved(store: &SqliteStore, name: &str) -> Result<u64, StoreError> {
 
 fn with_write_transaction<T, F>(store: &SqliteStore, f: F) -> Result<T, StoreError>
 where
-    F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 {
     store.with_conn(|conn| {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        match f(conn) {
-            Ok(value) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(value)
-            }
-            Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(error)
-            }
-        }
+        let transaction =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let value = f(&transaction)?;
+        transaction.commit()?;
+        Ok(value)
     })
 }
 
@@ -1334,10 +1402,6 @@ fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
     })
 }
 
-fn is_terminal_send_log_state(state: &str) -> bool {
-    matches!(state, "recorded" | "not_sent" | "ambiguous")
-}
-
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1346,26 +1410,50 @@ fn now_unix_ms() -> u64 {
 }
 
 const GENESIS_HASH: &str = "fed-audit-genesis";
+const LEGACY_AUDIT_HASH_VERSION: i64 = 1;
+const AUDIT_HASH_VERSION: i64 = 2;
 
 /// Deterministic row hash: sha256 over the previous hash and every field in a
 /// length-prefixed encoding (no delimiter-injection ambiguity).
-fn hash_row(prev_hash: &str, event: &AuditEvent) -> String {
+fn hash_row(prev_hash: &str, event: &AuditEvent, hash_version: i64) -> String {
     use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    let mut feed = |part: &str| {
+
+    fn feed(hasher: &mut Sha256, part: &str) {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
-    };
-    feed(prev_hash);
-    feed(&event.ts_unix_ms.to_string());
-    feed(&event.peer_fingerprint);
-    feed(&event.incarnation);
-    feed(&event.seq.to_string());
-    feed(&event.module);
-    feed(&event.tool);
-    feed(&event.decision);
-    feed(event.outcome.as_deref().unwrap_or(""));
-    feed(&event.duration_ms.map(|d| d.to_string()).unwrap_or_default());
+    }
+
+    fn feed_option(hasher: &mut Sha256, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                feed(hasher, "1");
+                feed(hasher, value);
+            }
+            None => feed(hasher, "0"),
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    feed(&mut hasher, prev_hash);
+    feed(&mut hasher, &event.ts_unix_ms.to_string());
+    feed(&mut hasher, &event.peer_fingerprint);
+    feed(&mut hasher, &event.incarnation);
+    feed(&mut hasher, &event.seq.to_string());
+    feed(&mut hasher, &event.module);
+    feed(&mut hasher, &event.tool);
+    feed(&mut hasher, &event.decision);
+    if hash_version == LEGACY_AUDIT_HASH_VERSION {
+        feed(&mut hasher, event.outcome.as_deref().unwrap_or(""));
+        feed(
+            &mut hasher,
+            &event.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
+        );
+    } else {
+        feed(&mut hasher, &hash_version.to_string());
+        feed_option(&mut hasher, event.outcome.as_deref());
+        let duration = event.duration_ms.map(|duration| duration.to_string());
+        feed_option(&mut hasher, duration.as_deref());
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -1379,6 +1467,7 @@ pub enum FaultPoint {
     AfterTerminalBeforeSettle,
     AfterAdmittedFsyncBeforeDispatch,
     AfterOutcomeFsyncBeforeTerminalSend,
+    LedgerOrphanLookup,
     RdvAppendTombstone,
 }
 
@@ -1457,7 +1546,7 @@ impl FaultHooks {
 mod tests {
     use super::*;
     use crate::ledger::{LedgerReachability, LedgerRetention};
-    use cortexkit_store::StorageBackend;
+    use cortexkit_store::{open_sqlite, StorageBackend};
     use std::sync::Arc;
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
@@ -1621,6 +1710,40 @@ mod tests {
     }
 
     #[test]
+    fn counters_stop_at_the_fed_wire_safe_integer_ceiling() {
+        let dir = temp_dir("counter-safe-int");
+        let desc = descriptor(&dir);
+        {
+            let store = FedStore::open(&desc).unwrap();
+            store
+                .store
+                .with_conn(|conn| {
+                    for name in ["seq", "catalog_generation"] {
+                        conn.execute(
+                            "INSERT INTO fed_counters (name, reserved) VALUES (?1, ?2)
+                             ON CONFLICT(name) DO UPDATE SET reserved = excluded.reserved",
+                            rusqlite::params![name, (MAX_SAFE_INT - 1) as i64],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let store = FedStore::open(&desc).unwrap();
+        for mint in [
+            FedStore::next_seq as fn(&FedStore) -> Result<u64, StoreError>,
+            FedStore::next_catalog_generation,
+        ] {
+            assert_eq!(mint(&store).unwrap(), MAX_SAFE_INT - 1);
+            assert_eq!(mint(&store).unwrap(), MAX_SAFE_INT);
+            assert!(mint(&store).is_err(), "counter minted past MAX_SAFE_INT");
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn audit_chain_appends_and_verifies() {
         let dir = temp_dir("audit");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -1687,6 +1810,87 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn audit_chain_distinguishes_null_from_empty_outcome() {
+        let dir = temp_dir("audit-null-outcome");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        store
+            .append_audit(&AuditEvent {
+                ts_unix_ms: 1,
+                peer_fingerprint: "fp".to_string(),
+                incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+                seq: 1,
+                module: "m".to_string(),
+                tool: "t".to_string(),
+                decision: "allowed".to_string(),
+                outcome: None,
+                duration_ms: None,
+            })
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE fed_audit SET outcome = '' WHERE row_id = 1", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(store.verify_audit_chain().unwrap(), Some(1));
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_hash_migration_keeps_legacy_rows_verifiable() {
+        let dir = temp_dir("audit-legacy-hash");
+        let desc = descriptor(&dir);
+        let event = AuditEvent {
+            ts_unix_ms: 1,
+            peer_fingerprint: "fp".to_string(),
+            incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+            seq: 1,
+            module: "m".to_string(),
+            tool: "t".to_string(),
+            decision: "allowed".to_string(),
+            outcome: None,
+            duration_ms: None,
+        };
+        {
+            let legacy_store = open_sqlite(&desc).unwrap();
+            legacy_store.migrate("fed", &MIGRATIONS[..7]).unwrap();
+            let row_hash = hash_row(GENESIS_HASH, &event, LEGACY_AUDIT_HASH_VERSION);
+            legacy_store
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO fed_audit
+                         (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+                          decision, outcome, duration_ms, prev_hash, row_hash)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        rusqlite::params![
+                            event.ts_unix_ms as i64,
+                            event.peer_fingerprint,
+                            event.incarnation,
+                            event.seq as i64,
+                            event.module,
+                            event.tool,
+                            event.decision,
+                            event.outcome,
+                            event.duration_ms.map(|duration| duration as i64),
+                            GENESIS_HASH,
+                            row_hash,
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let store = FedStore::open(&desc).unwrap();
+        assert_eq!(store.verify_audit_chain().unwrap(), None);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -2058,6 +2262,80 @@ mod tests {
     }
 
     #[test]
+    fn watermark_uses_indexed_predecessor_of_first_unsettled_row() {
+        let dir = temp_dir("send-log-watermark-predecessor");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effects = [1_u64, 3, 5].map(|seq| EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq,
+        });
+        for effect in &effects {
+            store
+                .send_log_intent(
+                    "peer-a",
+                    "peer-incarnation",
+                    "peer-epoch",
+                    effect,
+                    "remote",
+                    "mutate",
+                )
+                .unwrap();
+        }
+        store
+            .send_log_settle(&effects[0], "response", b"first")
+            .unwrap();
+        store
+            .send_log_settle(&effects[2], "response", b"later")
+            .unwrap();
+
+        assert_eq!(
+            store.send_log_settled_watermark("peer-a").unwrap(),
+            Some(effects[0].clone()),
+            "a later terminal row cannot cross the first unsettled row"
+        );
+
+        let plans = store
+            .store
+            .with_conn(|conn| {
+                let queries = [
+                    "EXPLAIN QUERY PLAN SELECT seq FROM send_log
+                     WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
+                     ORDER BY seq ASC LIMIT 1",
+                    "EXPLAIN QUERY PLAN SELECT incarnation, seq FROM send_log
+                     WHERE peer_fp = ?1 AND mutating = 1 AND seq < ?2
+                     ORDER BY seq DESC LIMIT 1",
+                ];
+                let mut plans = Vec::new();
+                let mut first = conn.prepare(queries[0])?;
+                plans.extend(
+                    first
+                        .query_map(rusqlite::params!["peer-a"], |row| row.get::<_, String>(3))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+                let mut predecessor = conn.prepare(queries[1])?;
+                plans.extend(
+                    predecessor
+                        .query_map(rusqlite::params!["peer-a", 3_i64], |row| {
+                            row.get::<_, String>(3)
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+                Ok(plans)
+            })
+            .unwrap();
+        assert!(plans
+            .iter()
+            .any(|plan| plan.contains("send_log_mutating_unsettled_peer_seq")));
+        assert!(plans
+            .iter()
+            .any(|plan| plan.contains("send_log_mutating_peer_seq")));
+        assert!(plans.iter().all(|plan| !plan.contains("USE TEMP B-TREE")));
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn ledger_epoch_persists_across_reopen_and_changes_on_recreate() {
         let dir = temp_dir("ledger-epoch");
         let desc = descriptor(&dir);
@@ -2083,6 +2361,93 @@ mod tests {
         assert!(fed_core::frame::valid_uuid(store.ledger_epoch()));
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recorded_rows_with_missing_outcome_fields_fail_closed() {
+        let dir = temp_dir("ledger-malformed-recorded");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let missing_body = EffectRef {
+            incarnation: "11111111-1111-4111-8111-111111111111".to_string(),
+            seq: 1,
+        };
+        let missing_both = EffectRef {
+            incarnation: missing_body.incarnation.clone(),
+            seq: 2,
+        };
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO dedup_ledger
+                     (peer_fp, incarnation, seq, state, outcome_kind, outcome_body,
+                      admitted_ms, recorded_ms, admitted_reachable_ms, recorded_reachable_ms)
+                     VALUES (?1, ?2, ?3, 'recorded', 'response', NULL, 0, 0, 0, 0)",
+                    rusqlite::params!["peer-a", missing_body.incarnation, missing_body.seq as i64],
+                )?;
+                conn.execute(
+                    "INSERT INTO dedup_ledger
+                     (peer_fp, incarnation, seq, state, outcome_kind, outcome_body,
+                      admitted_ms, recorded_ms, admitted_reachable_ms, recorded_reachable_ms)
+                     VALUES (?1, ?2, ?3, 'recorded', NULL, NULL, 0, 0, 0, 0)",
+                    rusqlite::params!["peer-a", missing_both.incarnation, missing_both.seq as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(store.ledger_lookup("peer-a", &missing_body).is_err());
+        assert!(store.ledger_lookup("peer-a", &missing_both).is_err());
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn commit_failure_rolls_back_and_leaves_connection_in_autocommit() {
+        let dir = temp_dir("ledger-commit-rollback");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE tx_parent (id INTEGER PRIMARY KEY);
+                     CREATE TABLE tx_child (
+                         parent_id INTEGER NOT NULL,
+                         FOREIGN KEY (parent_id) REFERENCES tx_parent(id)
+                             DEFERRABLE INITIALLY DEFERRED
+                     );",
+                )
+            })
+            .unwrap();
+
+        let commit = with_write_transaction(&store.store, |transaction| {
+            transaction.execute("INSERT INTO tx_child (parent_id) VALUES (1)", [])?;
+            Ok(())
+        });
+        assert!(
+            commit.is_err(),
+            "deferred foreign-key failure must reject commit"
+        );
+        assert!(store
+            .store
+            .with_conn(|conn| Ok(conn.is_autocommit()))
+            .unwrap());
+        assert_eq!(
+            store
+                .ledger_note_confirmed_watermark(
+                    "peer-a",
+                    &EffectRef {
+                        incarnation: "11111111-1111-4111-8111-111111111111".to_string(),
+                        seq: 1,
+                    },
+                )
+                .unwrap(),
+            Some(1),
+            "the next ledger transaction must begin and commit normally"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
