@@ -607,7 +607,7 @@ impl RendezvousRuntime {
         }
     }
 
-    pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) {
+    pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) -> bool {
         apply_tombstone_inner(
             &self.shared.store,
             &self.peers,
@@ -615,7 +615,7 @@ impl RendezvousRuntime {
             &self.shared.shutdown,
             record,
         )
-        .await;
+        .await
     }
 }
 
@@ -625,13 +625,13 @@ async fn apply_tombstone_inner(
     router: &AcceptRouter,
     shutdown: &CancellationToken,
     record: &LocalTombstoneRecord,
-) {
+) -> bool {
     let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
         log::warn!(
             "rendezvous tombstone with invalid X25519 key ignored: {}",
             record.x25519_pubkey_hex
         );
-        return;
+        return false;
     };
     // Refusal is published synchronously before storage I/O. A failed append
     // therefore leaves both accepted and future peer authorities fail-closed.
@@ -646,8 +646,11 @@ async fn apply_tombstone_inner(
         admission.publish_tombstone();
     }
 
-    match store.rdv_append_tombstone(record) {
-        Ok(()) => router.confirm_tombstone_durable(pubkey),
+    let durable = match store.rdv_append_tombstone(record) {
+        Ok(()) => {
+            router.confirm_tombstone_durable(pubkey);
+            true
+        }
         Err(error) => {
             log::error!(
                 "could not persist rendezvous tombstone for {}: {error}; refusal remains active and durable retry is armed",
@@ -660,12 +663,14 @@ async fn apply_tombstone_inner(
                 pubkey,
                 record.clone(),
             );
+            false
         }
-    }
+    };
 
     if let Some((_, control)) = target {
         control.send(PeerControl::Tombstone).await;
     }
+    durable
 }
 
 fn spawn_tombstone_retry(

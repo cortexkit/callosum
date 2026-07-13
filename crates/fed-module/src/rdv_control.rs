@@ -196,6 +196,7 @@ enum ControlError {
     Protocol(String),
     Message(fed_core::rdv::MessageError),
     AccountKeyMismatch,
+    TombstoneNotDurable,
 }
 
 impl fmt::Display for ControlError {
@@ -205,6 +206,12 @@ impl fmt::Display for ControlError {
             Self::Protocol(e) => write!(f, "{e}"),
             Self::Message(e) => write!(f, "{e}"),
             Self::AccountKeyMismatch => write!(f, "account signing key mismatch"),
+            Self::TombstoneNotDurable => {
+                write!(
+                    f,
+                    "tombstone append was not durable; reconnecting for redelivery"
+                )
+            }
         }
     }
 }
@@ -531,7 +538,9 @@ where
                 generation: tombstone.generation.clone(),
                 issued_at_ms: tombstone.issued_at_ms,
             };
-            runtime.apply_tombstone(&record).await;
+            if !runtime.apply_tombstone(&record).await {
+                return Err(ControlError::TombstoneNotDurable);
+            }
             let ack = ClientMessage::TombstoneAck(TombstoneAck {
                 seq: state.next_seq()?,
                 x25519_pubkey_hex: tombstone.x25519_pubkey_hex,
@@ -766,4 +775,217 @@ fn rand_f64() -> f64 {
 
 fn lower_pubkey_initiates(local: PublicKey, peer: PublicKey) -> bool {
     fed_core::rdv::lower_pubkey_initiates(local, peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        convert::Infallible,
+        path::PathBuf,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use fed_core::{
+        identity::DeviceKeypair,
+        profile::Profile,
+        rdv::{parse_client_message, AccountSigningKeyPair, SignedEnvelope, Tombstone},
+    };
+    use futures_util::Sink;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::{
+        runtime::{build_runtimes_with_control, HealthState},
+        store::{FaultPoint, FedStore},
+        subc::{CatalogClient, ConsumerDispatchShared},
+    };
+
+    #[derive(Default)]
+    struct RecordingSink {
+        sent: Vec<Message>,
+    }
+
+    impl Sink<Message> for RecordingSink {
+        type Error = Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn test_runtime(tag: &str) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
+        let root = std::env::temp_dir().join(format!(
+            "fed-rdv-control-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+        let profile = Profile::parse(
+            r#"{
+              "device_key_path": "/tmp/fed-rdv-control.key",
+              "peers": []
+            }"#,
+            keypair.public(),
+        )
+        .unwrap();
+        let store = Arc::new(
+            FedStore::open(&StorageDescriptor {
+                module_id: "fed-rdv-control-test".to_string(),
+                storage_namespace: "default".to_string(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: root.join("store.db").to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        let shared = Arc::new(Shared {
+            keypair,
+            profile,
+            store,
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-rdv-control-test".to_string(),
+            health: Arc::new(HealthState::default()),
+            shutdown: CancellationToken::new(),
+        });
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        (root, shared, runtime)
+    }
+
+    fn signed_tombstone(account_key: &AccountSigningKeyPair, peer: PublicKey) -> ServerMessage {
+        let payload = SignedPayload::Tombstone(Tombstone {
+            server_seq: DecimalString::new("7").unwrap(),
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: "enrollment-test".to_string(),
+            generation: DecimalString::new("3").unwrap(),
+            issued_at_ms: DecimalString::new("1700000000000").unwrap(),
+        });
+        ServerMessage::Signed(
+            SignedEnvelope::sign(payload, account_key)
+                .unwrap()
+                .to_raw()
+                .unwrap(),
+        )
+    }
+
+    async fn deliver_tombstone(
+        runtime: &Arc<RendezvousRuntime>,
+        shared: &Arc<Shared>,
+        account_key: &AccountSigningKeyPair,
+        peer: PublicKey,
+        sink: &mut RecordingSink,
+    ) -> Result<(), ControlError> {
+        let credential = RendezvousCredential {
+            device_token: "unused-test-token".to_string(),
+            account_signing_key: account_key.pin(),
+            device_joined: Vec::new(),
+            acked_device_fingerprints: Vec::new(),
+            tombstones: Vec::new(),
+        };
+        let claims = DeviceTokenClaims {
+            account_id: "account-test".to_string(),
+            x25519_pubkey_hex: shared.keypair.public().to_hex(),
+            token_id: "token-test".to_string(),
+            token_version: "1".to_string(),
+            expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+        };
+        let context = ControlSessionContext {
+            shared,
+            runtime,
+            credential: &credential,
+            claims: &claims,
+        };
+        handle_server_message(
+            sink,
+            context,
+            &mut SessionState::new(),
+            &mut PendingRelayGrants::new(),
+            signed_tombstone(account_key, peer),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn tombstone_ack_requires_initial_durable_append() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [9; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+
+        let (failed_root, failed_shared, failed_runtime) = test_runtime("append-failed");
+        failed_shared
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::RdvAppendTombstone);
+        let mut failed_sink = RecordingSink::default();
+        let error = deliver_tombstone(
+            &failed_runtime,
+            &failed_shared,
+            &account_key,
+            peer,
+            &mut failed_sink,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ControlError::TombstoneNotDurable));
+        assert!(
+            failed_sink.sent.is_empty(),
+            "a non-durable tombstone must tear down the control session without an ACK"
+        );
+        failed_shared.shutdown.cancel();
+        drop(failed_runtime);
+        drop(failed_shared);
+        std::fs::remove_dir_all(failed_root).ok();
+
+        let (durable_root, durable_shared, durable_runtime) = test_runtime("append-durable");
+        let mut durable_sink = RecordingSink::default();
+        deliver_tombstone(
+            &durable_runtime,
+            &durable_shared,
+            &account_key,
+            peer,
+            &mut durable_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(durable_sink.sent.len(), 1);
+        let bytes = message_bytes(durable_sink.sent.pop().unwrap()).unwrap();
+        assert!(matches!(
+            parse_client_message(&bytes).unwrap(),
+            ClientMessage::TombstoneAck(_)
+        ));
+        durable_shared.shutdown.cancel();
+        drop(durable_runtime);
+        drop(durable_shared);
+        std::fs::remove_dir_all(durable_root).ok();
+    }
 }
