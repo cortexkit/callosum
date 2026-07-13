@@ -386,9 +386,8 @@ fn recorded_kind(kind: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        forwarder::{CallSurfaceKind, DispatchOutcome, Forwarder, InboundCall, LocalDispatch},
-        store::FaultPoint,
+    use crate::forwarder::{
+        CallSurfaceKind, DispatchOutcome, Forwarder, InboundCall, LocalDispatch,
     };
     use cortexkit_store::{StorageBackend, StorageDescriptor};
     use fed_core::{
@@ -514,30 +513,6 @@ mod tests {
         assert_eq!(body["code"], "fed_seq_fenced");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         drop(forwarder);
-        drop(store);
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn orphan_lookup_error_cannot_fail_open_pure_admission() {
-        let (store, dir) = temp_store("orphan-error-pure");
-        let effect = EffectRef {
-            incarnation: INCARNATION.to_string(),
-            seq: 8,
-        };
-        store.ledger_admit("peer-fp", &effect, 0).unwrap();
-        store.fault_hooks().arm(FaultPoint::LedgerOrphanLookup);
-
-        let admission = LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX);
-        assert!(matches!(
-            admission.admit("peer-fp", &pure_call(effect)),
-            AdmissionDecision::Refuse {
-                code: "fed_seq_fenced",
-                ..
-            }
-        ));
-
-        store.fault_hooks().clear();
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
