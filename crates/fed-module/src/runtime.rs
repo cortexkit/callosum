@@ -2993,6 +2993,8 @@ impl ConnectionManager {
             session_fence,
             tombstone_token: self.link.admission.tombstone_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
+            #[cfg(test)]
+            startup_buffered: None,
         };
         let task = tokio::spawn(async move {
             let reason = session.run(events).await;
@@ -3340,6 +3342,8 @@ struct PeerSession {
     session_fence: CancellationToken,
     tombstone_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
+    #[cfg(test)]
+    startup_buffered: Option<Arc<Notify>>,
 }
 
 struct EffectStatusLimiter {
@@ -3634,6 +3638,10 @@ impl PeerSession {
                     Some(SessionEvent::Frame(frame)) => {
                         if let Some(frame) = self.route_startup_frame(frame, &barrier.pending_status).await {
                             buffered_events.push_back(SessionEvent::Frame(frame));
+                            #[cfg(test)]
+                            if let Some(buffered) = self.startup_buffered.as_ref() {
+                                buffered.notify_waiters();
+                            }
                         }
                     }
                     Some(SessionEvent::Watermark(watermark)) => {
@@ -4968,35 +4976,53 @@ mod tests {
         harness.cleanup();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn transmit_decision_never_swaps_sessions_after_the_sent_cas() {
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let admission = Arc::clone(&harness.admission);
-        harness
-            .store
-            .fault_hooks()
-            .arm_callback(FaultPoint::AfterSentCasBeforeTokenMint, move || {
-                admission.close("test generation bump after sent CAS")
-            });
-        let handler = harness.handler(true, 1_000);
-        let outcome = handler
-            .handle_request(CancellationToken::new(), call_body("mutate"))
-            .await;
+        let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+        first.store.fault_hooks().arm_callback(
+            FaultPoint::AfterSentCasBeforeTokenMint,
+            move || {
+                let _ = entered_tx.send(());
+                resume_rx.recv().expect("test activation resume dropped");
+            },
+        );
+        let handler = first.handler(true, 1_000);
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        entered_rx.await.unwrap();
 
-        // The real intent-to-sent transition must leave the claimed row for recovery and emit no CALL.
+        let (replacement_generation, _) = first
+            .admission
+            .bind_session(second.handle.clone(), &second.negotiated, false)
+            .expect("replacement session binds through admission activation");
+        assert!(first
+            .admission
+            .final_install(replacement_generation, &first.link_handle));
+        resume_tx.send(()).unwrap();
+        let outcome = task.await.unwrap();
+
+        // Phase-three revalidation must reject the real replacement session after the durable CAS.
         assert!(matches!(
             outcome,
             subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_partition"
         ));
-        assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
-        let rows = harness
+        assert!(first.no_peer_frame_for(Duration::from_millis(100)).await);
+        assert!(second.no_peer_frame_for(Duration::from_millis(100)).await);
+        let rows = first
             .store
-            .send_log_unsettled_for_peer(&harness.peer_fp)
+            .send_log_unsettled_for_peer(&first.peer_fp)
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "sent");
-        assert_eq!(harness.admission.recovery_effects().len(), 1);
-        harness.cleanup();
+        assert_eq!(first.admission.recovery_effects().len(), 1);
+        first.cleanup();
+        second.cleanup();
     }
 
     #[tokio::test]
@@ -5154,6 +5180,8 @@ mod tests {
         outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         lane: Arc<Mutex<()>>,
         peer_fp: String,
+        peer_public: PublicKey,
+        negotiated: NegotiatedSession,
         peer_stream: DuplexStream,
         peer_noise: NoiseSession,
         peer_assembler: FrameAssembler,
@@ -5212,12 +5240,107 @@ mod tests {
                 outbound: Arc::new(Mutex::new(HashMap::new())),
                 lane: Arc::new(Mutex::new(())),
                 peer_fp,
+                peer_public: bob_pub,
+                negotiated: origin_negotiated,
                 peer_stream,
                 peer_noise,
                 peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
                 peer_pending: VecDeque::new(),
                 driver_task,
             }
+        }
+
+        fn peer_session(
+            &mut self,
+            startup_barrier: Option<StartupBarrier>,
+            startup_buffered: Option<Arc<Notify>>,
+        ) -> (
+            PeerSession,
+            mpsc::Receiver<SessionEvent>,
+            Arc<ConsumerDispatchShared>,
+            Arc<PeerLink>,
+        ) {
+            let own_keypair = Arc::new(DeviceKeypair::generate().unwrap());
+            let raw_profile = format!(
+                r#"{{
+                  "device_key_path": "/tmp/fed-test.key",
+                  "listen_addr": "127.0.0.1:7841",
+                  "peers": [{{
+                    "name": "peer",
+                    "public_key_hex": "{}",
+                    "verified": true,
+                    "expose": [{{"module":"remote","tool":"mutate"}}],
+                    "bind_identity": {{
+                      "project_root": ".",
+                      "harness": "fed-test",
+                      "session": "peer-session"
+                    }}
+                  }}]
+                }}"#,
+                self.peer_public.to_hex()
+            );
+            let profile = Profile::parse(&raw_profile, own_keypair.public()).unwrap();
+            let peer = Arc::new(
+                Profile::parse(&raw_profile, own_keypair.public())
+                    .unwrap()
+                    .peers
+                    .into_iter()
+                    .next()
+                    .unwrap(),
+            );
+            let dispatch = ConsumerDispatchShared::disconnected();
+            let shared = Arc::new(Shared {
+                keypair: own_keypair,
+                profile,
+                store: Arc::clone(&self.store),
+                catalog: CatalogClient::new(&self.root.join("missing-connection.json")),
+                dispatch: Arc::clone(&dispatch),
+                relay_control: None,
+                connection_file: self.root.join("missing-connection.json"),
+                own_module_id: "fed-test".to_string(),
+                health: Arc::clone(&self.health),
+                shutdown: CancellationToken::new(),
+            });
+            let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+            let (_control_tx, control_rx) = mpsc::channel(1);
+            let runtime = PeerRuntime {
+                shared,
+                peer,
+                admission: Arc::clone(&self.admission),
+                mutating_lane: Arc::clone(&self.lane),
+                accepted_rx,
+                control_rx,
+            };
+            let link = Arc::new(PeerLink::new(&runtime));
+            let (generation, fence) = {
+                let state = self
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned");
+                let session = state.session.as_ref().expect("test session is bound");
+                (session.generation, session.fence.clone())
+            };
+            link.session.install(self.handle.clone());
+            let session = PeerSession {
+                shared: Arc::clone(&runtime.shared),
+                peer: Arc::clone(&runtime.peer),
+                negotiated: self.negotiated.clone(),
+                handle: self.handle.clone(),
+                link,
+                startup_barrier,
+                admission_generation: generation,
+                session_fence: fence,
+                tombstone_token: self.admission.tombstone_token(),
+                effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
+                startup_buffered,
+            };
+            let events = self
+                .events
+                .take()
+                .expect("peer session events already taken");
+            let retained_link = Arc::clone(&session.link);
+            (session, events, dispatch, retained_link)
         }
 
         fn handler(&self, _peer_effects_v1: bool, deadline_ms: u64) -> Arc<ReexportHandler> {
@@ -5399,6 +5522,36 @@ mod tests {
             }
         }
 
+        async fn send_peer_bye(&mut self, code: &str) {
+            let header = serde_json::to_vec(&serde_json::json!({
+                "type": "bye",
+                "code": code,
+            }))
+            .unwrap();
+            let frame = encode_frame(&header, &[]);
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
+        }
+
+        async fn send_mutating_call(&mut self, effect: &EffectRef) {
+            let header = call_header(
+                &effect.incarnation,
+                effect.seq,
+                "remote",
+                Some(&CallSurface::Tool),
+                Some(true),
+                None,
+                30_000,
+            );
+            let frame = encode_frame(&header, &call_body("mutate"));
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
+        }
+
         async fn send_terminal(&mut self, effect: &EffectRef, kind: &str, body: Vec<u8>) {
             let header =
                 call_frame_header(&effect.incarnation, effect.seq, kind, false, true, false);
@@ -5503,34 +5656,41 @@ mod tests {
 
     #[tokio::test]
     async fn apply_tombstone_revokes_buffered_call_before_blocked_control_delivery() {
-        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let peer_key = DeviceKeypair::generate().unwrap().public();
-        let peer = Arc::new(peer_for_tombstone_test(peer_key));
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let buffered_signal = buffered.notified();
+        let (session, events, dispatch, _link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: pending,
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        let session_task = tokio::spawn(session.run(events));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 1,
+        };
+        harness.send_mutating_call(&effect).await;
+        buffered_signal.await;
+
         let (control_tx, mut control_rx) = mpsc::channel(1);
         control_tx
             .send(PeerControl::CandidatesRefreshed)
             .await
             .unwrap();
         let peers = Arc::new(StdMutex::new(HashMap::from([(
-            peer_key,
+            harness.peer_public,
             RendezvousPeerEntry {
-                peer,
+                peer: Arc::new(peer_for_tombstone_test(harness.peer_public)),
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
             },
         )])));
-        let generation = harness
-            .admission
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .session_generation;
-        let buffered_call_permit = harness
-            .admission
-            .inbound_permit(generation)
-            .expect("call arrived before tombstone publication");
         let record = LocalTombstoneRecord {
-            x25519_pubkey_hex: peer_key.to_hex(),
+            x25519_pubkey_hex: harness.peer_public.to_hex(),
             enrollment_id: "enrollment".to_string(),
             generation: fed_core::rdv::DecimalString::new("1").unwrap(),
             issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
@@ -5540,12 +5700,30 @@ mod tests {
             let peers = Arc::clone(&peers);
             async move { apply_tombstone_inner(&store, &peers, &record).await }
         });
-        harness.admission.tombstone_token().cancelled().await;
+        timeout(Duration::from_secs(1), async {
+            while !harness
+                .store
+                .rdv_is_tombstoned(harness.peer_public)
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("tombstone was not durably appended");
+        assert!(
+            !apply.is_finished(),
+            "control delivery must still be blocked"
+        );
+        let _ = barrier_tx.send(());
 
-        // Real durable publication wins while control delivery is still blocked by its queue.
-        assert!(buffered_call_permit.admit_dispatch().is_none());
-        assert!(harness.admission.inbound_permit(generation).is_none());
-        assert!(!apply.is_finished());
+        // A CALL buffered by the real startup barrier must never reach Forwarder dispatch.
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("tombstoned peer session did not close")
+            .unwrap();
         assert!(matches!(
             control_rx.recv().await,
             Some(PeerControl::CandidatesRefreshed)
@@ -6574,21 +6752,52 @@ mod tests {
     // settle-on-reconnect drill.
     #[tokio::test]
     async fn peer_session_close_event_cancels_pending_status_query() {
-        let pending: PendingStatusQueries = Arc::new(Mutex::new(HashMap::new()));
-        let effect = EffectRef {
-            incarnation: INC_B.to_string(),
-            seq: 71,
-        };
-        let (reply_tx, reply_rx) = oneshot::channel();
-        pending.lock().await.insert(effect, reply_tx);
-        let event = Some(SessionEvent::Closed(CloseReason::Transport {
-            what: "test external close".to_string(),
-        }));
+        async fn assert_close_cancels(startup: bool) {
+            let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+            let pending = pending_status_queries();
+            let effect = EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: if startup { 71 } else { 72 },
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            pending.lock().await.insert(effect, reply_tx);
+            let (startup_barrier, _barrier_guard) = if startup {
+                let (barrier_tx, barrier_rx) = oneshot::channel();
+                (
+                    Some(StartupBarrier {
+                        done: barrier_rx,
+                        pending_status: Arc::clone(&pending),
+                    }),
+                    Some(barrier_tx),
+                )
+            } else {
+                (None, None)
+            };
+            let (session, events, _dispatch, link) = harness.peer_session(startup_barrier, None);
+            if !startup {
+                link.pending_status
+                    .lock()
+                    .await
+                    .extend(pending.lock().await.drain());
+            }
+            let session_task = tokio::spawn(session.run(events));
+            tokio::task::yield_now().await;
+            harness.send_peer_bye("test_session_close").await;
 
-        // The production PeerSession close wiring must wake a synchronous reconcile immediately.
-        PeerSession::clear_pending_on_session_end(&event, &pending).await;
-        assert!(reply_rx.await.is_err());
-        assert!(pending.lock().await.is_empty());
+            // Both real PeerSession loops must wake reconciliation well before its 10-second timeout.
+            assert!(timeout(Duration::from_millis(500), reply_rx)
+                .await
+                .expect("pending reconciliation was not cancelled promptly")
+                .is_err());
+            timeout(Duration::from_secs(1), session_task)
+                .await
+                .expect("peer session did not observe close")
+                .unwrap();
+            harness.cleanup();
+        }
+
+        assert_close_cancels(true).await;
+        assert_close_cancels(false).await;
     }
 
     #[tokio::test]

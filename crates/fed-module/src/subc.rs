@@ -310,7 +310,12 @@ pub struct PeerDispatch {
 
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
+    #[cfg(not(test))]
     consumer: SubcConsumer,
+    #[cfg(test)]
+    consumer: Option<SubcConsumer>,
+    #[cfg(test)]
+    dispatched_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ConsumerDispatchShared {
@@ -319,7 +324,29 @@ impl ConsumerDispatchShared {
     ) -> Result<Arc<Self>, subc_client_rs::ConsumerError> {
         let consumer =
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
-        Ok(Arc::new(Self { consumer }))
+        Ok(Arc::new(Self {
+            #[cfg(not(test))]
+            consumer,
+            #[cfg(test)]
+            consumer: Some(consumer),
+            #[cfg(test)]
+            dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }))
+    }
+}
+
+#[cfg(test)]
+impl ConsumerDispatchShared {
+    pub(crate) fn disconnected() -> Arc<Self> {
+        Arc::new(Self {
+            consumer: None,
+            dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+
+    pub(crate) fn dispatched_calls(&self) -> usize {
+        self.dispatched_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -347,9 +374,17 @@ impl LocalDispatch for PeerDispatch {
             timeout: Duration::from_millis(fed_core::profile::MAX_DEADLINE_MS),
             ..CallOptions::default()
         };
-        match self
-            .inner
-            .consumer
+        #[cfg(test)]
+        self.inner
+            .dispatched_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        let Some(consumer) = self.inner.consumer.as_ref() else {
+            return DispatchOutcome::Unavailable("test dispatch is disconnected".to_string());
+        };
+        #[cfg(not(test))]
+        let consumer = &self.inner.consumer;
+        match consumer
             .call(target, self.identity.clone(), body, opts)
             .await
         {
