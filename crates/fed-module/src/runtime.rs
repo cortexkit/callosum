@@ -2196,7 +2196,19 @@ impl ConnectionManager {
                     }
                 }
                 ActiveEvent::AcceptedClosed => {
-                    active = None;
+                    self.link
+                        .admission
+                        .close("accepted connection channel closed");
+                    if let Some(active_session) = active.take() {
+                        let carrier = active_session.carrier;
+                        let _ = active_session.handle.bye(SHUTDOWN_BYE).await;
+                        let reason = active_session.task.await.unwrap_or_else(|error| {
+                            CloseReason::Transport {
+                                what: format!("session task failed: {error}"),
+                            }
+                        });
+                        self.after_session_close(&reason, carrier).await;
+                    }
                 }
                 ActiveEvent::Control(command) => {
                     self.apply_control(command, &mut active, &mut dormant).await;
@@ -2828,6 +2840,9 @@ impl ConnectionManager {
                 Some(active_session)
             }
             SessionWinner::Second => {
+                self.link
+                    .admission
+                    .close("active session lost duplicate arbitration");
                 let _ = active_session.handle.bye(DUPLICATE_SESSION_BYE).await;
                 let reason = active_session
                     .task
@@ -3164,6 +3179,7 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
+        self.link.admission.publish_tombstone();
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
@@ -3185,6 +3201,7 @@ impl ConnectionManager {
         active: Option<ActivePeerSession>,
         dormant: Option<DormantPeerState>,
     ) {
+        self.link.admission.close("peer runtime shutting down");
         if dormant.is_some() {
             self.link.teardown_reachable_close().await;
         }
