@@ -16,7 +16,7 @@
 //! session to the owning peer's runtime.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex, Weak},
     time::{Duration, Instant},
@@ -90,6 +90,8 @@ const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
 /// cancellation request as an acknowledgement.
 const PROVIDER_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
+const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
 
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
@@ -333,6 +335,8 @@ pub struct AcceptRouter {
 
 struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
+    transient_tombstones: StdMutex<HashSet<PublicKey>>,
+    tombstone_retries: StdMutex<HashSet<PublicKey>>,
     store: Arc<FedStore>,
 }
 
@@ -341,6 +345,8 @@ impl AcceptRouter {
         Self {
             inner: Arc::new(AcceptRouterInner {
                 senders: StdMutex::new(HashMap::new()),
+                transient_tombstones: StdMutex::new(HashSet::new()),
+                tombstone_retries: StdMutex::new(HashSet::new()),
                 store,
             }),
         }
@@ -352,6 +358,46 @@ impl AcceptRouter {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, tx);
+    }
+
+    fn publish_tombstone(&self, pubkey: PublicKey) {
+        self.inner
+            .transient_tombstones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pubkey);
+    }
+
+    fn confirm_tombstone_durable(&self, pubkey: PublicKey) {
+        self.inner
+            .transient_tombstones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pubkey);
+    }
+
+    fn transiently_tombstoned(&self, pubkey: PublicKey) -> bool {
+        self.inner
+            .transient_tombstones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&pubkey)
+    }
+
+    fn begin_tombstone_retry(&self, pubkey: PublicKey) -> bool {
+        self.inner
+            .tombstone_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pubkey)
+    }
+
+    fn finish_tombstone_retry(&self, pubkey: PublicKey) {
+        self.inner
+            .tombstone_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pubkey);
     }
 
     pub fn pinned_keys(&self) -> Vec<PublicKey> {
@@ -366,6 +412,9 @@ impl AcceptRouter {
 
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
         let peer_static = session.peer_static();
+        if self.transiently_tombstoned(peer_static) {
+            return;
+        }
         match self.inner.store.rdv_is_tombstoned(peer_static) {
             Ok(true) => return,
             Ok(false) => {}
@@ -408,6 +457,9 @@ impl RendezvousRuntime {
         let (control_tx, control_rx) = mpsc::channel(16);
         let admission =
             PeerAdmission::new_for_peer(Arc::clone(&self.shared.health), peer.name.clone());
+        if self.router.transiently_tombstoned(peer.public_key) {
+            admission.publish_tombstone();
+        }
         self.router.register(peer.public_key, accepted_tx);
         self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(
             peer.public_key,
@@ -513,13 +565,22 @@ impl RendezvousRuntime {
     }
 
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) {
-        apply_tombstone_inner(&self.shared.store, &self.peers, record).await;
+        apply_tombstone_inner(
+            &self.shared.store,
+            &self.peers,
+            &self.router,
+            &self.shared.shutdown,
+            record,
+        )
+        .await;
     }
 }
 
 async fn apply_tombstone_inner(
     store: &Arc<FedStore>,
     peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    router: &AcceptRouter,
+    shutdown: &CancellationToken,
     record: &LocalTombstoneRecord,
 ) {
     let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
@@ -529,23 +590,82 @@ async fn apply_tombstone_inner(
         );
         return;
     };
-    if let Err(error) = store.rdv_append_tombstone(record) {
-        log::error!(
-            "could not persist rendezvous tombstone for {}: {error}",
-            pubkey.fingerprint()
-        );
-        return;
-    }
+    // Refusal is published synchronously before storage I/O. A failed append
+    // therefore leaves both accepted and future peer authorities fail-closed.
+    router.publish_tombstone(pubkey);
     let target = peers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&pubkey)
         .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
-    if let Some((admission, control)) = target {
+    if let Some((admission, _)) = target.as_ref() {
         // Publication must revoke startup-buffered calls before control delivery can await.
         admission.publish_tombstone();
+    }
+
+    match store.rdv_append_tombstone(record) {
+        Ok(()) => router.confirm_tombstone_durable(pubkey),
+        Err(error) => {
+            log::error!(
+                "could not persist rendezvous tombstone for {}: {error}; refusal remains active and durable retry is armed",
+                pubkey.fingerprint()
+            );
+            spawn_tombstone_retry(
+                Arc::clone(store),
+                router.clone(),
+                shutdown.clone(),
+                pubkey,
+                record.clone(),
+            );
+        }
+    }
+
+    if let Some((_, control)) = target {
         control.send(PeerControl::Tombstone).await;
     }
+}
+
+fn spawn_tombstone_retry(
+    store: Arc<FedStore>,
+    router: AcceptRouter,
+    shutdown: CancellationToken,
+    pubkey: PublicKey,
+    record: LocalTombstoneRecord,
+) {
+    if !router.begin_tombstone_retry(pubkey) {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut backoff = TOMBSTONE_RETRY_INITIAL;
+        loop {
+            tokio::select! {
+                () = sleep(backoff) => {}
+                () = shutdown.cancelled() => {
+                    router.finish_tombstone_retry(pubkey);
+                    return;
+                }
+            }
+            match store.rdv_append_tombstone(&record) {
+                Ok(()) => {
+                    router.confirm_tombstone_durable(pubkey);
+                    router.finish_tombstone_retry(pubkey);
+                    log::info!(
+                        "rendezvous tombstone retry persisted {}",
+                        pubkey.fingerprint()
+                    );
+                    return;
+                }
+                Err(error) => {
+                    log::error!(
+                        "rendezvous tombstone retry for {} failed: {error}; retrying in {:?}",
+                        pubkey.fingerprint(),
+                        (backoff * 2).min(TOMBSTONE_RETRY_CAP)
+                    );
+                    backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
+                }
+            }
+        }
+    });
 }
 
 /// Build one runtime per profile peer plus the accept router.
@@ -1352,6 +1472,13 @@ impl PeerAdmission {
         }
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
+    }
+
+    fn is_tombstoned(&self) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstoned
     }
 
     fn tombstone_token(&self) -> CancellationToken {
@@ -2289,7 +2416,7 @@ impl ConnectionManager {
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
-            if Self::is_tombstoned(&self.runtime.shared.store, peer) {
+            if Self::is_tombstoned(&self.runtime.shared.store, peer, &self.runtime.admission) {
                 self.close_active_for_tombstone(&mut active, &mut dormant)
                     .await;
                 self.runtime
@@ -2425,7 +2552,10 @@ impl ConnectionManager {
         &self.runtime.peer
     }
 
-    fn is_tombstoned(store: &FedStore, peer: &Peer) -> bool {
+    fn is_tombstoned(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> bool {
+        if admission.is_tombstoned() {
+            return true;
+        }
         match store.rdv_is_tombstoned(peer.public_key) {
             Ok(tombstoned) => tombstoned,
             Err(e) => {
@@ -2937,7 +3067,7 @@ impl ConnectionManager {
 
     async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let peer = self.peer();
-        if Self::is_tombstoned(&self.runtime.shared.store, peer) {
+        if Self::is_tombstoned(&self.runtime.shared.store, peer, &self.runtime.admission) {
             return None;
         }
         let ours = HelloParams {
@@ -6060,9 +6190,13 @@ mod tests {
             issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
         };
         let store = Arc::clone(&harness.store);
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let shutdown = CancellationToken::new();
         let apply = tokio::spawn({
             let peers = Arc::clone(&peers);
-            async move { apply_tombstone_inner(&store, &peers, &record).await }
+            let router = router.clone();
+            let shutdown = shutdown.clone();
+            async move { apply_tombstone_inner(&store, &peers, &router, &shutdown, &record).await }
         });
         timeout(Duration::from_secs(1), async {
             while !harness
@@ -6100,6 +6234,79 @@ mod tests {
         harness.cleanup();
     }
 
+    #[tokio::test]
+    async fn tombstone_append_failure_refuses_immediately_and_retry_persists_the_row() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let peers = Arc::new(StdMutex::new(HashMap::from([(
+            harness.peer_public,
+            RendezvousPeerEntry {
+                peer: Arc::new(peer_for_tombstone_test(harness.peer_public)),
+                admission: Arc::clone(&harness.admission),
+                control: PeerControlHandle { tx: control_tx },
+            },
+        )])));
+        let record = LocalTombstoneRecord {
+            x25519_pubkey_hex: harness.peer_public.to_hex(),
+            enrollment_id: "append-failure".to_string(),
+            generation: fed_core::rdv::DecimalString::new("2").unwrap(),
+            issued_at_ms: fed_core::rdv::DecimalString::new("2").unwrap(),
+        };
+        let router = AcceptRouter::new(Arc::clone(&harness.store));
+        let shutdown = CancellationToken::new();
+        harness
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::RdvAppendTombstone);
+
+        apply_tombstone_inner(&harness.store, &peers, &router, &shutdown, &record).await;
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(PeerControl::Tombstone)
+        ));
+        assert!(
+            !harness
+                .store
+                .rdv_is_tombstoned(harness.peer_public)
+                .unwrap(),
+            "the injected first append must leave no durable tombstone"
+        );
+        assert!(router.transiently_tombstoned(harness.peer_public));
+        assert!(
+            harness.admission.is_tombstoned(),
+            "the peer authority must be revoked before the failed append returns"
+        );
+        let outcome = harness
+            .handler(true, 30_000)
+            .handle_request(CancellationToken::new(), call_body("mutate"))
+            .await;
+        assert_eq!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_tombstoned".to_string(),
+                message: "peer admission was revoked".to_string(),
+            },
+            "a failed tombstone write must still revoke mutation admission"
+        );
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if harness
+                    .store
+                    .rdv_is_tombstoned(harness.peer_public)
+                    .unwrap()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bounded-backoff retry did not persist the tombstone");
+        assert!(!router.transiently_tombstoned(harness.peer_public));
+        harness.cleanup();
+    }
+
     #[test]
     fn connection_manager_tombstone_lookup_error_fails_closed() {
         let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
@@ -6111,7 +6318,7 @@ mod tests {
 
         // Invariant: a tombstone lookup error fails closed, so the peer is refused.
         assert!(
-            ConnectionManager::is_tombstoned(&store, &peer),
+            ConnectionManager::is_tombstoned(&store, &peer, &PeerAdmission::new()),
             "a lookup error must refuse a possibly-revoked peer"
         );
 

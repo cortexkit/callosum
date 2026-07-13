@@ -404,6 +404,12 @@ impl FedStore {
     /// Append a locally enforced tombstone fact. The table is append-only except
     /// for idempotent replay of the same pubkey+generation from the cloud.
     pub fn rdv_append_tombstone(&self, record: &LocalTombstoneRecord) -> Result<(), StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RdvAppendTombstone) {
+            return Err(StoreError::Backend(
+                "fault hook rejected rendezvous tombstone append".to_string(),
+            ));
+        }
         let record_json = serde_json::to_string(record)
             .map_err(|e| StoreError::Backend(format!("tombstone serialization: {e}")))?;
         let created_ms = now_unix_ms();
@@ -1373,6 +1379,7 @@ pub enum FaultPoint {
     AfterTerminalBeforeSettle,
     AfterAdmittedFsyncBeforeDispatch,
     AfterOutcomeFsyncBeforeTerminalSend,
+    RdvAppendTombstone,
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
@@ -1407,6 +1414,22 @@ impl FaultHooks {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(point, Box::new(callback));
+    }
+
+    pub fn fail(&self, point: FaultPoint) -> bool {
+        if let Some(callback) = self
+            .callbacks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&point)
+        {
+            callback();
+            return true;
+        }
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&point)
     }
 
     pub fn check(&self, point: FaultPoint) {
