@@ -95,12 +95,20 @@ fn catalog_poll_interval(peer: &Peer) -> Duration {
     Duration::from_millis(peer.keepalive_interval_ms)
 }
 
-fn fed_error_body(code: &str, message: &str) -> Vec<u8> {
-    serde_json::to_vec(&subc_protocol::ErrorBody {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
-    .expect("fed error body serialization cannot fail")
+fn serving_call_frame_header(effect: &EffectRef, kind: &str, body_omitted: bool) -> Vec<u8> {
+    if !body_omitted {
+        return call_frame_header(&effect.incarnation, effect.seq, kind, false, true);
+    }
+
+    serde_json::to_vec(&serde_json::json!({
+        "type": "call_frame",
+        "effect": { "incarnation": effect.incarnation, "seq": effect.seq },
+        "k": kind,
+        "binary": false,
+        "last": true,
+        "body_omitted": true,
+    }))
+    .expect("call_frame header serialization cannot fail")
 }
 
 /// Everything shared by all peers of one fed-module process.
@@ -2393,6 +2401,7 @@ impl PeerSession {
             fingerprint.clone(),
             peer.max_in_flight as usize,
             Duration::from_millis(peer.ledger_dispatch_max_ms),
+            self.negotiated.peer_max_body_bytes,
             fwd_out_tx,
         ));
 
@@ -2437,29 +2446,22 @@ impl PeerSession {
                 }
                 // Serving side → wire: forwarder terminals.
                 Some(out) = fwd_out_rx.recv() => {
-                    let OutboundCallFrame { effect, kind, body } = out;
-                    let body_len = body.len() as u64;
-                    let (kind, body) = if body_len > self.negotiated.peer_max_body_bytes {
-                        (
-                            "error",
-                            fed_error_body(
-                                "fed_body_too_large",
-                                &format!(
-                                    "result ({} bytes) exceeds the peer's advertised cap ({})",
-                                    body_len, self.negotiated.peer_max_body_bytes
-                                ),
-                            ),
-                        )
-                    } else {
-                        (kind, body)
-                    };
-                    let header = call_frame_header(
-                        &effect.incarnation,
-                        effect.seq,
+                    let OutboundCallFrame {
+                        effect,
                         kind,
-                        false,
-                        true,
-                    );
+                        body,
+                        body_omitted,
+                    } = out;
+                    if body.len() as u64 > self.negotiated.peer_max_body_bytes {
+                        log::error!(
+                            "forwarder emitted {} bytes above peer body cap {} for {}:{}",
+                            body.len(),
+                            self.negotiated.peer_max_body_bytes,
+                            effect.incarnation,
+                            effect.seq,
+                        );
+                    }
+                    let header = serving_call_frame_header(&effect, kind, body_omitted);
                     let _ = self.handle.send(OutboundFrame { header_json: header, body }).await;
                 }
                 // Catalog change detection (generation-compare poll).
@@ -3495,6 +3497,20 @@ mod tests {
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    #[test]
+    fn serving_replay_header_marks_an_omitted_body() {
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 7,
+        };
+        let header = serving_call_frame_header(&effect, "response", true);
+        let value: serde_json::Value = serde_json::from_slice(&header).unwrap();
+
+        assert_eq!(value["body_omitted"], true);
+        assert_eq!(value["effect"]["seq"], 7);
+        assert_eq!(value["k"], "response");
+    }
 
     #[derive(Debug, Clone, Copy)]
     enum ArbitrationCarrier {
