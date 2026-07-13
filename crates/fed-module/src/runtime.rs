@@ -1064,10 +1064,17 @@ impl CarrierKind {
     }
 }
 
+#[cfg(test)]
+type OneShotTestHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 struct PeerLinkHandle {
     state: Arc<StdMutex<PeerLinkState>>,
     changed: Arc<Notify>,
+    #[cfg(test)]
+    after_snapshot: Arc<StdMutex<Option<OneShotTestHook>>>,
+    #[cfg(test)]
+    install_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 enum PeerLinkState {
@@ -1117,6 +1124,10 @@ impl PeerLinkHandle {
         Self {
             state: Arc::new(StdMutex::new(PeerLinkState::Down)),
             changed: Arc::new(Notify::new()),
+            #[cfg(test)]
+            after_snapshot: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            install_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -1127,7 +1138,36 @@ impl PeerLinkHandle {
         link
     }
 
+    #[cfg(test)]
+    fn set_after_snapshot_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_after_snapshot_hook(&self) {
+        let hook = self
+            .after_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn install_count(&self) -> usize {
+        self.install_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn install(&self, handle: SessionHandle) {
+        #[cfg(test)]
+        self.install_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.state.lock().expect("peer link session slot poisoned") =
             PeerLinkState::Active(handle);
         self.changed.notify_waiters();
@@ -1175,6 +1215,10 @@ impl PeerLinkHandle {
         let wait_deadline = Instant::now() + wait_budget;
         let mut parked_permit = None;
         loop {
+            // Register before observing state: notify_waiters does not retain a
+            // permit for a waiter created after the state transition.
+            let changed = Arc::clone(&self.changed);
+            let notified = changed.notified();
             let snapshot = {
                 let state = self.state.lock().expect("peer link session slot poisoned");
                 match &*state {
@@ -1183,6 +1227,8 @@ impl PeerLinkHandle {
                     PeerLinkState::Dormant(gate) => PeerLinkSnapshot::Dormant(Arc::clone(gate)),
                 }
             };
+            #[cfg(test)]
+            self.run_after_snapshot_hook();
 
             match snapshot {
                 PeerLinkSnapshot::Active(handle) => {
@@ -1210,9 +1256,8 @@ impl PeerLinkHandle {
                             Err(PeerLinkSendError::Busy)
                         };
                     }
-                    let changed = Arc::clone(&self.changed);
                     tokio::select! {
-                        () = changed.notified() => {},
+                        () = notified => {},
                         () = sleep(effective_deadline.saturating_duration_since(now)) => {
                             return if gate.deadline <= wait_deadline {
                                 Err(PeerLinkSendError::Closed)
@@ -2376,6 +2421,8 @@ struct ConnectionManager {
     live_offers: Vec<Candidate>,
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
+    #[cfg(test)]
+    before_recovery: StdMutex<Option<OneShotTestHook>>,
 }
 
 fn link_has_live_session_without_manager_owner(
@@ -2401,6 +2448,28 @@ impl ConnectionManager {
             live_offers: Vec::new(),
             winning_transport: None,
             has_connected_before: false,
+            #[cfg(test)]
+            before_recovery: StdMutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_recovery_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_recovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_recovery_hook(&self) {
+        let hook = self
+            .before_recovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -2755,32 +2824,63 @@ impl ConnectionManager {
         dormant: DormantPeerState,
         prepared: PreparedSession,
     ) -> DormantTransition {
+        if Instant::now() >= dormant.deadline {
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return DormantTransition::Cleared;
+        }
+
         match dormant_reconnect_recovery_mode(
             &dormant.negotiated.peer_ledger_epoch,
             &prepared.negotiated,
         ) {
-            ActivationRecovery::SynchronousDormant => match self
-                .activate_prepared_with_recovery(prepared, ActivationRecovery::SynchronousDormant)
-                .await
-            {
-                Some(active) => DormantTransition::Promoted(active),
-                None => DormantTransition::Remain(dormant),
-            },
+            ActivationRecovery::SynchronousDormant => {
+                let active = self
+                    .activate_prepared_with_recovery(
+                        prepared,
+                        ActivationRecovery::SynchronousDormant,
+                        Some(dormant.deadline),
+                    )
+                    .await;
+                if Instant::now() >= dormant.deadline {
+                    if let Some(active) = active {
+                        active.task.abort();
+                    }
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    DormantTransition::Cleared
+                } else {
+                    match active {
+                        Some(active) => DormantTransition::Promoted(active),
+                        None => DormantTransition::Remain(dormant),
+                    }
+                }
+            }
             ActivationRecovery::SynchronousReconnect => {
                 log::warn!(
                     "peer {} changed ledger epoch during dormant reconnect; settling old rows before activation",
                     self.peer().name
                 );
                 self.link.teardown_reachable_close().await;
-                match self
+                let active = self
                     .activate_prepared_with_recovery(
                         prepared,
                         ActivationRecovery::SynchronousReconnect,
+                        Some(dormant.deadline),
                     )
-                    .await
-                {
-                    Some(active) => DormantTransition::Promoted(active),
-                    None => DormantTransition::Cleared,
+                    .await;
+                if Instant::now() >= dormant.deadline {
+                    if let Some(active) = active {
+                        active.task.abort();
+                    }
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    DormantTransition::Cleared
+                } else {
+                    match active {
+                        Some(active) => DormantTransition::Promoted(active),
+                        None => DormantTransition::Cleared,
+                    }
                 }
             }
             ActivationRecovery::Background => {
@@ -3218,7 +3318,7 @@ impl ConnectionManager {
             sentinel_present,
             self.link.admission.obligations_clear(),
         );
-        self.activate_prepared_with_recovery(prepared, recovery)
+        self.activate_prepared_with_recovery(prepared, recovery, None)
             .await
     }
 
@@ -3226,6 +3326,7 @@ impl ConnectionManager {
         &mut self,
         prepared: PreparedSession,
         recovery: ActivationRecovery,
+        activation_deadline: Option<Instant>,
     ) -> Option<ActivePeerSession> {
         let peer = self.peer();
         let peer_fp = peer.public_key.fingerprint();
@@ -3334,6 +3435,8 @@ impl ConnectionManager {
             reason
         });
 
+        #[cfg(test)]
+        self.run_before_recovery_hook();
         let reconciliation = match recovery {
             ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
                 self.recovery_barrier(&peer_fp, &negotiated, Some(handle.clone()))
@@ -3355,6 +3458,11 @@ impl ConnectionManager {
             );
             let _ = handle.bye("fed_recovery_incomplete").await;
             self.link.admission.close("session recovery incomplete");
+            task.abort();
+            driver_abort.abort();
+            return None;
+        }
+        if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             task.abort();
             driver_abort.abort();
             return None;
@@ -7490,6 +7598,185 @@ mod tests {
             }
             harness.cleanup();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dormant_deadline_covers_recovery_and_prevents_late_install() {
+        let root = temp_dir("dormant-recovery-deadline");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let local_public = local_key.public();
+        let peer_public = peer_key.public();
+        let raw_profile = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "peers": [{{
+                "name": "peer",
+                "public_key_hex": "{}",
+                "verified": true,
+                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "bind_identity": {{
+                  "project_root": ".",
+                  "harness": "fed-test",
+                  "session": "dormant-deadline"
+                }}
+              }}]
+            }}"#,
+            peer_public.to_hex()
+        );
+        let profile = Profile::parse(&raw_profile, local_public).unwrap();
+        let peer = Arc::new(
+            Profile::parse(&raw_profile, local_public)
+                .unwrap()
+                .peers
+                .into_iter()
+                .next()
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer_hello = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
+        let local_hello = params(
+            "local",
+            "1777d7c4-4245-476a-b5b0-658f375c8df6",
+            &[FEATURE_EFFECTS_V1],
+            1_000,
+        );
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut noise = respond(&mut stream, &peer_key, &[local_public])
+                .await
+                .unwrap();
+            let negotiated = exchange_hello(&mut stream, &mut noise, &peer_hello)
+                .await
+                .unwrap();
+            (tokio::spawn(close_task_from_driver(
+                Box::new(stream),
+                noise,
+                negotiated,
+                peer_hello,
+            )),)
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut noise = initiate(&mut stream, &local_key, peer_public)
+                .await
+                .unwrap();
+            let negotiated = exchange_hello(&mut stream, &mut noise, &local_hello)
+                .await
+                .unwrap();
+            (stream, noise, negotiated)
+        };
+        let ((stream, noise, negotiated), (peer_task,)) = tokio::join!(dial, accept);
+
+        let health = Arc::new(HealthState::default());
+        let shutdown = CancellationToken::new();
+        let shared = Arc::new(Shared {
+            keypair: local_key,
+            profile,
+            store: Arc::clone(&store),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-test".to_string(),
+            health: Arc::clone(&health),
+            shutdown: shutdown.clone(),
+        });
+        let (accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let admission = PeerAdmission::new_for_peer(Arc::clone(&health), peer.name.clone());
+        let runtime = PeerRuntime {
+            shared,
+            peer,
+            admission,
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        };
+        let mut manager = ConnectionManager::new(runtime);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let demand_gate = manager.link.enter_dormant(deadline, 1);
+        let dormant = DormantPeerState {
+            since: Instant::now(),
+            deadline,
+            negotiated: negotiated.clone(),
+            demand_gate,
+        };
+        let prepared = PreparedSession {
+            stream: Box::new(stream),
+            noise,
+            negotiated,
+            ours: local_hello,
+            candidate: SessionCandidate {
+                is_rekey_replacement: false,
+                connection_attempt_id_hex: None,
+                initiator_pubkey: local_public,
+            },
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        manager.set_before_recovery_hook(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let retained_link = Arc::clone(&manager.link);
+        let promotion =
+            tokio::spawn(async move { manager.promote_dormant(dormant, prepared).await });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10)).await;
+        release_tx.send(()).unwrap();
+
+        let transition = promotion.await.unwrap();
+        assert!(matches!(transition, DormantTransition::Cleared));
+        assert!(retained_link.session.current().is_none());
+        assert_eq!(
+            retained_link.session.install_count(),
+            0,
+            "an expired dormant continuation must never reach final session install"
+        );
+        let snapshot = health.snapshot();
+        assert_eq!(
+            snapshot["peers"]["peer"]["tunnel"],
+            "closed:dormant_grace_elapsed"
+        );
+
+        drop(accepted_tx);
+        drop(control_tx);
+        shutdown.cancel();
+        peer_task.abort();
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn dormant_send_registers_waiter_before_observing_the_link_state() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let link = PeerLinkHandle::new();
+        link.enter_dormant(Instant::now() + Duration::from_secs(2), 1);
+        link.set_after_snapshot_hook({
+            let link = link.clone();
+            let handle = harness.handle.clone();
+            move || link.install(handle)
+        });
+
+        link.send_with_deadline(outbound_catalog(302), Duration::from_millis(250))
+            .await
+            .expect("install notification between state-check and await must not be lost");
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::Catalog { generation: 302 }
+        ));
+        harness.cleanup();
     }
 
     #[tokio::test]
