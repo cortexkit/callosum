@@ -1088,12 +1088,6 @@ impl FedStore {
         peer_fp: &str,
         effect: &EffectRef,
     ) -> Result<LedgerAnswer, StoreError> {
-        #[cfg(any(test, feature = "fault-hooks"))]
-        if self.fault_hooks.fail(FaultPoint::LedgerLookup) {
-            return Err(StoreError::Backend(
-                "fault hook rejected serving-ledger lookup".to_string(),
-            ));
-        }
         self.store.with_conn(|conn| {
             let row: Option<(String, Option<String>, Option<Vec<u8>>)> = conn
                 .query_row(
@@ -1473,7 +1467,6 @@ pub enum FaultPoint {
     AfterTerminalBeforeSettle,
     AfterAdmittedFsyncBeforeDispatch,
     AfterOutcomeFsyncBeforeTerminalSend,
-    LedgerLookup,
     LedgerOrphanLookup,
     RdvAppendTombstone,
 }
