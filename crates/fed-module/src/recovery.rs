@@ -12,7 +12,7 @@ use fed_core::{
     session::{effect_status_header, OutboundFrame, SessionHandle},
 };
 use tokio::{
-    sync::{oneshot, Mutex},
+    sync::{oneshot, Mutex, OwnedMutexGuard},
     time::{sleep, timeout},
 };
 
@@ -108,17 +108,16 @@ enum StatusQueryError {
     SessionClosed,
 }
 
-pub(crate) fn spawn_reconciliation(
-    store: Arc<FedStore>,
-    peer_fp: String,
-    peer_ledger_epoch: String,
-    handle: SessionHandle,
-    pending: PendingStatusQueries,
-    owner: Option<RecoveryOwner>,
-) -> tokio::task::JoinHandle<ReconcileResult> {
-    tokio::spawn(async move {
-        reconcile_peer(store, peer_fp, peer_ledger_epoch, handle, pending, owner).await
-    })
+pub(crate) struct RecoveryPermit {
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl RecoveryPermit {
+    pub(crate) async fn acquire(lock: Arc<Mutex<()>>) -> Self {
+        Self {
+            _guard: lock.lock_owned().await,
+        }
+    }
 }
 
 pub(crate) async fn reconcile_peer(
@@ -128,6 +127,7 @@ pub(crate) async fn reconcile_peer(
     handle: SessionHandle,
     pending: PendingStatusQueries,
     owner: Option<RecoveryOwner>,
+    _permit: &RecoveryPermit,
 ) -> ReconcileResult {
     if let Some(owner) = owner.as_ref() {
         for effect in owner.effects() {
@@ -439,6 +439,7 @@ mod tests {
         peer_fp: String,
         handle: SessionHandle,
         pending: PendingStatusQueries,
+        recovery_lock: Arc<Mutex<()>>,
         peer_stream: DuplexStream,
         peer_noise: NoiseSession,
         peer_assembler: FrameAssembler,
@@ -483,6 +484,7 @@ mod tests {
                 peer_fp,
                 handle,
                 pending,
+                recovery_lock: Arc::new(Mutex::new(())),
                 peer_stream,
                 peer_noise,
                 peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
@@ -511,14 +513,24 @@ mod tests {
         }
 
         fn spawn_recovery(&self) -> tokio::task::JoinHandle<ReconcileResult> {
-            spawn_reconciliation(
-                Arc::clone(&self.store),
-                self.peer_fp.clone(),
-                "peer-ledger-epoch".to_string(),
-                self.handle.clone(),
-                Arc::clone(&self.pending),
-                None,
-            )
+            let store = Arc::clone(&self.store);
+            let peer_fp = self.peer_fp.clone();
+            let handle = self.handle.clone();
+            let pending = Arc::clone(&self.pending);
+            let lock = Arc::clone(&self.recovery_lock);
+            tokio::spawn(async move {
+                let permit = RecoveryPermit::acquire(lock).await;
+                reconcile_peer(
+                    store,
+                    peer_fp,
+                    "peer-ledger-epoch".to_string(),
+                    handle,
+                    pending,
+                    None,
+                    &permit,
+                )
+                .await
+            })
         }
 
         async fn next_status_query(&mut self) -> EffectRef {
@@ -669,6 +681,28 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn concurrent_reconciliations_require_one_serial_barrier_per_peer() {
+        let lock = Arc::new(Mutex::new(()));
+        let first = RecoveryPermit::acquire(Arc::clone(&lock)).await;
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        let second = tokio::spawn(async move {
+            let _permit = RecoveryPermit::acquire(lock).await;
+            let _ = entered_tx.send(());
+        });
+
+        // A second reconciliation cannot begin its scan while the first owns the barrier.
+        assert!(timeout(Duration::from_millis(50), &mut entered_rx)
+            .await
+            .is_err());
+        drop(first);
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        second.await.unwrap();
     }
 
     #[test]

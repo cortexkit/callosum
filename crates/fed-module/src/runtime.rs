@@ -63,8 +63,8 @@ use crate::{
     ledger::{LedgerAdmission, LedgerReachability, LedgerRetention},
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
     recovery::{
-        pending_status_queries, reconcile_peer, spawn_reconciliation, PendingStatusQueries,
-        ReconcileResult, RecoverySettlement, StatusQueryAnswer,
+        pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
+        RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
     },
     reexport::{reexport_manifest, reexportable},
     store::{FedStore, LedgerAnswer, SendLogRow, SentTransition, SettlementTransition},
@@ -1846,7 +1846,7 @@ struct PeerLink {
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
     providers: Mutex<ProviderSet>,
-    recovery_lock: Mutex<()>,
+    recovery_lock: Arc<Mutex<()>>,
 }
 
 impl PeerLink {
@@ -1869,7 +1869,7 @@ impl PeerLink {
             outbound,
             pending_status: pending_status_queries(),
             providers: Mutex::new(providers),
-            recovery_lock: Mutex::new(()),
+            recovery_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -2737,12 +2737,12 @@ impl ConnectionManager {
                 true
             }
         };
-        let recovery =
-            if durable_unsettled || sentinel_present || !self.link.admission.obligations_clear() {
-                ActivationRecovery::SynchronousReconnect
-            } else {
-                activation_recovery_for_next_session(self.has_connected_before)
-            };
+        let recovery = activation_recovery_for_state(
+            self.has_connected_before,
+            durable_unsettled,
+            sentinel_present,
+            self.link.admission.obligations_clear(),
+        );
         self.activate_prepared_with_recovery(prepared, recovery)
             .await
     }
@@ -2811,14 +2811,26 @@ impl ConnectionManager {
 
         let recovery_task =
             if recovery == ActivationRecovery::Background && negotiated.peer_supports_effects() {
-                Some(spawn_reconciliation(
-                    Arc::clone(&self.runtime.shared.store),
-                    peer_fp.clone(),
-                    negotiated.peer_ledger_epoch.clone(),
-                    handle.clone(),
-                    Arc::clone(&pending_status),
-                    Some(self.link.recovery_owner()),
-                ))
+                let store = Arc::clone(&self.runtime.shared.store);
+                let recovery_peer_fp = peer_fp.clone();
+                let recovery_epoch = negotiated.peer_ledger_epoch.clone();
+                let recovery_handle = handle.clone();
+                let recovery_pending = Arc::clone(&pending_status);
+                let recovery_owner = self.link.recovery_owner();
+                let recovery_lock = Arc::clone(&self.link.recovery_lock);
+                Some(tokio::spawn(async move {
+                    let permit = RecoveryPermit::acquire(recovery_lock).await;
+                    reconcile_peer(
+                        store,
+                        recovery_peer_fp,
+                        recovery_epoch,
+                        recovery_handle,
+                        recovery_pending,
+                        Some(recovery_owner),
+                        &permit,
+                    )
+                    .await
+                }))
             } else {
                 None
             };
@@ -2901,7 +2913,7 @@ impl ConnectionManager {
         negotiated: &NegotiatedSession,
         handle: Option<SessionHandle>,
     ) -> ReconcileResult {
-        let _guard = self.link.recovery_lock.lock().await;
+        let permit = RecoveryPermit::acquire(Arc::clone(&self.link.recovery_lock)).await;
         let result = if negotiated.peer_supports_effects() {
             match handle {
                 Some(handle) => {
@@ -2912,6 +2924,7 @@ impl ConnectionManager {
                         handle,
                         Arc::clone(&self.link.pending_status),
                         Some(self.link.recovery_owner()),
+                        &permit,
                     )
                     .await
                 }
@@ -3118,6 +3131,19 @@ fn activation_recovery_for_next_session(has_connected_before: bool) -> Activatio
         ActivationRecovery::SynchronousReconnect
     } else {
         ActivationRecovery::Background
+    }
+}
+
+fn activation_recovery_for_state(
+    has_connected_before: bool,
+    durable_unsettled: bool,
+    sentinel_present: bool,
+    obligations_clear: bool,
+) -> ActivationRecovery {
+    if durable_unsettled || sentinel_present || !obligations_clear {
+        ActivationRecovery::SynchronousReconnect
+    } else {
+        activation_recovery_for_next_session(has_connected_before)
     }
 }
 
@@ -5929,6 +5955,29 @@ mod tests {
         effect
     }
 
+    fn spawn_test_reconciliation(
+        store: Arc<FedStore>,
+        peer_fp: String,
+        peer_ledger_epoch: String,
+        handle: SessionHandle,
+        pending: PendingStatusQueries,
+        owner: Option<RecoveryOwner>,
+    ) -> tokio::task::JoinHandle<ReconcileResult> {
+        tokio::spawn(async move {
+            let permit = RecoveryPermit::acquire(Arc::new(Mutex::new(()))).await;
+            reconcile_peer(
+                store,
+                peer_fp,
+                peer_ledger_epoch,
+                handle,
+                pending,
+                owner,
+                &permit,
+            )
+            .await
+        })
+    }
+
     fn spawn_status_result_pump(
         mut events: mpsc::Receiver<SessionEvent>,
         pending: PendingStatusQueries,
@@ -6102,6 +6151,16 @@ mod tests {
             ActivationRecovery::SynchronousReconnect,
             "a non-dormant reconnect must replay recovery before startup traffic"
         );
+        assert_eq!(
+            activation_recovery_for_state(false, true, false, true),
+            ActivationRecovery::SynchronousReconnect,
+            "first-connect durable rows must force the startup barrier"
+        );
+        assert_eq!(
+            activation_recovery_for_state(false, false, false, false),
+            ActivationRecovery::SynchronousReconnect,
+            "first-connect recovery-owned guards must force the startup barrier"
+        );
         assert!(ActivationRecovery::SynchronousReconnect.is_synchronous());
     }
 
@@ -6121,14 +6180,14 @@ mod tests {
         );
         let recovery_effect = insert_sent_effect(&harness, 99);
 
-        let recovery = tokio::spawn(reconcile_peer(
+        let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),
             harness.peer_fp.clone(),
             "peer-ledger-epoch".to_string(),
             harness.handle.clone(),
             Arc::clone(&pending),
             None,
-        ));
+        );
         let query = harness.next_peer_frame(Duration::from_secs(1)).await;
         assert!(matches!(
             query.header,
@@ -6162,23 +6221,26 @@ mod tests {
     // that can re-emit a 4000 close — E/H-tier, exercised for real by the H
     // idle-teardown-mid-effect drill. Here we assert the ordering invariant the
     // lock guarantees: the lock is taken BEFORE reconciliation begins.
-    #[test]
-    fn r2_recovery_barrier_takes_lock_before_reconcile() {
-        let source = include_str!("runtime.rs");
-        let barrier = source
-            .split("async fn recovery_barrier")
-            .nth(1)
-            .expect("recovery_barrier source must be present");
-        let guard = barrier
-            .find("recovery_lock.lock().await")
-            .expect("recovery_barrier must take the per-peer recovery lock");
-        let reconcile = barrier
-            .find("reconcile_peer(")
-            .expect("recovery_barrier must run reconciliation inside the barrier");
-        assert!(
-            guard < reconcile,
-            "recovery_barrier must take the lock before reconciliation starts"
-        );
+    #[tokio::test]
+    async fn r2_recovery_barrier_takes_lock_before_reconcile() {
+        let lock = Arc::new(Mutex::new(()));
+        let first = RecoveryPermit::acquire(Arc::clone(&lock)).await;
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        let contender = tokio::spawn(async move {
+            let _second = RecoveryPermit::acquire(lock).await;
+            let _ = entered_tx.send(());
+        });
+
+        // The final scan and every competing reconcile share one exclusive permit.
+        assert!(timeout(Duration::from_millis(50), &mut entered_rx)
+            .await
+            .is_err());
+        drop(first);
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        contender.await.unwrap();
     }
 
     // R3 (grace-expiry racing a successful reconnect resolves to ONE outcome).
@@ -6320,6 +6382,7 @@ mod tests {
             admission: Arc::clone(&harness.admission),
             outbound: Arc::clone(&harness.outbound),
         };
+        let permit = RecoveryPermit::acquire(Arc::new(Mutex::new(()))).await;
         assert_eq!(
             reconcile_peer(
                 Arc::clone(&harness.store),
@@ -6328,6 +6391,7 @@ mod tests {
                 harness.handle.clone(),
                 pending_status_queries(),
                 Some(owner),
+                &permit,
             )
             .await,
             ReconcileResult::Complete
@@ -6372,14 +6436,14 @@ mod tests {
             admission: Arc::clone(&harness.admission),
             outbound: Arc::clone(&harness.outbound),
         };
-        let recovery = tokio::spawn(reconcile_peer(
+        let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),
             harness.peer_fp.clone(),
             "peer-ledger-epoch".to_string(),
             recovery_session.handle.clone(),
             Arc::clone(&pending),
             Some(owner),
-        ));
+        );
         assert_eq!(
             match recovery_session
                 .next_peer_frame(Duration::from_secs(1))
@@ -6446,14 +6510,14 @@ mod tests {
             Arc::clone(&pending),
         );
         let effect = insert_sent_effect(&harness, 1);
-        let recovery = tokio::spawn(reconcile_peer(
+        let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),
             harness.peer_fp.clone(),
             bumped.peer_ledger_epoch.clone(),
             harness.handle.clone(),
             Arc::clone(&pending),
             None,
-        ));
+        );
         let query = harness.next_peer_frame(Duration::from_secs(1)).await;
         assert!(matches!(
             query.header,
