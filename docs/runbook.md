@@ -576,9 +576,19 @@ the committed 10-minute build.
 - **E6 PASS** — live revoke: durable tombstone, re-export withdrawn,
   `closed:tombstoned` health, refusal survived origin restart while the box
   stayed TCP-reachable.
-- **E4 DEFERRED** — dormancy×gate flapping is a regression re-run of §10
-  drill 3 (idle=4s); E6's revoke tombstoned the drill device, so E4 needs a
-  re-enrollment and rides the next campaign.
+- **E4 PASS** (run same-day after re-enrollment, acct-e4-drill, relay
+  carrier, idle=4s flapping): 326 real 4000→dormant transitions over ~17 min
+  with a 4 s-cadence mutating stream. Exactly-once held: 100 recorded
+  send_log rows ↔ marker advanced exactly +100 (1:1), 2 honest `not_sent`
+  (refused pre-wire during gate-closed windows, probe-visible as failures,
+  never executed), ZERO stuck intent/sent rows, ZERO dedup duplicate rows,
+  ZERO orphan/guard-leak/panic log lines, ZERO poison rows. The gate
+  provably cycled (health sampled `gate_closed:true reason:dormant`
+  mid-flap, `gate_closed:false` after recovery) and ended OPEN with the
+  session established — no wedge after 326 close→fence→reconcile→reopen
+  cycles. Stream-level failures (103) are the expected probe-timeout face
+  of flapping (call lands in a dormant window), not effect losses: every
+  fired effect is accounted recorded or not_sent.
 
 Teardown note: delete drill iptables rules SPECIFICALLY (`iptables -D ...`);
 never flush a chain on this box — `-F INPUT` removes ufw's own ACCEPT rules
