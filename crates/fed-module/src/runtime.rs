@@ -64,7 +64,7 @@ use crate::{
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
     recovery::{
         pending_status_queries, reconcile_peer, spawn_reconciliation, PendingStatusQueries,
-        StatusQueryAnswer,
+        ReconcileResult, RecoverySettlement, StatusQueryAnswer,
     },
     reexport::{reexport_manifest, reexportable},
     store::{FedStore, LedgerAnswer, SendLogRow, SentTransition, SettlementTransition},
@@ -149,6 +149,11 @@ pub struct PeerHealthEntry {
     /// Unix ms of the dormant reconnect deadline, present only while dormant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
+    pub gate_closed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_closed_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poisoned_ledger_epoch: Option<String>,
 }
 
 impl HealthState {
@@ -181,15 +186,42 @@ impl HealthState {
         carrier: Option<&'static str>,
     ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let tunnel = tunnel.into();
+        let poisoned_ledger_epoch = peers
+            .get(peer_name)
+            .and_then(|entry| entry.poisoned_ledger_epoch.clone());
+        let gate_closed = tunnel != "established";
         peers.insert(
             peer_name.to_string(),
             PeerHealthEntry {
-                tunnel: tunnel.into(),
+                gate_closed_reason: gate_closed.then(|| tunnel.clone()),
+                gate_closed,
+                poisoned_ledger_epoch,
+                tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
                 deadline_unix_ms,
             },
         );
+    }
+
+    fn set_gate_closed(&self, peer_name: &str, reason: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.gate_closed = true;
+            entry.gate_closed_reason = Some(reason.to_string());
+        }
+    }
+
+    fn set_poisoned_epoch(&self, peer_name: &str, epoch: Option<String>) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.poisoned_ledger_epoch = epoch;
+            if entry.poisoned_ledger_epoch.is_some() {
+                entry.gate_closed = true;
+                entry.gate_closed_reason = Some("peer ledger epoch is poisoned".to_string());
+            }
+        }
     }
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
@@ -796,7 +828,6 @@ struct DormantPeerState {
     since: Instant,
     deadline: Instant,
     negotiated: NegotiatedSession,
-    peer_incarnation: String,
     demand_gate: Arc<DormantDemandGate>,
 }
 
@@ -812,7 +843,6 @@ enum ActivationRecovery {
     Background,
     SynchronousDormant,
     SynchronousReconnect,
-    Skip,
 }
 
 impl ActivationRecovery {
@@ -1092,6 +1122,7 @@ struct PeerAdmissionState {
     demand_generation: u64,
     demand_capacity: Arc<Semaphore>,
     generations: BTreeMap<u64, GenerationObligations>,
+    armed_effects: HashMap<EffectRef, u64>,
     recovery_registry: HashMap<EffectRef, u64>,
 }
 
@@ -1115,6 +1146,7 @@ impl PeerAdmission {
                 demand_generation: 0,
                 demand_capacity: Arc::new(Semaphore::new(1)),
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
+                armed_effects: HashMap::new(),
                 recovery_registry: HashMap::new(),
             }),
             changed: Notify::new(),
@@ -1373,6 +1405,29 @@ impl PeerAdmission {
         (!state.tombstoned && !session.fence.is_cancelled()).then(|| session.facts.clone())
     }
 
+    fn recovery_effects(&self) -> Vec<EffectRef> {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .recovery_registry
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn resolve_recovery(&self, effect: &EffectRef) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let Some(generation_id) = state.recovery_registry.remove(effect) else {
+            return;
+        };
+        if let Some(generation) = state.generations.get_mut(&generation_id) {
+            generation.recovery_owned -= 1;
+        }
+        Self::retire_generations(&mut state);
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
     #[allow(dead_code)]
     fn obligations_clear(&self) -> bool {
         self.state
@@ -1389,6 +1444,14 @@ impl PeerAdmission {
 
     fn close_locked(state: &mut PeerAdmissionState, reason: &str) {
         state.gate = MutationGateState::Closed(reason.to_string());
+        let armed = std::mem::take(&mut state.armed_effects);
+        for (effect, generation_id) in armed {
+            if let Some(generation) = state.generations.get_mut(&generation_id) {
+                generation.armed -= 1;
+                generation.recovery_owned += 1;
+            }
+            state.recovery_registry.insert(effect, generation_id);
+        }
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
         if let Some(session) = state.session.as_ref() {
@@ -1514,6 +1577,9 @@ impl MutationGuard {
         obligations.committing -= 1;
         if current {
             obligations.armed += 1;
+            if let Some(effect) = self.effect.clone() {
+                state.armed_effects.insert(effect, self.generation);
+            }
             self.state = MutationGuardState::Armed;
             true
         } else {
@@ -1555,6 +1621,17 @@ impl MutationGuard {
             .state
             .lock()
             .expect("peer admission lock poisoned");
+        if self
+            .effect
+            .as_ref()
+            .is_some_and(|effect| state.recovery_registry.contains_key(effect))
+        {
+            self.state = MutationGuardState::HandedOff;
+            return;
+        }
+        if let Some(effect) = self.effect.as_ref() {
+            state.armed_effects.remove(effect);
+        }
         let obligations = state
             .generations
             .get_mut(&self.generation)
@@ -1574,6 +1651,14 @@ impl MutationGuard {
         self.authority.changed.notify_waiters();
     }
 
+    fn accept_recovery_settlement(&mut self) {
+        debug_assert!(matches!(
+            self.state,
+            MutationGuardState::Armed | MutationGuardState::HandedOff
+        ));
+        self.state = MutationGuardState::Disarmed;
+    }
+
     fn disarm(&mut self) {
         debug_assert_eq!(self.state, MutationGuardState::Armed);
         let mut state = self
@@ -1581,6 +1666,9 @@ impl MutationGuard {
             .state
             .lock()
             .expect("peer admission lock poisoned");
+        if let Some(effect) = self.effect.as_ref() {
+            state.armed_effects.remove(effect);
+        }
         state
             .generations
             .get_mut(&self.generation)
@@ -1638,6 +1726,13 @@ impl PeerLink {
         }
     }
 
+    fn recovery_owner(&self) -> RecoveryOwner {
+        RecoveryOwner {
+            admission: Arc::clone(&self.admission),
+            outbound: Arc::clone(&self.outbound),
+        }
+    }
+
     async fn activate_session(&self, generation: u64) -> bool {
         self.admission.final_install(generation, &self.session)
     }
@@ -1651,13 +1746,18 @@ impl PeerLink {
         self.admission.down("peer session closed");
         self.session.clear();
         let mut pending = self.outbound.lock().await;
-        for (_, effect) in pending.drain() {
-            let _ = effect
-                .reply
-                .send(OutboundReply::LocalError(subc_protocol::ErrorBody {
-                    code: "fed_partition".to_string(),
-                    message: "session to origin peer lost before terminal".to_string(),
-                }));
+        let effects = std::mem::take(&mut *pending);
+        for (effect_ref, effect) in effects {
+            if effect.mutating {
+                pending.insert(effect_ref, effect);
+            } else {
+                let _ = effect
+                    .reply
+                    .send(OutboundReply::LocalError(subc_protocol::ErrorBody {
+                        code: "fed_partition".to_string(),
+                        message: "session to origin peer lost before terminal".to_string(),
+                    }));
+            }
         }
         drop(pending);
         self.pending_status.lock().await.clear();
@@ -1861,7 +1961,6 @@ impl ConnectionManager {
         DormantPeerState {
             since: now,
             deadline,
-            peer_incarnation: negotiated.peer_incarnation.clone(),
             negotiated,
             demand_gate,
         }
@@ -2037,21 +2136,10 @@ impl ConnectionManager {
         dormant: DormantPeerState,
         prepared: PreparedSession,
     ) -> DormantTransition {
-        match dormant_reconnect_recovery_mode(&dormant.peer_incarnation, &prepared.negotiated) {
-            ActivationRecovery::Skip => {
-                log::warn!(
-                    "peer {} changed incarnation during dormant reconnect; treating it as a fresh partition recovery",
-                    self.peer().name
-                );
-                self.link.teardown_reachable_close().await;
-                match self
-                    .activate_prepared_with_recovery(prepared, ActivationRecovery::Skip)
-                    .await
-                {
-                    Some(active) => DormantTransition::Promoted(active),
-                    None => DormantTransition::Cleared,
-                }
-            }
+        match dormant_reconnect_recovery_mode(
+            &dormant.negotiated.peer_ledger_epoch,
+            &prepared.negotiated,
+        ) {
             ActivationRecovery::SynchronousDormant => match self
                 .activate_prepared_with_recovery(prepared, ActivationRecovery::SynchronousDormant)
                 .await
@@ -2059,10 +2147,25 @@ impl ConnectionManager {
                 Some(active) => DormantTransition::Promoted(active),
                 None => DormantTransition::Remain(dormant),
             },
-            ActivationRecovery::Background | ActivationRecovery::SynchronousReconnect => {
-                unreachable!(
-                "dormant reconnects use either synchronous recovery or skip on incarnation change"
-            )
+            ActivationRecovery::SynchronousReconnect => {
+                log::warn!(
+                    "peer {} changed ledger epoch during dormant reconnect; settling old rows before activation",
+                    self.peer().name
+                );
+                self.link.teardown_reachable_close().await;
+                match self
+                    .activate_prepared_with_recovery(
+                        prepared,
+                        ActivationRecovery::SynchronousReconnect,
+                    )
+                    .await
+                {
+                    Some(active) => DormantTransition::Promoted(active),
+                    None => DormantTransition::Cleared,
+                }
+            }
+            ActivationRecovery::Background => {
+                unreachable!("dormant reconnects always use synchronous recovery")
             }
         }
     }
@@ -2462,7 +2565,37 @@ impl ConnectionManager {
     }
 
     async fn activate_prepared(&mut self, prepared: PreparedSession) -> Option<ActivePeerSession> {
-        let recovery = activation_recovery_for_next_session(self.has_connected_before);
+        let peer_fp = self.peer().public_key.fingerprint();
+        let durable_unsettled = match self
+            .runtime
+            .shared
+            .store
+            .send_log_has_unsettled_for_peer(&peer_fp)
+        {
+            Ok(has_rows) => has_rows,
+            Err(error) => {
+                log::error!("send-log activation scan failed for peer {peer_fp}: {error}");
+                true
+            }
+        };
+        let sentinel_present = match self
+            .runtime
+            .shared
+            .store
+            .send_log_recorded_sentinel(&peer_fp, &prepared.negotiated.peer_ledger_epoch)
+        {
+            Ok(sentinel) => sentinel.is_some(),
+            Err(error) => {
+                log::error!("send-log sentinel activation scan failed for peer {peer_fp}: {error}");
+                true
+            }
+        };
+        let recovery =
+            if durable_unsettled || sentinel_present || !self.link.admission.obligations_clear() {
+                ActivationRecovery::SynchronousReconnect
+            } else {
+                activation_recovery_for_next_session(self.has_connected_before)
+            };
         self.activate_prepared_with_recovery(prepared, recovery)
             .await
     }
@@ -2490,6 +2623,10 @@ impl ConnectionManager {
             .shared
             .store
             .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
+        self.runtime.shared.health.set_poisoned_epoch(
+            &peer.name,
+            poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
+        );
         let Some((admission_generation, session_fence)) =
             self.link
                 .admission
@@ -2530,8 +2667,10 @@ impl ConnectionManager {
                 Some(spawn_reconciliation(
                     Arc::clone(&self.runtime.shared.store),
                     peer_fp.clone(),
+                    negotiated.peer_ledger_epoch.clone(),
                     handle.clone(),
                     Arc::clone(&pending_status),
+                    Some(self.link.recovery_owner()),
                 ))
             } else {
                 None
@@ -2559,14 +2698,30 @@ impl ConnectionManager {
             reason
         });
 
-        match recovery {
+        let reconciliation = match recovery {
             ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
                 self.recovery_barrier(&peer_fp, &negotiated, Some(handle.clone()))
-                    .await;
+                    .await
             }
-            ActivationRecovery::Background | ActivationRecovery::Skip => {
-                self.recovery_barrier(&peer_fp, &negotiated, None).await;
+            ActivationRecovery::Background => {
+                self.recovery_barrier(&peer_fp, &negotiated, None).await
             }
+        };
+        if reconciliation != ReconcileResult::Complete {
+            let poisoned = self
+                .runtime
+                .shared
+                .store
+                .is_peer_epoch_poisoned(&peer_fp, &negotiated.peer_ledger_epoch);
+            self.runtime.shared.health.set_poisoned_epoch(
+                &peer.name,
+                poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
+            );
+            let _ = handle.bye("fed_recovery_incomplete").await;
+            self.link.admission.close("session recovery incomplete");
+            task.abort();
+            driver_abort.abort();
+            return None;
         }
         if !self.link.activate_session(admission_generation).await {
             task.abort();
@@ -2598,22 +2753,42 @@ impl ConnectionManager {
         peer_fp: &str,
         negotiated: &NegotiatedSession,
         handle: Option<SessionHandle>,
-    ) {
+    ) -> ReconcileResult {
         let _guard = self.link.recovery_lock.lock().await;
-        if negotiated.peer_supports_effects() {
-            if let Some(handle) = handle {
-                reconcile_peer(
-                    Arc::clone(&self.runtime.shared.store),
-                    peer_fp.to_string(),
-                    handle,
-                    Arc::clone(&self.link.pending_status),
-                )
-                .await;
+        let result = if negotiated.peer_supports_effects() {
+            match handle {
+                Some(handle) => {
+                    reconcile_peer(
+                        Arc::clone(&self.runtime.shared.store),
+                        peer_fp.to_string(),
+                        negotiated.peer_ledger_epoch.clone(),
+                        handle,
+                        Arc::clone(&self.link.pending_status),
+                        Some(self.link.recovery_owner()),
+                    )
+                    .await
+                }
+                None => ReconcileResult::Complete,
             }
+        } else {
+            ReconcileResult::Complete
+        };
+        if result != ReconcileResult::Complete {
+            return result;
         }
-        // Run the recovery query before the reconnected session may send
-        // catalog or call traffic, so fresh traffic cannot overtake replay of
-        // effects that were unsettled when the previous session closed.
+        // The final scan is protected by the recovery lock, so activation cannot
+        // observe Complete while a durable row or generation obligation remains.
+        match self
+            .runtime
+            .shared
+            .store
+            .send_log_unsettled_for_peer(peer_fp)
+        {
+            Ok(rows) if rows.is_empty() && self.link.admission.obligations_clear() => {
+                ReconcileResult::Complete
+            }
+            Ok(_) | Err(_) => ReconcileResult::Incomplete,
+        }
     }
 
     async fn after_session_close(
@@ -2800,13 +2975,14 @@ fn activation_recovery_for_next_session(has_connected_before: bool) -> Activatio
 }
 
 fn dormant_reconnect_recovery_mode(
-    previous_incarnation: &str,
+    previous_ledger_epoch: &str,
     negotiated: &NegotiatedSession,
 ) -> ActivationRecovery {
-    if negotiated.peer_incarnation == previous_incarnation {
+    if negotiated.peer_ledger_epoch == previous_ledger_epoch {
         ActivationRecovery::SynchronousDormant
     } else {
-        ActivationRecovery::Skip
+        // A new epoch must classify old rows ambiguous before fresh traffic starts.
+        ActivationRecovery::SynchronousReconnect
     }
 }
 
@@ -2907,6 +3083,7 @@ impl EffectStatusLimiter {
 /// forwarded to the peer).
 struct OutboundEffect {
     reply: oneshot::Sender<OutboundReply>,
+    mutating: bool,
 }
 
 struct OutboundTerminal {
@@ -2917,7 +3094,31 @@ struct OutboundTerminal {
 
 enum OutboundReply {
     Terminal(OutboundTerminal),
+    Recovery(RecoverySettlement),
     LocalError(subc_protocol::ErrorBody),
+}
+
+#[derive(Clone)]
+pub(crate) struct RecoveryOwner {
+    admission: Arc<PeerAdmission>,
+    outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+}
+
+impl RecoveryOwner {
+    pub(crate) fn effects(&self) -> Vec<EffectRef> {
+        self.admission.recovery_effects()
+    }
+
+    pub(crate) fn resolve_vacuous(&self, effect: &EffectRef) {
+        self.admission.resolve_recovery(effect);
+    }
+
+    pub(crate) async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {
+        if let Some(waiter) = self.outbound.lock().await.remove(effect) {
+            let _ = waiter.reply.send(OutboundReply::Recovery(settlement));
+        }
+        self.admission.resolve_recovery(effect);
+    }
 }
 
 impl PeerSession {
@@ -3124,7 +3325,7 @@ impl PeerSession {
             k,
             body_omitted,
             ledger_complete,
-            ledger_epoch: _,
+            ledger_epoch,
         } = &frame.header
         {
             if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -3132,6 +3333,7 @@ impl PeerSession {
                 *k,
                 *body_omitted,
                 *ledger_complete,
+                ledger_epoch.clone(),
                 frame.body.clone(),
             ) {
                 if let Some(reply) = pending_status.lock().await.remove(effect) {
@@ -3326,13 +3528,14 @@ impl PeerSession {
                 k,
                 body_omitted,
                 ledger_complete,
-                ledger_epoch: _,
+                ledger_epoch,
             } => {
                 if let Some(answer) = StatusQueryAnswer::from_wire(
                     status,
                     k,
                     body_omitted,
                     ledger_complete,
+                    ledger_epoch,
                     frame.body,
                 ) {
                     if let Some(reply) = self.link.pending_status.lock().await.remove(&effect) {
@@ -3493,6 +3696,7 @@ fn terminal_kind_from_store(kind: &str) -> Option<CallFrameKind> {
 /// (peer, remote module), reconciled against catalog snapshots (§7.3).
 struct ProviderSet {
     shared: Arc<Shared>,
+    peer_name: String,
     fingerprint: String,
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
@@ -3522,6 +3726,7 @@ impl ProviderSet {
         peer: &Peer,
     ) -> Self {
         Self {
+            peer_name: peer.name.clone(),
             shared,
             fingerprint,
             session,
@@ -3646,6 +3851,8 @@ impl ProviderSet {
         let handler = ReexportHandler {
             session: self.session.clone(),
             admission: Arc::clone(&self.admission),
+            health: Arc::clone(&self.shared.health),
+            peer_name: self.peer_name.clone(),
             outbound: Arc::clone(&self.outbound),
             store: Arc::clone(&self.shared.store),
             peer_fp: self.fingerprint.clone(),
@@ -3713,6 +3920,8 @@ fn module_hash(module: &RemoteModule) -> u64 {
 struct ReexportHandler {
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
+    health: Arc<HealthState>,
+    peer_name: String,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     store: Arc<FedStore>,
     peer_fp: String,
@@ -3842,10 +4051,13 @@ impl ReexportHandler {
         }
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.outbound
-            .lock()
-            .await
-            .insert(effect.clone(), OutboundEffect { reply: reply_tx });
+        self.outbound.lock().await.insert(
+            effect.clone(),
+            OutboundEffect {
+                reply: reply_tx,
+                mutating,
+            },
+        );
         let watermark = if mutating {
             match self.store.send_log_settled_watermark(&self.peer_fp) {
                 Ok(watermark) => watermark,
@@ -4053,6 +4265,33 @@ impl ReexportHandler {
                             }
                             terminal_to_handler_outcome(terminal)
                         }
+                        OutboundReply::Recovery(settlement) => {
+                            let admission = mutation
+                                .as_mut()
+                                .expect("only mutating waiters receive recovery settlements");
+                            admission.guard.accept_recovery_settlement();
+                            match settlement {
+                                RecoverySettlement::Recorded { kind, body } => {
+                                    terminal_to_handler_outcome(OutboundTerminal {
+                                        kind,
+                                        body,
+                                        body_omitted: false,
+                                    })
+                                }
+                                RecoverySettlement::NotSent => self.ambiguous_error(
+                                    true,
+                                    &effect,
+                                    "fed_not_sent",
+                                    "recovery proved the call was not sent",
+                                ),
+                                RecoverySettlement::Ambiguous => self.ambiguous_error(
+                                    true,
+                                    &effect,
+                                    "fed_dispatch_ambiguous",
+                                    "recovery could not prove the dispatch outcome",
+                                ),
+                            }
+                        }
                         OutboundReply::LocalError(error_body) => {
                             if let Some(admission) = mutation.as_mut() {
                                 admission.guard.handoff("local session error before terminal");
@@ -4111,6 +4350,8 @@ impl ReexportHandler {
         guard: &mut MutationGuard,
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
         if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
+            self.health
+                .set_gate_closed(&self.peer_name, "peer returned a non-settling terminal");
             self.admission
                 .fence_generation(guard.generation(), "peer returned a non-settling terminal");
             guard.handoff("non-settling terminal requires recovery");
@@ -4474,6 +4715,8 @@ mod tests {
             Arc::new(ReexportHandler {
                 session: self.link_handle.clone(),
                 admission: Arc::clone(&self.admission),
+                health: Arc::new(HealthState::default()),
+                peer_name: "peer".to_string(),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
@@ -4494,6 +4737,8 @@ mod tests {
             Arc::new(ReexportHandler {
                 session: self.link_handle.clone(),
                 admission: Arc::clone(&self.admission),
+                health: Arc::new(HealthState::default()),
+                peer_name: "peer".to_string(),
                 outbound: Arc::clone(&self.outbound),
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
@@ -4541,14 +4786,19 @@ mod tests {
                         SessionEvent::Watermark(_) => {}
                         SessionEvent::Closed(_) => {
                             let mut pending = outbound.lock().await;
-                            for (_, effect) in pending.drain() {
-                                let _ = effect.reply.send(OutboundReply::LocalError(
-                                    subc_protocol::ErrorBody {
-                                        code: "fed_partition".to_string(),
-                                        message: "session to origin peer lost before terminal"
-                                            .to_string(),
-                                    },
-                                ));
+                            let effects = std::mem::take(&mut *pending);
+                            for (effect_ref, effect) in effects {
+                                if effect.mutating {
+                                    pending.insert(effect_ref, effect);
+                                } else {
+                                    let _ = effect.reply.send(OutboundReply::LocalError(
+                                        subc_protocol::ErrorBody {
+                                            code: "fed_partition".to_string(),
+                                            message: "session to origin peer lost before terminal"
+                                                .to_string(),
+                                        },
+                                    ));
+                                }
                             }
                             break;
                         }
@@ -5484,7 +5734,7 @@ mod tests {
                         k,
                         body_omitted,
                         ledger_complete,
-                        ledger_epoch: _,
+                        ledger_epoch,
                     } = frame.header
                     {
                         if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -5492,6 +5742,7 @@ mod tests {
                             k,
                             body_omitted,
                             ledger_complete,
+                            ledger_epoch,
                             frame.body,
                         ) {
                             if let Some(reply) = pending.lock().await.remove(&effect) {
@@ -5509,10 +5760,19 @@ mod tests {
         effect: &EffectRef,
         ledger_complete: bool,
     ) {
+        send_not_found_status_at_epoch(harness, effect, "peer-ledger-epoch", ledger_complete).await;
+    }
+
+    async fn send_not_found_status_at_epoch(
+        harness: &mut Harness,
+        effect: &EffectRef,
+        ledger_epoch: &str,
+        ledger_complete: bool,
+    ) {
         let header = effect_status_result_header(
             &effect.incarnation,
             effect.seq,
-            harness.store.ledger_epoch(),
+            ledger_epoch,
             EffectStatusKind::NotFound,
             None,
             false,
@@ -5535,6 +5795,24 @@ mod tests {
         assert_eq!(snapshot["peers"]["peer-a"]["tunnel"], "dormant");
         assert!(snapshot["peers"]["peer-a"]["deadline_unix_ms"].is_u64());
         assert!(snapshot["peers"]["peer-a"].get("carrier").is_none());
+    }
+
+    #[test]
+    fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
+        let health = HealthState::default();
+        health.set("peer-a", "dialing");
+        health.set_poisoned_epoch("peer-a", Some("epoch-a".to_string()));
+        let snapshot = health.snapshot();
+
+        assert_eq!(snapshot["peers"]["peer-a"]["gate_closed"], true);
+        assert_eq!(
+            snapshot["peers"]["peer-a"]["gate_closed_reason"],
+            "peer ledger epoch is poisoned"
+        );
+        assert_eq!(
+            snapshot["peers"]["peer-a"]["poisoned_ledger_epoch"],
+            "epoch-a"
+        );
     }
 
     #[test]
@@ -5638,8 +5916,10 @@ mod tests {
         let recovery = tokio::spawn(reconcile_peer(
             Arc::clone(&harness.store),
             harness.peer_fp.clone(),
+            "peer-ledger-epoch".to_string(),
             harness.handle.clone(),
             Arc::clone(&pending),
+            None,
         ));
         let query = harness.next_peer_frame(Duration::from_secs(1)).await;
         assert!(matches!(
@@ -5817,15 +6097,130 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bumped_incarnation_reconnect_leaves_prior_sent_effect_unsettled() {
+    async fn recovery_vacuously_resolves_prewrite_guard_without_wire_query() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 900,
+        };
+        {
+            let mut guard = harness.admission.mint_guard(0);
+            guard.set_effect(effect);
+            // Drop models a panic before the intent write became durable.
+        }
+        let owner = RecoveryOwner {
+            admission: Arc::clone(&harness.admission),
+            outbound: Arc::clone(&harness.outbound),
+        };
+        assert_eq!(
+            reconcile_peer(
+                Arc::clone(&harness.store),
+                harness.peer_fp.clone(),
+                "peer-ledger-epoch".to_string(),
+                harness.handle.clone(),
+                pending_status_queries(),
+                Some(owner),
+            )
+            .await,
+            ReconcileResult::Complete
+        );
+        assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
+        assert!(harness.admission.obligations_clear());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn recovery_settles_retained_waiter_without_a_second_store_write() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let pump = spawn_status_result_pump(
+            harness.events.take().expect("events not yet taken"),
+            Arc::clone(&pending),
+        );
+        let effect = insert_sent_effect(&harness, 77);
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let mut guard = harness.admission.mint_guard(generation);
+        guard.set_effect(effect.clone());
+        assert!(guard.commit_succeeded());
+        let (reply_tx, reply_rx) = oneshot::channel();
+        harness.outbound.lock().await.insert(
+            effect.clone(),
+            OutboundEffect {
+                reply: reply_tx,
+                mutating: true,
+            },
+        );
+        harness.admission.close("test session loss");
+        let owner = RecoveryOwner {
+            admission: Arc::clone(&harness.admission),
+            outbound: Arc::clone(&harness.outbound),
+        };
+        let recovery = tokio::spawn(reconcile_peer(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            "peer-ledger-epoch".to_string(),
+            harness.handle.clone(),
+            Arc::clone(&pending),
+            Some(owner),
+        ));
+        assert_eq!(
+            match harness.next_peer_frame(Duration::from_secs(1)).await.header {
+                FedHeader::EffectStatus { effect } => effect,
+                other => panic!("expected effect_status, got {other:?}"),
+            },
+            effect
+        );
+        let body = b"recovered".to_vec();
+        let header = effect_status_result_header(
+            &effect.incarnation,
+            effect.seq,
+            "peer-ledger-epoch",
+            EffectStatusKind::Recorded,
+            Some(CallFrameKind::Response),
+            false,
+            true,
+        );
+        let frame = encode_frame(&header, &body);
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frame)
+            .await
+            .unwrap();
+
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        match reply_rx.await.unwrap() {
+            OutboundReply::Recovery(RecoverySettlement::Recorded {
+                kind: CallFrameKind::Response,
+                body: recovered,
+            }) => assert_eq!(recovered, body),
+            _ => panic!("expected typed recovery settlement"),
+        }
+        guard.accept_recovery_settlement();
+        assert!(harness.admission.obligations_clear());
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "recorded"
+        );
+        pump.abort();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn different_epoch_reconnect_settles_prior_rows_ambiguous_before_activation() {
         let same = negotiated_for_incarnation(INC_B);
         assert_eq!(
-            dormant_reconnect_recovery_mode(INC_B, &same),
+            dormant_reconnect_recovery_mode("peer-ledger-epoch", &same),
             ActivationRecovery::SynchronousDormant
         );
-        let bumped = negotiated_for_incarnation("bumped-incarnation");
-        let mode = dormant_reconnect_recovery_mode(INC_B, &bumped);
-        assert_eq!(mode, ActivationRecovery::Skip);
+        let mut bumped = negotiated_for_incarnation("bumped-incarnation");
+        bumped.peer_ledger_epoch = "new-peer-ledger-epoch".to_string();
+        let mode = dormant_reconnect_recovery_mode("peer-ledger-epoch", &bumped);
+        assert_eq!(mode, ActivationRecovery::SynchronousReconnect);
 
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let pending = pending_status_queries();
@@ -5834,30 +6229,33 @@ mod tests {
             Arc::clone(&pending),
         );
         let effect = insert_sent_effect(&harness, 1);
-
-        if mode == ActivationRecovery::SynchronousDormant {
-            let recovery = tokio::spawn(reconcile_peer(
-                Arc::clone(&harness.store),
-                harness.peer_fp.clone(),
-                harness.handle.clone(),
-                Arc::clone(&pending),
-            ));
-            let query = harness.next_peer_frame(Duration::from_secs(1)).await;
-            assert!(matches!(
-                query.header,
-                FedHeader::EffectStatus { effect: ref queried } if queried == &effect
-            ));
-            send_not_found_status(&mut harness, &effect, true).await;
+        let recovery = tokio::spawn(reconcile_peer(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            bumped.peer_ledger_epoch.clone(),
+            harness.handle.clone(),
+            Arc::clone(&pending),
+            None,
+        ));
+        let query = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            query.header,
+            FedHeader::EffectStatus { effect: ref queried } if queried == &effect
+        ));
+        send_not_found_status_at_epoch(&mut harness, &effect, &bumped.peer_ledger_epoch, true)
+            .await;
+        assert_eq!(
             timeout(Duration::from_secs(1), recovery)
                 .await
                 .expect("recovery should finish")
-                .unwrap();
-        }
+                .unwrap(),
+            ReconcileResult::Complete
+        );
 
+        // A fresh epoch proves no old execution outcome and must not skip old rows.
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent",
-            "a bumped incarnation must skip recovery against the new empty ledger"
+            "ambiguous"
         );
         pump.abort();
         harness.cleanup();

@@ -1644,6 +1644,88 @@ mod tests {
     }
 
     #[test]
+    fn recorded_sentinel_excludes_nonrecorded_and_null_epoch_rows() {
+        let dir = temp_dir("sentinel-eligibility");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let not_sent = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        store
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &not_sent,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        store.send_log_settle_state(&not_sent, "not_sent").unwrap();
+        assert!(store
+            .send_log_recorded_sentinel("peer-a", "peer-epoch")
+            .unwrap()
+            .is_none());
+
+        let migrated_recorded = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 2,
+        };
+        store
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &migrated_recorded,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        store
+            .send_log_settle(&migrated_recorded, "response", b"old")
+            .unwrap();
+        store
+            .store
+            .with_conn(|connection| {
+                connection.execute(
+                    "UPDATE send_log SET peer_ledger_epoch = NULL WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![migrated_recorded.incarnation, migrated_recorded.seq as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store
+            .send_log_recorded_sentinel("peer-a", "peer-epoch")
+            .unwrap()
+            .is_none());
+
+        let recorded = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 3,
+        };
+        store
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &recorded,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        store.send_log_settle(&recorded, "response", b"ok").unwrap();
+        assert_eq!(
+            store
+                .send_log_recorded_sentinel("peer-a", "peer-epoch")
+                .unwrap()
+                .unwrap()
+                .seq,
+            3
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn epoch_poison_survives_reopen_and_does_not_poison_a_fresh_epoch() {
         let dir = temp_dir("epoch-poison-reopen");
         let desc = descriptor(&dir);
