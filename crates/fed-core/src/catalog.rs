@@ -361,6 +361,12 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                         if !valid_operation_name(name) {
                             continue;
                         }
+                        if !seen_operations.insert(name.to_string()) {
+                            return Err(CatalogError::DuplicateOperation {
+                                module_id: module_id.to_string(),
+                                operation: name.to_string(),
+                            });
+                        }
                         let Some(kind) = operation_obj
                             .get("kind")
                             .and_then(Value::as_str)
@@ -368,12 +374,6 @@ pub fn translate_snapshot(body: &[u8]) -> Result<Vec<RemoteModule>, CatalogError
                         else {
                             continue; // unknown kind: drop op
                         };
-                        if !seen_operations.insert(name.to_string()) {
-                            return Err(CatalogError::DuplicateOperation {
-                                module_id: module_id.to_string(),
-                                operation: name.to_string(),
-                            });
-                        }
                         operations.push(ManagementOp {
                             name: name.to_string(),
                             kind,
@@ -858,6 +858,37 @@ mod tests {
                 operation: "usage.get".to_string()
             })
         );
+    }
+
+    #[test]
+    fn duplicate_operation_names_reject_before_unknown_kind_filtering() {
+        for operations in [
+            r#"[
+                {"name": "usage.get", "kind": "query"},
+                {"name": "usage.get", "kind": "future-kind"}
+              ]"#,
+            r#"[
+                {"name": "usage.get", "kind": "future-kind"},
+                {"name": "usage.get", "kind": "query"}
+              ]"#,
+        ] {
+            let body = format!(
+                r#"{{
+                  "modules": [{{
+                    "module_id": "m",
+                    "module_version": "1",
+                    "management": {{ "operations": {operations} }}
+                  }}]
+                }}"#
+            );
+            assert_eq!(
+                translate_snapshot(body.as_bytes()),
+                Err(CatalogError::DuplicateOperation {
+                    module_id: "m".to_string(),
+                    operation: "usage.get".to_string(),
+                })
+            );
+        }
     }
 
     #[test]

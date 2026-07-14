@@ -683,7 +683,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                     };
                     let mut forwarder_state = state.lock().await;
-                    if forwarder_state.in_flight.remove(&effect).is_some() && should_settle {
+                    let settled =
+                        forwarder_state.in_flight.remove(&effect).is_some() && should_settle;
+                    if settled {
                         if let Err(error) = admission.settle(
                             &peer_fingerprint,
                             &settle_call,
@@ -701,26 +703,27 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                     drop(forwarder_state);
                     #[cfg(any(test, feature = "fault-hooks"))]
-                    if should_settle {
+                    if settled {
                         store
                             .fault_hooks()
                             .check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
                     }
 
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    append_settled_audit(
-                        &store,
-                        &peer_fingerprint,
-                        &effect,
-                        &module,
-                        &call_name,
-                        outcome_code,
-                        duration_ms,
-                    );
+                    if settled {
+                        append_settled_audit(
+                            &store,
+                            &peer_fingerprint,
+                            &effect,
+                            &module,
+                            &call_name,
+                            outcome_code,
+                            started.elapsed().as_millis() as u64,
+                        );
+                    }
                     let _ = out.send(frame).await;
                 }
                 TerminalChoice::Deadline | TerminalChoice::Cancelled | TerminalChoice::Shutdown => {
-                    let (frame, outcome_code) = match outcome {
+                    let (frame, _outcome_code) = match outcome {
                         TerminalChoice::Deadline => {
                             dispatch.cancel(&module).await;
                             control_terminal(&effect, "fed_deadline", "deadline exceeded")
@@ -740,16 +743,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                     forwarder_state.in_flight.remove(&effect);
                     drop(forwarder_state);
 
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    append_settled_audit(
-                        &store,
-                        &peer_fingerprint,
-                        &effect,
-                        &module,
-                        &call_name,
-                        outcome_code,
-                        duration_ms,
-                    );
                     let _ = out.send(frame).await;
 
                     match tokio::select! {
@@ -762,7 +755,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                     frame,
                                     outcome_code,
                                 }) => {
-                                    let (frame, _outcome_code) = cap_compliant_terminal(
+                                    let (frame, outcome_code) = cap_compliant_terminal(
                                         frame,
                                         outcome_code,
                                         peer_max_body_bytes,
@@ -778,18 +771,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                                             effect.incarnation,
                                             effect.seq
                                         );
+                                    } else {
+                                        append_settled_audit(
+                                            &store,
+                                            &peer_fingerprint,
+                                            &effect,
+                                            &module,
+                                            &call_name,
+                                            outcome_code,
+                                            started.elapsed().as_millis() as u64,
+                                        );
                                     }
                                 }
-                                Some(DispatchFrame::Ambiguous) => append_settled_audit(
-                                    &store,
-                                    &peer_fingerprint,
-                                    &effect,
-                                    &module,
-                                    &call_name,
-                                    FED_DISPATCH_AMBIGUOUS,
-                                    started.elapsed().as_millis() as u64,
-                                ),
-                                None => {}
+                                Some(DispatchFrame::Ambiguous) | None => {}
                             }
                         }
                         None => {
@@ -1356,6 +1350,25 @@ mod tests {
         }
     }
 
+    fn audit_decisions(dir: &std::path::Path, effect: &EffectRef) -> Vec<String> {
+        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT decision FROM fed_audit
+                 WHERE incarnation = ?1 AND seq = ?2
+                 ORDER BY row_id ASC",
+            )
+            .unwrap();
+        statement
+            .query_map(
+                rusqlite::params![effect.incarnation.as_str(), effect.seq as i64],
+                |row| row.get(0),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
     fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "fed-fwd-{tag}-{}-{}",
@@ -1553,6 +1566,36 @@ mod tests {
             },
             "federation-layer dispatch failures must not write a terminal outcome"
         );
+        assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
+        assert_eq!(store.verify_audit_chain().unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ledgered_response_audits_settled() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"result".to_vec(),
+        )));
+        let (store, dir) = temp_store("ledger-audit-response");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            audit_decisions(&dir, &effect(1)),
+            vec!["allowed", "settled"]
+        );
+        assert_eq!(store.verify_audit_chain().unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2462,6 +2505,10 @@ mod tests {
                 body: b"truth".to_vec(),
             }
         );
+        assert_eq!(
+            audit_decisions(&dir, &effect(1)),
+            vec!["allowed", "settled"]
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(100), rx.recv())
                 .await
@@ -2594,6 +2641,7 @@ mod tests {
                 ledger_complete: false,
             }
         );
+        assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), rx.recv())
                 .await

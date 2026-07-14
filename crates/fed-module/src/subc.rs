@@ -71,12 +71,7 @@ impl CatalogClient {
         control_timeout: Duration,
     ) -> Result<LocalCatalog, CatalogClientError> {
         let mut guard = self.stream.lock().await;
-        let corr = self
-            .next_corr
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Even at one million requests per second, u64 will not wrap for about
-        // 584,000 years. Channel 0 reserves zero, so rollover is never valid.
-        debug_assert_ne!(corr, 0, "channel-0 correlation counter wrapped");
+        let corr = next_nonzero_corr(&self.next_corr);
         let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
             .expect("catalog.list serialization cannot fail");
         // Channel 0 is the control channel; its reserved epoch is 0 (subc wire
@@ -169,6 +164,17 @@ impl CatalogClient {
             .await
             .map_err(|e| CatalogClientError::Connect(e.to_string()))?;
         Ok(stream)
+    }
+}
+
+/// Mint a channel-0 correlation while skipping its reserved zero value.
+fn next_nonzero_corr(counter: &std::sync::atomic::AtomicU64) -> u64 {
+    let corr = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if corr == 0 {
+        // Channel 0 reserves correlation zero, including after the counter wraps.
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    } else {
+        corr
     }
 }
 
@@ -489,17 +495,13 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    #[cfg(debug_assertions)]
-    #[tokio::test]
-    #[should_panic(expected = "channel-0 correlation counter wrapped")]
-    async fn wrapped_control_correlation_is_rejected() {
-        let client = CatalogClient {
-            connection_file_path: std::path::PathBuf::new(),
-            stream: Mutex::new(None),
-            next_corr: std::sync::atomic::AtomicU64::new(0),
-        };
+    #[test]
+    fn control_correlation_skips_reserved_zero_after_wrap() {
+        let counter = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-        let _ = client.list_with_timeout(Duration::from_millis(1)).await;
+        assert_eq!(next_nonzero_corr(&counter), u64::MAX);
+        assert_eq!(next_nonzero_corr(&counter), 1);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     fn tool_role() -> ProviderRole {

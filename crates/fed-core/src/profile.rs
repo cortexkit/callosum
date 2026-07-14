@@ -161,6 +161,21 @@ pub struct BindIdentityConfig {
 // Raw deserialization shapes: serde-tolerant, then validated into the public
 // types so every constraint failure carries a named-peer error message.
 
+/// Keeps omitted optional fields distinct from explicit JSON `null`, which serde
+/// otherwise maps to the same `None` value.
+fn deserialize_non_null_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    match Option::<T>::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(serde::de::Error::custom(
+            "explicit null is not allowed for this field",
+        )),
+    }
+}
+
 #[derive(Deserialize)]
 struct RawProfile {
     device_key_path: String,
@@ -191,7 +206,7 @@ struct RawPeer {
     address: Option<String>,
     #[serde(default)]
     expose: Vec<RawExposeEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     verified: Option<bool>,
     bind_identity: RawBindIdentity,
     #[serde(default)]
@@ -217,9 +232,9 @@ struct RawPeer {
 #[derive(Deserialize)]
 struct RawExposeEntry {
     module: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     tool: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     operation: Option<String>,
 }
 
@@ -739,6 +754,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_explicit_null_verified_even_with_expose() {
+        let hex = peer_key_hex();
+        let json = minimal_profile_json(&hex).replace(r#""verified": true"#, r#""verified": null"#);
+        let result = Profile::parse(&json, own_key());
+        assert!(
+            matches!(
+                result,
+                Err(ProfileError::Parse(ref message)) if message.contains("explicit null is not allowed")
+            ),
+            "expected explicit null rejection, got {result:?}"
+        );
+    }
+
+    #[test]
     fn verified_false_peer_stays_non_routable_even_with_expose_entries() {
         let hex = peer_key_hex();
         let json = format!(
@@ -943,6 +972,34 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rejects_explicit_null_expose_axes() {
+        for expose in [
+            r#"{ "module": "m", "tool": null, "operation": "usage.get" }"#,
+            r#"{ "module": "m", "tool": "read", "operation": null }"#,
+        ] {
+            let hex = peer_key_hex();
+            let json = format!(
+                r#"{{
+                  "device_key_path": "/tmp/fed.key",
+                  "peers": [
+                    {{ "name": "p", "public_key_hex": "{hex}",
+                       "expose": [ {expose} ],
+                       "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                  ]
+                }}"#
+            );
+            let result = Profile::parse(&json, own_key());
+            assert!(
+                matches!(
+                    result,
+                    Err(ProfileError::Parse(ref message)) if message.contains("explicit null is not allowed")
+                ),
+                "expected explicit null rejection for {expose}, got {result:?}"
+            );
+        }
     }
 
     #[test]
