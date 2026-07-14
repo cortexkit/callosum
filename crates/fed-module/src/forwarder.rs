@@ -517,7 +517,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             let (frame, outcome_code) =
                 cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
             let mut forwarder_state = state.lock().await;
-            if forwarder_state.in_flight.remove(&effect).is_some() && !ledgered {
+            if forwarder_state.in_flight.remove(&effect).is_some() {
                 if let Err(error) =
                     admission.settle(&peer_fingerprint, &settle_call, frame.kind, &frame.body)
                 {
