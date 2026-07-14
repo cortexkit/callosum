@@ -68,7 +68,7 @@ use crate::{
     },
     reexport::{reexport_manifest, reexportable},
     store::{FedStore, LedgerAnswer, SendLogRow, SentTransition, SettlementTransition},
-    subc::{CatalogClient, ConsumerDispatchShared, PeerDispatch},
+    subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, PeerDispatch},
 };
 
 trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -92,6 +92,7 @@ const PROVIDER_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
+const INCOMPATIBLE_DAEMON_BYE: &str = "incompatible_daemon";
 
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
@@ -4269,7 +4270,15 @@ impl PeerSession {
 
         // Initial exposed-catalog snapshot (§7.1).
         let mut last_sent_generation: Option<u64> = None;
-        self.send_snapshot(&mut last_sent_generation).await;
+        if let Err(error) = self.send_snapshot(&mut last_sent_generation).await {
+            log::error!("catalog daemon wire-version incompatibility; refusing to retry: {error}");
+            self.shared.shutdown.cancel();
+            retention.close_reachable_time();
+            forwarder.shutdown();
+            return CloseReason::LocalBye {
+                code: INCOMPATIBLE_DAEMON_BYE.to_string(),
+            };
+        }
 
         let mut catalog_tick = tokio::time::interval(catalog_poll_interval(peer));
         catalog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4324,7 +4333,14 @@ impl PeerSession {
                 }
                 // Catalog change detection (generation-compare poll).
                 _ = catalog_tick.tick() => {
-                    self.send_snapshot(&mut last_sent_generation).await;
+                    if let Err(error) = self.send_snapshot(&mut last_sent_generation).await {
+                        log::error!("catalog daemon wire-version incompatibility; refusing to retry: {error}");
+                        self.shared.shutdown.cancel();
+                        close_reason = CloseReason::LocalBye {
+                            code: INCOMPATIBLE_DAEMON_BYE.to_string(),
+                        };
+                        break;
+                    }
                     retention.prune_due();
                 }
                 () = self.session_fence.cancelled() => {
@@ -4487,16 +4503,20 @@ impl PeerSession {
     /// `force` via `last_sent == None`). The daemon generation gates the
     /// EXPENSIVE part (diffing our filtered subset); the wire generation is
     /// our OWN persisted counter (§7.1), independent of the daemon's.
-    async fn send_snapshot(&self, last_sent_generation: &mut Option<u64>) {
+    async fn send_snapshot(
+        &self,
+        last_sent_generation: &mut Option<u64>,
+    ) -> Result<(), CatalogClientError> {
         let local = match self.shared.catalog.list().await {
             Ok(l) => l,
+            Err(error @ CatalogClientError::IncompatibleDaemon(_)) => return Err(error),
             Err(e) => {
                 log::warn!("catalog.list failed: {e}");
-                return;
+                return Ok(());
             }
         };
         if *last_sent_generation == Some(local.generation) {
-            return; // nothing changed daemon-side
+            return Ok(()); // nothing changed daemon-side
         }
 
         let body_value = build_snapshot(
@@ -4509,7 +4529,7 @@ impl PeerSession {
             Ok(g) => g,
             Err(e) => {
                 log::error!("catalog generation mint failed: {e}");
-                return;
+                return Ok(());
             }
         };
         if body.len() as u64 > self.negotiated.peer_max_body_bytes {
@@ -4517,7 +4537,7 @@ impl PeerSession {
                 "exposed snapshot ({} bytes) exceeds peer cap; not sending",
                 body.len()
             );
-            return;
+            return Ok(());
         }
         if self
             .handle
@@ -4530,6 +4550,7 @@ impl PeerSession {
         {
             *last_sent_generation = Some(local.generation);
         }
+        Ok(())
     }
 
     async fn on_frame(

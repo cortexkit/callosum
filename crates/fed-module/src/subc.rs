@@ -153,6 +153,10 @@ impl CatalogClient {
     async fn connect(&self) -> Result<TcpStream, CatalogClientError> {
         let conn = connection_file::read(&self.connection_file_path)
             .map_err(|e| CatalogClientError::Connect(e.to_string()))?;
+        conn.validate()
+            .map_err(|e| CatalogClientError::IncompatibleDaemon(e.to_string()))?;
+        conn.validate_wire_version(subc_protocol::PROTOCOL_VERSION)
+            .map_err(|e| CatalogClientError::IncompatibleDaemon(e.to_string()))?;
         let endpoint = conn
             .endpoints
             .first()
@@ -185,6 +189,7 @@ fn io_err(e: impl std::fmt::Display) -> CatalogClientError {
 #[derive(Debug)]
 pub enum CatalogClientError {
     Connect(String),
+    IncompatibleDaemon(String),
     Io(String),
     Timeout,
     ConnectionClosed,
@@ -195,6 +200,7 @@ impl std::fmt::Display for CatalogClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Connect(e) => write!(f, "catalog connect: {e}"),
+            Self::IncompatibleDaemon(e) => write!(f, "incompatible catalog daemon: {e}"),
             Self::Io(e) => write!(f, "catalog io: {e}"),
             Self::Timeout => f.write_str("catalog.list timed out"),
             Self::ConnectionClosed => f.write_str("catalog connection closed"),
@@ -447,6 +453,127 @@ mod tests {
     use subc_protocol::manifest::{
         ManagementOperation, PipelineAppliesTo, PipelineStageKind, Tool,
     };
+
+    fn write_test_connection_file(
+        label: &str,
+        address: std::net::SocketAddr,
+        wire_version: Option<u8>,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "fed-catalog-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let connection_path = dir.join("connection.json");
+        connection_file::write_atomic(
+            &connection_path,
+            &connection_file::ConnectionInfo {
+                schema: connection_file::SCHEMA_VERSION,
+                wire_version,
+                endpoints: vec![connection_file::Endpoint {
+                    host: address.ip().to_string(),
+                    port: address.port(),
+                }],
+                key: vec![7; connection_file::MIN_KEY_LEN],
+                daemon_id: [0; connection_file::DAEMON_ID_LEN],
+                pid: std::process::id(),
+                daemon_ver: "test".to_string(),
+            },
+        )
+        .unwrap();
+        (dir, connection_path)
+    }
+
+    async fn assert_catalog_connect_succeeds(wire_version: Option<u8>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (dir, connection_path) =
+            write_test_connection_file("wire-version-accepted", address, wire_version);
+        let (authenticated_tx, authenticated_rx) = tokio::sync::oneshot::channel();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            subc_transport::authenticate_server(
+                &mut stream,
+                &[7; connection_file::MIN_KEY_LEN],
+                &[0; connection_file::DAEMON_ID_LEN],
+                "test",
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            authenticated_tx.send(()).unwrap();
+            let _ = close_rx.await;
+        });
+        let client = CatalogClient::new(&connection_path);
+
+        let stream = client
+            .connect()
+            .await
+            .expect("accepted wire version must complete TCP authentication");
+        timeout(Duration::from_secs(1), authenticated_rx)
+            .await
+            .expect("server must authenticate the accepted connection")
+            .expect("server must report successful authentication");
+        drop(stream);
+        close_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), server)
+            .await
+            .expect("accepted wire version must attempt a TCP connection")
+            .expect("listener task must not panic");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn catalog_connect_rejects_mismatched_wire_version_before_tcp() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let file_version = subc_protocol::PROTOCOL_VERSION + 1;
+        let (dir, connection_path) =
+            write_test_connection_file("wire-version-mismatch", address, Some(file_version));
+        let client = CatalogClient::new(&connection_path);
+
+        let error = client
+            .connect()
+            .await
+            .expect_err("mismatched wire version must fail before TCP");
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "mismatched wire version must not attempt a TCP connection"
+        );
+        let CatalogClientError::IncompatibleDaemon(message) = error else {
+            panic!("mismatched wire version must be a permanent incompatibility: {error}");
+        };
+        assert!(
+            message.contains(&file_version.to_string()),
+            "error must name the daemon wire version: {message}"
+        );
+        assert!(
+            message.contains(&subc_protocol::PROTOCOL_VERSION.to_string()),
+            "error must name the supported wire version: {message}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn catalog_connect_allows_absent_wire_version() {
+        assert_catalog_connect_succeeds(None).await;
+    }
+
+    #[tokio::test]
+    async fn catalog_connect_allows_matching_wire_version() {
+        assert_catalog_connect_succeeds(Some(subc_protocol::PROTOCOL_VERSION)).await;
+    }
 
     #[tokio::test]
     async fn control_timeout_covers_connection_establishment() {
