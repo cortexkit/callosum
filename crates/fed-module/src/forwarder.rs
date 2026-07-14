@@ -511,7 +511,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         };
         let started = received_at;
 
-        if deadline.is_zero() {
+        if deadline.is_zero() && !ledgered {
             let (frame, outcome_code) =
                 control_terminal(&effect, "fed_deadline", "deadline exceeded");
             let (frame, outcome_code) =
@@ -1759,13 +1759,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admission_time_consumes_deadline_before_dispatch() {
+    async fn ledgered_admission_time_consumes_deadline_but_dispatches_and_records() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
-            b"must not run".to_vec(),
-        )));
-        let (store, dir) = temp_store("admission-deadline");
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Response(b"truth".to_vec()),
+            Duration::from_millis(100),
+        ));
+        let (store, dir) = temp_store("ledgered-admission-deadline");
         let admission = Arc::new(DelayedLedgerAdmission::new(
             Arc::clone(&store),
             Duration::from_millis(25),
@@ -1777,7 +1778,7 @@ mod tests {
             Arc::clone(&store),
             "fp".to_string(),
             4,
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             true,
             u64::MAX,
             tx,
@@ -1788,13 +1789,43 @@ mod tests {
         fwd.on_call(peer, inbound).await;
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_deadline");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            store.ledger_lookup("fp", &effect(1)).unwrap(),
-            LedgerAnswer::NotFound {
-                ledger_complete: false,
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store.ledger_lookup("fp", &effect(1)).unwrap()
+                    == (LedgerAnswer::Recorded {
+                        kind: "response".to_string(),
+                        body: b"truth".to_vec(),
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        );
+        })
+        .await
+        .expect("the ledgered dispatch must record its true outcome");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pure_expired_deadline_skips_dispatch_without_ledger_state() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"must not run".to_vec(),
+        )));
+        let (store, dir) = temp_store("pure-expired-deadline");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+        let mut inbound = call(1, "stub", "stub_echo");
+        inbound.deadline_ms = 0;
+
+        fwd.on_call(peer, inbound).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_deadline");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
