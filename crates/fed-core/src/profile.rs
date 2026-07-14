@@ -350,12 +350,12 @@ impl Profile {
 
             let verified = match peer.verified {
                 Some(verified) => verified,
+                // A peer that names exposures must state `verified` explicitly:
+                // defaulting either way is a footgun (silent-verify hides a
+                // missing review; silent-false hides an intended exposure behind
+                // a mystery non-route). Force the operator to declare intent.
                 None if !expose.is_empty() => {
-                    log::warn!(
-                        "peer '{}' has expose entries but no verified flag; treating it as verified for compatibility with hand-written phase-1/2 profiles",
-                        name
-                    );
-                    true
+                    return Err(fail(PeerErrorKind::ExposeWithoutVerified));
                 }
                 None => false,
             };
@@ -535,6 +535,7 @@ pub enum PeerErrorKind {
     ExposeEntryMissingTarget {
         module: String,
     },
+    ExposeWithoutVerified,
     DuplicateExposeEntry {
         module: String,
         axis: &'static str,
@@ -584,6 +585,11 @@ impl fmt::Display for PeerErrorKind {
             Self::ExposeEntryMissingTarget { module } => {
                 write!(f, "expose entry for module '{module}' sets neither tool nor operation")
             }
+            Self::ExposeWithoutVerified => write!(
+                f,
+                "peer has expose entries but no `verified` field; state `\"verified\": true` \
+                 (after completing the pairing ceremony) or `false` explicitly"
+            ),
             Self::DuplicateExposeEntry { module, axis, name } => {
                 write!(f, "expose {axis} entry ('{module}', '{name}') is listed twice")
             }
@@ -728,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_verified_with_expose_is_treated_as_verified_for_compatibility() {
+    fn missing_verified_with_expose_is_a_load_error() {
         let hex = peer_key_hex();
         let json = format!(
             r#"{{
@@ -746,11 +752,39 @@ mod tests {
             }}"#
         );
 
+        let result = Profile::parse(&json, own_key());
+        assert!(
+            matches!(
+                result,
+                Err(ProfileError::Peer {
+                    kind: PeerErrorKind::ExposeWithoutVerified,
+                    ..
+                })
+            ),
+            "expose without an explicit verified flag must fail loud, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn missing_verified_without_expose_stays_unverified_and_loadable() {
+        let hex = peer_key_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{
+                  "name": "quiet",
+                  "public_key_hex": "{hex}",
+                  "bind_identity": {{
+                    "project_root": "/srv/fed", "harness": "h", "session": "s"
+                  }}
+                }}
+              ]
+            }}"#
+        );
+
         let profile = Profile::parse(&json, own_key()).unwrap();
-        let peer = &profile.peers[0];
-        assert!(peer.verified);
-        assert!(peer.exposes_tool("stub", "stub_echo"));
-        assert!(peer.exposed_modules().contains("stub"));
+        assert!(!profile.peers[0].verified);
     }
 
     #[test]
@@ -889,7 +923,7 @@ mod tests {
             r#"{{
               "device_key_path": "/tmp/fed.key",
               "peers": [
-                {{ "name": "p", "public_key_hex": "{hex}",
+                {{ "name": "p", "public_key_hex": "{hex}", "verified": true,
                    "expose": [
                      {{ "module": "quota", "operation": "usage.get" }},
                      {{ "module": "quota", "tool": "usage_get" }}
@@ -1030,7 +1064,7 @@ mod tests {
             r#"{{
               "device_key_path": "/tmp/fed.key",
               "peers": [
-                {{ "name": "p", "public_key_hex": "{hex}",
+                {{ "name": "p", "public_key_hex": "{hex}", "verified": true,
                    "expose": [
                      {{ "module": "m", "tool": "x" }},
                      {{ "module": "m", "operation": "x" }}
