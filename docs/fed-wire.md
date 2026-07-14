@@ -1,6 +1,6 @@
 # fed-wire — the InterSUBC peer protocol (v1 draft)
 
-**Status:** r5 — DRAFT (r4.1 plus the optional `connection_attempt_id` in `hello` and the WebSocket outer carrier. r3 semantics are unchanged on TCP: an r5 peer speaking to an r3 peer emits exactly the r3 wire, and r4/r4.1 peers remain wire-compatible with r5 because the new inner field is additive and the WS carrier is a new outer path rather than a TCP reshape.)
+**Status:** r6 — DRAFT (r5 plus two hardening amendments from the batch-4 audit loop: §8.7 restates `max_in_flight` as a serving-EXECUTION-concurrency bound, ledgered-background-inclusive; §7.2 adds normative per-peer catalog cardinality caps with sender-side suppression. Both are behavior-tightening on the RECEIVER/serving side and additive on the wire — no frame reshape, no new field; an r6 peer speaking to an r5 peer is wire-identical. r3 semantics unchanged on TCP.)
 **Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), `docs/charter.md`, `docs/phase-2-plan.md` (slice A).
 **Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding (tool + management surfaces), the at-most-once effect ledger, keepalive/partition.
 
@@ -207,6 +207,12 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 - **Before send (serving side of the future calls):** the snapshot contains **only** surfaces present in the profile's exposure allowlist for that peer — tools on the `tool` axis, management operations on the `operation` axis (r4) — and only modules with ≥ 1 exposed surface entry. An unverified peer's allowlist is defined as empty, so it receives an empty snapshot until the operator confirms it. The unexposed surface is not merely refused at call time; it is **invisible**.
 - **Role fidelity (r4):** the re-exported subc manifest advertises exactly the surface kinds that survived filtering — ToolProvider iff any tools, ManagementSurface iff any operations. It never advertises a role the filter emptied, and never advertises capabilities the relay cannot honor (`emits_push` is always `false` in v1: the relay drops non-terminal push frames, §8.5).
 - **Before typed decode (receiving side):** the body is handled as a **raw JSON document** (design §6.5). The receiver filters and translates — drops unknown fields, unknown `execution_mode`/`concurrency` values (dropping the whole tool / module respectively), tools with non-string names, module ids containing `:` — and only then constructs the typed local `ModuleManifest` it HELLOs into its subc. A newer peer's vocabulary cannot fail a closed-enum decode because the closed enums are only ever built from the filtered document.
+- **Catalog cardinality caps (r6, normative).** A re-exported catalog turns remote-influenced data into LOCAL provider registrations — the trust boundary where one peer could exhaust the local daemon. Per-peer caps bound this (per-peer, never daemon-global: a global ceiling would let one hostile peer starve other peers' legitimate re-exports). The caps are fixed protocol constants, not profile knobs:
+  - **modules per peer:** ≤ 64 surviving modules re-exported per peer.
+  - **tools per module:** ≤ 256 surviving tools; **operations per module:** ≤ 256 surviving operations.
+  - **translated-manifest bytes per peer:** ≤ 1 MiB, measured as the SUM of the exact serialized local `ModuleManifest` payloads this peer's re-export would register (NOT the raw catalog body — the local manifest adds the `fed:<fp>:` prefix, trust/binding fields, and role structure). A distinct 1 MiB cap ALSO applies to the raw `catalog` frame body and is enforced at frame assembly (§5) BEFORE the body is buffered, since strict-JSON parsing is DOM-first and the body bound is the only bound on parse allocation.
+  - Caps count SURVIVORS (entries that pass the drop-filter above), so a peer is never penalized for future-vocabulary entries the receiver legitimately drops.
+  - **Failure is whole-snapshot rejection, fail-closed:** a snapshot exceeding any cap is refused in full (never truncated — truncation makes routing order-dependent and attacker-selectable), which closes the session as a protocol violation (§12) and withdraws that peer's existing re-exports until a compliant snapshot arrives. Because the caps are NORMATIVE, a compliant SENDER MUST suppress its own over-cap snapshot (never emit one), so a well-behaved peer never trips the receiver limit; only a misbehaving/compromised peer does, and losing its re-exports is the intended fail-closed outcome. This is a bounded structured log + health event + protocol `bye`, NOT an effect-ledger entry (the catalog has no ledger row).
 
 ### 7.3 Local re-export (behavioral requirements on the receiver)
 
@@ -302,8 +308,25 @@ For LEDGERED calls (§8.8), cancel/deadline arms never abandon a dispatch that m
 
 ### 8.7 In-flight limits
 
-- The serving side enforces its advertised `max_in_flight` per peer: an excess `call` is answered immediately with `fed_busy` (typed, retryable-by-caller) and never dispatched.
-- The origin side SHOULD apply the peer's advertised limit locally (refuse or queue at its own edge) so `fed_busy` is the exception, not the regulator.
+- `max_in_flight` bounds concurrent serving **execution**, per peer — not merely
+  admission decisions. The serving side reserves one execution slot BEFORE the
+  durable `admitted` row write and dispatch, and HOLDS it until the local dispatch
+  reaches its own terminal or its `ledger_dispatch_max` hard bound (§8.8). For a
+  ledgered mutating call this matters: a `fed_deadline`/`fed_cancelled`/`fed_shutdown`
+  advisory does NOT free the slot, because §8.8 keeps the local dispatch RUNNING to
+  its truth past the advisory — the slot tracks that real execution, not the
+  origin's patience. So `max_in_flight` is the true ceiling on simultaneous local
+  work a peer can cause, including post-deadline background execution.
+- At capacity, an excess `call` is answered immediately with `fed_busy` (typed,
+  retryable-by-caller) BEFORE any durable admitted row is written and with zero
+  dispatch. The serving side MUST NOT wait for a slot (waiting just relocates the
+  queue) and MUST NOT force-cancel an older in-flight effect to make room (a
+  force-cancel cannot prove the local module stopped and manufactures orphan
+  ambiguity; and an admitted mutation cannot be un-admitted). The resulting
+  back-pressure is intentional and confined to the peer that consumed its own
+  capacity.
+- The origin side SHOULD apply the peer's advertised limit locally (refuse or queue
+  at its own edge) so `fed_busy` is the exception, not the regulator.
 
 ### 8.8 The effect ledger (r4, requires `effects-v1`) — design §6.1 on the wire
 
