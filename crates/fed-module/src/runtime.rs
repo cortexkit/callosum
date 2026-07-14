@@ -4251,6 +4251,7 @@ impl PeerSession {
             fingerprint.clone(),
             peer.max_in_flight as usize,
             Duration::from_millis(peer.ledger_dispatch_max_ms),
+            self.negotiated.peer_supports_effects(),
             self.negotiated.peer_max_body_bytes,
             fwd_out_tx,
         ));

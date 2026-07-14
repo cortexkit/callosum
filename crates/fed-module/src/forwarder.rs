@@ -14,7 +14,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as StdMutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use fed_core::{
@@ -32,6 +32,7 @@ use crate::store::FaultPoint;
 /// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
 const SETTLED_RING: usize = 4096;
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
+const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 
 /// The loopback route surface the forwarder dispatches to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +250,7 @@ pub struct Forwarder<D> {
     peer_fingerprint: String,
     max_in_flight: usize,
     ledger_dispatch_max: Duration,
+    effects_v1: bool,
     peer_max_body_bytes: u64,
     /// One lock keeps duplicate checks, settled-ring updates, and in-flight
     /// registration atomic with respect to one another.
@@ -284,6 +286,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         peer_fingerprint: String,
         max_in_flight: usize,
         ledger_dispatch_max: Duration,
+        effects_v1: bool,
         peer_max_body_bytes: u64,
         out: mpsc::Sender<OutboundCallFrame>,
     ) -> Self {
@@ -294,6 +297,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             peer_fingerprint,
             max_in_flight,
             ledger_dispatch_max,
+            effects_v1,
             peer_max_body_bytes,
             state: Arc::new(Mutex::new(ForwarderState {
                 in_flight: HashMap::new(),
@@ -309,7 +313,21 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// `peer` is the live profile entry for the session's authenticated key —
     /// looked up per call, never cached across profile reloads (§8.3).
     pub async fn on_call(&self, peer: &Peer, call: InboundCall) {
+        let received_at = Instant::now();
         let effect = call.effect.clone();
+
+        if matches!(call.mutating, Some(true)) && !self.effects_v1 {
+            // fed-wire §8.8 scopes `mutating:true` to effects-v1 sessions; on
+            // an older session this call shape violates the negotiated feature set.
+            self.refuse(
+                &effect,
+                &call,
+                "fed_bad_call",
+                "mutating calls require effects-v1",
+            )
+            .await;
+            return;
+        }
 
         // Admission under one lock: duplicate checks, settled-ring answers,
         // and in-flight registration are atomic.
@@ -330,7 +348,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                 AdmissionDecision::Admit => {}
                 AdmissionDecision::Refuse { code, message } => {
                     drop(state);
-                    self.refuse(&effect, &call, code, &message).await;
+                    if code == "fed_internal" {
+                        log::error!(
+                            "forwarder admission refused for {}:{}: {message}",
+                            effect.incarnation,
+                            effect.seq
+                        );
+                        self.refuse(&effect, &call, code, INTERNAL_WIRE_MESSAGE)
+                            .await;
+                    } else {
+                        self.refuse(&effect, &call, code, &message).await;
+                    }
                     return;
                 }
                 AdmissionDecision::ReplayRecorded { kind, body } => {
@@ -357,6 +385,11 @@ impl<D: LocalDispatch> Forwarder<D> {
             let mut state = self.state.lock().await;
             state.in_flight.remove(&effect);
             drop(state);
+            log::error!(
+                "forwarder admission write failed for {}:{}: {message}",
+                effect.incarnation,
+                effect.seq
+            );
             self.audit(
                 &effect,
                 &call.module,
@@ -366,7 +399,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 None,
             );
             let (frame, _) = cap_compliant_terminal(
-                OutboundCallFrame::error(&effect, "fed_internal", &message),
+                OutboundCallFrame::error(&effect, "fed_internal", INTERNAL_WIRE_MESSAGE),
                 "fed_internal",
                 self.peer_max_body_bytes,
             );
@@ -467,15 +500,49 @@ impl<D: LocalDispatch> Forwarder<D> {
         let peer_fingerprint = self.peer_fingerprint.clone();
         let module = call.module.clone();
         let call_name = canonical.name.clone();
-        let deadline = Duration::from_millis(call.deadline_ms);
+        let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let deadline = Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms));
         let ledger_dispatch_max = self.ledger_dispatch_max;
         let peer_max_body_bytes = self.peer_max_body_bytes;
-        let ledgered = matches!(call.mutating, Some(true));
+        let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
         let settle_call = InboundCall {
             body: Vec::new(),
             ..call.clone()
         };
-        let started = std::time::Instant::now();
+        let started = received_at;
+
+        if deadline.is_zero() && !ledgered {
+            let (frame, outcome_code) =
+                control_terminal(&effect, "fed_deadline", "deadline exceeded");
+            let (frame, outcome_code) =
+                cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
+            let mut forwarder_state = state.lock().await;
+            if forwarder_state.in_flight.remove(&effect).is_some() && !ledgered {
+                if let Err(error) =
+                    admission.settle(&peer_fingerprint, &settle_call, frame.kind, &frame.body)
+                {
+                    drop(forwarder_state);
+                    log::error!(
+                        "forwarder pre-dispatch deadline settle failed for {}:{}: {error}",
+                        effect.incarnation,
+                        effect.seq
+                    );
+                    return;
+                }
+            }
+            drop(forwarder_state);
+            append_settled_audit(
+                &store,
+                &peer_fingerprint,
+                &effect,
+                &module,
+                &call_name,
+                outcome_code,
+                started.elapsed().as_millis() as u64,
+            );
+            let _ = out.send(frame).await;
+            return;
+        }
 
         if !ledgered {
             tokio::spawn(async move {
@@ -488,7 +555,7 @@ impl<D: LocalDispatch> Forwarder<D> {
 
                 let dispatch_frame = match outcome {
                     TerminalChoice::Dispatched(outcome) => {
-                        dispatch_outcome_to_frame(&effect, &module, outcome)
+                        dispatch_outcome_to_frame(&effect, &module, outcome, false)
                     }
                     TerminalChoice::Deadline => {
                         dispatch.cancel(&module).await;
@@ -596,7 +663,7 @@ impl<D: LocalDispatch> Forwarder<D> {
 
             match outcome {
                 TerminalChoice::Dispatched(outcome) => {
-                    let dispatch_frame = dispatch_outcome_to_frame(&effect, &module, outcome);
+                    let dispatch_frame = dispatch_outcome_to_frame(&effect, &module, outcome, true);
                     let (frame, outcome_code, should_settle) = match dispatch_frame {
                         DispatchFrame::Terminal {
                             frame,
@@ -690,7 +757,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         () = &mut bound_sleep => None,
                     } {
                         Some(outcome) => {
-                            match late_joined_dispatch_frame(&effect, &module, outcome) {
+                            match late_joined_dispatch_frame(&effect, &module, outcome, true) {
                                 Some(DispatchFrame::Terminal {
                                     frame,
                                     outcome_code,
@@ -897,9 +964,10 @@ fn late_joined_dispatch_frame(
     effect: &EffectRef,
     module: &str,
     outcome: Result<DispatchOutcome, tokio::task::JoinError>,
+    ledgered: bool,
 ) -> Option<DispatchFrame> {
     match outcome {
-        Ok(outcome) => Some(dispatch_outcome_to_frame(effect, module, outcome)),
+        Ok(outcome) => Some(dispatch_outcome_to_frame(effect, module, outcome, ledgered)),
         Err(error) if error.is_cancelled() => None,
         Err(error) => Some(dispatch_outcome_to_frame(
             effect,
@@ -907,6 +975,7 @@ fn late_joined_dispatch_frame(
             DispatchOutcome::Ambiguous(format!(
                 "late dispatch task failed after a wire terminal: {error}"
             )),
+            ledgered,
         )),
     }
 }
@@ -915,6 +984,7 @@ fn dispatch_outcome_to_frame(
     effect: &EffectRef,
     module: &str,
     outcome: DispatchOutcome,
+    ledgered: bool,
 ) -> DispatchFrame {
     let (frame, outcome_code) = match outcome {
         DispatchOutcome::Response(bytes) => (
@@ -937,6 +1007,12 @@ fn dispatch_outcome_to_frame(
         ),
         DispatchOutcome::Unavailable(detail) => {
             log::warn!("dispatch unavailable for {module}: {detail}");
+            if ledgered {
+                // The SDK can prove that it did not send, but the serving-ledger
+                // vocabulary cannot persist that proof without a fed-wire amendment.
+                // Preserve truth by leaving the row admitted and advising ambiguity.
+                return DispatchFrame::Ambiguous;
+            }
             (
                 OutboundCallFrame::error(
                     effect,
@@ -948,6 +1024,9 @@ fn dispatch_outcome_to_frame(
         }
         DispatchOutcome::Internal(detail) => {
             log::warn!("dispatch internal failure for {module}: {detail}");
+            if ledgered {
+                return DispatchFrame::Ambiguous;
+            }
             (
                 OutboundCallFrame::error(effect, "fed_internal", "internal error"),
                 "fed_internal",
@@ -1085,7 +1164,10 @@ fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{FaultPoint, LedgerAnswer, LedgerMeta};
+    use crate::{
+        ledger::LedgerAdmission,
+        store::{FaultPoint, LedgerAnswer, LedgerMeta},
+    };
     use cortexkit_store::{StorageBackend, StorageDescriptor};
     use fed_core::profile::Profile;
     use serde_json::json;
@@ -1206,6 +1288,63 @@ mod tests {
         }
     }
 
+    struct DelayedLedgerAdmission {
+        inner: LedgerAdmission,
+        delay: Duration,
+    }
+
+    impl DelayedLedgerAdmission {
+        fn new(store: Arc<FedStore>, delay: Duration) -> Self {
+            Self {
+                inner: LedgerAdmission::new(store, 64, u64::MAX),
+                delay,
+            }
+        }
+    }
+
+    impl EffectAdmission for DelayedLedgerAdmission {
+        fn admit(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+            self.inner.admit(peer_fp, call)
+        }
+
+        fn record_admission(&self, peer_fp: &str, call: &InboundCall) -> Result<(), String> {
+            let result = self.inner.record_admission(peer_fp, call);
+            std::thread::sleep(self.delay);
+            result
+        }
+
+        fn settle(
+            &self,
+            peer_fp: &str,
+            call: &InboundCall,
+            outcome_kind: &str,
+            body: &[u8],
+        ) -> Result<(), String> {
+            self.inner.settle(peer_fp, call, outcome_kind, body)
+        }
+    }
+
+    struct RefusingAdmission;
+
+    impl EffectAdmission for RefusingAdmission {
+        fn admit(&self, _peer_fp: &str, _call: &InboundCall) -> AdmissionDecision {
+            AdmissionDecision::Refuse {
+                code: "fed_internal",
+                message: "sqlite failed at /private/ledger.db".to_string(),
+            }
+        }
+
+        fn settle(
+            &self,
+            _peer_fp: &str,
+            _call: &InboundCall,
+            _outcome_kind: &str,
+            _body: &[u8],
+        ) -> Result<(), String> {
+            unreachable!("a refused call cannot settle")
+        }
+    }
+
     fn store_descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
             module_id: "subc-federation".to_string(),
@@ -1313,6 +1452,7 @@ mod tests {
                 "fp".to_string(),
                 max_in_flight,
                 Duration::from_secs(30),
+                false,
                 u64::MAX,
                 tx,
             ),
@@ -1361,6 +1501,7 @@ mod tests {
                 "fp".to_string(),
                 max_in_flight,
                 ledger_dispatch_max,
+                true,
                 peer_max_body_bytes,
                 tx,
             ),
@@ -1374,6 +1515,45 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    fn error_message(frame: &OutboundCallFrame) -> String {
+        assert_eq!(frame.kind, "error");
+        serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn assert_ledgered_dispatch_failure_is_ambiguous(tag: &str, outcome: DispatchOutcome) {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(outcome));
+        let (store, dir) = temp_store(tag);
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(
+            error_code(&rx.recv().await.unwrap()),
+            FED_DISPATCH_AMBIGUOUS
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            },
+            "federation-layer dispatch failures must not write a terminal outcome"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
@@ -1395,6 +1575,42 @@ mod tests {
         // Audit: allowed + settled rows, chain intact.
         assert_eq!(store.audit_len().unwrap(), 2);
         assert_eq!(store.verify_audit_chain().unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn mutating_call_without_effects_v1_is_refused_without_state_or_dispatch() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let admission = Arc::new(RingAdmission::new());
+        let (store, dir) = temp_store("ungated-mutating");
+        let (tx, mut rx) = mpsc::channel(1);
+        let fwd = Forwarder::new(
+            Arc::clone(&dispatch),
+            admission.clone(),
+            Arc::clone(&store),
+            "fp".to_string(),
+            4,
+            Duration::from_secs(1),
+            false,
+            u64::MAX,
+            tx,
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let refusal = rx.recv().await.unwrap();
+        assert_eq!(error_code(&refusal), "fed_bad_call");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert!(admission
+            .settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settled
+            .is_empty());
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1543,6 +1759,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ledgered_admission_time_consumes_deadline_but_dispatches_and_records() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Response(b"truth".to_vec()),
+            Duration::from_millis(100),
+        ));
+        let (store, dir) = temp_store("ledgered-admission-deadline");
+        let admission = Arc::new(DelayedLedgerAdmission::new(
+            Arc::clone(&store),
+            Duration::from_millis(25),
+        ));
+        let (tx, mut rx) = mpsc::channel(1);
+        let fwd = Forwarder::new(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            "fp".to_string(),
+            4,
+            Duration::from_secs(5),
+            true,
+            u64::MAX,
+            tx,
+        );
+        let mut inbound = effects_call(1, "stub", "stub_echo", true);
+        inbound.deadline_ms = 1;
+
+        fwd.on_call(peer, inbound).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_deadline");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store.ledger_lookup("fp", &effect(1)).unwrap()
+                    == (LedgerAnswer::Recorded {
+                        kind: "response".to_string(),
+                        body: b"truth".to_vec(),
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the ledgered dispatch must record its true outcome");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pure_expired_deadline_skips_dispatch_without_ledger_state() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"must not run".to_vec(),
+        )));
+        let (store, dir) = temp_store("pure-expired-deadline");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+        let mut inbound = call(1, "stub", "stub_echo");
+        inbound.deadline_ms = 0;
+
+        fwd.on_call(peer, inbound).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_deadline");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn cancel_aborts_in_flight_dispatch() {
         let profile = test_peer();
         let peer = &profile.peers[0];
@@ -1611,6 +1898,88 @@ mod tests {
             !text.contains("config_divergence") && !text.contains("/Users"),
             "local detail leaked over the wire: {text}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ledgered_dispatch_unavailable_is_non_settling_ambiguous() {
+        assert_ledgered_dispatch_failure_is_ambiguous(
+            "ledger-unavailable",
+            DispatchOutcome::Unavailable("stale route before send".to_string()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ledgered_dispatch_internal_is_non_settling_ambiguous() {
+        assert_ledgered_dispatch_failure_is_ambiguous(
+            "ledger-internal",
+            DispatchOutcome::Internal("federation dispatch failed".to_string()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ledger_admission_write_failure_is_sanitized() {
+        const STORE_DETAIL: &str = "underlying-ledger-secret-/private/store.db";
+
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("sanitize-ledger-admission");
+        rusqlite::Connection::open(dir.join("store.db"))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_ledger_admission \
+                 BEFORE INSERT ON dedup_ledger \
+                 BEGIN SELECT RAISE(FAIL, '{STORE_DETAIL}'); END;"
+            ))
+            .unwrap();
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_internal");
+        assert_eq!(error_message(&frame), INTERNAL_WIRE_MESSAGE);
+        assert!(!String::from_utf8_lossy(&frame.body).contains(STORE_DETAIL));
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ledger_admission_decision_failure_is_sanitized() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("sanitize-ledger-decision");
+        let (tx, mut rx) = mpsc::channel(1);
+        let fwd = Forwarder::new(
+            Arc::clone(&dispatch),
+            Arc::new(RefusingAdmission),
+            store,
+            "fp".to_string(),
+            4,
+            Duration::from_secs(1),
+            true,
+            u64::MAX,
+            tx,
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_internal");
+        assert_eq!(error_message(&frame), INTERNAL_WIRE_MESSAGE);
+        assert!(!String::from_utf8_lossy(&frame.body).contains("/private"));
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2058,7 +2427,7 @@ mod tests {
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
             DispatchOutcome::Response(b"truth".to_vec()),
-            Duration::from_millis(120),
+            Duration::from_millis(500),
         ));
         let (store, dir) = temp_store("ledger-truth");
         let (fwd, mut rx) = ledger_forwarder(
@@ -2067,17 +2436,17 @@ mod tests {
             4,
             64,
             u64::MAX,
-            Duration::from_secs(1),
+            Duration::from_secs(5),
         );
         let mut inbound = effects_call(1, "stub", "stub_echo", true);
-        inbound.deadline_ms = 20;
+        inbound.deadline_ms = 250;
         fwd.on_call(peer, inbound).await;
 
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_deadline");
         assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
 
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while !dispatch.completed() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2194,7 +2563,7 @@ mod tests {
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::slow(
             DispatchOutcome::Ambiguous("response lost after execution".to_string()),
-            Duration::from_millis(120),
+            Duration::from_millis(500),
         ));
         let (store, dir) = temp_store("ledger-late-dispatch-ambiguous");
         let (fwd, mut rx) = ledger_forwarder(
@@ -2203,14 +2572,14 @@ mod tests {
             4,
             64,
             u64::MAX,
-            Duration::from_secs(1),
+            Duration::from_secs(5),
         );
         let mut inbound = effects_call(1, "stub", "stub_echo", true);
-        inbound.deadline_ms = 20;
+        inbound.deadline_ms = 250;
         fwd.on_call(peer, inbound).await;
 
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_deadline");
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while !dispatch.completed() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2252,7 +2621,13 @@ mod tests {
         inbound.deadline_ms = 60_000;
         fwd.on_call(peer, inbound).await;
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while fwd.in_flight().await != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bound expiry must release serving state");
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())
                 .await
@@ -2260,7 +2635,6 @@ mod tests {
             "bound expiry does not fabricate a terminal"
         );
         assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
-        assert_eq!(fwd.in_flight().await, 0);
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::NotFound {
