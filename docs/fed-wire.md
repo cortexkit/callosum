@@ -259,6 +259,12 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
     process-wide bound on concurrently assembled/queued/parsed catalog bytes across
     ALL peers; peers beyond it are transport-backpressured. Hitting this
     receiver-local scheduling bound is NEVER a peer protocol violation (Class B).
+    **Clock credit:** time a peer spends waiting SOLELY on receiver-issued catalog
+    credit consumes neither the §9 frame-assembly budget nor the staleness clock —
+    both resume when credit is granted — so local contention can never be
+    misclassified as an assembly-budget violation. The process-wide bound MUST
+    admit at least one maximum-legal catalog, and scheduling MUST be
+    starvation-free.
   - **Sender suppression (the Class-A MUST, made concrete):** a sender whose own
     exposed snapshot would exceed a Class-A cap MUST NOT send it. On entering the
     over-cap state (and on each session establishment while it persists) it sends
@@ -384,16 +390,19 @@ merely admission decisions. Precisely:
   execution capacity). The pure/non-effects-v1 duplicate-ring path acquires a slot
   the same way, immediately before its dispatch.
 - **Permit lifetime by call class:**
-  - *Pre-commit (both classes):* between acquisition (step 5) and the admitted-row
-    commit, the permit is owned by the ADMISSION ATTEMPT, not yet a dispatch. This
-    phase is bounded by the receipt-anchored call `deadline_ms`, which stays armed
-    across it — so a stuck/never-returning admitted-row fsync cannot hold the
-    permit forever (the deadline, or a cancel/session-loss/shutdown, wins). If any
-    of deadline, cancel, session loss, shutdown, or write failure resolves before
-    commit: dispatch is permanently suppressed and the permit is released exactly
-    once. An admitted-row write that is LATER proven committed remains an admitted
-    ORPHAN and MUST NOT revive dispatch. On successful commit, ownership transfers
-    to the dispatch and `ledger_dispatch_max` begins.
+  - *Post-acquisition, pre-dispatch (both classes):* after acquisition the permit
+    is owned by the ADMISSION ATTEMPT, not yet a dispatch, and the receipt-anchored
+    call `deadline_ms` remains armed across this phase — so a stuck/never-returning
+    admitted-row fsync cannot hold the permit forever. Ownership-transition events
+    (commit/dispatch-start vs abort) MUST be serialized into EXACTLY ONE transition:
+    a PURE call transfers ownership to its dispatch at dispatch start; a LEDGERED
+    call transfers at the acknowledged admitted-row commit (where
+    `ledger_dispatch_max` begins); otherwise — deadline, cancel, session loss,
+    shutdown, or write failure resolving first — ownership transitions to RELEASED
+    (exactly once) and dispatch is permanently suppressed. Events before
+    acquisition release nothing (the zero-dispatch refusals never held a permit).
+    An admitted-row commit observed AFTER the release transition enters the orphan
+    set immediately and never dispatches.
   - *Non-ledgered (pure) call:* after dispatch begins the permit is held until the
     local dispatch reaches an observed module terminal OR is abandoned per the
     §8.4 terminal-winner rule (deadline/cancel/shutdown). Released exactly once.
@@ -432,7 +441,7 @@ merely admission decisions. Precisely:
 
 ### 8.8 The effect ledger (r4, requires `effects-v1`) — design §6.1 on the wire
 
-Everything here applies ONLY to calls with `mutating:true` on sessions where both hellos advertised `effects-v1`. Pure calls carry effect ids for correlation and NOTHING here touches them: no fence, no watermark, no ledger rows, full concurrency.
+Everything here applies ONLY to calls with `mutating:true` on sessions where both hellos advertised `effects-v1`. Pure calls carry effect ids for correlation and NOTHING here touches them: no fence, no watermark, no ledger rows — not serialized by the mutating lane, though still subject to the §8.7 execution budget.
 
 **Ledger scope.** All ledger state — fence, dedup rows, watermark, orphan set — is keyed by the **authenticated peer static pubkey** (plus origin incarnation), NEVER per session: rekey overlap, draining sessions, and reconnects all see one ledger. On an `effects-v1` session, `mutating` is REQUIRED on every `call` (absent → protocol violation §12); the absent-field compatibility rule applies only to sessions that did not negotiate `effects-v1`. An exact durable-ledger hit blocks re-dispatch regardless of the incoming call's `mutating` flag — the ledger is one admission namespace per peer, and a ledgered effect id can never be smuggled past it as a pure call.
 
@@ -454,7 +463,7 @@ Everything here applies ONLY to calls with `mutating:true` on sessions where bot
 6. **Admission row, then dispatch, then outcome row.** A durable `admitted` row is fsynced BEFORE local dispatch; the terminal outcome row is fsynced BEFORE the terminal `call_frame` is sent. Outcome-before-reply makes a clean ledger answer authoritative; admitted-before-dispatch makes the crash window enumerable — on serving restart, every `admitted`-without-outcome row joins the ORPHAN SET for its origin, and `effect_status` for exactly those effects answers `not_found` + `ledger_complete:false`. For every other in-epoch, in-retention effect the ledger's answer is complete: miss = proof of non-execution.
 7. **Retention:** a settled row lives until the origin's confirmed settlement watermark passes it plus a bounded grace (per-peer PROFILE knob `ledger_retention_grace_ms`, default 24 h); pruning advances the expired floor. Orphan-set entries are pruned by the same watermark rule (the origin advancing its settlement watermark past an orphaned seq declares it durably settled-as-ambiguous on the origin side — the serving side no longer owes an answer). **Retention is floor-bounded by the watermark co-definition:** a configured retention below the age of any unsettled effect would break reconciliation; the fed-module REFUSES such a configuration fail-loud at profile load/reload (never clamps silently), and pruning never removes a row the watermark has not passed regardless of the knob.
 
-**NON-SETTLING control advisories.** On ledgered mutating effects, control-class terminals with code `fed_deadline`, `fed_cancelled`, `fed_shutdown`, or `fed_dispatch_ambiguous` are advisories: receipt MUST NOT settle the origin send-log or advance its confirmed watermark. Only `response` and a module-originated `error` (`module_error`) settle a ledgered effect. `fed_dispatch_ambiguous` is reserved for a serving side that cannot prove whether dispatch executed.
+**NON-SETTLING control advisories.** On ledgered mutating effects, control-class terminals with code `fed_deadline`, `fed_cancelled`, `fed_shutdown`, or `fed_dispatch_ambiguous` are advisories: receipt MUST NOT settle the origin send-log or advance its confirmed watermark. Settlement classes, exhaustively: only `response` and a module-originated `error` (`module_error`) settle a ledgered effect as `recorded`; a refusal explicitly classified as proof-of-non-execution (`fed_busy` per §8.7 step 5, and the §8.5 not-sent-class refusals `fed_not_exposed`/`fed_unknown_module`/`fed_bad_call`) settles it `not_sent` under its cited rule; the four advisories above settle NOTHING. `fed_dispatch_ambiguous` is reserved for a serving side that cannot prove whether dispatch executed.
 
 **Ledgered deadline/cancel (settlement honesty).** For ledgered calls the §8.4 terminal-winner rule applies to WIRE DELIVERY ONLY: deadline expiry, cancel, and shutdown do NOT mint a recorded terminal (a `fed_deadline` recorded as THE outcome would be a fabricated certainty that dedup would then re-serve forever), and the advisory ends only the wire arm — the local dispatch keeps running. **A module terminal that arrives AFTER the advisory is NOT sent as a second `call_frame` (the winner already emitted), but it MUST be consumed, persisted to the outcome row, and used to release the §8.7 execution permit** — dropping it (a naive reading of §8.4 "later frames ignored") would make truth-persistence impossible and leak the permit. The hard lifetime bound is `ledger_dispatch_max_ms` (profile knob; default `2× default_deadline_ms`, cap 2 h — the fixed profile value per §13, NOT twice each call's own `deadline_ms`), measured from an absolute monotonic anchor at admitted-row commit. The origin classifies its own timeout locally as ambiguous (`fed_deadline` toward the consumer, effect id attached, NO ledger settlement implied). When the dispatch reaches its own terminal within the bound → outcome row fsynced as normal (a late `effect_status` then serves the truth). If the bound expires first → the dispatch is abandoned WITH a best-effort loopback CANCEL, the §8.7 permit is released, the effect stays in the orphan set (`ledger_complete:false` — the module may or may not have mutated), and serving-side route/corr state is released. Cancel behaves identically. **Cancel/deadline timing vs admission:** before a successful admitted-row fsync, a cancel/deadline may prevent dispatch entirely; after the admitted-row fsync it can NOT un-admit or suppress the dispatch (only stop the wire arm) — the mutation runs to its truth.
 
@@ -478,7 +487,7 @@ Everything here applies ONLY to calls with `mutating:true` on sessions where bot
 - Every `effect_status_result` carries the answering serving store's current `ledger_epoch`; absence is a header-schema protocol violation.
 - `status:"recorded"` → the body carries the recorded terminal's body verbatim; `k` gives its kind. A recorded body larger than the CURRENT negotiated `max_body_bytes` (the origin shrank its cap since recording) is answered `status:"recorded"` with `k` set and an EMPTY body plus `body_omitted:true` — the origin learns the outcome kind honestly and can re-negotiate a larger cap to fetch the body. `not_found`/`expired` → empty body.
 - **`ledger_complete` (honesty bit):** true iff the serving ledger can vouch that a missing outcome row means never-executed for THIS effect — false when the effect is in the orphan set, when the queried incarnation/seq range predates the current ledger epoch (post-restore), or after any pruning anomaly. `not_found` + `ledger_complete:true` + in-retention = proof of non-execution. `not_found` + `ledger_complete:false` = "I cannot know" — the origin records `ambiguous`, never `not_sent`.
-- **Limits:** `effect_status` does not consume `max_in_flight` call slots but has its own per-peer bound: at most 16 concurrently outstanding queries, with a sustained-rate token bucket (profile knob, default 32/s). Duplicate concurrent queries for one effect are coalesced (one lookup, one response). Over-limit/over-rate queries get `status:"busy"` in the result (typed, retry legitimate); a sustained flood beyond that is dropped without response — the peer is misbehaving and staleness handles a dead session. Recorded-body replays obey the negotiated cap per the rule above.
+- **Limits:** `effect_status` does not consume §8.7 serving execution permits but has its own per-peer bound: at most 16 concurrently outstanding queries, with a sustained-rate token bucket (profile knob, default 32/s). Duplicate concurrent queries for one effect are coalesced (one lookup, one response). Over-limit/over-rate queries get `status:"busy"` in the result (typed, retry legitimate); a sustained flood beyond that is dropped without response — the peer is misbehaving and staleness handles a dead session. Recorded-body replays obey the negotiated cap per the rule above.
 - `status` field values: `recorded | not_found | expired | busy`.
 
 **Recovery reconciliation (origin, on reconnect or restart):** every durable non-terminal row (`intent` OR `sent` — the intent-durable-bytes-maybe-sent crash window is exactly why both) is queried via `effect_status` once the peer is reachable, and NEW mutating admissions toward that peer wait until this reconciliation completes (the recovery barrier applies on every reconnect with unsettled rows, INCLUDING the first connect after an origin restart). Classification is epoch-conditioned:
