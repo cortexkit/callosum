@@ -468,6 +468,7 @@ mod tests {
             &connection_path,
             &connection_file::ConnectionInfo {
                 schema: connection_file::SCHEMA_VERSION,
+                wire_version: Some(subc_protocol::PROTOCOL_VERSION),
                 endpoints: vec![connection_file::Endpoint {
                     host: address.ip().to_string(),
                     port: address.port(),
