@@ -499,6 +499,7 @@ mod tests {
             "peer-fp".to_string(),
             4,
             std::time::Duration::from_secs(1),
+            true,
             u64::MAX,
             out,
         );

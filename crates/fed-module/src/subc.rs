@@ -63,15 +63,20 @@ impl CatalogClient {
     /// dropped here: re-exporting a re-export would loop catalogs between
     /// peers, and §7.1 forbids `:` in snapshot module ids anyway.
     pub async fn list(&self) -> Result<LocalCatalog, CatalogClientError> {
-        let mut guard = self.stream.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.connect().await?);
-        }
-        let stream = guard.as_mut().expect("just installed");
+        self.list_with_timeout(CONTROL_TIMEOUT).await
+    }
 
+    async fn list_with_timeout(
+        &self,
+        control_timeout: Duration,
+    ) -> Result<LocalCatalog, CatalogClientError> {
+        let mut guard = self.stream.lock().await;
         let corr = self
             .next_corr
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Even at one million requests per second, u64 will not wrap for about
+        // 584,000 years. Channel 0 reserves zero, so rollover is never valid.
+        debug_assert_ne!(corr, 0, "channel-0 correlation counter wrapped");
         let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
             .expect("catalog.list serialization cannot fail");
         // Channel 0 is the control channel; its reserved epoch is 0 (subc wire
@@ -86,7 +91,11 @@ impl CatalogClient {
         )
         .expect("control frame build cannot fail");
 
-        let result = timeout(CONTROL_TIMEOUT, async {
+        let result = timeout(control_timeout, async {
+            if guard.is_none() {
+                *guard = Some(self.connect().await?);
+            }
+            let stream = guard.as_mut().expect("just installed");
             write_frame(stream, &frame).await.map_err(io_err)?;
             loop {
                 let frame = read_frame(stream)
@@ -432,6 +441,66 @@ mod tests {
     use subc_protocol::manifest::{
         ManagementOperation, PipelineAppliesTo, PipelineStageKind, Tool,
     };
+
+    #[tokio::test]
+    async fn control_timeout_covers_connection_establishment() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "fed-catalog-connect-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let connection_path = dir.join("connection.json");
+        connection_file::write_atomic(
+            &connection_path,
+            &connection_file::ConnectionInfo {
+                schema: connection_file::SCHEMA_VERSION,
+                endpoints: vec![connection_file::Endpoint {
+                    host: address.ip().to_string(),
+                    port: address.port(),
+                }],
+                key: vec![7; connection_file::MIN_KEY_LEN],
+                daemon_id: [0; connection_file::DAEMON_ID_LEN],
+                pid: std::process::id(),
+                daemon_ver: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let client = CatalogClient::new(&connection_path);
+        let budget = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+
+        let error = client.list_with_timeout(budget).await.unwrap_err();
+
+        assert!(matches!(error, CatalogClientError::Timeout), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "connection establishment exceeded the control budget: {:?}",
+            started.elapsed()
+        );
+        drop(listener);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "channel-0 correlation counter wrapped")]
+    async fn wrapped_control_correlation_is_rejected() {
+        let client = CatalogClient {
+            connection_file_path: std::path::PathBuf::new(),
+            stream: Mutex::new(None),
+            next_corr: std::sync::atomic::AtomicU64::new(0),
+        };
+
+        let _ = client.list_with_timeout(Duration::from_millis(1)).await;
+    }
 
     fn tool_role() -> ProviderRole {
         ProviderRole::ToolProvider {
