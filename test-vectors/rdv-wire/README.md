@@ -15,6 +15,9 @@ rather than shipping.
   bytes to the strict rdv-wire parser MUST reject. Covers duplicate keys,
   JSON number literals in signed payloads, non-NFC strings, and
   non-minimal string escapes (solidus, uppercase hex, escaped printable).
+- `nesting-depth.jsonl` — each line `{name, array_depth, valid}`: wraps a
+  string leaf in `array_depth` arrays under one root object. Both parsers
+  MUST accept 128 total containers and reject the 129th.
 - `candidate-record.jsonl` — each line `{name, value, canonical,
   expected_public_dial_order}`: a shared registry-row fixture for the
   candidate schema, canonical byte form, mandatory per-candidate
