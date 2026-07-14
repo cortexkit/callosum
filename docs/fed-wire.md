@@ -1,6 +1,6 @@
 # fed-wire — the InterSUBC peer protocol (v1 draft)
 
-**Status:** r6 — DRAFT (r5 plus two hardening amendments from the batch-4 audit loop: §8.7 restates `max_in_flight` as a serving-EXECUTION-concurrency bound, ledgered-background-inclusive; §7.2 adds normative per-peer catalog cardinality caps with sender-side suppression. Both are behavior-tightening on the RECEIVER/serving side and additive on the wire — no frame reshape, no new field; an r6 peer speaking to an r5 peer is wire-identical. r3 semantics unchanged on TCP.)
+**Status:** r6 — DRAFT (r5 plus two hardening amendments from the batch-4 audit loop: §8.7 restates `max_in_flight` as a serving-EXECUTION-concurrency bound, ledgered-background-inclusive; §7.2 adds per-peer catalog cardinality caps — normative Class-A wire caps with sender suppression, plus receiver-local Class-B resource guards. ENCODING-identical to r5 (no frame reshape, no new field) but NOT unconditionally additive in accepted behavior: an r5 peer that sends a catalog exceeding a Class-A cap — legal under r5's negotiated body cap alone — is closed by an r6 receiver as a protocol violator. r5↔r6 interoperability is therefore conditional on the r5 catalog already satisfying the r6 limits; real catalogs are KiB-scale, so this is a deliberate safety incompatibility affecting only degenerate legacy senders. r3 semantics unchanged on TCP.)
 **Owner:** FED (subc-federation). **Normative parents:** `subconscious/docs/subc-federation-design.md` v4.1 (locked decisions), `docs/charter.md`, `docs/phase-2-plan.md` (slice A).
 **Scope:** the wire protocol between two fed-modules over the WAN: Noise IK session establishment, catalog exchange, tool-call forwarding (tool + management surfaces), the at-most-once effect ledger, keepalive/partition.
 
@@ -73,7 +73,7 @@ Binds the outer protocol identity + version into the handshake hash: a peer spea
 
 - Noise transport nonces give per-message anti-replay within a session; sessions never resume — every (re)connect is a full handshake with fresh ephemerals, so cross-session replay is structurally impossible.
 - **Rekey = new session.** The dialer initiates a fresh handshake when a session reaches **2^32 transport messages sent** or **24 h age**, whichever first. Make-before-break: new session established → the old session enters **draining**, the new session is **primary**.
-- **Session states (normative).** At most one session per peer key is *primary*; a *draining* session MAY carry only: `keepalive`, `bye`, and `call`/`call_frame`/`call_cancel` frames for effects **already admitted on that session**. All other traffic (new calls, `catalog`, `hello`) belongs to the primary. A frame outside a draining session's allowance, or a `call_frame` for an effect that was admitted on a different session, is a protocol violation (§12). In-flight effects always settle on the session they started on. A draining session closes when its effects settle or after ≤ 60 s, whichever first, with `bye {code:"fed_rekey"}`.
+- **Session states (normative).** At most one session per peer key is *primary*; a *draining* session MAY carry only: `keepalive`, `bye`, and `call`/`call_frame`/`call_cancel` frames for effects **already admitted on that session**. All other traffic (new calls, `catalog`, `hello`) belongs to the primary. A frame outside a draining session's allowance, or a `call_frame` for an effect that was admitted on a different session, is a protocol violation (§12). In-flight effects settle their WIRE terminal on the session they started on; if that session dies first, a LEDGERED effect's local dispatch continues per §8.7/§9 (permit and outcome-persistence survive the session — only wire delivery is lost, and reconciliation serves the truth). A draining session closes when its effects settle or after ≤ 60 s, whichever first, with `bye {code:"fed_rekey"}`. The §8.7 execution budget is peer-static-key-scoped and shared across primary + draining + replacement sessions.
 - **Responder-side rekey pressure:** the message threshold is tracked per side on its own send counter. The responder cannot dial, so when *its* send counter reaches the threshold it sends `bye {code:"fed_rekey_needed"}`; the dialer treats that as a rekey trigger (establish replacement, then drain) rather than a failure.
 - A responder MUST tolerate **2** concurrent established sessions per pinned peer key (rekey overlap, simultaneous dial). A third concurrent handshake from the same key is refused (close after handshake, `bye {code:"fed_duplicate_session"}`).
 - Hard backstop: a session whose send nonce would exceed 2^48 is closed immediately (never approached if rekey works; fail-loud if it doesn't).
@@ -108,6 +108,7 @@ fed-frame:
 - The header is a JSON object with a required string field `"type"` (§5.0's depth cap is the nesting bound; `effect` is a nested object). Unknown **fields** in a known type are ignored (additive evolution). Unknown **types** are ignored entirely (§11 makes "unknown type that needed an answer" unreachable).
 - JSON over a binary sub-layer is deliberate: headers stay human-debuggable and weak-agent-parseable; bodies stay raw bytes (no base64 tax on tool payloads).
 - `header_len > 65536` or `body_len > negotiated cap` from an authenticated peer is a **protocol violation** (§12): both caps are known to the sender, so an oversize declaration is never legitimate. The receiver MUST NOT buffer past either cap.
+- **Type-dependent body cap (r6):** after parsing a `catalog` header and before allocating or buffering its body, the effective cap is `min(negotiated max_body_bytes, 1_048_576)` (§7.2 Class A) — a `catalog` frame declaring more is the same §12 violation, and the catalog-specific cap also bounds its incomplete-frame allocation. The smaller negotiated cap always wins; both values are known to the sender, so an over-cap catalog declaration is never legitimate.
 - Body content depends on type: JSON for `catalog`, opaque relay bytes for `call`/`call_frame`, empty otherwise (a nonzero `body_len` on a bodyless type is a protocol violation).
 
 ### 5.0 Strict JSON (normative for all fed-parsed JSON)
@@ -146,7 +147,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   "versions": [1],                 // inner protocol versions supported
   "features": [],                  // capability strings; v1 baseline = []
   "max_body_bytes": 16777216,      // largest fed-frame body this side will accept
-  "max_in_flight": 64,             // concurrent inbound calls this side will serve
+  "max_in_flight": 64,             // peer-wide serving execution permits (§8.7, incl. ledgered post-advisory dispatch)
   "keepalive_interval_ms": 15000,  // this side's own send cadence when idle
   "incarnation": "6f0a…-uuid",     // origin incarnation (§8.2)
   "ledger_epoch": "9b1d…-uuid",     // REQUIRED: this side's serving-ledger epoch (§8.8)
@@ -207,12 +208,57 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 - **Before send (serving side of the future calls):** the snapshot contains **only** surfaces present in the profile's exposure allowlist for that peer — tools on the `tool` axis, management operations on the `operation` axis (r4) — and only modules with ≥ 1 exposed surface entry. An unverified peer's allowlist is defined as empty, so it receives an empty snapshot until the operator confirms it. The unexposed surface is not merely refused at call time; it is **invisible**.
 - **Role fidelity (r4):** the re-exported subc manifest advertises exactly the surface kinds that survived filtering — ToolProvider iff any tools, ManagementSurface iff any operations. It never advertises a role the filter emptied, and never advertises capabilities the relay cannot honor (`emits_push` is always `false` in v1: the relay drops non-terminal push frames, §8.5).
 - **Before typed decode (receiving side):** the body is handled as a **raw JSON document** (design §6.5). The receiver filters and translates — drops unknown fields, unknown `execution_mode`/`concurrency` values (dropping the whole tool / module respectively), tools with non-string names, module ids containing `:` — and only then constructs the typed local `ModuleManifest` it HELLOs into its subc. A newer peer's vocabulary cannot fail a closed-enum decode because the closed enums are only ever built from the filtered document.
-- **Catalog cardinality caps (r6, normative).** A re-exported catalog turns remote-influenced data into LOCAL provider registrations — the trust boundary where one peer could exhaust the local daemon. Per-peer caps bound this (per-peer, never daemon-global: a global ceiling would let one hostile peer starve other peers' legitimate re-exports). The caps are fixed protocol constants, not profile knobs:
-  - **modules per peer:** ≤ 64 surviving modules re-exported per peer.
-  - **tools per module:** ≤ 256 surviving tools; **operations per module:** ≤ 256 surviving operations.
-  - **translated-manifest bytes per peer:** ≤ 1 MiB, measured as the SUM of the exact serialized local `ModuleManifest` payloads this peer's re-export would register (NOT the raw catalog body — the local manifest adds the `fed:<fp>:` prefix, trust/binding fields, and role structure). A distinct 1 MiB cap ALSO applies to the raw `catalog` frame body and is enforced at frame assembly (§5) BEFORE the body is buffered, since strict-JSON parsing is DOM-first and the body bound is the only bound on parse allocation.
-  - Caps count SURVIVORS (entries that pass the drop-filter above), so a peer is never penalized for future-vocabulary entries the receiver legitimately drops.
-  - **Failure is whole-snapshot rejection, fail-closed:** a snapshot exceeding any cap is refused in full (never truncated — truncation makes routing order-dependent and attacker-selectable), which closes the session as a protocol violation (§12) and withdraws that peer's existing re-exports until a compliant snapshot arrives. Because the caps are NORMATIVE, a compliant SENDER MUST suppress its own over-cap snapshot (never emit one), so a well-behaved peer never trips the receiver limit; only a misbehaving/compromised peer does, and losing its re-exports is the intended fail-closed outcome. This is a bounded structured log + health event + protocol `bye`, NOT an effect-ledger entry (the catalog has no ledger row).
+- **Catalog cardinality caps (r6).** A re-exported catalog turns remote-influenced data into LOCAL provider registrations — the trust boundary where one peer could exhaust the local daemon. The caps split into two classes with DIFFERENT obligations, because a sender can only be held to what it can compute:
+  - **Class A — normative wire caps (sender-computable, fixed protocol constants):**
+    ≤ **64** surviving modules per peer; ≤ **256** surviving tools per module;
+    ≤ **256** surviving operations per module; raw `catalog` frame body ≤
+    **1 MiB** = `min(negotiated max_body_bytes, 1_048_576)` — the smaller
+    negotiated cap always wins — enforced at frame assembly (§5) after the
+    `catalog` header is parsed and BEFORE any body byte is buffered (strict-JSON
+    parsing is DOM-first; the body bound is the only bound on parse allocation,
+    and it also governs the incomplete-frame allocation for catalog frames).
+    All Class-A quantities are computable by the sender from its own exposed
+    snapshot. A compliant sender MUST NOT emit a snapshot exceeding any of them
+    (see sender suppression below). A received violation is a §12 protocol
+    violation: whole-snapshot rejection (never truncation — truncation makes
+    routing order-dependent and attacker-selectable), session close via the
+    existing session-loss teardown, and that peer's existing re-exports are
+    withdrawn and remain absent until a later established session delivers a
+    compliant snapshot.
+  - **Class B — receiver-local resource guards (NOT sender obligations):** the
+    aggregate translated-manifest size this receiver would register for the peer
+    (bounded by local implementation budget), and any cross-peer aggregate
+    re-export budget the receiver maintains. These depend on receiver-local
+    serialization (the `fed:<fp>:` prefix, locally-stamped trust/binding fields)
+    that a sender CANNOT compute, so exceeding them is NEVER attributed as peer
+    protocol violation: the receiver refuses the snapshot as a local-resource
+    refusal (stable health reason + bounded structured log, no §12 violation,
+    incumbents preserved for cross-peer budgets), and MAY keep the session open.
+    A compliant peer within all Class-A caps will not trip Class-B guards under
+    the receiver's documented budgets; if it does, that is the receiver's
+    capacity story, not the peer's fault.
+  - Caps count SURVIVORS (entries that pass the drop-filter above), so a peer is
+    never penalized for future-vocabulary entries the receiver legitimately drops.
+  - **Atomic validation:** strict parse, filtering, every Class-A check, and the
+    Class-B preflight complete BEFORE the receiver advances its last-applied
+    generation or mutates ANY provider state — a rejected snapshot leaves prior
+    re-exports and generation untouched (they are then withdrawn by the session
+    close, not by partial application). Cap validation runs BEFORE any
+    stale-generation freshness discard, so an over-cap snapshot is a violation
+    regardless of its generation.
+  - **Serialized processing:** at most ONE catalog body per peer may be assembled,
+    queued, or parsed at a time (transport backpressure applies) — the 1 MiB body
+    cap bounds one document, and serialization is what prevents a peer from
+    stacking transient parse peaks with back-to-back snapshots.
+  - **Sender suppression (the Class-A MUST, made concrete):** a sender whose own
+    exposed snapshot would exceed a Class-A cap MUST NOT send it. On entering the
+    over-cap state (and on each session establishment while it persists) it sends
+    a fresh-generation EMPTY snapshot instead — withdrawing its prior exposure,
+    honest and wire-legal — and surfaces a stable local health reason naming the
+    dimension, observed value, and limit. When the exposure fits again, the next
+    full snapshot resumes normally. No new wire error is introduced.
+  - This is observability + refusal, NOT an effect-ledger entry (the catalog has
+    no ledger row).
 
 ### 7.3 Local re-export (behavioral requirements on the receiver)
 
@@ -308,23 +354,54 @@ For LEDGERED calls (§8.8), cancel/deadline arms never abandon a dispatch that m
 
 ### 8.7 In-flight limits
 
-- `max_in_flight` bounds concurrent serving **execution**, per peer — not merely
-  admission decisions. The serving side reserves one execution slot BEFORE the
-  durable `admitted` row write and dispatch, and HOLDS it until the local dispatch
-  reaches its own terminal or its `ledger_dispatch_max` hard bound (§8.8). For a
-  ledgered mutating call this matters: a `fed_deadline`/`fed_cancelled`/`fed_shutdown`
-  advisory does NOT free the slot, because §8.8 keeps the local dispatch RUNNING to
-  its truth past the advisory — the slot tracks that real execution, not the
-  origin's patience. So `max_in_flight` is the true ceiling on simultaneous local
-  work a peer can cause, including post-deadline background execution.
+`max_in_flight` bounds concurrent serving **execution** per peer — the count of
+fed-owned local dispatches the serving side is actively running for that peer, not
+merely admission decisions. Precisely:
+
+- **One execution budget per authenticated peer static pubkey, shared across
+  sessions.** Like the §8.8 ledger, the budget is keyed by the peer's static key,
+  NOT by session: primary, draining, replacement, and reconnected sessions for the
+  same peer draw from ONE budget. The permit is owned by the **dispatch**, not the
+  session — so a ledgered dispatch that outlives its origin session (§8.8 keeps it
+  running to its truth) keeps holding its permit until it terminates, and a
+  reconnected session sees that capacity as consumed. Session teardown detaches
+  wire delivery but MUST NOT destroy a live dispatch or release its permit before
+  the dispatch's terminal or bound (see §3.5, §9).
+- **Slot acquisition sits at a fixed point in the §8.8 admission order:** AFTER the
+  zero-dispatch checks (dedup-replay, expired-floor, fence, quota, exposure,
+  body/surface validation) and BEFORE the durable `admitted` row write and
+  dispatch. A dedup-replay, an expired/fenced/quota/exposure refusal, or any
+  zero-dispatch answer acquires NO slot (they never dispatch, so they consume no
+  execution capacity). The pure/non-effects-v1 duplicate-ring path acquires a slot
+  the same way, immediately before its dispatch.
+- **Permit lifetime by call class:**
+  - *Non-ledgered (pure) call:* the permit is held from acquisition until the
+    local dispatch reaches an observed module terminal OR is abandoned per the
+    §8.4 terminal-winner rule (deadline/cancel/shutdown). Released exactly once on
+    that resolution.
+  - *Ledgered mutating call:* the permit is held until the local dispatch reaches
+    its module terminal OR its `ledger_dispatch_max` hard bound (§8.8). A
+    `fed_deadline`/`fed_cancelled`/`fed_shutdown` advisory does NOT release it —
+    §8.8 keeps the dispatch RUNNING past the advisory, so the permit tracks that
+    real execution, not the origin's patience.
+  - Every pre-admission failure and every admitted-row-write failure MUST release
+    the permit exactly once (a permit held across a stuck fsync must not leak).
 - At capacity, an excess `call` is answered immediately with `fed_busy` (typed,
-  retryable-by-caller) BEFORE any durable admitted row is written and with zero
-  dispatch. The serving side MUST NOT wait for a slot (waiting just relocates the
-  queue) and MUST NOT force-cancel an older in-flight effect to make room (a
-  force-cancel cannot prove the local module stopped and manufactures orphan
-  ambiguity; and an admitted mutation cannot be un-admitted). The resulting
-  back-pressure is intentional and confined to the peer that consumed its own
-  capacity.
+  retryable-by-caller) with NO durable admitted row and zero dispatch. The serving
+  side MUST NOT wait for a slot (waiting just relocates the queue) and MUST NOT
+  force-cancel an older in-flight effect to make room (a force-cancel cannot prove
+  the local module stopped and manufactures orphan ambiguity; an admitted mutation
+  cannot be un-admitted). For a ledgered mutating call this `fed_busy` is
+  proof-of-non-execution — the origin durably settles the send-log row `not_sent`
+  before delivering the refusal to its local consumer (§8.5, §8.8); it is NOT one
+  of the four non-settling advisories.
+- **Scope precision:** the budget is a ceiling on concurrently OWNED/TRACKED fed
+  dispatches, not a literal bound on all module-internal work. At the
+  `ledger_dispatch_max` hard bound the serving side relays a best-effort loopback
+  CANCEL, releases the permit, and leaves the effect in the orphan set
+  (`ledger_complete:false` — the module MAY still be running); process-loss orphans
+  are the same class. These abandonment cases are explicit exceptions so an
+  implementer never holds a permit forever chasing a literal "all work" ceiling.
 - The origin side SHOULD apply the peer's advertised limit locally (refuse or queue
   at its own edge) so `fed_busy` is the exception, not the regulator.
 
@@ -348,12 +425,13 @@ Everything here applies ONLY to calls with `mutating:true` on sessions where bot
 2. **Expired:** seq ≤ the expired floor (and not a recorded hit) → `fed_outcome_expired`, zero dispatch, never a fabricated outcome. (The floor stands in for per-row tombstones: anything at or below it was either settled-and-pruned or fenced when the floor advanced; a floor answer is honest for both.)
 3. **Fence:** seq at-or-below the high-water mark → `fed_seq_fenced`, zero dispatch. (Unseen incarnation → fresh fence space; old-incarnation rows keep answering dedup until pruned.)
 4. **Quota:** over either per-peer ledger quota → `fed_ledger_full`, zero dispatch.
-5. **Admission row, then dispatch, then outcome row.** A durable `admitted` row is fsynced BEFORE local dispatch; the terminal outcome row is fsynced BEFORE the terminal `call_frame` is sent. Outcome-before-reply makes a clean ledger answer authoritative; admitted-before-dispatch makes the crash window enumerable — on serving restart, every `admitted`-without-outcome row joins the ORPHAN SET for its origin, and `effect_status` for exactly those effects answers `not_found` + `ledger_complete:false`. For every other in-epoch, in-retention effect the ledger's answer is complete: miss = proof of non-execution.
-6. **Retention:** a settled row lives until the origin's confirmed settlement watermark passes it plus a bounded grace (per-peer PROFILE knob `ledger_retention_grace_ms`, default 24 h); pruning advances the expired floor. Orphan-set entries are pruned by the same watermark rule (the origin advancing its settlement watermark past an orphaned seq declares it durably settled-as-ambiguous on the origin side — the serving side no longer owes an answer). **Retention is floor-bounded by the watermark co-definition:** a configured retention below the age of any unsettled effect would break reconciliation; the fed-module REFUSES such a configuration fail-loud at profile load/reload (never clamps silently), and pruning never removes a row the watermark has not passed regardless of the knob.
+5. **Execution slot (§8.7):** try-acquire one non-waiting execution permit from the per-peer-static-key budget. Failure → `fed_busy`, zero dispatch, no admitted row; the origin durably settles the send-log row `not_sent` (proof-of-non-execution). Every zero-dispatch check above (steps 1–4, exposure, validation) acquires NO permit — only this step, on the path that actually dispatches, does. The permit is owned by the dispatch and released only per the §8.7 lifetime rules.
+6. **Admission row, then dispatch, then outcome row.** A durable `admitted` row is fsynced BEFORE local dispatch; the terminal outcome row is fsynced BEFORE the terminal `call_frame` is sent. Outcome-before-reply makes a clean ledger answer authoritative; admitted-before-dispatch makes the crash window enumerable — on serving restart, every `admitted`-without-outcome row joins the ORPHAN SET for its origin, and `effect_status` for exactly those effects answers `not_found` + `ledger_complete:false`. For every other in-epoch, in-retention effect the ledger's answer is complete: miss = proof of non-execution.
+7. **Retention:** a settled row lives until the origin's confirmed settlement watermark passes it plus a bounded grace (per-peer PROFILE knob `ledger_retention_grace_ms`, default 24 h); pruning advances the expired floor. Orphan-set entries are pruned by the same watermark rule (the origin advancing its settlement watermark past an orphaned seq declares it durably settled-as-ambiguous on the origin side — the serving side no longer owes an answer). **Retention is floor-bounded by the watermark co-definition:** a configured retention below the age of any unsettled effect would break reconciliation; the fed-module REFUSES such a configuration fail-loud at profile load/reload (never clamps silently), and pruning never removes a row the watermark has not passed regardless of the knob.
 
 **NON-SETTLING control advisories.** On ledgered mutating effects, control-class terminals with code `fed_deadline`, `fed_cancelled`, `fed_shutdown`, or `fed_dispatch_ambiguous` are advisories: receipt MUST NOT settle the origin send-log or advance its confirmed watermark. Only `response` and a module-originated `error` (`module_error`) settle a ledgered effect. `fed_dispatch_ambiguous` is reserved for a serving side that cannot prove whether dispatch executed.
 
-**Ledgered deadline/cancel (settlement honesty).** For ledgered calls the §8.4 terminal-winner rule applies ONLY to the module-terminal arm: deadline expiry, cancel, and shutdown do NOT mint a recorded terminal (a `fed_deadline` recorded as THE outcome would be a fabricated certainty that dedup would then re-serve forever). Instead: the serving side keeps the dispatch running with a hard lifetime bound (`ledger_dispatch_max_ms`, profile knob, default 2× deadline_ms, cap 2 h); the origin classifies its own timeout locally as ambiguous (`fed_deadline` toward the consumer, effect id attached, NO ledger settlement implied). When the dispatch reaches its own terminal within the bound → outcome row fsynced as normal (a late `effect_status` then serves the truth). If the bound expires first → the dispatch is abandoned WITH a loopback CANCEL, the effect stays in the orphan set (`ledger_complete:false` — the module may or may not have mutated), and serving-side route/corr state is released. Cancel behaves identically (best-effort loopback CANCEL immediately, but settlement follows the same truth-only rule).
+**Ledgered deadline/cancel (settlement honesty).** For ledgered calls the §8.4 terminal-winner rule applies to WIRE DELIVERY ONLY: deadline expiry, cancel, and shutdown do NOT mint a recorded terminal (a `fed_deadline` recorded as THE outcome would be a fabricated certainty that dedup would then re-serve forever), and the advisory ends only the wire arm — the local dispatch keeps running. **A module terminal that arrives AFTER the advisory is NOT sent as a second `call_frame` (the winner already emitted), but it MUST be consumed, persisted to the outcome row, and used to release the §8.7 execution permit** — dropping it (a naive reading of §8.4 "later frames ignored") would make truth-persistence impossible and leak the permit. The hard lifetime bound is `ledger_dispatch_max_ms` (profile knob; default `2× default_deadline_ms`, cap 2 h — the fixed profile value per §13, NOT twice each call's own `deadline_ms`), measured from an absolute monotonic anchor at admitted-row commit. The origin classifies its own timeout locally as ambiguous (`fed_deadline` toward the consumer, effect id attached, NO ledger settlement implied). When the dispatch reaches its own terminal within the bound → outcome row fsynced as normal (a late `effect_status` then serves the truth). If the bound expires first → the dispatch is abandoned WITH a best-effort loopback CANCEL, the §8.7 permit is released, the effect stays in the orphan set (`ledger_complete:false` — the module may or may not have mutated), and serving-side route/corr state is released. Cancel behaves identically. **Cancel/deadline timing vs admission:** before a successful admitted-row fsync, a cancel/deadline may prevent dispatch entirely; after the admitted-row fsync it can NOT un-admit or suppress the dispatch (only stop the wire arm) — the mutation runs to its truth.
 
 **Confirmed settlement watermark.** `confirmed_watermark: {incarnation, seq}` on origin→serving `call` and `keepalive` headers, **destination-scoped**: "every ledgered mutating effect THIS origin sent to YOU with seq ≤ N in incarnation I has durable origin-side settlement — recorded, not_sent, or ambiguous — and I will never need your recorded body for any of them again." (seq is minted globally across peers; the watermark toward peer P covers only effects sent to P — gaps belonging to other peers are vacuously settled for P's purposes.) Keyed per (peer static pubkey, incarnation) at the receiver. Monotonic per incarnation; a regressed watermark is ignored (restart windows legitimately replay older values).
 
@@ -397,8 +475,8 @@ Settlement (any of recorded/not_sent/ambiguous) advances the origin's settlement
 - On staleness expiry, the local reaper is the **authoritative partition classifier** (design §6.2):
   1. Mark the peer partitioned; close the Noise session + TCP.
   2. **Origin duties:** close every loopback **provider** connection for that peer (`fed:<fp>:*`) — subc's connection-granular cleanup delivers deterministic route-GOODBYE to every local consumer; fail every in-flight outbound effect as outcome-unknown class.
-  3. **Serving duties:** send loopback CANCEL for every in-flight inbound effect, close the peer's loopback consumer routes, drop (effect↔corr) state.
-  4. If this side is the dialer: begin redial backoff (§2.1). On reconnect, hello + full catalog snapshots re-establish everything; effects never resume across sessions in phase 1 (phase-3 reconciliation is exactly the machinery that will).
+  3. **Serving duties:** for NON-ledgered in-flight inbound effects, send loopback CANCEL, close the peer's loopback consumer routes, drop (effect↔corr) state. **Ledgered dispatches are NOT cancelled by session loss (r6):** session teardown detaches wire delivery only — a live ledgered dispatch keeps running to its module terminal or `ledger_dispatch_max` bound, its outcome row is persisted as normal (a later `effect_status` serves the truth), and it retains its §8.7 execution permit until that resolution. The (effect↔corr) mapping for those dispatches survives the session.
+  4. If this side is the dialer: begin redial backoff (§2.1). On reconnect, hello + full catalog snapshots re-establish everything; unsettled ledgered effects resolve via §8.8 recovery reconciliation.
 - `bye` (`{"type":"bye","code":…,"message":…}`) is the graceful variant: receiver stops sending new calls, in-flight effects settle or fail with `fed_shutdown`, then teardown as above without the staleness wait.
 
 ## 10. Limits and DoS posture (consolidated)
@@ -408,7 +486,11 @@ Settlement (any of recorded/not_sent/ambiguous) advances the origin's settlement
 | outer record len | ≤ 65 535 hard | protocol constant |
 | fed-frame header | ≤ 65 536 hard | protocol constant |
 | fed-frame body | 16 MiB, profile knob, per-direction via hello | negotiated |
-| in-flight inbound calls per peer | 64, profile knob, via hello | negotiated |
+| `catalog` frame body (r6) | min(negotiated body cap, 1 MiB), enforced pre-buffer | protocol constant (§5, §7.2) |
+| serving execution permits per peer (r6) | 64, profile knob, via hello — held through ledgered post-advisory dispatch | negotiated (§8.7) |
+| re-exported modules per peer (r6) | ≤ 64 surviving | protocol constant (§7.2 Class A) |
+| tools / operations per re-exported module (r6) | ≤ 256 / ≤ 256 surviving | protocol constant (§7.2 Class A) |
+| catalog processing concurrency per peer (r6) | 1 body assembled/parsed at a time | receiver (§7.2) |
 | handshake timeout | 10 s | constant |
 | msg1 rate limit | 6/min, burst 12 per source IP | responder |
 | concurrent half-open handshakes | 32 global | responder |
@@ -430,7 +512,7 @@ Post-auth resource protection is per-peer and typed (`fed_busy`, `fed_body_too_l
 
 ## 12. Protocol violations (post-auth)
 
-A violation from an **authenticated** peer (oversize declared lengths, non-hello first frame, frames before negotiation, nonzero body on a bodyless type, §5.0 strict-JSON or header-schema failure, duplicate module/tool ids in a catalog, traffic outside a draining session's allowance, frame-assembly budget/buffer-cap breach) is handled fail-loud: best-effort `bye {code:"fed_protocol_violation", message:<what>}`, close session, log (within I4 limits). In-flight effects fail as session loss (§9). Violations are never silently tolerated — an authenticated peer sending garbage is a bug or a compromise, and both must surface. (A duplicate `effect` on a `call` is the one deliberate exception: it gets the typed per-call refusal `fed_duplicate_effect` (§8.2) rather than a session close, because the session's other in-flight effects are innocent.)
+A violation from an **authenticated** peer (oversize declared lengths — including a `catalog` body over the r6 type-dependent cap, non-hello first frame, frames before negotiation, nonzero body on a bodyless type, §5.0 strict-JSON or header-schema failure, duplicate module/tool ids in a catalog, a catalog exceeding a §7.2 Class-A cardinality cap, traffic outside a draining session's allowance, frame-assembly budget/buffer-cap breach) is handled fail-loud: best-effort `bye {code:"fed_protocol_violation", message:<what>}`, close session, log (within I4 limits). In-flight effects fail as session loss (§9). Violations are never silently tolerated — an authenticated peer sending garbage is a bug or a compromise, and both must surface. (A duplicate `effect` on a `call` is the one deliberate exception: it gets the typed per-call refusal `fed_duplicate_effect` (§8.2) rather than a session close, because the session's other in-flight effects are innocent.)
 
 ## 13. Profile v1.5 (the config this protocol reads)
 
@@ -545,6 +627,13 @@ Vectors 4–9 require deterministic fault-injection hooks in the fed-module (tes
 9. **Recovery owns settlement:** a retained outbound waiter receives the reconciliation verdict (recorded/not_sent/ambiguous) directly; it never times out into a spurious outcome-unknown after recovery settled its row.
 10. **Reclassification:** a catalog refresh flipping a tool or management operation pure↔mutating forces provider re-registration (fresh modes); the next call classifies under the NEW mode — including a mixed module whose only change is a management-operation kind.
 11. **Tombstone fail-closed:** a tombstone whose durable append fails still refuses the peer (before, during, and after peer-runtime creation); the append retries to durability; startup replays credential tombstones before the WAN listener binds.
+12. **Dedup at capacity (r6 §8.7):** with the execution budget exhausted, a retry of an already-RECORDED effect is answered its recorded terminal (dedup replay), NEVER `fed_busy` — zero-dispatch answers acquire no permit.
+13. **Cross-session execution accounting (r6 §8.7):** fill the budget with short-deadline ledgered calls, replace the session (rekey or reconnect); the new session is answered `fed_busy` until the old dispatches reach terminal or bound — permits follow the dispatch, not the session.
+14. **Permit release at bound (r6 §8.7):** a ledgered dispatch reaching `ledger_dispatch_max` releases its permit (orphan-set entry, best-effort CANCEL); a subsequent call acquires it. A post-advisory module terminal is persisted and releases the permit without a second wire frame.
+15. **`fed_busy` settles not_sent (r6 §8.7):** a mutating call refused `fed_busy` durably settles the origin send-log row `not_sent` before the consumer sees the refusal; the mutating lane does not stay blocked awaiting reconciliation.
+16. **Catalog caps (r6 §7.2):** 64 surviving modules / 256 surviving tools / 256 surviving ops pass; N+1 in any dimension is whole-snapshot-rejected with prior provider state untouched before the close. Survivor counting: a snapshot over the raw count but under the cap after drop-filtering passes.
+17. **Catalog body cap (r6 §5/§7.2):** a `catalog` frame declaring body_len = 1 MiB + 1 (or over a smaller negotiated cap) is rejected at assembly BEFORE body buffering; a 2 MiB catalog under a 16 MiB negotiated cap is a §12 violation on an r6 receiver.
+18. **Sender suppression (r6 §7.2):** a sender whose exposure exceeds a Class-A cap emits a fresh-generation EMPTY snapshot (withdrawing exposure) plus a local health reason — never the over-cap snapshot, never silence that leaves a stale snapshot live.
 
 ## 15. Wire examples (non-normative)
 
