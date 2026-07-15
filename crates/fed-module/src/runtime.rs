@@ -4291,6 +4291,12 @@ struct OutboundTerminal {
     body_omitted: bool,
 }
 
+enum LedgeredTerminalDisposition {
+    Recorded,
+    NotSent,
+    Ambiguous,
+}
+
 enum OutboundReply {
     Terminal(OutboundTerminal),
     Recovery(RecoverySettlement),
@@ -6204,6 +6210,46 @@ impl ReexportHandler {
         .then(|| (error.code, error.message))
     }
 
+    fn ledgered_terminal_disposition(
+        effect: &EffectRef,
+        terminal: &OutboundTerminal,
+    ) -> LedgeredTerminalDisposition {
+        if terminal.kind != CallFrameKind::Error {
+            return LedgeredTerminalDisposition::Recorded;
+        }
+        let error = match serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body) {
+            Ok(error) => error,
+            Err(error) => {
+                log::warn!(
+                    "peer returned an undecodable error terminal for ledgered effect {}:{}; settling ambiguous: {error}",
+                    effect.incarnation,
+                    effect.seq
+                );
+                return LedgeredTerminalDisposition::Ambiguous;
+            }
+        };
+        match error.code.as_str() {
+            "fed_body_too_large" => LedgeredTerminalDisposition::Recorded,
+            "fed_not_exposed"
+            | "fed_unknown_module"
+            | "fed_bad_call"
+            | "fed_busy"
+            | "fed_ledger_full"
+            | "fed_target_unavailable"
+            | "fed_internal" => LedgeredTerminalDisposition::NotSent,
+            "fed_seq_fenced" | "fed_outcome_expired" => LedgeredTerminalDisposition::Ambiguous,
+            code if !code.starts_with("fed_") => LedgeredTerminalDisposition::Recorded,
+            code => {
+                log::warn!(
+                    "peer returned unrecognized federation error terminal {code} for ledgered effect {}:{}; settling ambiguous",
+                    effect.incarnation,
+                    effect.seq
+                );
+                LedgeredTerminalDisposition::Ambiguous
+            }
+        }
+    }
+
     async fn settle_terminal(
         &self,
         effect: &EffectRef,
@@ -6222,10 +6268,19 @@ impl ReexportHandler {
         self.store
             .fault_hooks()
             .check(FaultPoint::AfterTerminalBeforeSettle);
-        match self
-            .store
-            .send_log_settle(effect, terminal.kind.as_str(), &terminal.body)
-        {
+        let transition = match Self::ledgered_terminal_disposition(effect, terminal) {
+            LedgeredTerminalDisposition::Recorded => {
+                self.store
+                    .send_log_settle(effect, terminal.kind.as_str(), &terminal.body)
+            }
+            LedgeredTerminalDisposition::NotSent => {
+                self.store.send_log_settle_state(effect, "not_sent")
+            }
+            LedgeredTerminalDisposition::Ambiguous => {
+                self.store.send_log_settle_state(effect, "ambiguous")
+            }
+        };
+        match transition {
             Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => {}
             Ok(SettlementTransition::Conflict) => {
                 guard.handoff("durable terminal conflicted with an existing settlement");
@@ -9535,6 +9590,33 @@ mod tests {
         (effect, mutating, confirmed_watermark)
     }
 
+    async fn run_ledgered_error_terminal(
+        code: &str,
+    ) -> (Harness, EffectRef, subc_client_rs::HandlerOutcome, Vec<u8>) {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        let (effect, mutating, _) =
+            take_call(harness.next_peer_frame(Duration::from_secs(1)).await);
+        assert_eq!(mutating, Some(true));
+        let body = serde_json::to_vec(&subc_protocol::ErrorBody {
+            code: code.to_string(),
+            message: format!("{code} test terminal"),
+        })
+        .unwrap();
+        harness.send_terminal(&effect, "error", body.clone()).await;
+        let outcome = timeout(Duration::from_secs(2), task)
+            .await
+            .expect("ledgered terminal should complete the local call")
+            .unwrap();
+        (harness, effect, outcome, body)
+    }
+
     #[test]
     fn effect_status_answer_maps_ledger_outcomes_and_body_caps() {
         let dir = temp_dir("effect-status-answer");
@@ -10544,6 +10626,138 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "intent");
         harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn ledger_full_terminal_settles_not_sent_and_advances_watermark() {
+        let (mut harness, effect, outcome, _) =
+            run_ledgered_error_terminal("fed_ledger_full").await;
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_ledger_full"
+        ));
+        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        assert_eq!(row.state, "not_sent");
+        assert_eq!(row.outcome_kind, None);
+        assert_eq!(row.outcome_body, None);
+        assert_eq!(
+            harness
+                .store
+                .send_log_settled_watermark(&harness.peer_fp)
+                .unwrap(),
+            Some(effect.clone())
+        );
+        assert!(harness.admission.obligations_clear());
+
+        let keepalive = harness.next_peer_frame(Duration::from_secs(2)).await;
+        assert_eq!(
+            keepalive.header,
+            FedHeader::Keepalive {
+                confirmed_watermark: Some(effect)
+            }
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn proof_of_nonexecution_terminals_settle_not_sent() {
+        for code in ["fed_not_exposed", "fed_busy", "fed_internal"] {
+            let (harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
+            assert!(matches!(
+                outcome,
+                subc_client_rs::HandlerOutcome::Error { code: ref outcome_code, .. }
+                    if outcome_code == code
+            ));
+            let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+            assert_eq!(row.state, "not_sent", "wrong disposition for {code}");
+            assert_eq!(row.outcome_kind, None);
+            assert_eq!(row.outcome_body, None);
+            assert!(harness.admission.obligations_clear());
+            harness.cleanup();
+        }
+    }
+
+    #[tokio::test]
+    async fn fenced_and_expired_terminals_settle_ambiguous() {
+        for code in ["fed_seq_fenced", "fed_outcome_expired"] {
+            let (harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
+            assert!(matches!(
+                outcome,
+                subc_client_rs::HandlerOutcome::Error { code: ref outcome_code, .. }
+                    if outcome_code == code
+            ));
+            let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+            assert_eq!(row.state, "ambiguous", "wrong disposition for {code}");
+            assert_eq!(row.outcome_kind, None);
+            assert_eq!(row.outcome_body, None);
+            assert!(harness.admission.obligations_clear());
+            harness.cleanup();
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_federation_error_terminal_fails_toward_ambiguous() {
+        let (harness, effect, outcome, _) = run_ledgered_error_terminal("fed_future_code").await;
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_future_code"
+        ));
+        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        assert_eq!(row.state, "ambiguous");
+        assert_eq!(row.outcome_kind, None);
+        assert_eq!(row.outcome_body, None);
+        assert!(harness.admission.obligations_clear());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn body_cap_substitution_and_module_errors_stay_recorded() {
+        for code in ["fed_body_too_large", "tool_failed"] {
+            let (harness, effect, outcome, body) = run_ledgered_error_terminal(code).await;
+            assert!(matches!(
+                outcome,
+                subc_client_rs::HandlerOutcome::Error { code: ref outcome_code, .. }
+                    if outcome_code == code
+            ));
+            let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+            assert_eq!(row.state, "recorded", "wrong disposition for {code}");
+            assert_eq!(row.outcome_kind.as_deref(), Some("error"));
+            assert_eq!(row.outcome_body.as_deref(), Some(body.as_slice()));
+            assert!(harness.admission.obligations_clear());
+            harness.cleanup();
+        }
+    }
+
+    #[tokio::test]
+    async fn control_advisories_remain_unsettled_for_reconciliation() {
+        for code in [
+            "fed_deadline",
+            "fed_cancelled",
+            "fed_shutdown",
+            "fed_dispatch_ambiguous",
+        ] {
+            let (harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
+            assert!(matches!(
+                outcome,
+                subc_client_rs::HandlerOutcome::Error { code: ref outcome_code, .. }
+                    if outcome_code == code
+            ));
+            assert_eq!(
+                harness.store.send_log_get(&effect).unwrap().unwrap().state,
+                "sent",
+                "advisory {code} must remain unsettled"
+            );
+            assert!(matches!(
+                harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned")
+                    .gate,
+                MutationGateState::Closed(_)
+            ));
+            harness.cleanup();
+        }
     }
 
     #[tokio::test]
