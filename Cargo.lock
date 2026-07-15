@@ -1633,7 +1633,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "subc-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cortexkit-paths",
  "fs4",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
