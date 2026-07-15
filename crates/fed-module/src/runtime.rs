@@ -67,7 +67,10 @@ use crate::{
         pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
         RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
     },
-    reexport::{reexport_manifest, reexportable},
+    reexport::{
+        reexport_manifest, reexportable, translated_manifest_bytes, validate_class_a,
+        CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
+    },
     store::{FedStore, LedgerAnswer, SendLogRow, SentTransition, SettlementTransition},
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, PeerDispatch},
 };
@@ -126,6 +129,7 @@ pub struct Shared {
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
+    catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 impl Default for HealthState {
@@ -133,6 +137,7 @@ impl Default for HealthState {
         Self {
             peers: std::sync::Mutex::new(HashMap::new()),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
+            catalog_modules: std::sync::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -164,6 +169,8 @@ pub struct PeerHealthEntry {
     pub gate_closed_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poisoned_ledger_epoch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_refusal_reason: Option<String>,
 }
 
 impl HealthState {
@@ -200,6 +207,9 @@ impl HealthState {
         let poisoned_ledger_epoch = peers
             .get(peer_name)
             .and_then(|entry| entry.poisoned_ledger_epoch.clone());
+        let catalog_refusal_reason = peers
+            .get(peer_name)
+            .and_then(|entry| entry.catalog_refusal_reason.clone());
         let gate_closed = tunnel != "established";
         peers.insert(
             peer_name.to_string(),
@@ -207,6 +217,7 @@ impl HealthState {
                 gate_closed_reason: gate_closed.then(|| tunnel.clone()),
                 gate_closed,
                 poisoned_ledger_epoch,
+                catalog_refusal_reason,
                 tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
@@ -242,6 +253,60 @@ impl HealthState {
         }
     }
 
+    fn set_catalog_refusal(&self, peer_name: &str, reason: Option<String>) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.catalog_refusal_reason = reason;
+        }
+    }
+
+    fn reserve_catalog_modules(
+        self: &Arc<Self>,
+        peer_fp: &str,
+        candidate_modules: usize,
+    ) -> Result<CatalogReservation, CatalogCapViolation> {
+        let mut modules = self
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let previous = modules.get(peer_fp).copied();
+        let current_total: usize = modules.values().copied().sum();
+        let observed = current_total
+            .saturating_sub(previous.unwrap_or(0))
+            .saturating_add(candidate_modules);
+        if observed > CLASS_B_TOTAL_MODULES {
+            return Err(CatalogCapViolation {
+                dimension: "total_modules",
+                observed,
+                limit: CLASS_B_TOTAL_MODULES,
+            });
+        }
+        modules.insert(peer_fp.to_string(), candidate_modules);
+        Ok(CatalogReservation {
+            health: Arc::clone(self),
+            peer_fp: peer_fp.to_string(),
+            previous,
+            committed: false,
+        })
+    }
+
+    fn release_catalog_modules(&self, peer_fp: &str) {
+        self.catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(peer_fp);
+    }
+
+    #[cfg(test)]
+    fn catalog_module_total(&self) -> usize {
+        self.catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .copied()
+            .sum()
+    }
+
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
         *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner()) = status;
     }
@@ -264,6 +329,47 @@ impl HealthState {
             .count();
         let degraded = peers.values().any(|p| p.tunnel != "established");
         (total > 0 && available == 0, degraded)
+    }
+}
+
+struct CatalogReservation {
+    health: Arc<HealthState>,
+    peer_fp: String,
+    previous: Option<usize>,
+    committed: bool,
+}
+
+impl CatalogReservation {
+    fn commit(mut self, actual_modules: usize) {
+        let mut modules = self
+            .health
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if actual_modules == 0 {
+            modules.remove(&self.peer_fp);
+        } else {
+            modules.insert(self.peer_fp.clone(), actual_modules);
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for CatalogReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut modules = self
+            .health
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = self.previous {
+            modules.insert(self.peer_fp.clone(), previous);
+        } else {
+            modules.remove(&self.peer_fp);
+        }
     }
 }
 
@@ -2502,6 +2608,7 @@ struct PeerLink {
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
     providers: StdMutex<Option<ProviderSet>>,
+    catalog_processing: Arc<Mutex<()>>,
     recovery_lock: Arc<Mutex<()>>,
 }
 
@@ -2529,6 +2636,7 @@ impl PeerLink {
             outbound,
             pending_status: pending_status_queries(),
             providers: StdMutex::new(Some(providers)),
+            catalog_processing: Arc::new(Mutex::new(())),
             recovery_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -2613,6 +2721,17 @@ impl PeerLink {
                 .load(std::sync::atomic::Ordering::Relaxed);
         });
         attempts
+    }
+
+    async fn process_catalog(&self, generation: u64, body: &[u8]) -> Result<(), String> {
+        let _peer_parse = self.catalog_processing.lock().await;
+        // TODO: Limit concurrent catalog parsing process-wide to prevent memory
+        // exhaustion once frame assembly supports shared credit tracking
+        // (fed-wire §7.2; docs/design/f4-catalog-cardinality-bounds.md).
+        let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
+        validate_class_a(&modules).map_err(|error| error.to_string())?;
+        self.reconcile_providers(generation, modules).await;
+        Ok(())
     }
 
     async fn reconcile_providers(&self, generation: u64, modules: Vec<RemoteModule>) {
@@ -4658,15 +4777,12 @@ impl PeerSession {
                     body_omitted,
                 }));
             }
-            FedHeader::Catalog { generation } => match translate_snapshot(&frame.body) {
-                Ok(modules) => {
-                    self.link.reconcile_providers(generation, modules).await;
-                }
-                Err(e) => {
-                    log::warn!("peer snapshot rejected: {e}");
+            FedHeader::Catalog { generation } => {
+                if let Err(error) = self.link.process_catalog(generation, &frame.body).await {
+                    log::warn!("peer snapshot rejected: {error}");
                     let _ = self.handle.bye("fed_protocol_violation").await;
                 }
-            },
+            }
             FedHeader::EffectStatus { effect } => {
                 self.on_effect_status(effect).await;
             }
@@ -5069,6 +5185,45 @@ impl ProviderSet {
             .filter(|module| reexportable(self.peer_verified, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
+        let manifest_bytes =
+            match translated_manifest_bytes(&self.fingerprint, incoming.values().copied()) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    log::error!(
+                        "translated manifest serialization failed for peer {}: {error}",
+                        self.fingerprint
+                    );
+                    usize::MAX
+                }
+            };
+        if manifest_bytes > CLASS_B_MANIFEST_BYTES_PER_PEER {
+            let violation = CatalogCapViolation {
+                dimension: "translated_manifest_bytes",
+                observed: manifest_bytes,
+                limit: CLASS_B_MANIFEST_BYTES_PER_PEER,
+            };
+            let reason = format!("catalog_local_refusal:{violation}");
+            self.shared
+                .health
+                .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
+            log::warn!("peer {} catalog locally refused: {reason}", self.peer_name);
+            return;
+        }
+        let catalog_reservation = match self
+            .shared
+            .health
+            .reserve_catalog_modules(&self.fingerprint, incoming.len())
+        {
+            Ok(reservation) => reservation,
+            Err(violation) => {
+                let reason = format!("catalog_local_refusal:{violation}");
+                self.shared
+                    .health
+                    .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
+                log::warn!("peer {} catalog locally refused: {reason}", self.peer_name);
+                return;
+            }
+        };
 
         // Removed modules → GOODBYE (drop the provider connection).
         let removed: Vec<String> = self
@@ -5177,6 +5332,10 @@ impl ProviderSet {
                 }
             }
         }
+        catalog_reservation.commit(self.providers.len());
+        self.shared
+            .health
+            .set_catalog_refusal(&self.peer_name, None);
         if reconciliation_succeeded {
             self.last_applied_generation = Some(generation);
         }
@@ -5331,6 +5490,9 @@ impl ProviderSet {
             );
         }
         self.last_applied_generation = None;
+        self.shared
+            .health
+            .release_catalog_modules(&self.fingerprint);
     }
 }
 
@@ -6855,6 +7017,14 @@ mod tests {
                 30_000,
             );
             let frame = encode_frame(&header, &call_body("mutate"));
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
+        }
+
+        async fn send_catalog(&mut self, generation: u64, body: Vec<u8>) {
+            let frame = encode_frame(&catalog_header(generation), &body);
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
                 .await
@@ -9278,6 +9448,159 @@ mod tests {
             }],
             management: None,
         }
+    }
+
+    fn provider_catalog_body(modules: Vec<serde_json::Value>) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "modules": modules })).unwrap()
+    }
+
+    fn provider_catalog_module(module_id: String, schema: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "module_id": module_id,
+            "module_version": "1",
+            "concurrency": "serial",
+            "tools": [{
+                "name": "read",
+                "execution_mode": "pure",
+                "schema": schema,
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn class_a_rejects_the_whole_catalog_before_provider_mutation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let incumbent = provider_catalog_body(vec![provider_catalog_module(
+            "incumbent".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(1, &incumbent).await.unwrap();
+        assert_eq!(link.provider_registration_attempts(), 1);
+
+        let oversized = provider_catalog_body(
+            (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+                .map(|index| {
+                    provider_catalog_module(
+                        format!("candidate-{index}"),
+                        serde_json::json!({"type": "object"}),
+                    )
+                })
+                .collect(),
+        );
+        let error = link.process_catalog(1, &oversized).await.unwrap_err();
+        assert!(error.contains("modules_per_peer"));
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(1));
+            assert!(providers.providers.contains_key("incumbent"));
+            assert_eq!(providers.providers.len(), 1);
+        });
+        assert_eq!(
+            link.provider_registration_attempts(),
+            1,
+            "a Class A violation must not apply a truncated candidate"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn class_a_catalog_cap_sends_protocol_violation_bye() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let session_task = tokio::spawn(session.run(events));
+        let oversized = provider_catalog_body(
+            (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+                .map(|index| {
+                    provider_catalog_module(
+                        format!("candidate-{index}"),
+                        serde_json::json!({"type": "object"}),
+                    )
+                })
+                .collect(),
+        );
+        harness.send_catalog(1, oversized).await;
+
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
+        ));
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("protocol violation did not close the peer session")
+            .unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn class_b_refusal_preserves_incumbent_providers() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let incumbent = provider_catalog_body(vec![provider_catalog_module(
+            "incumbent".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(1, &incumbent).await.unwrap();
+        assert_eq!(harness.health.catalog_module_total(), 1);
+
+        let oversized_manifest = provider_catalog_body(vec![provider_catalog_module(
+            "replacement".to_string(),
+            serde_json::json!({
+                "type": "object",
+                "padding": "x".repeat(CLASS_B_MANIFEST_BYTES_PER_PEER),
+            }),
+        )]);
+        link.process_catalog(2, &oversized_manifest).await.unwrap();
+
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(1));
+            assert!(providers.providers.contains_key("incumbent"));
+            assert_eq!(providers.providers.len(), 1);
+        });
+        assert_eq!(link.provider_registration_attempts(), 1);
+        assert_eq!(harness.health.catalog_module_total(), 1);
+        let snapshot = harness.health.snapshot();
+        let reason = snapshot["peers"]["peer"]["catalog_refusal_reason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("dimension"), "reason was {reason}");
+        assert!(reason.contains("translated_manifest_bytes"));
+        assert!(reason.contains("observed="));
+        assert!(reason.contains("limit=1048576"));
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[test]
+    fn class_b_total_cap_preflight_never_evicts_incumbents() {
+        let health = Arc::new(HealthState::default());
+        for index in 0..8 {
+            health
+                .reserve_catalog_modules(&format!("incumbent-{index}"), 64)
+                .unwrap()
+                .commit(64);
+        }
+        assert_eq!(health.catalog_module_total(), CLASS_B_TOTAL_MODULES);
+
+        assert_eq!(
+            health
+                .reserve_catalog_modules("candidate", 1)
+                .err()
+                .unwrap(),
+            CatalogCapViolation {
+                dimension: "total_modules",
+                observed: CLASS_B_TOTAL_MODULES + 1,
+                limit: CLASS_B_TOTAL_MODULES,
+            }
+        );
+        assert_eq!(
+            health.catalog_module_total(),
+            CLASS_B_TOTAL_MODULES,
+            "aggregate refusal must preserve every incumbent reservation"
+        );
     }
 
     #[tokio::test]
