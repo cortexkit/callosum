@@ -504,6 +504,11 @@ mod tests {
         }
 
         fn insert_unsettled(&self, seq: u64) -> EffectRef {
+            self.insert_unsettled_state(seq, "intent")
+        }
+
+        fn insert_unsettled_state(&self, seq: u64, state: &str) -> EffectRef {
+            assert!(matches!(state, "intent" | "sent"));
             let effect = EffectRef {
                 incarnation: self.store.incarnation().to_string(),
                 seq,
@@ -518,7 +523,9 @@ mod tests {
                     "mutate",
                 )
                 .unwrap();
-            self.store.send_log_mark_sent(&effect).unwrap();
+            if state == "sent" {
+                self.store.seed_legacy_sent(&effect).unwrap();
+            }
             effect
         }
 
@@ -834,24 +841,31 @@ mod tests {
 
     #[tokio::test]
     async fn reconciliation_maps_complete_misses_to_not_sent() {
-        let mut harness = Harness::new().await;
-        let effect = harness.insert_unsettled(1);
-        let task = harness.spawn_recovery();
+        for (seq, state) in [(1, "intent"), (2, "sent")] {
+            let mut harness = Harness::new().await;
+            let effect = harness.insert_unsettled_state(seq, state);
+            assert_eq!(
+                harness.store.send_log_get(&effect).unwrap().unwrap().state,
+                state
+            );
+            let task = harness.spawn_recovery();
 
-        assert_eq!(harness.next_status_query().await, effect);
-        harness
-            .send_status(&effect, EffectStatusKind::NotFound, None, true, Vec::new())
-            .await;
-        timeout(Duration::from_secs(1), task)
-            .await
-            .expect("recovery should finish")
-            .unwrap();
+            assert_eq!(harness.next_status_query().await, effect);
+            harness
+                .send_status(&effect, EffectStatusKind::NotFound, None, true, Vec::new())
+                .await;
+            timeout(Duration::from_secs(1), task)
+                .await
+                .expect("recovery should finish")
+                .unwrap();
 
-        assert_eq!(
-            harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "not_sent"
-        );
-        harness.cleanup();
+            assert_eq!(
+                harness.store.send_log_get(&effect).unwrap().unwrap().state,
+                "not_sent",
+                "{state} recovery must use the same complete-miss settlement"
+            );
+            harness.cleanup();
+        }
     }
 
     #[tokio::test]
@@ -897,7 +911,7 @@ mod tests {
         // An omitted replay body cannot be corrupted into a recorded empty response.
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
+            "intent"
         );
         harness.cleanup();
     }
@@ -943,7 +957,7 @@ mod tests {
         );
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
+            "intent"
         );
         harness.cleanup();
     }
@@ -996,7 +1010,7 @@ mod tests {
 
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
+            "intent"
         );
         harness.cleanup();
     }

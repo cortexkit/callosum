@@ -505,7 +505,7 @@ table, `fed_audit`, daemon logs (`RUST_LOG=fed_module=debug`), and
 
 **E1 — store-recreation honesty (audit finding I-1).** Establish, run a few
 mutating edits, arm a partition (box outbound 443 drop for relay, or 7841
-iptables for direct) mid-effect so one effect lands `sent`-unsettled. Stop the
+iptables for direct) mid-effect so one effect remains `intent`-unsettled. Stop the
 box daemon, DELETE the box store.db (recreation → fresh epoch), restart,
 release the partition, reconnect. PASS: origin classifies the outstanding
 effect `ambiguous` (send_log state), NEVER `not_sent`; health shows the
@@ -526,7 +526,7 @@ only).
 **E3 — deadline-mid-mutation truth (audit finding H-3).** Issue a mutating
 call with a small `deadline_ms` against a serving op that takes longer (big
 aft edit, or a near-cap body). PASS: origin consumer receives `fed_deadline`
-WITH effect id; origin send_log row stays `sent` (unsettled), watermark
+WITH effect id; origin send_log row stays `intent` (unsettled), watermark
 unmoved; serving keeps the dispatch to its own terminal and records it;
 after reconnect/reconcile, `fed.effect_status` serves the REAL outcome and
 the row settles `recorded`. (Pre-F3: the fed_deadline terminal durably

@@ -71,7 +71,7 @@ use crate::{
         reexport_manifest, reexportable, translated_manifest_bytes, validate_class_a,
         CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
-    store::{FedStore, LedgerAnswer, SendLogRow, SentTransition, SettlementTransition},
+    store::{FedStore, LedgerAnswer, SettlementTransition},
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, PeerDispatch},
 };
 
@@ -2033,23 +2033,14 @@ impl PeerAdmission {
         })
     }
 
-    fn provisional_transmit(&self, generation: u64) -> bool {
-        let state = self.state.lock().expect("peer admission lock poisoned");
-        !state.tombstoned
-            && matches!(state.gate, MutationGateState::Open)
-            && state.session.as_ref().is_some_and(|session| {
-                session.generation == generation && !session.fence.is_cancelled()
-            })
-    }
-
-    fn mint_transmit_token(&self, generation: u64) -> Option<TransmitToken> {
+    fn current_exact_session(&self, generation: u64) -> Option<ExactSession> {
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         (!state.tombstoned
             && matches!(state.gate, MutationGateState::Open)
             && session.generation == generation
             && !session.fence.is_cancelled())
-        .then(|| TransmitToken {
+        .then(|| ExactSession {
             handle: session.handle.clone(),
             generation,
         })
@@ -2276,6 +2267,10 @@ impl ExactSession {
         );
         self.handle.send(frame).await
     }
+
+    async fn set_watermark(self, watermark: EffectRef) -> Result<(), SessionClosed> {
+        self.handle.set_watermark(watermark).await
+    }
 }
 
 impl TransmitToken {
@@ -2296,16 +2291,29 @@ impl TransmitToken {
             generation: self.generation,
         })
     }
-
-    async fn set_watermark(self, watermark: EffectRef) -> Result<(), SessionClosed> {
-        self.handle.set_watermark(watermark).await
-    }
 }
 
-enum TransmitDecision {
-    TransmitToken(TransmitToken),
-    Terminal(Box<SendLogRow>),
-    AlreadySent,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransmitTokenError {
+    GuardNotArmed,
+    Tombstoned,
+    SessionUnavailable,
+    StaleGeneration,
+    GateClosed,
+    FenceCancelled,
+}
+
+impl TransmitTokenError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::GuardNotArmed => "mutation guard is not armed for transmission",
+            Self::Tombstoned => "peer admission was revoked before transmission",
+            Self::SessionUnavailable => "session disappeared before transmission",
+            Self::StaleGeneration => "session changed before transmission",
+            Self::GateClosed => "mutation gate closed before transmission",
+            Self::FenceCancelled => "session was fenced before transmission",
+        }
+    }
 }
 
 struct MutationGuard {
@@ -2315,6 +2323,43 @@ struct MutationGuard {
 
 #[allow(dead_code)]
 impl MutationGuard {
+    fn transmit_token(&self) -> Result<TransmitToken, TransmitTokenError> {
+        let state = self
+            .authority
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        let entry = state
+            .guards
+            .get(&self.id)
+            .ok_or(TransmitTokenError::GuardNotArmed)?;
+        if entry.state != MutationGuardState::Armed {
+            return Err(TransmitTokenError::GuardNotArmed);
+        }
+        if state.tombstoned {
+            return Err(TransmitTokenError::Tombstoned);
+        }
+        let session = state
+            .session
+            .as_ref()
+            .ok_or(TransmitTokenError::SessionUnavailable)?;
+        if session.generation != entry.generation {
+            return Err(TransmitTokenError::StaleGeneration);
+        }
+        if !matches!(state.gate, MutationGateState::Open) {
+            return Err(TransmitTokenError::GateClosed);
+        }
+        if session.fence.is_cancelled() {
+            return Err(TransmitTokenError::FenceCancelled);
+        }
+        // The authority lock is the transmit linearization point. Minting only
+        // clones the exact handle and copies its generation stamp.
+        Ok(TransmitToken {
+            handle: session.handle.clone(),
+            generation: entry.generation,
+        })
+    }
+
     fn generation(&self) -> u64 {
         self.authority
             .state
@@ -5862,29 +5907,17 @@ impl ReexportHandler {
             self.deadline_ms,
         );
         let transmit_token = if let Some(admission) = mutation.as_mut() {
-            match self.transmit_decision(&effect, admission.guard.generation()) {
-                Ok(TransmitDecision::TransmitToken(token)) => Some(token),
-                Ok(TransmitDecision::Terminal(row)) => {
-                    return self
-                        .finish_terminal_decision(&effect, &mut admission.guard, *row)
-                        .await;
-                }
-                Ok(TransmitDecision::AlreadySent) => {
-                    admission
-                        .guard
-                        .handoff("another transmitter already claimed the intent");
+            #[cfg(any(test, feature = "fault-hooks"))]
+            self.store
+                .fault_hooks()
+                .check(FaultPoint::BeforeTransmitTokenMint);
+            match admission.guard.transmit_token() {
+                Ok(token) => Some(token),
+                Err(error) => {
+                    let message = error.message();
+                    admission.guard.handoff(message);
                     self.outbound.lock().await.remove(&effect);
-                    return self.ambiguous_error(
-                        true,
-                        &effect,
-                        "fed_dispatch_ambiguous",
-                        "durable intent was already claimed for transmission",
-                    );
-                }
-                Err(message) => {
-                    admission.guard.handoff(&message);
-                    self.outbound.lock().await.remove(&effect);
-                    return self.ambiguous_error(true, &effect, "fed_partition", &message);
+                    return self.ambiguous_error(true, &effect, "fed_partition", message);
                 }
             }
         } else {
@@ -5928,7 +5961,7 @@ impl ReexportHandler {
         if mutating {
             self.store
                 .fault_hooks()
-                .check(FaultPoint::AfterSendBeforeMarkSent);
+                .check(FaultPoint::AfterTransmitBeforeOutcome);
         }
         self.await_outcome(
             effect,
@@ -5939,71 +5972,6 @@ impl ReexportHandler {
             exact_session,
         )
         .await
-    }
-
-    async fn finish_terminal_decision(
-        &self,
-        effect: &EffectRef,
-        guard: &mut MutationGuard,
-        row: SendLogRow,
-    ) -> subc_client_rs::HandlerOutcome {
-        // Clear authority ownership before waiting on unrelated outbound bookkeeping.
-        guard.disarm();
-        self.outbound.lock().await.remove(effect);
-        self.terminal_row_outcome(row)
-    }
-
-    fn terminal_row_outcome(&self, row: SendLogRow) -> subc_client_rs::HandlerOutcome {
-        let effect = EffectRef {
-            incarnation: row.incarnation.clone(),
-            seq: row.seq,
-        };
-        if row.state == "recorded" {
-            if let (Some(kind), Some(body)) = (
-                row.outcome_kind
-                    .as_deref()
-                    .and_then(terminal_kind_from_store),
-                row.outcome_body,
-            ) {
-                return terminal_to_handler_outcome(OutboundTerminal {
-                    kind,
-                    body,
-                    body_omitted: false,
-                });
-            }
-        }
-        self.ambiguous_error(
-            true,
-            &effect,
-            "fed_dispatch_ambiguous",
-            "durable intent was already terminal without a replayable response",
-        )
-    }
-
-    fn transmit_decision(
-        &self,
-        effect: &EffectRef,
-        generation: u64,
-    ) -> Result<TransmitDecision, String> {
-        if !self.admission.provisional_transmit(generation) {
-            return Err("session changed before intent-to-sent claim".to_string());
-        }
-        match self.store.send_log_mark_sent(effect) {
-            Ok(SentTransition::Applied) => {
-                #[cfg(any(test, feature = "fault-hooks"))]
-                self.store
-                    .fault_hooks()
-                    .check(FaultPoint::AfterSentCasBeforeTokenMint);
-                self.admission
-                    .mint_transmit_token(generation)
-                    .map(TransmitDecision::TransmitToken)
-                    .ok_or_else(|| "session changed after intent-to-sent claim".to_string())
-            }
-            Ok(SentTransition::AlreadySent) => Ok(TransmitDecision::AlreadySent),
-            Ok(SentTransition::Terminal(row)) => Ok(TransmitDecision::Terminal(row)),
-            Ok(SentTransition::Missing) => Err("durable intent disappeared".to_string()),
-            Err(error) => Err(format!("intent-to-sent claim failed: {error}")),
-        }
     }
 
     async fn handle_bound_request(
@@ -6307,8 +6275,8 @@ impl ReexportHandler {
         guard.disarm();
         match self.store.send_log_settled_watermark(&self.peer_fp) {
             Ok(Some(watermark)) => {
-                if let Some(permit) = self.admission.mint_transmit_token(generation) {
-                    let _ = permit.set_watermark(watermark).await;
+                if let Some(session) = self.admission.current_exact_session(generation) {
+                    let _ = session.set_watermark(watermark).await;
                 }
             }
             Ok(None) => {}
@@ -6495,18 +6463,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn transmit_decision_never_swaps_sessions_after_the_sent_cas() {
+    async fn pre_mint_session_swap_refuses_stale_generation_without_wire() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (entered_tx, entered_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
-        first.store.fault_hooks().arm_callback(
-            FaultPoint::AfterSentCasBeforeTokenMint,
-            move || {
+        first
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeTransmitTokenMint, move || {
                 let _ = entered_tx.send(());
                 resume_rx.recv().expect("test activation resume dropped");
-            },
-        );
+            });
         let handler = first.handler(true, 1_000);
         let task = tokio::spawn(async move {
             handler
@@ -6527,37 +6495,48 @@ mod tests {
             DEFAULT_MAX_IN_FLIGHT as usize,
         ));
         resume_tx.send(()).unwrap();
-        let outcome = task.await.unwrap();
 
-        // Phase-three revalidation must reject the real replacement session after the durable CAS.
-        assert!(matches!(
-            outcome,
-            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_partition"
-        ));
         assert!(first.no_peer_frame_for(Duration::from_millis(100)).await);
-        assert!(second.no_peer_frame_for(Duration::from_millis(100)).await);
+        assert!(
+            second.no_peer_frame_for(Duration::from_millis(100)).await,
+            "a stale guard must never transmit through the replacement session"
+        );
+        assert!(matches!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Error { ref code, ref message }
+                if code == "fed_partition" && message.contains("session changed before transmission")
+        ));
         let rows = first
             .store
             .send_log_unsettled_for_peer(&first.peer_fp)
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].state, "sent");
+        assert_eq!(rows[0].state, "intent");
         assert_eq!(first.admission.recovery_effects().len(), 1);
         first.cleanup();
         second.cleanup();
     }
 
     #[tokio::test]
-    async fn terminal_cas_disarms_before_outbound_cleanup_can_block() {
-        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    async fn minted_token_stays_bound_to_the_fenced_original_session() {
+        let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let effect = EffectRef {
-            incarnation: harness.store.incarnation().to_string(),
-            seq: harness.store.next_seq().unwrap(),
+            incarnation: first.store.incarnation().to_string(),
+            seq: first.store.next_seq().unwrap(),
         };
-        harness
+        let generation = first
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let mut guard = first.admission.mint_guard(generation);
+        guard.set_effect(effect.clone());
+        first
             .store
             .send_log_intent(
-                &harness.peer_fp,
+                &first.peer_fp,
                 "peer-incarnation",
                 "peer-ledger-epoch",
                 &effect,
@@ -6565,43 +6544,41 @@ mod tests {
                 "mutate",
             )
             .unwrap();
-        harness
-            .store
-            .send_log_settle(&effect, "response", b"done")
-            .unwrap();
-        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
-        let generation = harness
-            .admission
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .session_generation;
-        let mut guard = harness.admission.mint_guard(generation);
-        guard.set_effect(effect.clone());
         assert!(guard.commit_succeeded());
-        let outbound_lock = harness.outbound.lock().await;
-        let handler = harness.handler(true, 1_000);
-        let task_effect = effect.clone();
-        let task = tokio::spawn(async move {
-            handler
-                .finish_terminal_decision(&task_effect, &mut guard, row)
-                .await
-        });
-        for _ in 0..100 {
-            if harness.admission.obligations_clear() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        let token = guard.transmit_token().unwrap();
 
-        // Settlement ownership clears even while unrelated cleanup remains blocked.
-        assert!(harness.admission.obligations_clear());
-        drop(outbound_lock);
-        assert!(matches!(
-            task.await.unwrap(),
-            subc_client_rs::HandlerOutcome::Response(body) if body == b"done"
+        let (replacement_generation, _) = first
+            .admission
+            .bind_session(second.handle.clone(), &second.negotiated, false)
+            .expect("replacement session binds through admission activation");
+        let replacement_budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(first.admission.final_install(
+            replacement_generation,
+            &first.link_handle,
+            &replacement_budget,
+            DEFAULT_MAX_IN_FLIGHT as usize,
         ));
-        harness.cleanup();
+
+        assert!(
+            token
+                .send(outbound_catalog(2), Duration::from_secs(1))
+                .await
+                .is_err(),
+            "the token must fail closed on its fenced original session"
+        );
+        assert!(first.no_peer_frame_for(Duration::from_millis(100)).await);
+        assert!(
+            second.no_peer_frame_for(Duration::from_millis(100)).await,
+            "an already-minted token must not route through the replacement"
+        );
+        assert_eq!(
+            first.store.send_log_get(&effect).unwrap().unwrap().state,
+            "intent"
+        );
+        guard.handoff("fenced exact session requires recovery");
+        assert_eq!(first.admission.recovery_effects(), vec![effect]);
+        first.cleanup();
+        second.cleanup();
     }
 
     #[tokio::test]
@@ -8489,7 +8466,7 @@ mod tests {
         .expect("parked demand count did not reach expected value");
     }
 
-    fn insert_sent_effect(harness: &Harness, seq: u64) -> EffectRef {
+    fn insert_unsettled_effect(harness: &Harness, seq: u64) -> EffectRef {
         let effect = EffectRef {
             incarnation: harness.store.incarnation().to_string(),
             seq,
@@ -8505,7 +8482,6 @@ mod tests {
                 "mutate",
             )
             .unwrap();
-        harness.store.send_log_mark_sent(&effect).unwrap();
         effect
     }
 
@@ -8709,7 +8685,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r1_dormant_close_retains_sent_mutating_effect_for_recovery() {
+    async fn r1_dormant_close_retains_mutating_intent_for_recovery() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let handler = harness.handler(true, 300_000);
         let task = tokio::spawn({
@@ -8726,7 +8702,7 @@ mod tests {
         assert_eq!(mutating, Some(true));
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
+            "intent"
         );
         assert!(
             matches!(
@@ -8748,8 +8724,8 @@ mod tests {
         );
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent",
-            "dormant must not settle or fail a sent-without-outcome effect"
+            "intent",
+            "dormant must not settle or fail an unsettled intent"
         );
 
         task.abort();
@@ -8784,11 +8760,11 @@ mod tests {
     }
 
     // This unit test drives reconcile_peer directly: it proves that recovery
-    // emits an effect_status query for a sent-without-outcome row and settles on
+    // emits an effect_status query for an unsettled row and settles from
     // the answer. It does NOT prove that PeerSession::run holds catalog/call
     // traffic behind the SynchronousReconnect startup barrier; that ordering
-    // path needs Shared plus a live daemon and is covered by the H
-    // settle-on-reconnect drill.
+    // path needs Shared plus a live daemon and is covered by the
+    // integration-level settle-on-reconnect test suite.
     #[tokio::test]
     async fn peer_session_close_event_cancels_pending_status_query() {
         async fn assert_close_cancels(startup: bool) {
@@ -8847,7 +8823,7 @@ mod tests {
             harness.events.take().expect("events not yet taken"),
             Arc::clone(&pending),
         );
-        let recovery_effect = insert_sent_effect(&harness, 99);
+        let recovery_effect = insert_unsettled_effect(&harness, 99);
 
         let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),
@@ -9430,7 +9406,7 @@ mod tests {
                 .expect("events not yet taken"),
             Arc::clone(&pending),
         );
-        let effect = insert_sent_effect(&harness, 77);
+        let effect = insert_unsettled_effect(&harness, 77);
         let generation = harness
             .admission
             .state
@@ -9528,7 +9504,7 @@ mod tests {
             harness.events.take().expect("events not yet taken"),
             Arc::clone(&pending),
         );
-        let effect = insert_sent_effect(&harness, 1);
+        let effect = insert_unsettled_effect(&harness, 1);
         let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),
             harness.peer_fp.clone(),
@@ -10744,7 +10720,7 @@ mod tests {
             ));
             assert_eq!(
                 harness.store.send_log_get(&effect).unwrap().unwrap().state,
-                "sent",
+                "intent",
                 "advisory {code} must remain unsettled"
             );
             assert!(matches!(
@@ -10761,7 +10737,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mutating_happy_path_settles_before_reply_and_advances_watermark() {
+    async fn no_swap_mutation_transmits_once_and_settles() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 300_000);
@@ -10780,7 +10756,11 @@ mod tests {
         assert_eq!(watermark, None);
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
+            "intent"
+        );
+        assert!(
+            harness.no_peer_frame_for(Duration::from_millis(100)).await,
+            "a no-swap mutation must transmit exactly one CALL frame"
         );
 
         harness
@@ -10801,6 +10781,34 @@ mod tests {
             FedHeader::Keepalive {
                 confirmed_watermark: Some(effect)
             }
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mutating_origin_call_uses_two_send_log_commits() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let commits_before = harness.store.durable_transaction_commit_count();
+        let task = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+
+        let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(1)).await);
+        harness
+            .send_terminal(&effect, "response", b"mutated".to_vec())
+            .await;
+        assert!(matches!(
+            task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(body) if body == b"mutated"
+        ));
+        assert_eq!(
+            harness.store.durable_transaction_commit_count() - commits_before,
+            2,
+            "a mutation must commit only intent and settlement"
         );
         harness.cleanup();
     }
@@ -10869,7 +10877,7 @@ mod tests {
         // Control terminals are ambiguity signals: they fence and preserve recovery state.
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
+            "intent"
         );
         assert!(matches!(
             harness
@@ -10911,7 +10919,7 @@ mod tests {
         assert!(err.is_panic());
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
+            "intent"
         );
         harness.cleanup();
     }
@@ -11031,7 +11039,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ambiguity_deadline_returns_effect_suffix_and_leaves_row_sent() {
+    async fn ambiguity_deadline_returns_effect_suffix_and_leaves_row_unsettled() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 1);
@@ -11062,7 +11070,7 @@ mod tests {
         }
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "sent"
+            "intent"
         );
         // Local timeout is safe only because it synchronously fences the exact session and gate.
         assert!(harness.handle.send(outbound_catalog(123)).await.is_err());
