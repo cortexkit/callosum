@@ -138,12 +138,12 @@ fn build_quota_binary() -> PathBuf {
     let status = std::process::Command::new(env!("CARGO"))
         .current_dir(&root)
         .env("CARGO_TARGET_DIR", &target_dir)
-        .args(["build", "--bin", "quota-module"])
+        .args(["build", "--bin", "ck-quota"])
         .status()
-        .unwrap_or_else(|e| panic!("run cargo build for quota-module: {e}"));
-    assert!(status.success(), "building quota-module failed");
-    let bin = target_dir.join("debug/quota-module");
-    assert!(bin.exists(), "quota-module missing at {}", bin.display());
+        .unwrap_or_else(|e| panic!("run cargo build for ck-quota: {e}"));
+    assert!(status.success(), "building ck-quota failed");
+    let bin = target_dir.join("debug/ck-quota");
+    assert!(bin.exists(), "ck-quota missing at {}", bin.display());
     bin
 }
 
