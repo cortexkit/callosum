@@ -3,8 +3,6 @@ use std::{
     time::Instant,
 };
 
-use cortexkit_store::StoreError;
-
 use crate::{
     forwarder::{AdmissionDecision, EffectAdmission, InboundCall, RingAdmission},
     store::{FedStore, LedgerAnswer},
@@ -40,10 +38,7 @@ impl LedgerReachability {
 
     /// Run a ledger write with elapsed reachable time while holding the per-peer clock lock.
     /// The accounted instant advances only after the write commits successfully.
-    pub fn accrue_within<T>(
-        &self,
-        f: impl FnOnce(u64) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
+    pub fn accrue_within<T, E>(&self, f: impl FnOnce(u64) -> Result<T, E>) -> Result<T, E> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         let elapsed_ms = if state.active {
