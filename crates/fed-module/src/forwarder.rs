@@ -345,6 +345,7 @@ pub struct InboundCall {
     pub module: String,
     pub surface: CallSurface,
     pub mutating: Option<bool>,
+    pub confirmed_watermark: Option<EffectRef>,
     pub peer_mgmt_v1: bool,
     pub deadline_ms: u64,
     pub body: Vec<u8>,
@@ -1570,6 +1571,7 @@ mod tests {
             module: module.to_string(),
             surface: CallSurface::Tool,
             mutating: None,
+            confirmed_watermark: None,
             peer_mgmt_v1: false,
             deadline_ms: 5_000,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
@@ -1582,6 +1584,7 @@ mod tests {
             module: module.to_string(),
             surface: CallSurface::Management,
             mutating: Some(false),
+            confirmed_watermark: None,
             peer_mgmt_v1: true,
             deadline_ms: 5_000,
             body: format!(r#"{{"method":"{method}","params":{{}}}}"#).into_bytes(),
@@ -1594,6 +1597,7 @@ mod tests {
             module: module.to_string(),
             surface: CallSurface::Tool,
             mutating: Some(mutating),
+            confirmed_watermark: None,
             peer_mgmt_v1: false,
             deadline_ms: 5_000,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
@@ -2475,7 +2479,7 @@ mod tests {
         let recorded_body = br#"{  "answer" : true }"#.to_vec();
         let effect = effect(1);
 
-        store.ledger_admit("fp", &effect, 0).unwrap();
+        store.ledger_admit("fp", &effect, 0, None).unwrap();
         store
             .ledger_record("fp", &effect, "response", &recorded_body, 0)
             .unwrap();
@@ -2518,7 +2522,7 @@ mod tests {
         let (store, dir) = temp_store("ledger-expired");
         let effect = effect(3);
 
-        store.ledger_admit("fp", &effect, 0).unwrap();
+        store.ledger_admit("fp", &effect, 0, None).unwrap();
         store
             .ledger_record("fp", &effect, "response", b"ok", 0)
             .unwrap();
@@ -2554,7 +2558,7 @@ mod tests {
         let (store, dir) = temp_store("ledger-expired-pure");
         let expired_effect = effect(3);
 
-        store.ledger_admit("fp", &expired_effect, 0).unwrap();
+        store.ledger_admit("fp", &expired_effect, 0, None).unwrap();
         store
             .ledger_record("fp", &expired_effect, "response", b"ok", 0)
             .unwrap();
@@ -2589,7 +2593,7 @@ mod tests {
         let (store, dir) = temp_store("ledger-fence");
         let high_water = effect(5);
 
-        store.ledger_admit("fp", &high_water, 0).unwrap();
+        store.ledger_admit("fp", &high_water, 0, None).unwrap();
         store
             .ledger_record("fp", &high_water, "response", b"ok", 0)
             .unwrap();
@@ -3016,7 +3020,7 @@ mod tests {
         let (store, dir) = temp_store("ledger-replay-body-cap");
         let recorded_body = vec![b'r'; 5_000];
         let recorded_effect = effect(1);
-        store.ledger_admit("fp", &recorded_effect, 0).unwrap();
+        store.ledger_admit("fp", &recorded_effect, 0, None).unwrap();
         store
             .ledger_record("fp", &recorded_effect, "response", &recorded_body, 0)
             .unwrap();
@@ -3148,7 +3152,7 @@ mod tests {
         )));
         let (store, dir) = temp_store("ledger-incarnation");
         let old_effect = effect(1);
-        store.ledger_admit("fp", &old_effect, 0).unwrap();
+        store.ledger_admit("fp", &old_effect, 0, None).unwrap();
         store
             .ledger_record("fp", &old_effect, "response", b"old-incarnation", 0)
             .unwrap();

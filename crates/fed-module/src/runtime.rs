@@ -4731,8 +4731,13 @@ impl PeerSession {
                     let _ = self.handle.bye("fed_admission_fenced").await;
                     return;
                 };
-                if let Some(watermark) = confirmed_watermark.as_ref() {
-                    retention.note_watermark(watermark);
+                let ledgered =
+                    self.negotiated.peer_supports_effects() && matches!(mutating, Some(true));
+                let fallback_watermark = confirmed_watermark.clone();
+                if !ledgered {
+                    if let Some(watermark) = confirmed_watermark.as_ref() {
+                        retention.note_watermark(watermark);
+                    }
                 }
                 forwarder
                     .on_call(
@@ -4742,12 +4747,21 @@ impl PeerSession {
                             module,
                             surface,
                             mutating,
+                            confirmed_watermark,
                             peer_mgmt_v1: self.negotiated.peer_supports_mgmt(),
                             deadline_ms,
                             body: frame.body,
                         },
                     )
                     .await;
+                if ledgered {
+                    // Admission normally folds the watermark into its durable row. A
+                    // refusal or replay writes no admitted row, so the read-first fallback
+                    // preserves that watermark without adding a common-path fsync.
+                    if let Some(watermark) = fallback_watermark.as_ref() {
+                        retention.note_watermark_if_unconfirmed(watermark);
+                    }
+                }
             }
             FedHeader::CallCancel { effect } => {
                 forwarder.on_cancel(&effect).await;
@@ -7047,6 +7061,284 @@ mod tests {
         }
     }
 
+    fn serving_path(
+        harness: &mut Harness,
+    ) -> (
+        PeerSession,
+        Arc<Forwarder<PeerDispatch>>,
+        Arc<LedgerRetention>,
+        mpsc::Receiver<OutboundCallFrame>,
+    ) {
+        let (session, _events, dispatch, _link) = harness.peer_session(None, None);
+        let peer = session.peer();
+        let fingerprint = peer.public_key.fingerprint();
+        let bind_identity = subc_protocol::BindIdentity {
+            project_root: peer.bind_identity.project_root.clone(),
+            harness: peer.bind_identity.harness.clone(),
+            session: peer.bind_identity.session.clone(),
+        };
+        let reachability = Arc::new(LedgerReachability::new(
+            Arc::clone(&session.shared.store),
+            fingerprint.clone(),
+        ));
+        let retention = Arc::new(LedgerRetention::with_reachability(
+            Arc::clone(&session.shared.store),
+            fingerprint.clone(),
+            peer.ledger_retention_grace_ms,
+            Arc::clone(&reachability),
+        ));
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::with_reachability(
+            Arc::clone(&session.shared.store),
+            peer.max_ledger_rows_per_peer,
+            peer.max_ledger_bytes_per_peer,
+            reachability,
+        ));
+        let (out, incoming) = mpsc::channel(8);
+        let forwarder = Arc::new(Forwarder::with_execution_budget(
+            Arc::new(PeerDispatch::new(dispatch, bind_identity)),
+            admission,
+            Arc::clone(&session.shared.store),
+            fingerprint,
+            Arc::clone(&session.link.execution_budget),
+            Duration::from_millis(peer.ledger_dispatch_max_ms),
+            session.negotiated.peer_supports_effects(),
+            session.negotiated.peer_max_body_bytes,
+            out,
+        ));
+        (session, forwarder, retention, incoming)
+    }
+
+    fn inbound_call_frame(
+        effect: EffectRef,
+        module: &str,
+        mutating: bool,
+        confirmed_watermark: EffectRef,
+    ) -> FedFrame {
+        FedFrame {
+            header: FedHeader::Call {
+                effect,
+                module: module.to_string(),
+                surface: CallSurface::Tool,
+                mutating: Some(mutating),
+                confirmed_watermark: Some(confirmed_watermark),
+                deadline_ms: 30_000,
+            },
+            body: call_body("mutate"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_call_folds_accrual_and_watermark_in_one_durable_transaction() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 11,
+        };
+        let watermark = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 7,
+        };
+        harness
+            .store
+            .ledger_meta_set(
+                &harness.peer_fp,
+                INC_B,
+                &LedgerMeta {
+                    expired_floor_seq: Some(2),
+                    reachable_time_ms: 4,
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+        let commits_before = harness.store.durable_transaction_commit_count();
+        let (session, forwarder, retention, _incoming) = serving_path(&mut harness);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+        harness.store.fault_hooks().arm_callback(
+            FaultPoint::AfterAdmittedFsyncBeforeDispatch,
+            move || {
+                let _ = entered_tx.send(());
+                resume_rx.recv().expect("admission resume dropped");
+            },
+        );
+        let frame = inbound_call_frame(effect, "remote", true, watermark);
+        let forwarder_for_call = Arc::clone(&forwarder);
+        let retention_for_call = Arc::clone(&retention);
+        let call_task = tokio::spawn(async move {
+            session
+                .on_frame(frame, &forwarder_for_call, &retention_for_call)
+                .await;
+        });
+        entered_rx.await.unwrap();
+
+        let admission_commits = harness.store.durable_transaction_commit_count() - commits_before;
+        let meta = harness
+            .store
+            .ledger_meta_get(&harness.peer_fp, INC_B)
+            .unwrap()
+            .unwrap();
+        resume_tx.send(()).unwrap();
+        call_task.await.unwrap();
+
+        assert_eq!(
+            admission_commits, 1,
+            "admitted row, reachability accrual, and watermark must use one commit"
+        );
+        assert_eq!(meta.high_water_seq, Some(11));
+        assert_eq!(meta.expired_floor_seq, Some(2));
+        assert_eq!(meta.confirmed_watermark_seq, Some(7));
+        assert!(
+            meta.reachable_time_ms >= 4,
+            "the folded watermark must not clobber accrued reachable time"
+        );
+        forwarder.shutdown();
+        drop(retention);
+        drop(forwarder);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn keepalive_watermark_still_advances_without_a_call() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let watermark = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 3,
+        };
+        let commits_before = harness.store.durable_transaction_commit_count();
+        let (session, forwarder, retention, _incoming) = serving_path(&mut harness);
+
+        assert!(session
+            .handle_session_event(
+                Some(SessionEvent::Watermark(watermark)),
+                &forwarder,
+                &retention,
+            )
+            .await
+            .is_none());
+        assert_eq!(
+            harness.store.durable_transaction_commit_count() - commits_before,
+            1
+        );
+        assert_eq!(
+            harness
+                .store
+                .ledger_meta_get(&harness.peer_fp, INC_B)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(3)
+        );
+
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pure_call_watermark_keeps_the_standalone_durable_path() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 8,
+        };
+        let commits_before = harness.store.durable_transaction_commit_count();
+        let (session, forwarder, retention, _incoming) = serving_path(&mut harness);
+
+        session
+            .on_frame(
+                inbound_call_frame(
+                    effect.clone(),
+                    "remote",
+                    false,
+                    EffectRef {
+                        incarnation: INC_B.to_string(),
+                        seq: 4,
+                    },
+                ),
+                &forwarder,
+                &retention,
+            )
+            .await;
+        assert_eq!(
+            harness.store.durable_transaction_commit_count() - commits_before,
+            1
+        );
+        assert_eq!(
+            harness
+                .store
+                .ledger_meta_get(&harness.peer_fp, INC_B)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(4)
+        );
+        assert_eq!(
+            harness
+                .store
+                .ledger_lookup(&harness.peer_fp, &effect)
+                .unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
+
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn refused_mutating_call_persists_its_watermark_via_fallback() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 9,
+        };
+        let commits_before = harness.store.durable_transaction_commit_count();
+        let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+
+        session
+            .on_frame(
+                inbound_call_frame(
+                    effect.clone(),
+                    "not-exposed",
+                    true,
+                    EffectRef {
+                        incarnation: INC_B.to_string(),
+                        seq: 5,
+                    },
+                ),
+                &forwarder,
+                &retention,
+            )
+            .await;
+        assert_eq!(incoming.recv().await.unwrap().kind, "error");
+        assert_eq!(
+            harness.store.durable_transaction_commit_count() - commits_before,
+            1,
+            "a refused mutation needs one standalone watermark commit"
+        );
+        assert_eq!(
+            harness
+                .store
+                .ledger_meta_get(&harness.peer_fp, INC_B)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(5)
+        );
+        assert_eq!(
+            harness
+                .store
+                .ledger_lookup(&harness.peer_fp, &effect)
+                .unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
+
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
     fn params(
         name: &str,
         incarnation: &str,
@@ -9252,7 +9544,7 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 1,
         };
-        store.ledger_admit(peer_fp, &recorded, 0).unwrap();
+        store.ledger_admit(peer_fp, &recorded, 0, None).unwrap();
         store
             .ledger_record(peer_fp, &recorded, "response", b"recorded-body", 0)
             .unwrap();
@@ -9301,7 +9593,7 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 3,
         };
-        store.ledger_admit(peer_fp, &orphan, 0).unwrap();
+        store.ledger_admit(peer_fp, &orphan, 0, None).unwrap();
         let (header_json, body) = effect_status_answer(&store, peer_fp, &orphan, 100);
         assert!(body.is_empty());
         assert!(matches!(

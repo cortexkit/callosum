@@ -19,6 +19,9 @@
 
 use std::{collections::BTreeSet, sync::Mutex};
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
 use fed_core::{
     frame::EffectRef,
@@ -267,6 +270,8 @@ pub struct FedStore {
     poisoned_epochs: Mutex<BTreeSet<(String, String)>>,
     #[cfg(any(test, feature = "fault-hooks"))]
     fault_hooks: FaultHooks,
+    #[cfg(test)]
+    durable_transaction_commits: AtomicUsize,
 }
 
 /// In-memory face of a block-reserved counter.
@@ -347,6 +352,8 @@ impl FedStore {
             poisoned_epochs: Mutex::new(poisoned_epochs),
             #[cfg(any(test, feature = "fault-hooks"))]
             fault_hooks: FaultHooks::default(),
+            #[cfg(test)]
+            durable_transaction_commits: AtomicUsize::new(0),
         })
     }
 
@@ -484,6 +491,11 @@ impl FedStore {
     #[cfg(any(test, feature = "fault-hooks"))]
     pub fn fault_hooks(&self) -> &FaultHooks {
         &self.fault_hooks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durable_transaction_commit_count(&self) -> usize {
+        self.durable_transaction_commits.load(Ordering::SeqCst)
     }
 
     /// Mint the next effect seq (monotonic per incarnation, across all peers).
@@ -1014,15 +1026,17 @@ impl FedStore {
         })
     }
 
-    /// Durable admitted row before serving-side dispatch.
+    /// Durable admitted row before serving-side dispatch. An origin watermark is
+    /// folded into the same transaction so admission still costs one durable commit.
     pub fn ledger_admit(
         &self,
         peer_fp: &str,
         effect: &EffectRef,
         reachable_delta_ms: u64,
+        confirmed_watermark: Option<&EffectRef>,
     ) -> Result<(), StoreError> {
         let admitted_ms = now_unix_ms();
-        with_write_transaction(&self.store, |conn| {
+        with_write_transaction(self, |conn| {
             accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
             let mut meta =
                 query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
@@ -1030,6 +1044,11 @@ impl FedStore {
                 meta.high_water_seq
                     .map_or(effect.seq, |high| high.max(effect.seq)),
             );
+            if let Some(watermark) =
+                confirmed_watermark.filter(|watermark| watermark.incarnation == effect.incarnation)
+            {
+                advance_confirmed_watermark(&mut meta, watermark);
+            }
             conn.execute(
                 "INSERT INTO dedup_ledger
                  (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms, recorded_ms,
@@ -1043,7 +1062,18 @@ impl FedStore {
                     meta.reachable_time_ms as i64,
                 ],
             )?;
-            upsert_ledger_meta(conn, peer_fp, &effect.incarnation, &meta)
+            upsert_ledger_meta(conn, peer_fp, &effect.incarnation, &meta)?;
+
+            if let Some(watermark) =
+                confirmed_watermark.filter(|watermark| watermark.incarnation != effect.incarnation)
+            {
+                let mut watermark_meta =
+                    query_ledger_meta(conn, peer_fp, &watermark.incarnation)?.unwrap_or_default();
+                if advance_confirmed_watermark(&mut watermark_meta, watermark) {
+                    upsert_ledger_meta(conn, peer_fp, &watermark.incarnation, &watermark_meta)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -1057,7 +1087,7 @@ impl FedStore {
         reachable_delta_ms: u64,
     ) -> Result<(), StoreError> {
         let recorded_ms = now_unix_ms();
-        with_write_transaction(&self.store, |conn| {
+        with_write_transaction(self, |conn| {
             accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
             let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
             let changed = conn.execute(
@@ -1169,15 +1199,12 @@ impl FedStore {
         peer_fp: &str,
         watermark: &EffectRef,
     ) -> Result<Option<u64>, StoreError> {
-        with_write_transaction(&self.store, |conn| {
+        with_write_transaction(self, |conn| {
             let mut meta =
                 query_ledger_meta(conn, peer_fp, &watermark.incarnation)?.unwrap_or_default();
-            let current = meta.confirmed_watermark_seq;
-            if current.is_some_and(|seq| seq >= watermark.seq) {
-                return Ok(current);
+            if advance_confirmed_watermark(&mut meta, watermark) {
+                upsert_ledger_meta(conn, peer_fp, &watermark.incarnation, &meta)?;
             }
-            meta.confirmed_watermark_seq = Some(watermark.seq);
-            upsert_ledger_meta(conn, peer_fp, &watermark.incarnation, &meta)?;
             Ok(meta.confirmed_watermark_seq)
         })
     }
@@ -1204,7 +1231,7 @@ impl FedStore {
         up_to_seq: u64,
         retention_grace_ms: u64,
     ) -> Result<Option<u64>, StoreError> {
-        with_write_transaction(&self.store, |conn| {
+        with_write_transaction(self, |conn| {
             let mut meta = query_ledger_meta(conn, peer_fp, incarnation)?.unwrap_or_default();
             if meta.reachable_time_ms < retention_grace_ms {
                 return Ok(None);
@@ -1262,17 +1289,30 @@ fn load_reserved(store: &SqliteStore, name: &str) -> Result<u64, StoreError> {
     })
 }
 
-fn with_write_transaction<T, F>(store: &SqliteStore, f: F) -> Result<T, StoreError>
+fn with_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 {
-    store.with_conn(|conn| {
+    store.store.with_conn(|conn| {
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let value = f(&transaction)?;
         transaction.commit()?;
+        #[cfg(test)]
+        store
+            .durable_transaction_commits
+            .fetch_add(1, Ordering::SeqCst);
         Ok(value)
     })
+}
+
+fn advance_confirmed_watermark(meta: &mut LedgerMeta, watermark: &EffectRef) -> bool {
+    let next = meta
+        .confirmed_watermark_seq
+        .map_or(watermark.seq, |current| current.max(watermark.seq));
+    let advanced = meta.confirmed_watermark_seq != Some(next);
+    meta.confirmed_watermark_seq = Some(next);
+    advanced
 }
 
 fn accrue_ledger_reachable_time(
@@ -2424,7 +2464,7 @@ mod tests {
             })
             .unwrap();
 
-        let commit = with_write_transaction(&store.store, |transaction| {
+        let commit = with_write_transaction(&store, |transaction| {
             transaction.execute("INSERT INTO tx_child (parent_id) VALUES (1)", [])?;
             Ok(())
         });
@@ -2465,7 +2505,7 @@ mod tests {
 
         {
             let store = FedStore::open(&desc).unwrap();
-            store.ledger_admit("peer-a", &effect, 0).unwrap();
+            store.ledger_admit("peer-a", &effect, 0, None).unwrap();
         }
 
         let store = FedStore::open(&desc).unwrap();
@@ -2503,7 +2543,7 @@ mod tests {
             )
             .unwrap();
 
-        store.ledger_admit(peer_fp, &effect, 7).unwrap();
+        store.ledger_admit(peer_fp, &effect, 7, None).unwrap();
         let admitted_stamp = store
             .store
             .with_conn(|conn| {
@@ -2589,6 +2629,7 @@ mod tests {
                     seq: 1,
                 },
                 7,
+                None,
             )
             .unwrap();
 
@@ -2615,6 +2656,94 @@ mod tests {
     }
 
     #[test]
+    fn ledger_admit_folds_same_incarnation_watermark_without_clobbering_metadata() {
+        let dir = temp_dir("ledger-admit-watermark-merge");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-admit-watermark";
+        let effect = EffectRef {
+            incarnation: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_string(),
+            seq: 11,
+        };
+        let watermark = EffectRef {
+            incarnation: effect.incarnation.clone(),
+            seq: 7,
+        };
+        store
+            .ledger_meta_set(
+                peer_fp,
+                &effect.incarnation,
+                &LedgerMeta {
+                    expired_floor_seq: Some(2),
+                    reachable_time_ms: 4,
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+
+        store
+            .ledger_admit(peer_fp, &effect, 6, Some(&watermark))
+            .unwrap();
+
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap(),
+            LedgerMeta {
+                high_water_seq: Some(11),
+                expired_floor_seq: Some(2),
+                confirmed_watermark_seq: Some(7),
+                reachable_time_ms: 10,
+            },
+            "admission accrual and the folded watermark must survive one metadata write"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ledger_admit_ignores_a_regressed_confirmed_watermark() {
+        let dir = temp_dir("ledger-admit-watermark-regression");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-admit-regression";
+        let effect = EffectRef {
+            incarnation: "dddddddd-dddd-4ddd-8ddd-dddddddddddd".to_string(),
+            seq: 12,
+        };
+        let regressed = EffectRef {
+            incarnation: effect.incarnation.clone(),
+            seq: 5,
+        };
+        store
+            .ledger_meta_set(
+                peer_fp,
+                &effect.incarnation,
+                &LedgerMeta {
+                    confirmed_watermark_seq: Some(9),
+                    reachable_time_ms: 3,
+                    ..LedgerMeta::default()
+                },
+            )
+            .unwrap();
+
+        store
+            .ledger_admit(peer_fp, &effect, 2, Some(&regressed))
+            .unwrap();
+
+        let meta = store
+            .ledger_meta_get(peer_fp, &effect.incarnation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.confirmed_watermark_seq, Some(9));
+        assert_eq!(meta.high_water_seq, Some(12));
+        assert_eq!(meta.reachable_time_ms, 5);
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn admit_reachability_and_row_write_share_one_transaction() {
         let dir = temp_dir("ledger-admit-transaction");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -2633,12 +2762,12 @@ mod tests {
                 },
             )
             .unwrap();
-        store.ledger_admit(peer_fp, &effect, 6).unwrap();
+        store.ledger_admit(peer_fp, &effect, 6, None).unwrap();
 
         // The duplicate insert fails after accrual begins. An unchanged metadata value is
         // the observable proxy for both writes sharing one transaction boundary; a separately
         // committed accrual would leave the value at 19.
-        assert!(store.ledger_admit(peer_fp, &effect, 9).is_err());
+        assert!(store.ledger_admit(peer_fp, &effect, 9, None).is_err());
         assert_eq!(
             store
                 .ledger_meta_get(peer_fp, &effect.incarnation)
@@ -2663,7 +2792,7 @@ mod tests {
             seq: 1,
         };
 
-        store.ledger_admit("peer-a", &a1, 0).unwrap();
+        store.ledger_admit("peer-a", &a1, 0, None).unwrap();
         store
             .ledger_record("peer-a", &a1, "response", b"ok", 0)
             .unwrap();
@@ -2727,7 +2856,7 @@ mod tests {
             seq: 1,
         };
         let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
-        store.ledger_admit(peer_fp, &effect, 0).unwrap();
+        store.ledger_admit(peer_fp, &effect, 0, None).unwrap();
         store
             .ledger_record(peer_fp, &effect, "response", b"durable", 0)
             .unwrap();
@@ -2897,6 +3026,7 @@ mod tests {
                     seq: 0,
                 },
                 0,
+                None,
             )
             .unwrap();
         let mut accrue_us = Vec::new();
@@ -2916,7 +3046,7 @@ mod tests {
                 seq,
             };
             let t = Instant::now();
-            store.ledger_admit(peer, &effect, 0).unwrap();
+            store.ledger_admit(peer, &effect, 0, None).unwrap();
             if seq > warmup {
                 admit_us.push(t.elapsed().as_micros());
             }
@@ -2991,7 +3121,7 @@ mod tests {
                 duration_ms: Some(3),
             };
             let t = Instant::now();
-            store.ledger_admit(peer, &effect, 1).unwrap();
+            store.ledger_admit(peer, &effect, 1, None).unwrap();
             store.append_audit(&allowed).unwrap();
             store
                 .ledger_record(peer, &effect, "response", b"ok", 1)

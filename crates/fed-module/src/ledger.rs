@@ -138,6 +138,22 @@ impl LedgerRetention {
         }
     }
 
+    /// Persist a call-carried watermark only when admission did not already fold
+    /// it into the admitted-row transaction. The metadata read is the common path;
+    /// refusals and replayed calls use the standalone write as a fallback.
+    pub fn note_watermark_if_unconfirmed(&self, watermark: &fed_core::frame::EffectRef) {
+        let already_confirmed = self
+            .store
+            .ledger_meta_get(&self.peer_fp, &watermark.incarnation)
+            .ok()
+            .flatten()
+            .and_then(|meta| meta.confirmed_watermark_seq)
+            .is_some_and(|seq| seq >= watermark.seq);
+        if !already_confirmed {
+            self.note_watermark(watermark);
+        }
+    }
+
     pub fn prune_due(&self) {
         self.reachability.checkpoint();
         let metas = match self.store.ledger_meta_for_peer(&self.peer_fp) {
@@ -331,10 +347,17 @@ impl EffectAdmission for LedgerAdmission {
             return Ok(());
         }
         let result = if let Some(reachability) = &self.reachability {
-            reachability
-                .accrue_within(|delta| self.store.ledger_admit(peer_fp, &call.effect, delta))
+            reachability.accrue_within(|delta| {
+                self.store.ledger_admit(
+                    peer_fp,
+                    &call.effect,
+                    delta,
+                    call.confirmed_watermark.as_ref(),
+                )
+            })
         } else {
-            self.store.ledger_admit(peer_fp, &call.effect, 0)
+            self.store
+                .ledger_admit(peer_fp, &call.effect, 0, call.confirmed_watermark.as_ref())
         };
         result.map_err(|error| {
             format!(
@@ -447,6 +470,7 @@ mod tests {
             module: "stub".to_string(),
             surface: CallSurface::Tool,
             mutating: Some(false),
+            confirmed_watermark: None,
             peer_mgmt_v1: false,
             deadline_ms: 5_000,
             body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
@@ -486,7 +510,7 @@ mod tests {
             incarnation: INCARNATION.to_string(),
             seq: 7,
         };
-        store.ledger_admit("peer-fp", &effect, 0).unwrap();
+        store.ledger_admit("peer-fp", &effect, 0, None).unwrap();
 
         let dispatch = Arc::new(CountingDispatch {
             calls: AtomicUsize::new(0),
