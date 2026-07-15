@@ -21,7 +21,7 @@ use fed_core::{
     frame::{CallSurface, EffectRef},
     profile::{valid_operation_name, Peer},
 };
-use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::store::{AuditEvent, FedStore};
@@ -128,24 +128,39 @@ pub enum AdmissionDecision {
     ReplayRecorded { kind: &'static str, body: Vec<u8> },
 }
 
-/// Ledger admission seam for inbound calls.
-///
-/// Implementations are called while the forwarder holds its admission lock, so
-/// `admit()` must stay non-blocking and avoid async work. The durable admitted
-/// row is written later via [`EffectAdmission::record_admission`] after the
-/// forwarder releases that lock, which keeps the mutex from holding a blocking
-/// sqlite call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedAdmissionResult {
+    pub decision: AdmissionDecision,
+    pub committed: bool,
+}
+
+/// Admission policy for ring-backed pure calls and transactional ledgered calls.
 pub trait EffectAdmission: Send + Sync + 'static {
-    /// Called before dispatch. Returns Admit, or a typed refusal, or a
-    /// recorded terminal to replay for a dedup hit.
+    /// Classify a pure call without durable writes.
     fn admit(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision;
 
-    /// Durable pre-dispatch admission write. Ring-backed implementations are a
-    /// no-op; the serving ledger uses it to fsync the `admitted` row before any
-    /// side effect can begin.
-    fn record_admission(&self, _peer_fp: &str, _call: &InboundCall) -> Result<(), String> {
-        Ok(())
+    /// Run the ledgered classification and durable admission transaction. The
+    /// closure is invoked only after dedup and quota checks have passed.
+    fn admit_ledgered(
+        &self,
+        peer_fp: &str,
+        call: &InboundCall,
+        _reservation_bytes: u64,
+        _try_acquire: &mut dyn FnMut() -> bool,
+    ) -> Result<TypedAdmissionResult, String> {
+        match self.admit(peer_fp, call) {
+            AdmissionDecision::Admit => Err(
+                "admission policy does not implement transactional ledger admission".to_string(),
+            ),
+            decision => Ok(TypedAdmissionResult {
+                decision,
+                committed: false,
+            }),
+        }
     }
+
+    /// Queue a definitive orphan for release in the next existing ledger transaction.
+    fn abandon_admitted(&self, _peer_fp: &str, _effect: &EffectRef) {}
 
     /// Durable settlement before the forwarder can externalize a terminal.
     fn settle(
@@ -316,6 +331,170 @@ impl Drop for ExecutionPermit {
     }
 }
 
+enum PrecommitPhase {
+    Classifying,
+    Acquired(ExecutionPermit),
+    Committed(ExecutionPermit),
+    Transferred,
+    Released,
+    Failed,
+}
+
+struct PrecommitState {
+    phase: StdMutex<PrecommitPhase>,
+}
+
+impl PrecommitState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            phase: StdMutex::new(PrecommitPhase::Classifying),
+        })
+    }
+
+    fn acquire(&self, permit: ExecutionPermit) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*phase, PrecommitPhase::Classifying) {
+            *phase = PrecommitPhase::Acquired(permit);
+            true
+        } else {
+            drop(permit);
+            false
+        }
+    }
+
+    /// Returns false when the async owner already released its side of the race.
+    fn commit(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
+            PrecommitPhase::Acquired(permit) => {
+                *phase = PrecommitPhase::Committed(permit);
+                true
+            }
+            PrecommitPhase::Released => {
+                *phase = PrecommitPhase::Released;
+                false
+            }
+            other => {
+                *phase = other;
+                panic!("admission committed without an acquired execution permit")
+            }
+        }
+    }
+
+    fn fail(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
+            PrecommitPhase::Acquired(permit) | PrecommitPhase::Committed(permit) => drop(permit),
+            PrecommitPhase::Transferred => *phase = PrecommitPhase::Transferred,
+            PrecommitPhase::Released => *phase = PrecommitPhase::Released,
+            PrecommitPhase::Classifying | PrecommitPhase::Failed => {}
+        }
+    }
+
+    /// Returns true when a committed row lost its only possible dispatcher.
+    fn release(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        match std::mem::replace(&mut *phase, PrecommitPhase::Released) {
+            PrecommitPhase::Committed(permit) => {
+                drop(permit);
+                true
+            }
+            PrecommitPhase::Acquired(permit) => {
+                drop(permit);
+                false
+            }
+            PrecommitPhase::Transferred => {
+                *phase = PrecommitPhase::Transferred;
+                false
+            }
+            PrecommitPhase::Released => false,
+            PrecommitPhase::Classifying | PrecommitPhase::Failed => false,
+        }
+    }
+
+    fn transfer(&self) -> Option<ExecutionPermit> {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
+            PrecommitPhase::Committed(permit) => {
+                *phase = PrecommitPhase::Transferred;
+                Some(permit)
+            }
+            other => {
+                *phase = other;
+                None
+            }
+        }
+    }
+}
+
+struct PrecommitFailureGuard {
+    state: Arc<PrecommitState>,
+    armed: bool,
+}
+
+impl PrecommitFailureGuard {
+    fn new(state: Arc<PrecommitState>) -> Self {
+        Self { state, armed: true }
+    }
+
+    fn committed(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PrecommitFailureGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.fail();
+        }
+    }
+}
+
+struct PendingOwnerGuard {
+    state: Arc<StdMutex<ForwarderState>>,
+    admission: Arc<dyn EffectAdmission>,
+    peer_fp: String,
+    effect: EffectRef,
+    pending_id: u64,
+    precommit: Arc<PrecommitState>,
+    transferred: bool,
+}
+
+impl PendingOwnerGuard {
+    fn transferred(&mut self) {
+        self.transferred = true;
+    }
+}
+
+impl Drop for PendingOwnerGuard {
+    fn drop(&mut self) {
+        if self.transferred {
+            return;
+        }
+        remove_pending(
+            &mut self.state.lock().unwrap_or_else(|p| p.into_inner()),
+            &self.effect,
+            self.pending_id,
+        );
+        if self.precommit.release() {
+            self.admission.abandon_admitted(&self.peer_fp, &self.effect);
+        }
+    }
+}
+
+fn remove_pending(state: &mut ForwarderState, effect: &EffectRef, pending_id: u64) -> bool {
+    let Some(entries) = state.pending_admissions.get_mut(effect) else {
+        return false;
+    };
+    let original_len = entries.len();
+    entries.retain(|entry| entry.id != pending_id);
+    let removed = entries.len() != original_len;
+    if entries.is_empty() {
+        state.pending_admissions.remove(effect);
+    }
+    removed
+}
+
 /// One session's serving forwarder. The execution budget, unlike this
 /// forwarder, is shared across every session for the authenticated peer key.
 pub struct Forwarder<D> {
@@ -329,13 +508,20 @@ pub struct Forwarder<D> {
     peer_max_body_bytes: u64,
     /// One lock keeps duplicate checks, settled-ring updates, and in-flight
     /// registration atomic with respect to one another.
-    state: Arc<Mutex<ForwarderState>>,
+    state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
     shutdown: CancellationToken,
 }
 
 struct ForwarderState {
+    pending_admissions: HashMap<EffectRef, Vec<PendingAdmission>>,
+    next_pending_id: u64,
     in_flight: HashMap<EffectRef, CancellationToken>,
+}
+
+struct PendingAdmission {
+    id: u64,
+    cancel: CancellationToken,
 }
 
 /// An inbound `call` as the session layer hands it over.
@@ -400,7 +586,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             ledger_dispatch_max,
             effects_v1,
             peer_max_body_bytes,
-            state: Arc::new(Mutex::new(ForwarderState {
+            state: Arc::new(StdMutex::new(ForwarderState {
+                pending_admissions: HashMap::new(),
+                next_pending_id: 0,
                 in_flight: HashMap::new(),
             })),
             out,
@@ -496,26 +684,136 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
 
-        // Dedup/fence/quota and registration remain atomic. The non-waiting
-        // execution-slot acquisition is the final admission step before any
-        // durable admitted row can be written.
-        let (cancel, mut execution_permit) = {
-            let mut state = self.state.lock().await;
-            if state.in_flight.contains_key(&effect) {
-                drop(state);
-                self.refuse(
-                    &effect,
-                    &call,
-                    "fed_duplicate_effect",
-                    "effect id already used",
-                )
-                .await;
+        let (cancel, mut execution_permit, admitted_at) = if ledgered {
+            let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if elapsed_ms >= call.deadline_ms {
+                self.refuse(&effect, &call, "fed_deadline", "deadline exceeded")
+                    .await;
                 return;
             }
-            match self.admission.admit(&self.peer_fingerprint, &call) {
-                AdmissionDecision::Admit => {}
+
+            let cancel = CancellationToken::new();
+            let pending_id = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let id = state.next_pending_id;
+                state.next_pending_id = state
+                    .next_pending_id
+                    .checked_add(1)
+                    .expect("pending admission id overflow");
+                state
+                    .pending_admissions
+                    .entry(effect.clone())
+                    .or_default()
+                    .push(PendingAdmission {
+                        id,
+                        cancel: cancel.clone(),
+                    });
+                id
+            };
+            let precommit = PrecommitState::new();
+            let mut owner_guard = PendingOwnerGuard {
+                state: Arc::clone(&self.state),
+                admission: Arc::clone(&self.admission),
+                peer_fp: self.peer_fingerprint.clone(),
+                effect: effect.clone(),
+                pending_id,
+                precommit: Arc::clone(&precommit),
+                transferred: false,
+            };
+
+            let admission = Arc::clone(&self.admission);
+            let peer_fingerprint = self.peer_fingerprint.clone();
+            let record_call = call.clone();
+            let late_effect = effect.clone();
+            let execution_budget = Arc::clone(&self.execution_budget);
+            let blocking_precommit = Arc::clone(&precommit);
+            let reservation_bytes = self.peer_max_body_bytes;
+            let admission_task = tokio::task::spawn_blocking(move || {
+                let mut failure_guard = PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
+                let mut acquire = || {
+                    execution_budget
+                        .try_acquire()
+                        .is_some_and(|permit| blocking_precommit.acquire(permit))
+                };
+                let result = admission.admit_ledgered(
+                    &peer_fingerprint,
+                    &record_call,
+                    reservation_bytes,
+                    &mut acquire,
+                );
+                match &result {
+                    Ok(result) if result.committed => {
+                        let owner_alive = blocking_precommit.commit();
+                        failure_guard.committed();
+                        if !owner_alive || !matches!(result.decision, AdmissionDecision::Admit) {
+                            admission.abandon_admitted(&peer_fingerprint, &late_effect);
+                        }
+                        if !matches!(result.decision, AdmissionDecision::Admit) {
+                            return Err(
+                                "admission transaction committed a non-Admit decision".to_string()
+                            );
+                        }
+                    }
+                    Ok(result) if matches!(result.decision, AdmissionDecision::Admit) => {
+                        return Err(
+                            "admission transaction returned Admit without committing".to_string()
+                        );
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+                result
+            });
+            let (completion_tx, mut completion_rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let result = match admission_task.await {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("admission task failed: {error}")),
+                };
+                let _ = completion_tx.send(result);
+            });
+
+            let remaining = Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms));
+            enum PrecommitTransition {
+                Completed(Result<TypedAdmissionResult, String>),
+                Released(&'static str, &'static str),
+            }
+            let transition = tokio::select! {
+                biased;
+                () = tokio::time::sleep(remaining) => {
+                    PrecommitTransition::Released("fed_deadline", "deadline exceeded")
+                }
+                () = cancel.cancelled() => {
+                    PrecommitTransition::Released("fed_cancelled", "cancelled")
+                }
+                () = self.shutdown.cancelled() => {
+                    PrecommitTransition::Released("fed_shutdown", "serving side closing")
+                }
+                result = &mut completion_rx => {
+                    PrecommitTransition::Completed(result.unwrap_or_else(|_| {
+                        Err("admission completion watcher stopped unexpectedly".to_string())
+                    }))
+                }
+            };
+
+            let typed = match transition {
+                PrecommitTransition::Completed(Ok(result)) => result,
+                PrecommitTransition::Completed(Err(message)) => {
+                    log::error!(
+                        "forwarder admission transaction failed for {}:{}: {message}",
+                        effect.incarnation,
+                        effect.seq
+                    );
+                    self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
+                        .await;
+                    return;
+                }
+                PrecommitTransition::Released(code, message) => {
+                    self.refuse(&effect, &call, code, message).await;
+                    return;
+                }
+            };
+            match typed.decision {
                 AdmissionDecision::Refuse { code, message } => {
-                    drop(state);
                     if code == "fed_internal" {
                         log::error!(
                             "forwarder admission refused for {}:{}: {message}",
@@ -530,123 +828,112 @@ impl<D: LocalDispatch> Forwarder<D> {
                     return;
                 }
                 AdmissionDecision::ReplayRecorded { kind, body } => {
-                    drop(state);
                     self.replay_recorded(&effect, &call, kind, body).await;
                     return;
                 }
+                AdmissionDecision::Admit => {}
             }
 
-            let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if elapsed_ms >= call.deadline_ms {
-                drop(state);
-                self.refuse(&effect, &call, "fed_deadline", "deadline exceeded")
-                    .await;
-                return;
-            }
-
-            let Some(execution_permit) = self.execution_budget.try_acquire() else {
-                drop(state);
-                self.refuse(&effect, &call, "fed_busy", "max_in_flight reached")
-                    .await;
-                return;
-            };
-            let cancel = CancellationToken::new();
-            state.in_flight.insert(effect.clone(), cancel.clone());
-            (cancel, Some(execution_permit))
-        };
-
-        // A ledgered admission write is blocking durable I/O. Run it away from
-        // the async reactor and keep the receipt-anchored deadline/cancel arms
-        // live until exactly one transition commits or releases the permit.
-        let admitted_at = if ledgered {
-            let admission = Arc::clone(&self.admission);
-            let peer_fingerprint = self.peer_fingerprint.clone();
-            let record_call = call.clone();
-            let late_effect = effect.clone();
-            let mut admission_write = tokio::task::spawn_blocking(move || {
-                admission.record_admission(&peer_fingerprint, &record_call)
-            });
-            let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let remaining = Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms));
-
-            enum PrecommitTransition {
-                Committed(Result<(), String>),
-                Released(&'static str, &'static str),
-            }
-
-            let transition = tokio::select! {
-                biased;
-                () = tokio::time::sleep(remaining) => {
-                    PrecommitTransition::Released("fed_deadline", "deadline exceeded")
-                }
-                () = cancel.cancelled() => {
-                    PrecommitTransition::Released("fed_cancelled", "cancelled")
-                }
-                () = self.shutdown.cancelled() => {
-                    PrecommitTransition::Released("fed_shutdown", "serving side closing")
-                }
-                result = &mut admission_write => {
-                    PrecommitTransition::Committed(match result {
-                        Ok(result) => result,
-                        Err(error) => Err(format!("admission task failed: {error}")),
-                    })
-                }
-            };
-
-            match transition {
-                PrecommitTransition::Committed(Ok(())) => Some(tokio::time::Instant::now()),
-                PrecommitTransition::Committed(Err(message)) => {
-                    self.state.lock().await.in_flight.remove(&effect);
-                    drop(execution_permit.take());
-                    log::error!(
-                        "forwarder admission write failed for {}:{}: {message}",
-                        effect.incarnation,
-                        effect.seq
-                    );
-                    self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
-                        .await;
-                    return;
-                }
-                PrecommitTransition::Released(code, message) => {
-                    self.state.lock().await.in_flight.remove(&effect);
-                    drop(execution_permit.take());
-                    self.refuse(&effect, &call, code, message).await;
-                    tokio::spawn(async move {
-                        match admission_write.await {
-                            Ok(Ok(())) => log::warn!(
-                                "late admitted-row commit left orphan {}:{} after pre-dispatch release",
-                                late_effect.incarnation,
-                                late_effect.seq
-                            ),
-                            Ok(Err(error)) => log::error!(
-                                "released admission write later failed for {}:{}: {error}",
-                                late_effect.incarnation,
-                                late_effect.seq
-                            ),
-                            Err(error) => log::error!(
-                                "released admission task failed for {}:{}: {error}",
-                                late_effect.incarnation,
-                                late_effect.seq
-                            ),
-                        }
-                    });
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        #[cfg(any(test, feature = "fault-hooks"))]
-        if ledgered {
+            #[cfg(any(test, feature = "fault-hooks"))]
             self.store
                 .fault_hooks()
                 .check(FaultPoint::AfterAdmittedFsyncBeforeDispatch);
-        }
 
-        // Pure calls transfer ownership only when dispatch starts. If deadline,
-        // cancellation, or shutdown already won the tiny post-acquisition window,
-        // suppress the dispatch and release without touching the duplicate ring.
+            let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let release = if elapsed_ms >= call.deadline_ms {
+                Some(("fed_deadline", "deadline exceeded"))
+            } else if cancel.is_cancelled() {
+                Some(("fed_cancelled", "cancelled"))
+            } else if self.shutdown.is_cancelled() {
+                Some(("fed_shutdown", "serving side closing"))
+            } else {
+                None
+            };
+            if let Some((code, message)) = release {
+                self.refuse(&effect, &call, code, message).await;
+                return;
+            }
+
+            let permit = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let active = remove_pending(&mut state, &effect, pending_id);
+                let permit = active.then(|| precommit.transfer()).flatten();
+                if let Some(permit) = permit {
+                    state.in_flight.insert(effect.clone(), cancel.clone());
+                    Some(permit)
+                } else {
+                    None
+                }
+            };
+            let Some(permit) = permit else {
+                log::error!(
+                    "committed admission could not promote pending owner for {}:{}",
+                    effect.incarnation,
+                    effect.seq
+                );
+                self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
+                    .await;
+                return;
+            };
+            owner_guard.transferred();
+            (cancel, Some(permit), Some(tokio::time::Instant::now()))
+        } else {
+            let policy_decision = self.admission.admit(&self.peer_fingerprint, &call);
+            let pure_admission = 'admission: {
+                match policy_decision {
+                    AdmissionDecision::Admit => {}
+                    decision => break 'admission Err(decision),
+                }
+                let elapsed_ms =
+                    u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if elapsed_ms >= call.deadline_ms {
+                    break 'admission Err(AdmissionDecision::Refuse {
+                        code: "fed_deadline",
+                        message: "deadline exceeded".to_string(),
+                    });
+                }
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.in_flight.contains_key(&effect) {
+                    break 'admission Err(AdmissionDecision::Refuse {
+                        code: "fed_duplicate_effect",
+                        message: "effect id already used".to_string(),
+                    });
+                }
+                let Some(permit) = self.execution_budget.try_acquire() else {
+                    break 'admission Err(AdmissionDecision::Refuse {
+                        code: "fed_busy",
+                        message: "max_in_flight reached".to_string(),
+                    });
+                };
+                let cancel = CancellationToken::new();
+                state.in_flight.insert(effect.clone(), cancel.clone());
+                break 'admission Ok((cancel, permit));
+            };
+            let (cancel, permit) = match pure_admission {
+                Ok(admitted) => admitted,
+                Err(AdmissionDecision::Refuse { code, message }) => {
+                    if code == "fed_internal" {
+                        log::error!(
+                            "forwarder admission refused for {}:{}: {message}",
+                            effect.incarnation,
+                            effect.seq
+                        );
+                        self.refuse(&effect, &call, code, INTERNAL_WIRE_MESSAGE)
+                            .await;
+                    } else {
+                        self.refuse(&effect, &call, code, &message).await;
+                    }
+                    return;
+                }
+                Err(AdmissionDecision::ReplayRecorded { kind, body }) => {
+                    self.replay_recorded(&effect, &call, kind, body).await;
+                    return;
+                }
+                Err(AdmissionDecision::Admit) => unreachable!(),
+            };
+            (cancel, Some(permit), None)
+        };
+
         if !ledgered {
             let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             let release = if elapsed_ms >= call.deadline_ms {
@@ -659,7 +946,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                 None
             };
             if let Some((code, message)) = release {
-                self.state.lock().await.in_flight.remove(&effect);
+                self.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .in_flight
+                    .remove(&effect);
                 drop(execution_permit.take());
                 self.refuse(&effect, &call, code, message).await;
                 return;
@@ -757,12 +1048,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                 };
 
-                let mut forwarder_state = state.lock().await;
-                if forwarder_state.in_flight.remove(&effect).is_some() && should_settle {
+                let should_settle = state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .in_flight
+                    .remove(&effect)
+                    .is_some()
+                    && should_settle;
+                if should_settle {
                     if let Err(error) =
                         admission.settle(&peer_fingerprint, &settle_call, frame.kind, &frame.body)
                     {
-                        drop(forwarder_state);
                         log::error!(
                             "forwarder settle failed for {}:{}: {error}",
                             effect.incarnation,
@@ -771,7 +1067,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                         return;
                     }
                 }
-                drop(forwarder_state);
 
                 append_settled_audit(
                     &store,
@@ -837,9 +1132,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                             (frame, outcome_code, false)
                         }
                     };
-                    let mut forwarder_state = state.lock().await;
-                    let settled =
-                        forwarder_state.in_flight.remove(&effect).is_some() && should_settle;
+                    let settled = state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .in_flight
+                        .remove(&effect)
+                        .is_some()
+                        && should_settle;
                     if settled {
                         if let Err(error) = admission.settle(
                             &peer_fingerprint,
@@ -847,7 +1146,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             frame.kind,
                             &frame.body,
                         ) {
-                            drop(forwarder_state);
+                            admission.abandon_admitted(&peer_fingerprint, &effect);
                             log::error!(
                                 "forwarder settle failed for {}:{}: {error}",
                                 effect.incarnation,
@@ -855,8 +1154,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                             );
                             return;
                         }
+                    } else {
+                        admission.abandon_admitted(&peer_fingerprint, &effect);
                     }
-                    drop(forwarder_state);
                     #[cfg(any(test, feature = "fault-hooks"))]
                     if settled {
                         store
@@ -894,9 +1194,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                         _ => unreachable!(),
                     };
 
-                    let mut forwarder_state = state.lock().await;
-                    forwarder_state.in_flight.remove(&effect);
-                    drop(forwarder_state);
+                    state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .in_flight
+                        .remove(&effect);
                     let _ = out.send(frame).await;
 
                     match tokio::select! {
@@ -928,6 +1230,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                         frame.kind,
                                         &frame.body,
                                     ) {
+                                        admission.abandon_admitted(&peer_fingerprint, &effect);
                                         log::error!(
                                             "late serving ledger settle failed for {}:{}: {error}",
                                             effect.incarnation,
@@ -945,7 +1248,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                                         );
                                     }
                                 }
-                                Some(DispatchFrame::Ambiguous) | None => {}
+                                Some(DispatchFrame::Ambiguous) | None => {
+                                    admission.abandon_admitted(&peer_fingerprint, &effect);
+                                }
                             }
                         }
                         None => {
@@ -960,6 +1265,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 &module,
                                 &call_name,
                             );
+                            admission.abandon_admitted(&peer_fingerprint, &effect);
                         }
                     }
                 }
@@ -969,8 +1275,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                     let _ = (&mut dispatch_task).await;
                     drop(execution_permit.take());
                     append_allowed_audit(&store, &peer_fingerprint, &effect, &module, &call_name);
-                    let mut forwarder_state = state.lock().await;
-                    forwarder_state.in_flight.remove(&effect);
+                    state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .in_flight
+                        .remove(&effect);
+                    admission.abandon_admitted(&peer_fingerprint, &effect);
                 }
             }
         });
@@ -979,8 +1289,21 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// Best-effort cancel (§8.6): flip the in-flight token; unknown/settled
     /// effects are a no-op, never an error.
     pub async fn on_cancel(&self, effect: &EffectRef) {
-        let state = self.state.lock().await;
-        if let Some(token) = state.in_flight.get(effect) {
+        let tokens = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut tokens = state
+                .pending_admissions
+                .get(effect)
+                .into_iter()
+                .flatten()
+                .map(|pending| pending.cancel.clone())
+                .collect::<Vec<_>>();
+            if let Some(token) = state.in_flight.get(effect) {
+                tokens.push(token.clone());
+            }
+            tokens
+        };
+        for token in tokens {
             token.cancel();
         }
     }
@@ -993,7 +1316,11 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     /// In-flight count (health reporting).
     pub async fn in_flight(&self) -> usize {
-        self.state.lock().await.in_flight.len()
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_flight
+            .len()
     }
 
     /// Refusal before the effect was admitted to in-flight (duplicate/busy or
@@ -1451,10 +1778,22 @@ mod tests {
             self.inner.admit(peer_fp, call)
         }
 
-        fn record_admission(&self, peer_fp: &str, call: &InboundCall) -> Result<(), String> {
-            let result = self.inner.record_admission(peer_fp, call);
+        fn admit_ledgered(
+            &self,
+            peer_fp: &str,
+            call: &InboundCall,
+            reservation_bytes: u64,
+            try_acquire: &mut dyn FnMut() -> bool,
+        ) -> Result<TypedAdmissionResult, String> {
+            let result = self
+                .inner
+                .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire);
             std::thread::sleep(self.delay);
             result
+        }
+
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
+            self.inner.abandon_admitted(peer_fp, effect);
         }
 
         fn settle(
@@ -1641,8 +1980,37 @@ mod tests {
             max_rows,
             max_bytes,
             ledger_dispatch_max,
-            u64::MAX,
+            4096,
         )
+    }
+
+    async fn wait_for_live_reservation(store: &FedStore, effect: &EffectRef) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(
+                    store.ledger_lookup("fp", effect).unwrap(),
+                    LedgerAnswer::NotFound {
+                        ledger_complete: false
+                    }
+                ) && store.ledger_usage("fp").unwrap().reserved_bytes > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("admission must commit a live reservation");
+    }
+
+    async fn wait_for_orphan_queue(store: &FedStore) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.queued_orphan_releases("fp") == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("committed owner loss must queue reservation release");
     }
 
     fn ledger_forwarder_with_cap<D: LocalDispatch>(
@@ -1960,7 +2328,7 @@ mod tests {
             Arc::clone(&budget),
             Duration::from_secs(2),
             true,
-            u64::MAX,
+            4096,
             first_tx,
         );
         let (replacement_tx, mut replacement_rx) = mpsc::channel(4);
@@ -1972,7 +2340,7 @@ mod tests {
             Arc::clone(&budget),
             Duration::from_secs(2),
             true,
-            u64::MAX,
+            4096,
             replacement_tx,
         );
 
@@ -2109,7 +2477,7 @@ mod tests {
             1,
             Duration::from_secs(5),
             true,
-            u64::MAX,
+            4096,
             tx,
         );
         let mut inbound = effects_call(1, "stub", "stub_echo", true);
@@ -2132,8 +2500,172 @@ mod tests {
         })
         .await
         .expect("a late admitted-row commit must become an orphan");
+        wait_for_orphan_queue(&store).await;
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(fwd.execution_budget.available_permits(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pending_cancel_releases_a_late_committed_reservation() {
+        let profile = Arc::new(test_peer());
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("pending-admission-cancel");
+        let admission = Arc::new(DelayedLedgerAdmission::new(
+            Arc::clone(&store),
+            Duration::from_millis(50),
+        ));
+        let (tx, mut rx) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::new(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            "fp".to_string(),
+            1,
+            Duration::from_secs(1),
+            true,
+            4096,
+            tx,
+        ));
+        let call = effects_call(1, "stub", "stub_echo", true);
+        let effect = call.effect.clone();
+        let owner = {
+            let forwarder = Arc::clone(&forwarder);
+            let profile = Arc::clone(&profile);
+            tokio::spawn(async move { forwarder.on_call(&profile.peers[0], call).await })
+        };
+        wait_for_live_reservation(&store, &effect).await;
+        forwarder.on_cancel(&effect).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_cancelled");
+        owner.await.unwrap();
+        wait_for_orphan_queue(&store).await;
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(forwarder.execution_budget.available_permits(), 1);
+        store
+            .ledger_note_confirmed_watermark("fp", &effect)
+            .unwrap();
+        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pending_shutdown_releases_a_late_committed_reservation() {
+        let profile = Arc::new(test_peer());
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("pending-admission-shutdown");
+        let admission = Arc::new(DelayedLedgerAdmission::new(
+            Arc::clone(&store),
+            Duration::from_millis(50),
+        ));
+        let (tx, mut rx) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::new(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            "fp".to_string(),
+            1,
+            Duration::from_secs(1),
+            true,
+            4096,
+            tx,
+        ));
+        let call = effects_call(1, "stub", "stub_echo", true);
+        let effect = call.effect.clone();
+        let owner = {
+            let forwarder = Arc::clone(&forwarder);
+            let profile = Arc::clone(&profile);
+            tokio::spawn(async move { forwarder.on_call(&profile.peers[0], call).await })
+        };
+        wait_for_live_reservation(&store, &effect).await;
+        forwarder.shutdown();
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_shutdown");
+        owner.await.unwrap();
+        wait_for_orphan_queue(&store).await;
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(forwarder.execution_budget.available_permits(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn owner_abort_after_commit_queues_release_without_restarting() {
+        let profile = Arc::new(test_peer());
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("pending-owner-abort");
+        let admission = Arc::new(DelayedLedgerAdmission::new(
+            Arc::clone(&store),
+            Duration::from_millis(50),
+        ));
+        let (tx, _rx) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::new(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            "fp".to_string(),
+            1,
+            Duration::from_secs(1),
+            true,
+            4096,
+            tx,
+        ));
+        let call = effects_call(1, "stub", "stub_echo", true);
+        let effect = call.effect.clone();
+        let owner = {
+            let forwarder = Arc::clone(&forwarder);
+            let profile = Arc::clone(&profile);
+            tokio::spawn(async move { forwarder.on_call(&profile.peers[0], call).await })
+        };
+        wait_for_live_reservation(&store, &effect).await;
+        owner.abort();
+        let _ = owner.await;
+        wait_for_orphan_queue(&store).await;
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(forwarder.execution_budget.available_permits(), 1);
+        store
+            .ledger_note_confirmed_watermark("fp", &effect)
+            .unwrap();
+        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
+        assert!(matches!(
+            store.ledger_lookup("fp", &effect).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false
+            }
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn admission_failure_after_slot_acquisition_releases_permit_without_a_row() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("pending-admission-store-failure");
+        store
+            .fault_hooks()
+            .arm(FaultPoint::AfterLedgerAdmitRowBeforeCounter);
+        let (forwarder, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            1,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let call = effects_call(1, "stub", "stub_echo", true);
+        let effect = call.effect.clone();
+        forwarder.on_call(peer, call).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_internal");
+        assert_eq!(forwarder.execution_budget.available_permits(), 1);
+        assert_eq!(
+            store.ledger_usage("fp").unwrap(),
+            crate::store::LedgerUsage::default()
+        );
+        assert_eq!(store.queued_orphan_releases("fp"), 0);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2683,6 +3215,7 @@ mod tests {
         let err = task.await.unwrap_err();
         assert!(err.is_panic());
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.queued_orphan_releases("fp"), 1);
         store.fault_hooks().clear();
         drop(dispatch);
         drop(store);
@@ -2805,6 +3338,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreserved_settlement_failure_requeues_abandonment_idempotently() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Response(b"too-late".to_vec()),
+            Duration::from_millis(40),
+        ));
+        let (store, dir) = temp_store("unreserved-settlement");
+        let (forwarder, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            1,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let call = effects_call(1, "stub", "stub_echo", true);
+        let effect = call.effect.clone();
+        forwarder.on_call(peer, call).await;
+        wait_for_live_reservation(&store, &effect).await;
+        store.abandon_admitted("fp", &effect);
+        store
+            .ledger_note_confirmed_watermark("fp", &effect)
+            .unwrap();
+        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.recv())
+                .await
+                .is_err(),
+            "an unreserved orphan cannot produce a durable terminal"
+        );
+        assert_eq!(forwarder.in_flight().await, 0);
+        assert_eq!(store.queued_orphan_releases("fp"), 1);
+        store
+            .ledger_note_confirmed_watermark("fp", &effect)
+            .unwrap();
+        assert_eq!(store.queued_orphan_releases("fp"), 0);
+        assert!(matches!(
+            store.ledger_lookup("fp", &effect).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false
+            }
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn ambiguous_dispatch_keeps_admitted_row_and_fences_retry() {
         let profile = test_peer();
         let peer = &profile.peers[0];
@@ -2828,6 +3409,7 @@ mod tests {
             FED_DISPATCH_AMBIGUOUS
         );
         assert_eq!(fwd.in_flight().await, 0);
+        assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::NotFound {
@@ -2870,6 +3452,7 @@ mod tests {
             FED_DISPATCH_AMBIGUOUS
         );
         assert_eq!(fwd.in_flight().await, 0);
+        assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::NotFound {
@@ -2928,6 +3511,7 @@ mod tests {
             }
         );
         assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
+        assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), rx.recv())
                 .await
@@ -2969,6 +3553,7 @@ mod tests {
             "bound expiry does not fabricate a terminal"
         );
         assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::NotFound {
@@ -3020,7 +3605,9 @@ mod tests {
         let (store, dir) = temp_store("ledger-replay-body-cap");
         let recorded_body = vec![b'r'; 5_000];
         let recorded_effect = effect(1);
-        store.ledger_admit("fp", &recorded_effect, 0, None).unwrap();
+        store
+            .ledger_admit_reserved("fp", &recorded_effect, recorded_body.len() as u64, 0, None)
+            .unwrap();
         store
             .ledger_record("fp", &recorded_effect, "response", &recorded_body, 0)
             .unwrap();
