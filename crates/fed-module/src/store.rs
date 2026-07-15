@@ -208,6 +208,8 @@ pub struct SendLogRow {
     /// These are nullable only for rows written before the epoch migration.
     pub peer_incarnation: Option<String>,
     pub peer_ledger_epoch: Option<String>,
+    /// `sent` is accepted for legacy rows written by pre-r6 binaries; new rows
+    /// remain `intent` until settlement.
     pub state: String,
     pub module: String,
     pub name: String,
@@ -241,15 +243,6 @@ pub enum SettlementTransition {
     Applied,
     AlreadyTerminal(Box<SendLogRow>),
     Conflict,
-}
-
-/// Result of the unique intent-to-sent compare-and-set before transmission.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SentTransition {
-    Applied,
-    AlreadySent,
-    Terminal(Box<SendLogRow>),
-    Missing,
 }
 
 /// One known origin incarnation for a peer, plus its current ledger metadata.
@@ -646,7 +639,7 @@ impl FedStore {
         name: &str,
     ) -> Result<(), StoreError> {
         let created_ms = now_unix_ms();
-        self.store.with_conn(|conn| {
+        let result = self.store.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO send_log
                  (incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
@@ -665,11 +658,18 @@ impl FedStore {
                 ],
             )?;
             Ok(())
-        })
+        });
+        #[cfg(test)]
+        if result.is_ok() {
+            self.durable_transaction_commits
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        result
     }
 
-    /// Atomically claim the sole right to transmit an intent row.
-    pub fn send_log_mark_sent(&self, effect: &EffectRef) -> Result<SentTransition, StoreError> {
+    /// Seed the legacy pre-r6 in-process claim marker for compatibility tests.
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_sent(&self, effect: &EffectRef) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log SET state = 'sent'
@@ -677,16 +677,10 @@ impl FedStore {
                 rusqlite::params![effect.incarnation, effect.seq as i64],
             )?;
             if changed == 1 {
-                return Ok(SentTransition::Applied);
+                Ok(())
+            } else {
+                Err(rusqlite::Error::QueryReturnedNoRows)
             }
-            let Some(row) = send_log_get_conn(conn, effect)? else {
-                return Ok(SentTransition::Missing);
-            };
-            Ok(match row.state.as_str() {
-                "sent" => SentTransition::AlreadySent,
-                "recorded" | "not_sent" | "ambiguous" => SentTransition::Terminal(Box::new(row)),
-                _ => SentTransition::Missing,
-            })
         })
     }
 
@@ -698,7 +692,7 @@ impl FedStore {
         outcome_body: &[u8],
     ) -> Result<SettlementTransition, StoreError> {
         let settled_ms = now_unix_ms();
-        self.store.with_conn(|conn| {
+        let result = self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4, settled_ms = ?5
@@ -725,7 +719,13 @@ impl FedStore {
             } else {
                 Ok(SettlementTransition::Conflict)
             }
-        })
+        });
+        #[cfg(test)]
+        if result.is_ok() {
+            self.durable_transaction_commits
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        result
     }
 
     /// Durably settle a recovery state without overwriting another winner.
@@ -739,7 +739,7 @@ impl FedStore {
             "send-log recovery state must be not_sent or ambiguous"
         );
         let settled_ms = now_unix_ms();
-        self.store.with_conn(|conn| {
+        let result = self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = ?3, outcome_kind = NULL, outcome_body = NULL, settled_ms = ?4
@@ -762,7 +762,13 @@ impl FedStore {
             } else {
                 Ok(SettlementTransition::Conflict)
             }
-        })
+        });
+        #[cfg(test)]
+        if result.is_ok() {
+            self.durable_transaction_commits
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        result
     }
 
     /// Non-terminal rows (`intent` or `sent`) consumed by the recovery slice.
@@ -1501,8 +1507,8 @@ fn hash_row(prev_hash: &str, event: &AuditEvent, hash_version: i64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FaultPoint {
     AfterIntentFsyncBeforeSend,
-    AfterSendBeforeMarkSent,
-    AfterSentCasBeforeTokenMint,
+    BeforeTransmitTokenMint,
+    AfterTransmitBeforeOutcome,
     AfterTerminalReceivedBeforeOriginSettle,
     AfterTerminalBeforeSettle,
     AfterAdmittedFsyncBeforeDispatch,
@@ -2041,7 +2047,7 @@ mod tests {
     }
 
     #[test]
-    fn send_log_transitions_preserve_the_first_terminal_winner() {
+    fn send_log_settlement_preserves_the_first_terminal_winner() {
         let dir = temp_dir("send-log-transitions");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         let effect = EffectRef {
@@ -2059,23 +2065,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.send_log_mark_sent(&effect).unwrap(),
-            SentTransition::Applied
-        );
-        assert_eq!(
-            store.send_log_mark_sent(&effect).unwrap(),
-            SentTransition::AlreadySent
-        );
-        assert_eq!(
             store
                 .send_log_settle(&effect, "response", b"winner")
                 .unwrap(),
             SettlementTransition::Applied
         );
-        assert!(matches!(
-            store.send_log_mark_sent(&effect).unwrap(),
-            SentTransition::Terminal(_)
-        ));
         assert_eq!(
             store
                 .send_log_settle(&effect, "response", b"winner")
@@ -2165,7 +2159,7 @@ mod tests {
                 "mutate",
             )
             .unwrap();
-        store.send_log_mark_sent(&sent).unwrap();
+        store.seed_legacy_sent(&sent).unwrap();
         store
             .send_log_intent(
                 "peer-a",
@@ -2289,7 +2283,6 @@ mod tests {
                     "mutate",
                 )
                 .unwrap();
-            store.send_log_mark_sent(effect).unwrap();
             store.send_log_settle(effect, "response", b"ok").unwrap();
         }
 
