@@ -1200,7 +1200,7 @@ impl FedStore {
             )?;
             drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
 
-            let exact: Option<(String, Option<String>, Option<Vec<u8>>, i64)> = transaction
+            let exact: Option<LedgerRowState> = transaction
                 .query_row(
                     "SELECT state, outcome_kind, outcome_body, reservation_bytes
                      FROM dedup_ledger
@@ -1532,7 +1532,7 @@ impl FedStore {
         let mut state_error = None;
         let result = with_write_transaction(self, |conn| {
             drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
-            let row: Option<(String, Option<String>, Option<Vec<u8>>, i64)> = conn
+            let row: Option<LedgerRowState> = conn
                 .query_row(
                     "SELECT state, outcome_kind, outcome_body, reservation_bytes
                      FROM dedup_ledger
@@ -1939,6 +1939,8 @@ impl FedStore {
 }
 
 const NONE_SEQ: i64 = -1;
+
+type LedgerRowState = (String, Option<String>, Option<Vec<u8>>, i64);
 
 #[derive(Clone, Copy)]
 struct LedgerUsageRow {

@@ -286,11 +286,7 @@ impl HealthState {
         reservation_bytes: u64,
         local_execution_target: u64,
     ) {
-        let guaranteed = if reservation_bytes == 0 {
-            0
-        } else {
-            quota_bytes / reservation_bytes
-        };
+        let guaranteed = quota_bytes.checked_div(reservation_bytes).unwrap_or(0);
         let ratio = if reservation_bytes == 0 {
             0.0
         } else {
