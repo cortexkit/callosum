@@ -261,6 +261,25 @@ pub enum LedgerAnswer {
     Expired,
 }
 
+/// Zero-dispatch classification produced inside the admission transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LedgerAdmitDecision {
+    Admit,
+    ReplayRecorded { kind: String, body: Vec<u8> },
+    Expired,
+    Fenced,
+    LedgerFull { reservation_driven: bool },
+    Busy,
+}
+
+/// A typed refusal rolls its transaction back; only `committed` results may
+/// advance the in-memory reachability clock or acknowledge orphan releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerAdmitResult {
+    pub decision: LedgerAdmitDecision,
+    pub committed: bool,
+}
+
 /// Result of a compare-and-set settlement. Conflicts never alter the durable row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettlementTransition {
@@ -1155,6 +1174,219 @@ impl FedStore {
             .iter()
             .filter(|key| key.peer_fp == peer_fp)
             .count()
+    }
+
+    /// Classify, reserve an execution slot, and durably admit in one immediate
+    /// transaction. Every non-Admit decision rolls back, including any orphan
+    /// releases tentatively drained at the start of the transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ledger_admit_typed(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        reservation_bytes: u64,
+        max_rows_per_peer: u64,
+        max_bytes_per_peer: u64,
+        reachable_delta_ms: u64,
+        confirmed_watermark: Option<&EffectRef>,
+        try_acquire: &mut dyn FnMut() -> bool,
+    ) -> Result<LedgerAdmitResult, StoreError> {
+        let admitted_ms = now_unix_ms();
+        let release_keys = self.pending_release_keys(peer_fp);
+        let result = self.store.with_conn(|conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
+
+            let exact: Option<(String, Option<String>, Option<Vec<u8>>, i64)> = transaction
+                .query_row(
+                    "SELECT state, outcome_kind, outcome_body, reservation_bytes
+                     FROM dedup_ledger
+                     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            if let Some((state, kind, body, reservation)) = exact.as_ref() {
+                let reservation = checked_nonnegative(*reservation, "reservation_bytes")?;
+                if state == "recorded" {
+                    if reservation != 0 {
+                        return Err(counter_error(
+                            "recorded row retains a nonzero reservation_bytes value",
+                        ));
+                    }
+                    let kind = kind
+                        .clone()
+                        .ok_or_else(|| counter_error("recorded row has NULL outcome_kind"))?;
+                    let body = body
+                        .clone()
+                        .ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
+                    return Ok(LedgerAdmitResult {
+                        decision: LedgerAdmitDecision::ReplayRecorded { kind, body },
+                        committed: false,
+                    });
+                }
+                if state != "admitted" || kind.is_some() || body.is_some() {
+                    return Err(counter_error("malformed serving-ledger row"));
+                }
+            }
+
+            let mut meta =
+                query_ledger_meta(&transaction, peer_fp, &effect.incarnation)?.unwrap_or_default();
+            if meta
+                .expired_floor_seq
+                .is_some_and(|floor| effect.seq <= floor)
+            {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::Expired,
+                    committed: false,
+                });
+            }
+            if exact.is_some()
+                || meta
+                    .high_water_seq
+                    .is_some_and(|high_water| effect.seq <= high_water)
+            {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::Fenced,
+                    committed: false,
+                });
+            }
+
+            let usage = query_usage_row(&transaction, peer_fp)?;
+            if usage.is_none()
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dedup_ledger WHERE peer_fp = ?1)",
+                    rusqlite::params![peer_fp],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(counter_error(
+                    "dedup rows exist without ledger_peer_usage row",
+                ));
+            }
+            let current = usage.unwrap_or(LedgerUsageRow {
+                row_count: 0,
+                reserved_bytes: 0,
+                settled_bytes: 0,
+            });
+            let row_count = checked_nonnegative(current.row_count, "row_count")? as u64;
+            let reserved = checked_nonnegative(current.reserved_bytes, "reserved_bytes")? as u64;
+            let settled = checked_nonnegative(current.settled_bytes, "settled_bytes")? as u64;
+            let row_full = u128::from(row_count) + 1 > u128::from(max_rows_per_peer);
+            let byte_full =
+                u128::from(reserved) + u128::from(settled) + u128::from(reservation_bytes)
+                    > u128::from(max_bytes_per_peer);
+            if row_full || byte_full {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::LedgerFull {
+                        reservation_driven: byte_full,
+                    },
+                    committed: false,
+                });
+            }
+            if !try_acquire() {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::Busy,
+                    committed: false,
+                });
+            }
+
+            accrue_ledger_reachable_time(&transaction, peer_fp, reachable_delta_ms)?;
+            meta =
+                query_ledger_meta(&transaction, peer_fp, &effect.incarnation)?.unwrap_or_default();
+            meta.high_water_seq = Some(
+                meta.high_water_seq
+                    .map_or(effect.seq, |high| high.max(effect.seq)),
+            );
+            if let Some(watermark) =
+                confirmed_watermark.filter(|watermark| watermark.incarnation == effect.incarnation)
+            {
+                advance_confirmed_watermark(&mut meta, watermark);
+            }
+            let reservation_i64 = i64::try_from(reservation_bytes)
+                .map_err(|_| counter_error("reservation_bytes does not fit sqlite INTEGER"))?;
+            transaction.execute(
+                "INSERT INTO dedup_ledger
+                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
+                  recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes)
+                 VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, ?4, NULL, ?5, NULL, ?6)",
+                rusqlite::params![
+                    peer_fp,
+                    effect.incarnation,
+                    effect.seq as i64,
+                    admitted_ms as i64,
+                    meta.reachable_time_ms as i64,
+                    reservation_i64,
+                ],
+            )?;
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self
+                .fault_hooks
+                .fail(FaultPoint::AfterLedgerAdmitRowBeforeCounter)
+            {
+                return Err(fault_error(FaultPoint::AfterLedgerAdmitRowBeforeCounter));
+            }
+
+            let next_usage = LedgerUsageRow {
+                row_count: checked_counter_add(current.row_count, 1, "row_count")?,
+                reserved_bytes: checked_counter_add(
+                    current.reserved_bytes,
+                    reservation_bytes,
+                    "reserved_bytes",
+                )?,
+                settled_bytes: checked_nonnegative(current.settled_bytes, "settled_bytes")?,
+            };
+            if usage.is_some() {
+                update_usage_row(&transaction, peer_fp, next_usage)?;
+            } else {
+                transaction.execute(
+                    "INSERT INTO ledger_peer_usage
+                     (peer_fp, row_count, reserved_bytes, settled_bytes)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        peer_fp,
+                        next_usage.row_count,
+                        next_usage.reserved_bytes,
+                        next_usage.settled_bytes
+                    ],
+                )?;
+            }
+            upsert_ledger_meta(&transaction, peer_fp, &effect.incarnation, &meta)?;
+            if let Some(watermark) =
+                confirmed_watermark.filter(|watermark| watermark.incarnation != effect.incarnation)
+            {
+                let mut watermark_meta =
+                    query_ledger_meta(&transaction, peer_fp, &watermark.incarnation)?
+                        .unwrap_or_default();
+                if advance_confirmed_watermark(&mut watermark_meta, watermark) {
+                    upsert_ledger_meta(
+                        &transaction,
+                        peer_fp,
+                        &watermark.incarnation,
+                        &watermark_meta,
+                    )?;
+                }
+            }
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
+                return Err(fault_error(FaultPoint::BeforeLedgerCommit));
+            }
+            transaction.commit()?;
+            Ok(LedgerAdmitResult {
+                decision: LedgerAdmitDecision::Admit,
+                committed: true,
+            })
+        })?;
+        if result.committed {
+            self.acknowledge_releases(&release_keys);
+            #[cfg(test)]
+            self.durable_transaction_commits
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(result)
     }
 
     /// Durable admitted row before serving-side dispatch. This compatibility
@@ -2196,7 +2428,7 @@ mod tests {
     use super::*;
     use crate::ledger::{LedgerReachability, LedgerRetention};
     use cortexkit_store::{open_sqlite, StorageBackend};
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
@@ -3862,6 +4094,291 @@ mod tests {
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn typed_admission_makes_reserved_bytes_a_real_quota() {
+        let dir = temp_dir("typed-byte-quota");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-byte-quota";
+        let incarnation = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let mut acquired = 0_u64;
+
+        for seq in 1..=2 {
+            let effect = EffectRef {
+                incarnation: incarnation.to_string(),
+                seq,
+            };
+            let result = store
+                .ledger_admit_typed(peer, &effect, 10, 10, 20, 0, None, &mut || {
+                    acquired += 1;
+                    true
+                })
+                .unwrap();
+            assert_eq!(result.decision, LedgerAdmitDecision::Admit);
+            assert!(result.committed);
+        }
+        let refused = EffectRef {
+            incarnation: incarnation.to_string(),
+            seq: 3,
+        };
+        let result = store
+            .ledger_admit_typed(peer, &refused, 10, 10, 20, 0, None, &mut || {
+                acquired += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            result,
+            LedgerAdmitResult {
+                decision: LedgerAdmitDecision::LedgerFull {
+                    reservation_driven: true
+                },
+                committed: false,
+            }
+        );
+        assert_eq!(acquired, 2, "quota refusal must not acquire a permit");
+        assert_eq!(
+            store.ledger_usage(peer).unwrap(),
+            LedgerUsage {
+                row_count: 2,
+                reserved_bytes: 20,
+                settled_bytes: 0,
+            }
+        );
+        assert_eq!(
+            store.ledger_lookup(peer, &refused).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            },
+            "quota refusal must not create a dedup row"
+        );
+        assert_eq!(store.durable_transaction_commit_count(), 2);
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn typed_quota_check_is_serialized_across_distinct_origin_incarnations() {
+        let dir = temp_dir("typed-byte-quota-race");
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        let start = Arc::new(Barrier::new(3));
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for (seq, incarnation) in [
+            (1, "11111111-1111-4111-8111-111111111111"),
+            (2, "22222222-2222-4222-8222-222222222222"),
+        ] {
+            let store = Arc::clone(&store);
+            let start = Arc::clone(&start);
+            let acquired = Arc::clone(&acquired);
+            workers.push(std::thread::spawn(move || {
+                let effect = EffectRef {
+                    incarnation: incarnation.to_string(),
+                    seq,
+                };
+                start.wait();
+                store
+                    .ledger_admit_typed("peer-race", &effect, 10, 10, 10, 0, None, &mut || {
+                        acquired.fetch_add(1, Ordering::SeqCst);
+                        true
+                    })
+                    .unwrap()
+            }));
+        }
+        start.wait();
+        let results = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| result.decision == LedgerAdmitDecision::Admit)
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(
+                    result.decision,
+                    LedgerAdmitDecision::LedgerFull {
+                        reservation_driven: true
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(acquired.load(Ordering::SeqCst), 1);
+        assert_eq!(store.ledger_usage("peer-race").unwrap().reserved_bytes, 10);
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn typed_admission_orders_dedup_quota_and_slot_before_insert() {
+        let dir = temp_dir("typed-admission-order");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let first = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
+            seq: 1,
+        };
+        let mut acquire = || true;
+        assert!(
+            store
+                .ledger_admit_typed("peer-order", &first, 5, 10, 5, 0, None, &mut acquire)
+                .unwrap()
+                .committed
+        );
+        store
+            .ledger_record("peer-order", &first, "response", b"ok", 0)
+            .unwrap();
+
+        let replay = store
+            .ledger_admit_typed("peer-order", &first, 5, 0, 0, 0, None, &mut || {
+                panic!("replay must precede quota and slot acquisition")
+            })
+            .unwrap();
+        assert!(matches!(
+            replay.decision,
+            LedgerAdmitDecision::ReplayRecorded { .. }
+        ));
+        let second = EffectRef {
+            incarnation: first.incarnation.clone(),
+            seq: 2,
+        };
+        let full = store
+            .ledger_admit_typed("peer-order", &second, 5, 10, 2, 0, None, &mut || {
+                panic!("quota refusal must precede slot acquisition")
+            })
+            .unwrap();
+        assert!(matches!(
+            full.decision,
+            LedgerAdmitDecision::LedgerFull { .. }
+        ));
+        let busy = store
+            .ledger_admit_typed("peer-order", &second, 5, 10, 10, 0, None, &mut || false)
+            .unwrap();
+        assert_eq!(busy.decision, LedgerAdmitDecision::Busy);
+        assert!(!busy.committed);
+        assert_eq!(
+            store.ledger_lookup("peer-order", &second).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn typed_refusal_rolls_back_orphan_drain_and_retains_queue() {
+        let dir = temp_dir("typed-refusal-orphan-drain");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let orphan = EffectRef {
+            incarnation: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_string(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_reserved("peer-orphan-rollback", &orphan, 7, 0, None)
+            .unwrap();
+        store.abandon_admitted("peer-orphan-rollback", &orphan);
+        let refused = EffectRef {
+            incarnation: orphan.incarnation.clone(),
+            seq: 2,
+        };
+        let result = store
+            .ledger_admit_typed(
+                "peer-orphan-rollback",
+                &refused,
+                1,
+                0,
+                0,
+                0,
+                None,
+                &mut || panic!("quota refusal must not acquire"),
+            )
+            .unwrap();
+        assert!(matches!(
+            result.decision,
+            LedgerAdmitDecision::LedgerFull { .. }
+        ));
+        assert_eq!(store.queued_orphan_releases("peer-orphan-rollback"), 1);
+        assert_eq!(
+            store
+                .ledger_usage("peer-orphan-rollback")
+                .unwrap()
+                .reserved_bytes,
+            7
+        );
+        store
+            .ledger_note_confirmed_watermark("peer-orphan-rollback", &orphan)
+            .unwrap();
+        assert_eq!(store.queued_orphan_releases("peer-orphan-rollback"), 0);
+        assert_eq!(
+            store
+                .ledger_usage("peer-orphan-rollback")
+                .unwrap()
+                .reserved_bytes,
+            0
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn typed_admission_faults_rollback_row_counter_and_committed_bit() {
+        let dir = temp_dir("typed-admission-faults");
+        let effect = EffectRef {
+            incarnation: "dddddddd-dddd-4ddd-8ddd-dddddddddddd".to_string(),
+            seq: 1,
+        };
+        for fault in [
+            FaultPoint::AfterLedgerAdmitRowBeforeCounter,
+            FaultPoint::BeforeLedgerCommit,
+        ] {
+            let store = FedStore::open(&descriptor(&dir)).unwrap();
+            store.fault_hooks().arm(fault);
+            let result = store.ledger_admit_typed(
+                "peer-typed-fault",
+                &effect,
+                8,
+                10,
+                10,
+                0,
+                None,
+                &mut || true,
+            );
+            assert!(result.is_err());
+            drop(store);
+            let reopened = FedStore::open(&descriptor(&dir)).unwrap();
+            assert_eq!(
+                reopened.ledger_usage("peer-typed-fault").unwrap(),
+                LedgerUsage::default()
+            );
+            assert_eq!(
+                reopened.ledger_lookup("peer-typed-fault", &effect).unwrap(),
+                LedgerAnswer::NotFound {
+                    ledger_complete: true
+                }
+            );
+            drop(reopened);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn typed_admission_source_has_no_aggregate_scan() {
+        let source = include_str!("store.rs");
+        let start = source.find("pub fn ledger_admit_typed").unwrap();
+        let end = source[start..]
+            .find("/// Durable admitted row")
+            .map(|offset| start + offset)
+            .unwrap();
+        let admission_source = &source[start..end];
+        assert!(!admission_source.contains("SUM("));
+        assert!(!admission_source.contains("COUNT("));
     }
 
     #[test]
