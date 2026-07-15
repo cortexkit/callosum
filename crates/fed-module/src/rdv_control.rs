@@ -315,25 +315,36 @@ async fn run_control_session(
         ));
     }
 
-    let first = ws
-        .next()
-        .await
-        .ok_or_else(|| ControlError::Protocol("websocket closed before hello challenge".into()))?
-        .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
-    let bytes = message_bytes(first)?;
-    let challenge = match parse_server_message(&bytes).map_err(ControlError::Message)? {
-        ServerMessage::HelloChallenge(challenge) => ChallengeBody {
-            challenge_id: challenge.challenge_id,
-            nonce: challenge.nonce,
-            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey,
-            expires_at_ms: challenge.expires_at_ms,
-        },
-        other => {
-            return Err(ControlError::Protocol(format!(
-                "expected hello_challenge, got {other:?}"
-            )))
+    let challenge = tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, async {
+        loop {
+            let first = ws
+                .next()
+                .await
+                .ok_or_else(|| {
+                    ControlError::Protocol("websocket closed before hello challenge".into())
+                })?
+                .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+            match first {
+                Message::Ping(_) | Message::Pong(_) => continue,
+                first => {
+                    let bytes = message_bytes(first)?;
+                    return match parse_server_message(&bytes).map_err(ControlError::Message)? {
+                        ServerMessage::HelloChallenge(challenge) => Ok(ChallengeBody {
+                            challenge_id: challenge.challenge_id,
+                            nonce: challenge.nonce,
+                            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey,
+                            expires_at_ms: challenge.expires_at_ms,
+                        }),
+                        other => Err(ControlError::Protocol(format!(
+                            "expected hello_challenge, got {other:?}"
+                        ))),
+                    };
+                }
+            }
         }
-    };
+    })
+    .await
+    .map_err(|_| ControlError::Protocol("hello challenge timeout".to_string()))??;
 
     let mut state = SessionState::new();
     let context = HelloPopContext::new(
@@ -366,7 +377,10 @@ async fn run_control_session(
                 let Some(message) = message else { break; };
                 let message = message
                     .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
-                let bytes = message_bytes(message)?;
+                let bytes = match message {
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    message => message_bytes(message)?,
+                };
                 let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
                 let context = ControlSessionContext {
                     shared: &shared,
@@ -795,9 +809,16 @@ mod tests {
     use fed_core::{
         identity::DeviceKeypair,
         profile::Profile,
-        rdv::{parse_client_message, AccountSigningKeyPair, SignedEnvelope, Tombstone},
+        rdv::{
+            parse_client_message, AccountSigningKeyPair, HelloChallenge, SignedEnvelope, Tombstone,
+        },
     };
-    use futures_util::Sink;
+    use futures_util::{Sink, SinkExt};
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::handshake::server::{ErrorResponse, Request, Response},
+    };
     use tokio_util::sync::CancellationToken;
 
     use crate::{
@@ -863,7 +884,7 @@ mod tests {
         let store = Arc::new(
             FedStore::open(&StorageDescriptor {
                 module_id: "fed-rdv-control-test".to_string(),
-                storage_namespace: "default".to_string(),
+                storage_namespace: tag.to_string(),
                 isolation: Isolation::Module,
                 backend: StorageBackend::Sqlite {
                     path: root.join("store.db").to_string_lossy().into_owned(),
@@ -946,6 +967,185 @@ mod tests {
             signed_tombstone(account_key, peer),
         )
         .await
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn negotiate_rdv_subprotocol(
+        _: &Request,
+        mut response: Response,
+    ) -> Result<Response, ErrorResponse> {
+        response.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            RDV_SUBPROTOCOL
+                .parse()
+                .expect("valid websocket protocol header"),
+        );
+        Ok(response)
+    }
+
+    fn control_test_config(
+        root: &std::path::Path,
+        shared: &Shared,
+        account_key: &AccountSigningKeyPair,
+        address: std::net::SocketAddr,
+    ) -> fed_core::profile::RendezvousConfig {
+        let token_body = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "account_id": "account-test",
+                "x25519_pubkey_hex": shared.keypair.public().to_hex(),
+                "token_id": "token-test",
+                "token_version": "1",
+                "expires_at_ms": "4102444800000",
+            }))
+            .unwrap(),
+        );
+        let device_token_path = root.join("device-token.json");
+        write_credential(
+            &device_token_path,
+            &RendezvousCredential {
+                device_token: format!("{token_body}.test-signature"),
+                account_signing_key: account_key.pin(),
+                device_joined: Vec::new(),
+                acked_device_fingerprints: Vec::new(),
+                tombstones: Vec::new(),
+            },
+        )
+        .unwrap();
+        fed_core::profile::RendezvousConfig {
+            account: true,
+            control_url: format!("ws://{address}/v1/ws"),
+            relay_base_url: "ws://relay.example".to_string(),
+            allow_insecure_relay: true,
+            device_token_path,
+        }
+    }
+
+    fn hello_challenge_frame() -> Message {
+        let challenge = HelloChallenge {
+            challenge_id: "01J4K9M3T2D0RZ1P1A9P7D6V5Q".to_string(),
+            nonce: "55".repeat(32),
+            server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+            expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+        };
+        Message::Text(
+            canonical_json(&ServerMessage::HelloChallenge(challenge))
+                .unwrap()
+                .into(),
+        )
+    }
+
+    fn rendezvous_unreachable_frame() -> Message {
+        let refusal = Refusal {
+            server_seq: DecimalString::new("1").unwrap(),
+            of_type: "candidate_update".to_string(),
+            of_seq: DecimalString::new("2").unwrap(),
+            code: "rendezvous_unreachable".to_string(),
+            message: "test refusal".to_string(),
+            retry_after_ms: None,
+        };
+        Message::Text(
+            canonical_json(&ServerMessage::Refusal(refusal))
+                .unwrap()
+                .into(),
+        )
+    }
+
+    async fn assert_control_frame_is_skipped(tag: &str, frame: Message) {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [9; 32]);
+        let (root, shared, runtime) = test_runtime(tag);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let config =
+            control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
+        let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(stream, negotiate_rdv_subprotocol)
+                .await
+                .unwrap();
+            let _ = ws.send(hello_challenge_frame()).await;
+            for _ in 0..2 {
+                let _ = timeout(std::time::Duration::from_secs(1), ws.next()).await;
+            }
+            let _ = ws.send(frame).await;
+            let _ = ws.send(rendezvous_unreachable_frame()).await;
+            let _ = timeout(std::time::Duration::from_secs(1), ws.next()).await;
+            let _ = ws.send(Message::Close(None)).await;
+        });
+
+        let result = timeout(
+            CONTROL_CONNECT_TIMEOUT * 2,
+            run_control_session(
+                Arc::clone(&shared),
+                Arc::clone(&runtime),
+                &config,
+                &mut relay_requests,
+            ),
+        )
+        .await
+        .expect("control session should not hang after receiving a control frame");
+        if let Err(error) = result {
+            assert!(
+                matches!(error, ControlError::Protocol(ref message) if message == "websocket closed"),
+                "the server closed only after the refusal data frame: {error:?}"
+            );
+        }
+        server.await.unwrap();
+        assert_eq!(shared.health.snapshot()["rendezvous"], "unreachable");
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn ping_mid_session_is_skipped_and_next_data_frame_is_processed() {
+        assert_control_frame_is_skipped("ping-control-frame", Message::Ping(vec![1].into())).await;
+    }
+
+    #[tokio::test]
+    async fn pong_mid_session_is_skipped_and_next_data_frame_is_processed() {
+        assert_control_frame_is_skipped("pong-control-frame", Message::Pong(vec![1].into())).await;
+    }
+
+    #[tokio::test]
+    async fn first_challenge_read_times_out() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [9; 32]);
+        let (root, shared, runtime) = test_runtime("hello-timeout");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let config =
+            control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
+        let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(stream, negotiate_rdv_subprotocol)
+                .await
+                .unwrap();
+            let _ = timeout(CONTROL_CONNECT_TIMEOUT * 2, ws.next()).await;
+        });
+
+        let error = timeout(
+            CONTROL_CONNECT_TIMEOUT * 2,
+            run_control_session(
+                Arc::clone(&shared),
+                Arc::clone(&runtime),
+                &config,
+                &mut relay_requests,
+            ),
+        )
+        .await
+        .expect("hello challenge read must be bounded")
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ControlError::Protocol(message) if message == "hello challenge timeout"
+        ));
+        server.await.unwrap();
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
