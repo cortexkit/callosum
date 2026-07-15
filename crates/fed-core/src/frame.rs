@@ -21,6 +21,9 @@ use crate::strict_json::{self, StrictJsonError, MAX_SAFE_INT};
 /// Hard cap on the header segment (fed-wire §5).
 pub const MAX_HEADER_LEN: usize = 65_536;
 
+/// Hard cap on a `catalog` frame body (fed-wire §5 / §7.2).
+pub const MAX_CATALOG_BODY_BYTES: u32 = 1_048_576;
+
 /// One decoded fed-frame: a validated header and its raw body bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FedFrame {
@@ -556,8 +559,9 @@ pub fn encode_frame(header_json: &[u8], body: &[u8]) -> Vec<u8> {
 
 /// Push-parser for the per-direction logical byte stream.
 ///
-/// Enforces the §5 caps at the length fields (never buffering past a cap) and
-/// the §5.1 body rules (a bodyless type declaring a body is a violation).
+/// Enforces the §5 caps at the length fields (never buffering past a cap),
+/// including the lower cap for `catalog` bodies, and the §5.1 body rules (a
+/// bodyless type declaring a body is a violation).
 /// Feed decrypted bytes with [`feed`](Self::feed); it returns every frame the
 /// bytes completed. IO and timers live with the caller.
 pub struct FrameAssembler {
@@ -638,7 +642,12 @@ impl FrameAssembler {
                 AssemblerState::BodyLen { header } => {
                     let body_len =
                         u32::from_le_bytes(segment.try_into().expect("4-byte segment")) as usize;
-                    if body_len > self.max_body_bytes {
+                    let effective_body_cap = if matches!(&header, FedHeader::Catalog { .. }) {
+                        self.max_body_bytes.min(MAX_CATALOG_BODY_BYTES as usize)
+                    } else {
+                        self.max_body_bytes
+                    };
+                    if body_len > effective_body_cap {
                         return Err(FrameError::BodyTooLarge { declared: body_len });
                     }
                     if body_len > 0 && !header.allows_nonempty_body() {
@@ -893,6 +902,77 @@ mod tests {
         wire.extend_from_slice(&2048u32.to_le_bytes());
         let err = assembler.feed(&wire).unwrap_err();
         assert_eq!(err, FrameError::BodyTooLarge { declared: 2048 });
+    }
+
+    #[test]
+    fn catalog_body_at_type_dependent_cap_is_accepted() {
+        let header = br#"{"type":"catalog","generation":1}"#;
+        let body = vec![b'x'; MAX_CATALOG_BODY_BYTES as usize];
+        let wire = encode_frame(header, &body);
+        let mut assembler = FrameAssembler::new(body.len() + 1);
+
+        let frames = feed_all(&mut assembler, &wire[..wire.len() - 1]);
+        assert!(frames.is_empty());
+        assert!(matches!(
+            assembler.state,
+            AssemblerState::Body { body_len, .. } if body_len == body.len()
+        ));
+        assert_eq!(assembler.buffered_len(), body.len() - 1);
+
+        let frames = feed_all(&mut assembler, &wire[wire.len() - 1..]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].header, FedHeader::Catalog { generation: 1 });
+        assert_eq!(frames[0].body, body);
+        assert!(!assembler.in_progress());
+    }
+
+    #[test]
+    fn catalog_body_over_type_dependent_cap_is_rejected_before_buffering_body() {
+        let header = br#"{"type":"catalog","generation":1}"#;
+        let declared = MAX_CATALOG_BODY_BYTES as usize + 1;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        wire.extend_from_slice(header);
+        wire.extend_from_slice(&(declared as u32).to_le_bytes());
+        // Include a body byte in the same input so the state assertions prove it
+        // was not copied into the assembler before the length violation.
+        wire.push(b'x');
+        let mut assembler = FrameAssembler::new(declared + 1);
+
+        let err = assembler.feed(&wire).unwrap_err();
+        assert_eq!(err, FrameError::BodyTooLarge { declared });
+        assert!(matches!(assembler.state, AssemblerState::HeaderLen));
+        assert_eq!(assembler.buffered_len(), 0);
+        assert!(!assembler.in_progress());
+    }
+
+    #[test]
+    fn non_catalog_body_above_catalog_cap_is_accepted_within_negotiated_cap() {
+        let header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
+        let body = vec![b'x'; MAX_CATALOG_BODY_BYTES as usize + 1];
+        let mut assembler = FrameAssembler::new(body.len() + 1);
+
+        let frames = feed_all(&mut assembler, &encode_frame(header, &body));
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(frames[0].header, FedHeader::Call { .. }));
+        assert_eq!(frames[0].body, body);
+    }
+
+    #[test]
+    fn catalog_body_cap_uses_smaller_negotiated_limit() {
+        let header = br#"{"type":"catalog","generation":1}"#;
+        let negotiated_cap = 64 * 1024;
+        let declared = negotiated_cap + 1;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        wire.extend_from_slice(header);
+        wire.extend_from_slice(&(declared as u32).to_le_bytes());
+        let mut assembler = FrameAssembler::new(negotiated_cap);
+
+        let err = assembler.feed(&wire).unwrap_err();
+        assert_eq!(err, FrameError::BodyTooLarge { declared });
+        assert!(matches!(assembler.state, AssemblerState::HeaderLen));
+        assert_eq!(assembler.buffered_len(), 0);
     }
 
     #[test]
