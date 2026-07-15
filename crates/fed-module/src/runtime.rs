@@ -58,7 +58,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     forwarder::{
-        CallSurfaceKind, EffectAdmission, Forwarder, InboundCall, OutboundCallFrame, RingAdmission,
+        CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
+        OutboundCallFrame, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerReachability, LedgerRetention},
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
@@ -1500,7 +1501,13 @@ impl PeerAdmission {
         Some((generation, fence))
     }
 
-    fn final_install(&self, generation: u64, slot: &PeerLinkHandle) -> bool {
+    fn final_install(
+        &self,
+        generation: u64,
+        slot: &PeerLinkHandle,
+        execution_budget: &ExecutionBudget,
+        max_in_flight: usize,
+    ) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let valid = !state.tombstoned
             && state.session.as_ref().is_some_and(|session| {
@@ -1525,6 +1532,9 @@ impl PeerAdmission {
             session.facts.peer_max_body,
         );
         let exact_handle = session.handle.clone();
+        // Resize while the authority lock still keeps this session closed to
+        // inbound dispatch, so the new primary and its capacity linearize once.
+        execution_budget.resize(max_in_flight);
         state.gate = MutationGateState::Open;
         state.generations.entry(generation).or_default().minting = true;
         slot.install(exact_handle);
@@ -2488,6 +2498,7 @@ struct PeerLink {
     peer_fp: String,
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
+    execution_budget: Arc<ExecutionBudget>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
     providers: StdMutex<Option<ProviderSet>>,
@@ -2499,6 +2510,7 @@ impl PeerLink {
         let peer_fp = runtime.peer.public_key.fingerprint();
         let session = PeerLinkHandle::new();
         let admission = Arc::clone(&runtime.admission);
+        let execution_budget = ExecutionBudget::new(runtime.peer.max_in_flight as usize);
         let outbound = Arc::new(Mutex::new(HashMap::new()));
         let providers = ProviderSet::new(
             Arc::clone(&runtime.shared),
@@ -2513,6 +2525,7 @@ impl PeerLink {
             peer_fp,
             session,
             admission,
+            execution_budget,
             outbound,
             pending_status: pending_status_queries(),
             providers: StdMutex::new(Some(providers)),
@@ -2528,8 +2541,13 @@ impl PeerLink {
         }
     }
 
-    async fn activate_session(&self, generation: u64) -> bool {
-        self.admission.final_install(generation, &self.session)
+    async fn activate_session(&self, generation: u64, max_in_flight: usize) -> bool {
+        self.admission.final_install(
+            generation,
+            &self.session,
+            &self.execution_budget,
+            max_in_flight,
+        )
     }
 
     fn enter_dormant(&self, deadline: Instant, queue_capacity: usize) -> Arc<DormantDemandGate> {
@@ -3598,6 +3616,7 @@ impl ConnectionManager {
         let peer = self.peer();
         let peer_fp = peer.public_key.fingerprint();
         let negotiated = prepared.negotiated.clone();
+        let local_max_in_flight = prepared.ours.max_in_flight as usize;
         let carrier = prepared.carrier;
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
@@ -3748,7 +3767,11 @@ impl ConnectionManager {
             driver_abort.abort();
             return None;
         }
-        if !self.link.activate_session(admission_generation).await {
+        if !self
+            .link
+            .activate_session(admission_generation, local_max_in_flight)
+            .await
+        {
             task.abort();
             let _ = task.await;
             driver_abort.abort();
@@ -4245,12 +4268,12 @@ impl PeerSession {
         } else {
             Arc::new(RingAdmission::new())
         };
-        let forwarder = Arc::new(Forwarder::new(
+        let forwarder = Arc::new(Forwarder::with_execution_budget(
             dispatch,
             admission,
             Arc::clone(&self.shared.store),
             fingerprint.clone(),
-            peer.max_in_flight as usize,
+            Arc::clone(&self.link.execution_budget),
             Duration::from_millis(peer.ledger_dispatch_max_ms),
             self.negotiated.peer_supports_effects(),
             self.negotiated.peer_max_body_bytes,
@@ -6197,9 +6220,13 @@ mod tests {
             .admission
             .bind_session(second.handle.clone(), &second.negotiated, false)
             .expect("replacement session binds through admission activation");
-        assert!(first
-            .admission
-            .final_install(replacement_generation, &first.link_handle));
+        let replacement_budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(first.admission.final_install(
+            replacement_generation,
+            &first.link_handle,
+            &replacement_budget,
+            DEFAULT_MAX_IN_FLIGHT as usize,
+        ));
         resume_tx.send(()).unwrap();
         let outcome = task.await.unwrap();
 
@@ -6422,7 +6449,13 @@ mod tests {
             let (generation, _) = admission
                 .bind_session(handle.clone(), &origin_negotiated, false)
                 .expect("test peer is not tombstoned");
-            assert!(admission.final_install(generation, &link_handle));
+            let execution_budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+            assert!(admission.final_install(
+                generation,
+                &link_handle,
+                &execution_budget,
+                DEFAULT_MAX_IN_FLIGHT as usize,
+            ));
             let peer_negotiated = peer_negotiated.unwrap();
 
             Self {

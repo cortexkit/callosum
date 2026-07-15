@@ -21,7 +21,7 @@ use fed_core::{
     frame::{CallSurface, EffectRef},
     profile::{valid_operation_name, Peer},
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::store::{AuditEvent, FedStore};
@@ -240,15 +240,90 @@ impl OutboundCallFrame {
     }
 }
 
-/// Per-peer forwarder: one exists per authenticated peer, shared across that
-/// peer's concurrent sessions (§8.2 duplicate scope is the PEER, not the
-/// session).
+/// A peer-static-key execution budget shared by every session forwarder.
+///
+/// Tokio's semaphore owns the usable permits. The small synchronous state only
+/// tracks resize debt so a lower primary-session limit can grandfather permits
+/// that are already held without allowing new dispatches above the new limit.
+pub(crate) struct ExecutionBudget {
+    slots: Arc<Semaphore>,
+    resize: StdMutex<ExecutionResize>,
+}
+
+struct ExecutionResize {
+    target_capacity: usize,
+    semaphore_capacity: usize,
+}
+
+impl ExecutionBudget {
+    pub(crate) fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            slots: Arc::new(Semaphore::new(capacity)),
+            resize: StdMutex::new(ExecutionResize {
+                target_capacity: capacity,
+                semaphore_capacity: capacity,
+            }),
+        })
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<ExecutionPermit> {
+        let _resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .ok()
+            .map(|permit| ExecutionPermit {
+                budget: Arc::clone(self),
+                permit: Some(permit),
+            })
+    }
+
+    pub(crate) fn resize(&self, capacity: usize) {
+        let mut resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
+        resize.target_capacity = capacity;
+        if capacity < resize.semaphore_capacity {
+            let requested = resize.semaphore_capacity - capacity;
+            let forgotten = self.slots.forget_permits(requested);
+            resize.semaphore_capacity -= forgotten;
+        } else if capacity > resize.semaphore_capacity {
+            let added = capacity - resize.semaphore_capacity;
+            self.slots.add_permits(added);
+            resize.semaphore_capacity = capacity;
+        }
+    }
+
+    #[cfg(test)]
+    fn available_permits(&self) -> usize {
+        self.slots.available_permits()
+    }
+}
+
+pub(crate) struct ExecutionPermit {
+    budget: Arc<ExecutionBudget>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for ExecutionPermit {
+    fn drop(&mut self) {
+        let mut resize = self.budget.resize.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(permit) = self.permit.take() {
+            if resize.semaphore_capacity > resize.target_capacity {
+                permit.forget();
+                resize.semaphore_capacity -= 1;
+            } else {
+                drop(permit);
+            }
+        }
+    }
+}
+
+/// One session's serving forwarder. The execution budget, unlike this
+/// forwarder, is shared across every session for the authenticated peer key.
 pub struct Forwarder<D> {
     dispatch: Arc<D>,
     admission: Arc<dyn EffectAdmission>,
     store: Arc<FedStore>,
     peer_fingerprint: String,
-    max_in_flight: usize,
+    execution_budget: Arc<ExecutionBudget>,
     ledger_dispatch_max: Duration,
     effects_v1: bool,
     peer_max_body_bytes: u64,
@@ -290,12 +365,37 @@ impl<D: LocalDispatch> Forwarder<D> {
         peer_max_body_bytes: u64,
         out: mpsc::Sender<OutboundCallFrame>,
     ) -> Self {
+        Self::with_execution_budget(
+            dispatch,
+            admission,
+            store,
+            peer_fingerprint,
+            ExecutionBudget::new(max_in_flight),
+            ledger_dispatch_max,
+            effects_v1,
+            peer_max_body_bytes,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_execution_budget(
+        dispatch: Arc<D>,
+        admission: Arc<dyn EffectAdmission>,
+        store: Arc<FedStore>,
+        peer_fingerprint: String,
+        execution_budget: Arc<ExecutionBudget>,
+        ledger_dispatch_max: Duration,
+        effects_v1: bool,
+        peer_max_body_bytes: u64,
+        out: mpsc::Sender<OutboundCallFrame>,
+    ) -> Self {
         Self {
             dispatch,
             admission,
             store,
             peer_fingerprint,
-            max_in_flight,
+            execution_budget,
             ledger_dispatch_max,
             effects_v1,
             peer_max_body_bytes,
@@ -307,8 +407,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
-    /// Handle one inbound `call`. Admission (duplicate/busy/exposure) is
-    /// decided inline; an admitted call spawns its dispatch task and returns.
+    /// Handle one inbound `call`. Admission is decided inline; an admitted call
+    /// spawns its dispatch task and returns.
     ///
     /// `peer` is the live profile entry for the session's authenticated key —
     /// looked up per call, never cached across profile reloads (§8.3).
@@ -329,9 +429,76 @@ impl<D: LocalDispatch> Forwarder<D> {
             return;
         }
 
-        // Admission under one lock: duplicate checks, settled-ring answers,
-        // and in-flight registration are atomic.
-        let cancel = {
+        let tool_surface = ToolSurface;
+        let management_surface = ManagementSurface;
+        let (surface_kind, surface): (CallSurfaceKind, &dyn SurfaceDispatch) = match &call.surface {
+            CallSurface::Tool => (CallSurfaceKind::Tool, &tool_surface),
+            CallSurface::Management => {
+                if !call.peer_mgmt_v1 {
+                    self.refuse(
+                        &effect,
+                        &call,
+                        "fed_bad_call",
+                        "management surface requires mgmt-v1",
+                    )
+                    .await;
+                    return;
+                }
+                (CallSurfaceKind::Management, &management_surface)
+            }
+            CallSurface::Unknown(raw) => {
+                self.refuse(
+                    &effect,
+                    &call,
+                    "fed_bad_call",
+                    &format!("unknown call surface '{raw}'"),
+                )
+                .await;
+                return;
+            }
+        };
+
+        // Exposure and body validation are zero-dispatch decisions and therefore
+        // precede execution-slot acquisition (§8.3, §8.7).
+        let canonical = match surface.canonicalize(&call.body) {
+            Ok(canonical) => canonical,
+            Err(message) => {
+                self.refuse(&effect, &call, "fed_bad_call", &message).await;
+                return;
+            }
+        };
+        if !peer.configured_module(&call.module) {
+            self.refuse(
+                &effect,
+                &call,
+                "fed_unknown_module",
+                &format!("module '{}' is not exposed to this peer", call.module),
+            )
+            .await;
+            return;
+        }
+        if !surface.exposed(peer, &call.module, &canonical.name) {
+            self.refuse(
+                &effect,
+                &call,
+                "fed_not_exposed",
+                &format!(
+                    "{} '{}' on module '{}' is not exposed to this peer",
+                    surface_kind.exposure_axis(),
+                    canonical.name,
+                    call.module
+                ),
+            )
+            .await;
+            return;
+        }
+
+        let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
+
+        // Dedup/fence/quota and registration remain atomic. The non-waiting
+        // execution-slot acquisition is the final admission step before any
+        // durable admitted row can be written.
+        let (cancel, mut execution_permit) = {
             let mut state = self.state.lock().await;
             if state.in_flight.contains_key(&effect) {
                 drop(state);
@@ -367,129 +534,136 @@ impl<D: LocalDispatch> Forwarder<D> {
                     return;
                 }
             }
-            if state.in_flight.len() >= self.max_in_flight {
+
+            let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if elapsed_ms >= call.deadline_ms {
+                drop(state);
+                self.refuse(&effect, &call, "fed_deadline", "deadline exceeded")
+                    .await;
+                return;
+            }
+
+            let Some(execution_permit) = self.execution_budget.try_acquire() else {
                 drop(state);
                 self.refuse(&effect, &call, "fed_busy", "max_in_flight reached")
                     .await;
                 return;
-            }
+            };
             let cancel = CancellationToken::new();
             state.in_flight.insert(effect.clone(), cancel.clone());
-            cancel
+            (cancel, Some(execution_permit))
         };
 
-        if let Err(message) = self
-            .admission
-            .record_admission(&self.peer_fingerprint, &call)
-        {
-            let mut state = self.state.lock().await;
-            state.in_flight.remove(&effect);
-            drop(state);
-            log::error!(
-                "forwarder admission write failed for {}:{}: {message}",
-                effect.incarnation,
-                effect.seq
-            );
-            self.audit(
-                &effect,
-                &call.module,
-                "",
-                "fed_internal",
-                Some("fed_internal"),
-                None,
-            );
-            let (frame, _) = cap_compliant_terminal(
-                OutboundCallFrame::error(&effect, "fed_internal", INTERNAL_WIRE_MESSAGE),
-                "fed_internal",
-                self.peer_max_body_bytes,
-            );
-            let _ = self.out.send(frame).await;
-            return;
-        }
+        // A ledgered admission write is blocking durable I/O. Run it away from
+        // the async reactor and keep the receipt-anchored deadline/cancel arms
+        // live until exactly one transition commits or releases the permit.
+        let admitted_at = if ledgered {
+            let admission = Arc::clone(&self.admission);
+            let peer_fingerprint = self.peer_fingerprint.clone();
+            let record_call = call.clone();
+            let late_effect = effect.clone();
+            let mut admission_write = tokio::task::spawn_blocking(move || {
+                admission.record_admission(&peer_fingerprint, &record_call)
+            });
+            let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let remaining = Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms));
+
+            enum PrecommitTransition {
+                Committed(Result<(), String>),
+                Released(&'static str, &'static str),
+            }
+
+            let transition = tokio::select! {
+                biased;
+                () = tokio::time::sleep(remaining) => {
+                    PrecommitTransition::Released("fed_deadline", "deadline exceeded")
+                }
+                () = cancel.cancelled() => {
+                    PrecommitTransition::Released("fed_cancelled", "cancelled")
+                }
+                () = self.shutdown.cancelled() => {
+                    PrecommitTransition::Released("fed_shutdown", "serving side closing")
+                }
+                result = &mut admission_write => {
+                    PrecommitTransition::Committed(match result {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("admission task failed: {error}")),
+                    })
+                }
+            };
+
+            match transition {
+                PrecommitTransition::Committed(Ok(())) => Some(tokio::time::Instant::now()),
+                PrecommitTransition::Committed(Err(message)) => {
+                    self.state.lock().await.in_flight.remove(&effect);
+                    drop(execution_permit.take());
+                    log::error!(
+                        "forwarder admission write failed for {}:{}: {message}",
+                        effect.incarnation,
+                        effect.seq
+                    );
+                    self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
+                        .await;
+                    return;
+                }
+                PrecommitTransition::Released(code, message) => {
+                    self.state.lock().await.in_flight.remove(&effect);
+                    drop(execution_permit.take());
+                    self.refuse(&effect, &call, code, message).await;
+                    tokio::spawn(async move {
+                        match admission_write.await {
+                            Ok(Ok(())) => log::warn!(
+                                "late admitted-row commit left orphan {}:{} after pre-dispatch release",
+                                late_effect.incarnation,
+                                late_effect.seq
+                            ),
+                            Ok(Err(error)) => log::error!(
+                                "released admission write later failed for {}:{}: {error}",
+                                late_effect.incarnation,
+                                late_effect.seq
+                            ),
+                            Err(error) => log::error!(
+                                "released admission task failed for {}:{}: {error}",
+                                late_effect.incarnation,
+                                late_effect.seq
+                            ),
+                        }
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         #[cfg(any(test, feature = "fault-hooks"))]
-        if matches!(call.mutating, Some(true)) {
+        if ledgered {
             self.store
                 .fault_hooks()
                 .check(FaultPoint::AfterAdmittedFsyncBeforeDispatch);
         }
 
-        let tool_surface = ToolSurface;
-        let management_surface = ManagementSurface;
-        let (surface_kind, surface): (CallSurfaceKind, &dyn SurfaceDispatch) = match &call.surface {
-            CallSurface::Tool => (CallSurfaceKind::Tool, &tool_surface),
-            CallSurface::Management => {
-                if !call.peer_mgmt_v1 {
-                    self.settle_refused(
-                        &effect,
-                        &call,
-                        "fed_bad_call",
-                        "management surface requires mgmt-v1",
-                    )
-                    .await;
-                    return;
-                }
-                (CallSurfaceKind::Management, &management_surface)
-            }
-            CallSurface::Unknown(raw) => {
-                self.settle_refused(
-                    &effect,
-                    &call,
-                    "fed_bad_call",
-                    &format!("unknown call surface '{raw}'"),
-                )
-                .await;
+        // Pure calls transfer ownership only when dispatch starts. If deadline,
+        // cancellation, or shutdown already won the tiny post-acquisition window,
+        // suppress the dispatch and release without touching the duplicate ring.
+        if !ledgered {
+            let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let release = if elapsed_ms >= call.deadline_ms {
+                Some(("fed_deadline", "deadline exceeded"))
+            } else if cancel.is_cancelled() {
+                Some(("fed_cancelled", "cancelled"))
+            } else if self.shutdown.is_cancelled() {
+                Some(("fed_shutdown", "serving side closing"))
+            } else {
+                None
+            };
+            if let Some((code, message)) = release {
+                self.state.lock().await.in_flight.remove(&effect);
+                drop(execution_permit.take());
+                self.refuse(&effect, &call, code, message).await;
                 return;
             }
-        };
-
-        // §8.3: strict parse → exposure check → re-serialize. All before any
-        // loopback contact.
-        let canonical = match surface.canonicalize(&call.body) {
-            Ok(c) => c,
-            Err(msg) => {
-                self.settle_refused(&effect, &call, "fed_bad_call", &msg)
-                    .await;
-                return;
-            }
-        };
-
-        if !peer.configured_module(&call.module) {
-            self.settle_refused(
-                &effect,
-                &call,
-                "fed_unknown_module",
-                &format!("module '{}' is not exposed to this peer", call.module),
-            )
-            .await;
-            return;
         }
-        if !surface.exposed(peer, &call.module, &canonical.name) {
-            self.settle_refused(
-                &effect,
-                &call,
-                "fed_not_exposed",
-                &format!(
-                    "{} '{}' on module '{}' is not exposed to this peer",
-                    surface_kind.exposure_axis(),
-                    canonical.name,
-                    call.module
-                ),
-            )
-            .await;
-            return;
-        }
-
-        // Admitted: audit the allow, then dispatch in a task owning the
-        // terminal-winner select (§8.4 — one serialized settlement path per
-        // effect BY CONSTRUCTION: only this task emits its terminal).
-        self.audit(
-            &effect,
-            &call.module,
-            &canonical.name,
-            "allowed",
-            None,
-            None,
-        );
 
         let dispatch = Arc::clone(&self.dispatch);
         let admission = Arc::clone(&self.admission);
@@ -504,48 +678,18 @@ impl<D: LocalDispatch> Forwarder<D> {
         let deadline = Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms));
         let ledger_dispatch_max = self.ledger_dispatch_max;
         let peer_max_body_bytes = self.peer_max_body_bytes;
-        let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
         let settle_call = InboundCall {
             body: Vec::new(),
             ..call.clone()
         };
         let started = received_at;
 
-        if deadline.is_zero() && !ledgered {
-            let (frame, outcome_code) =
-                control_terminal(&effect, "fed_deadline", "deadline exceeded");
-            let (frame, outcome_code) =
-                cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
-            let mut forwarder_state = state.lock().await;
-            if forwarder_state.in_flight.remove(&effect).is_some() {
-                if let Err(error) =
-                    admission.settle(&peer_fingerprint, &settle_call, frame.kind, &frame.body)
-                {
-                    drop(forwarder_state);
-                    log::error!(
-                        "forwarder pre-dispatch deadline settle failed for {}:{}: {error}",
-                        effect.incarnation,
-                        effect.seq
-                    );
-                    return;
-                }
-            }
-            drop(forwarder_state);
-            append_settled_audit(
-                &store,
-                &peer_fingerprint,
-                &effect,
-                &module,
-                &call_name,
-                outcome_code,
-                started.elapsed().as_millis() as u64,
-            );
-            let _ = out.send(frame).await;
-            return;
-        }
-
         if !ledgered {
+            let execution_permit = execution_permit
+                .take()
+                .expect("admitted pure dispatch must own its execution permit");
             tokio::spawn(async move {
+                let mut execution_permit = Some(execution_permit);
                 let outcome = tokio::select! {
                     outcome = dispatch.call(&module, surface_kind, canonical.bytes) => TerminalChoice::Dispatched(outcome),
                     () = tokio::time::sleep(deadline) => TerminalChoice::Deadline,
@@ -555,10 +699,12 @@ impl<D: LocalDispatch> Forwarder<D> {
 
                 let dispatch_frame = match outcome {
                     TerminalChoice::Dispatched(outcome) => {
+                        drop(execution_permit.take());
                         dispatch_outcome_to_frame(&effect, &module, outcome, false)
                     }
                     TerminalChoice::Deadline => {
                         dispatch.cancel(&module).await;
+                        drop(execution_permit.take());
                         let (frame, outcome_code) =
                             control_terminal(&effect, "fed_deadline", "deadline exceeded");
                         DispatchFrame::Terminal {
@@ -568,6 +714,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                     TerminalChoice::Cancelled => {
                         dispatch.cancel(&module).await;
+                        drop(execution_permit.take());
                         let (frame, outcome_code) =
                             control_terminal(&effect, "fed_cancelled", "cancelled");
                         DispatchFrame::Terminal {
@@ -577,6 +724,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                     TerminalChoice::Shutdown => {
                         dispatch.cancel(&module).await;
+                        drop(execution_permit.take());
                         let (frame, outcome_code) =
                             control_terminal(&effect, "fed_shutdown", "serving side closing");
                         DispatchFrame::Terminal {
@@ -588,6 +736,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         unreachable!("non-ledgered calls do not watch the bound")
                     }
                 };
+                append_allowed_audit(&store, &peer_fingerprint, &effect, &module, &call_name);
                 let (frame, outcome_code, should_settle) = match dispatch_frame {
                     DispatchFrame::Terminal {
                         frame,
@@ -623,7 +772,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
                 drop(forwarder_state);
 
-                let duration_ms = started.elapsed().as_millis() as u64;
                 append_settled_audit(
                     &store,
                     &peer_fingerprint,
@@ -631,15 +779,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                     &module,
                     &call_name,
                     outcome_code,
-                    duration_ms,
+                    started.elapsed().as_millis() as u64,
                 );
-
                 let _ = out.send(frame).await;
             });
             return;
         }
 
+        let execution_permit = execution_permit
+            .take()
+            .expect("committed ledger dispatch must own its execution permit");
+        let admitted_at = admitted_at.expect("ledgered dispatch must have a commit anchor");
         tokio::spawn(async move {
+            let mut execution_permit = Some(execution_permit);
             let dispatch_body = canonical.bytes;
             let mut dispatch_task = tokio::spawn({
                 let dispatch = Arc::clone(&dispatch);
@@ -647,7 +799,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 async move { dispatch.call(&module, surface_kind, dispatch_body).await }
             });
 
-            let dispatch_bound = tokio::time::Instant::now() + ledger_dispatch_max;
+            let dispatch_bound = admitted_at + ledger_dispatch_max;
             let deadline_sleep = tokio::time::sleep(deadline);
             tokio::pin!(deadline_sleep);
             let bound_sleep = tokio::time::sleep_until(dispatch_bound);
@@ -663,6 +815,8 @@ impl<D: LocalDispatch> Forwarder<D> {
 
             match outcome {
                 TerminalChoice::Dispatched(outcome) => {
+                    drop(execution_permit.take());
+                    append_allowed_audit(&store, &peer_fingerprint, &effect, &module, &call_name);
                     let dispatch_frame = dispatch_outcome_to_frame(&effect, &module, outcome, true);
                     let (frame, outcome_code, should_settle) = match dispatch_frame {
                         DispatchFrame::Terminal {
@@ -742,7 +896,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                     let mut forwarder_state = state.lock().await;
                     forwarder_state.in_flight.remove(&effect);
                     drop(forwarder_state);
-
                     let _ = out.send(frame).await;
 
                     match tokio::select! {
@@ -750,6 +903,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                         () = &mut bound_sleep => None,
                     } {
                         Some(outcome) => {
+                            drop(execution_permit.take());
+                            append_allowed_audit(
+                                &store,
+                                &peer_fingerprint,
+                                &effect,
+                                &module,
+                                &call_name,
+                            );
                             match late_joined_dispatch_frame(&effect, &module, outcome, true) {
                                 Some(DispatchFrame::Terminal {
                                     frame,
@@ -790,6 +951,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                             dispatch_task.abort();
                             dispatch.cancel(&module).await;
                             let _ = (&mut dispatch_task).await;
+                            drop(execution_permit.take());
+                            append_allowed_audit(
+                                &store,
+                                &peer_fingerprint,
+                                &effect,
+                                &module,
+                                &call_name,
+                            );
                         }
                     }
                 }
@@ -797,6 +966,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                     dispatch_task.abort();
                     dispatch.cancel(&module).await;
                     let _ = (&mut dispatch_task).await;
+                    drop(execution_permit.take());
+                    append_allowed_audit(&store, &peer_fingerprint, &effect, &module, &call_name);
                     let mut forwarder_state = state.lock().await;
                     forwarder_state.in_flight.remove(&effect);
                 }
@@ -854,51 +1025,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                 body_omitted,
             })
             .await;
-    }
-
-    /// Refusal after the effect entered in-flight: settle it into the current
-    /// admission backend so a replay is refused or replayed rather than
-    /// re-litigated.
-    async fn settle_refused(
-        &self,
-        effect: &EffectRef,
-        call: &InboundCall,
-        code: &str,
-        message: &str,
-    ) {
-        let frame = OutboundCallFrame::error(effect, code, message);
-        let body_was_oversized = frame.body.len() as u64 > self.peer_max_body_bytes;
-        let (frame, _) = cap_compliant_terminal(frame, "fed_internal", self.peer_max_body_bytes);
-        let outcome_code = if body_was_oversized {
-            "fed_body_too_large"
-        } else {
-            code
-        };
-        let mut state = self.state.lock().await;
-        if state.in_flight.remove(effect).is_some() {
-            if let Err(error) =
-                self.admission
-                    .settle(&self.peer_fingerprint, call, frame.kind, &frame.body)
-            {
-                drop(state);
-                log::error!(
-                    "forwarder refusal settle failed for {}:{}: {error}",
-                    effect.incarnation,
-                    effect.seq
-                );
-                return;
-            }
-        }
-        drop(state);
-        self.audit(
-            effect,
-            &call.module,
-            "",
-            outcome_code,
-            Some(outcome_code),
-            None,
-        );
-        let _ = self.out.send(frame).await;
     }
 
     fn audit(
@@ -1066,6 +1192,29 @@ fn control_terminal(
     message: &'static str,
 ) -> (OutboundCallFrame, &'static str) {
     (OutboundCallFrame::error(effect, code, message), code)
+}
+
+fn append_allowed_audit(
+    store: &FedStore,
+    peer_fingerprint: &str,
+    effect: &EffectRef,
+    module: &str,
+    tool: &str,
+) {
+    let event = AuditEvent {
+        ts_unix_ms: now_unix_ms(),
+        peer_fingerprint: peer_fingerprint.to_string(),
+        incarnation: effect.incarnation.clone(),
+        seq: effect.seq,
+        module: module.to_string(),
+        tool: tool.to_string(),
+        decision: "allowed".to_string(),
+        outcome: None,
+        duration_ms: None,
+    };
+    if let Err(error) = store.append_audit(&event) {
+        log::error!("audit append failed: {error}");
+    }
 }
 
 fn append_settled_audit(
@@ -1771,6 +1920,140 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn execution_budget_resize_grandfathers_existing_dispatches() {
+        let budget = ExecutionBudget::new(2);
+        let first = budget.try_acquire().unwrap();
+        let second = budget.try_acquire().unwrap();
+
+        budget.resize(1);
+        assert!(budget.try_acquire().is_none());
+        drop(first);
+        assert!(budget.try_acquire().is_none());
+        drop(second);
+        assert_eq!(budget.available_permits(), 1);
+
+        budget.resize(3);
+        assert_eq!(budget.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn ledgered_advisory_keeps_shared_execution_permit_across_sessions() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Response(b"truth".to_vec()),
+            Duration::from_millis(150),
+        ));
+        let (store, dir) = temp_store("execution-advisory");
+        let budget = ExecutionBudget::new(1);
+        let (first_tx, mut first_rx) = mpsc::channel(4);
+        let first = Forwarder::with_execution_budget(
+            Arc::clone(&dispatch),
+            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX)),
+            Arc::clone(&store),
+            "fp".to_string(),
+            Arc::clone(&budget),
+            Duration::from_secs(2),
+            true,
+            u64::MAX,
+            first_tx,
+        );
+        let (replacement_tx, mut replacement_rx) = mpsc::channel(4);
+        let replacement = Forwarder::with_execution_budget(
+            Arc::clone(&dispatch),
+            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX)),
+            Arc::clone(&store),
+            "fp".to_string(),
+            Arc::clone(&budget),
+            Duration::from_secs(2),
+            true,
+            u64::MAX,
+            replacement_tx,
+        );
+
+        let mut inbound = effects_call(1, "stub", "stub_echo", true);
+        inbound.deadline_ms = 10;
+        first.on_call(peer, inbound).await;
+        assert_eq!(error_code(&first_rx.recv().await.unwrap()), "fed_deadline");
+        assert_eq!(budget.available_permits(), 0);
+
+        replacement
+            .on_call(peer, effects_call(2, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(
+            error_code(&replacement_rx.recv().await.unwrap()),
+            "fed_busy"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while budget.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the dispatch terminal must release its execution permit");
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: b"truth".to_vec(),
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn fed_busy_is_emitted_before_any_admitted_row() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Response(Vec::new()),
+            Duration::from_millis(100),
+        ));
+        let (store, dir) = temp_store("execution-busy-row");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            1,
+            64,
+            u64::MAX,
+            Duration::from_secs(2),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        fwd.on_call(peer, effects_call(2, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_busy");
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(2)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            "a busy refusal must remain proof that dispatch was never admitted"
+        );
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn zero_dispatch_refusal_does_not_try_to_acquire_an_execution_slot() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("execution-zero-dispatch");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
+
+        fwd.on_call(peer, call(1, "stub", "stub_hidden")).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        fwd.on_call(peer, call(2, "stub", "stub_echo")).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_busy");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn deadline_wins_over_slow_module_and_cancels_loopback() {
         let profile = test_peer();
@@ -1802,13 +2085,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ledgered_admission_time_consumes_deadline_but_dispatches_and_records() {
+    async fn ledgered_admission_deadline_releases_permit_and_suppresses_late_commit() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(b"truth".to_vec()),
-            Duration::from_millis(100),
-        ));
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"must-not-run".to_vec(),
+        )));
         let (store, dir) = temp_store("ledgered-admission-deadline");
         let admission = Arc::new(DelayedLedgerAdmission::new(
             Arc::clone(&store),
@@ -1820,7 +2102,7 @@ mod tests {
             admission,
             Arc::clone(&store),
             "fp".to_string(),
-            4,
+            1,
             Duration::from_secs(5),
             true,
             u64::MAX,
@@ -1832,22 +2114,22 @@ mod tests {
         fwd.on_call(peer, inbound).await;
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_deadline");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if store.ledger_lookup("fp", &effect(1)).unwrap()
-                    == (LedgerAnswer::Recorded {
-                        kind: "response".to_string(),
-                        body: b"truth".to_vec(),
+                    == (LedgerAnswer::NotFound {
+                        ledger_complete: false,
                     })
                 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the ledgered dispatch must record its true outcome");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        .expect("a late admitted-row commit must become an orphan");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fwd.execution_budget.available_permits(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
