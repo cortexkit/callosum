@@ -58,10 +58,8 @@ fn provider_roles(module: &RemoteModule) -> Vec<ProviderRole> {
         provides.push(tool_provider_role(module));
     }
 
-    if module.tools.is_empty() {
-        if let Some(management) = module.management.as_ref() {
-            provides.push(management_provider_role(management));
-        }
+    if let Some(management) = module.management.as_ref() {
+        provides.push(management_provider_role(management));
     }
 
     provides
@@ -191,16 +189,21 @@ mod tests {
     }
 
     #[test]
-    fn mixed_module_reexports_only_the_tool_surface_for_now() {
+    fn mixed_module_reexports_both_surviving_roles() {
         let mut module = tool_module();
         module.management = management_only_module().management;
         assert!(reexportable(true, &module));
 
         let manifest = reexport_manifest("peer-fp", &module);
-        assert_eq!(manifest.provides.len(), 1);
+        assert_eq!(manifest.provides.len(), 2);
         assert!(matches!(
             &manifest.provides[0],
             ProviderRole::ToolProvider { tools, .. } if tools[0].name == "read"
+        ));
+        assert!(matches!(
+            &manifest.provides[1],
+            ProviderRole::ManagementSurface { operations, .. }
+                if operations[0].name == "usage.get"
         ));
     }
 

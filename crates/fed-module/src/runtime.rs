@@ -5199,18 +5199,6 @@ impl ProviderSet {
         if !self.admission.activate_provider(authority_generation) {
             return Err("peer authority refused provider activation".to_string());
         }
-        let surface_kind = if module.tools.is_empty() {
-            CallSurfaceKind::Management
-        } else {
-            if module.management.is_some() {
-                log::info!(
-                    "re-export fed:{}:{remote_id} omits the remote management surface for this mixed module until multi-surface loopback routing lands",
-                    self.fingerprint
-                );
-            }
-            CallSurfaceKind::Tool
-        };
-
         #[cfg(test)]
         if self
             .fake_provider_spawn
@@ -5249,7 +5237,7 @@ impl ProviderSet {
             store: Arc::clone(&self.shared.store),
             peer_fp: self.fingerprint.clone(),
             remote_module: remote_id.to_string(),
-            surface_kind,
+            route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
             tool_modes: tool_modes.clone(),
             ops_modes: ops_modes.clone(),
             mutating_lane: Arc::clone(&self.mutating_lane),
@@ -5455,7 +5443,8 @@ fn module_hash(module: &RemoteModule) -> u64 {
             format!("{:?}", tool.execution_mode).hash(&mut hasher);
             tool.schema.to_string().hash(&mut hasher);
         }
-    } else if let Some(management) = module.management.as_ref() {
+    }
+    if let Some(management) = module.management.as_ref() {
         for operation in &management.operations {
             operation.name.hash(&mut hasher);
             format!("{:?}", operation.kind).hash(&mut hasher);
@@ -5476,10 +5465,8 @@ struct ReexportHandler {
     store: Arc<FedStore>,
     peer_fp: String,
     remote_module: String,
-    /// Surface actually re-exported on this loopback provider connection.
-    /// Mixed remote modules are exposed here as tool-only because this handler
-    /// cannot yet split one remote module into separate local route kinds.
-    surface_kind: CallSurfaceKind,
+    /// Surface kind keyed by the loopback route channel selected by the local daemon.
+    route_surfaces: Arc<StdMutex<HashMap<u16, CallSurfaceKind>>>,
     /// Execution modes for re-exported tool calls, copied from the peer's
     /// translated export snapshot.
     tool_modes: HashMap<String, WireExecutionMode>,
@@ -5492,24 +5479,57 @@ struct ReexportHandler {
 }
 
 impl ReexportHandler {
+    fn bind_surface(
+        &self,
+        channel: u16,
+        target: &subc_protocol::RouteTarget,
+    ) -> Result<(), &'static str> {
+        let surface = match target {
+            subc_protocol::RouteTarget::ToolProvider { .. } => CallSurfaceKind::Tool,
+            subc_protocol::RouteTarget::ManagementSurface { .. } => CallSurfaceKind::Management,
+            subc_protocol::RouteTarget::InternalService { .. } => {
+                return Err("re-export providers do not serve internal-service routes")
+            }
+        };
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(channel, surface);
+        Ok(())
+    }
+
+    fn surface_for_channel(&self, channel: u16) -> Option<CallSurfaceKind> {
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&channel)
+            .copied()
+    }
+
     #[cfg(test)]
     async fn handle_request(
         &self,
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_request_with_provider(cancellation, body, None, None)
+        let surface_kind = if self.tool_modes.is_empty() && !self.ops_modes.is_empty() {
+            CallSurfaceKind::Management
+        } else {
+            CallSurfaceKind::Tool
+        };
+        self.handle_request_with_provider(cancellation, surface_kind, body, None, None)
             .await
     }
 
     async fn handle_request_with_provider(
         &self,
         cancellation: CancellationToken,
+        surface_kind: CallSurfaceKind,
         body: Vec<u8>,
         provider_generation: Option<u64>,
         provider_facts: Option<SessionFacts>,
     ) -> subc_client_rs::HandlerOutcome {
-        let (call_name, mutating) = self.origin_call_mutability(&body);
+        let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
         let mut mutation = if mutating {
             self.session.notify_demand();
             match self
@@ -5646,7 +5666,7 @@ impl ReexportHandler {
         } else {
             None
         };
-        let surface = match self.surface_kind {
+        let surface = match surface_kind {
             CallSurfaceKind::Tool => CallSurface::Tool,
             CallSurfaceKind::Management => CallSurface::Management,
         };
@@ -5804,9 +5824,26 @@ impl ReexportHandler {
         }
     }
 
+    async fn handle_bound_request(
+        &self,
+        channel: u16,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        let Some(surface_kind) = self.surface_for_channel(channel) else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_bad_route".to_string(),
+                message: "re-export route channel has no bound call surface".to_string(),
+            };
+        };
+        self.handle_provider_request(cancellation, surface_kind, body)
+            .await
+    }
+
     async fn handle_provider_request(
         &self,
         cancellation: CancellationToken,
+        surface_kind: CallSurfaceKind,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
         let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
@@ -5825,6 +5862,7 @@ impl ReexportHandler {
             },
             outcome = self.handle_request_with_provider(
                 cancellation,
+                surface_kind,
                 body,
                 Some(permit.provider_generation),
                 Some(facts),
@@ -5832,8 +5870,12 @@ impl ReexportHandler {
         }
     }
 
-    fn origin_call_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
-        let name_field = match self.surface_kind {
+    fn origin_call_mutability(
+        &self,
+        surface_kind: CallSurfaceKind,
+        body: &[u8],
+    ) -> (Option<String>, bool) {
+        let name_field = match surface_kind {
             CallSurfaceKind::Tool => "name",
             CallSurfaceKind::Management => "method",
         };
@@ -5845,7 +5887,7 @@ impl ReexportHandler {
                     .and_then(|name| name.as_str())
                     .map(str::to_string)
             });
-        let mutating = match self.surface_kind {
+        let mutating = match surface_kind {
             CallSurfaceKind::Tool => call_name
                 .as_ref()
                 .and_then(|name| self.tool_modes.get(name))
@@ -6070,8 +6112,34 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_provider_request(ctx.cancellation_token(), body)
+        self.handle_bound_request(ctx.route_handle().channel, ctx.cancellation_token(), body)
             .await
+    }
+
+    async fn on_bind(
+        &self,
+        request: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        match self.bind_surface(request.handle.channel, &request.target) {
+            Ok(()) => subc_client_rs::BindDecision::accept(),
+            Err(message) => subc_client_rs::BindDecision::reject("fed_bad_route", message),
+        }
+    }
+
+    async fn on_bound(&self, handle: &subc_client_rs::RouteHandle) {
+        if self.surface_for_channel(handle.channel).is_none() {
+            log::error!(
+                "re-export route channel {} completed binding without a call surface",
+                handle.channel
+            );
+        }
+    }
+
+    async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&handle.channel);
     }
 }
 
@@ -6587,7 +6655,7 @@ mod tests {
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
                 remote_module: "remote".to_string(),
-                surface_kind: CallSurfaceKind::Tool,
+                route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
                 tool_modes,
                 ops_modes: HashMap::new(),
                 mutating_lane: Arc::clone(&self.lane),
@@ -6620,7 +6688,7 @@ mod tests {
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
                 remote_module: "remote".to_string(),
-                surface_kind: CallSurfaceKind::Management,
+                route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
                 tool_modes: HashMap::new(),
                 ops_modes: HashMap::from([
                     ("usage.get".to_string(), WireOpKind::Query),
@@ -9356,7 +9424,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_management_mutability_flip_is_not_an_unchanged_provider_snapshot() {
+    fn mixed_module_hash_covers_both_surfaces() {
         fn mixed_module(kind: WireOpKind) -> RemoteModule {
             RemoteModule {
                 module_id: "mixed".to_string(),
@@ -9379,22 +9447,30 @@ mod tests {
         }
 
         let old = mixed_module(WireOpKind::Query);
-        let new = mixed_module(WireOpKind::Mutate);
+        let mut changed_operation = mixed_module(WireOpKind::Mutate);
         let (tool_modes, ops_modes) = provider_modes(&old);
-        assert_eq!(
+        assert_ne!(
             module_hash(&old),
-            module_hash(&new),
-            "the legacy mixed-module hash intentionally demonstrates the masked flip"
+            module_hash(&changed_operation),
+            "a mixed module hash must include management operation kinds"
         );
         assert!(
             !provider_snapshot_unchanged(
                 module_hash(&old),
                 &tool_modes,
                 &ops_modes,
-                module_hash(&new),
-                &new,
+                module_hash(&changed_operation),
+                &changed_operation,
             ),
             "a management Query-to-Mutate flip must take provider re-registration"
+        );
+
+        changed_operation.management.as_mut().unwrap().config_schema =
+            serde_json::json!({"type": "object", "required": ["token"]});
+        assert_ne!(
+            module_hash(&old),
+            module_hash(&changed_operation),
+            "a mixed module hash must include the management config schema"
         );
     }
 
@@ -9506,7 +9582,11 @@ mod tests {
             let handler = Arc::clone(&handler);
             async move {
                 handler
-                    .handle_provider_request(CancellationToken::new(), call_body("pure"))
+                    .handle_provider_request(
+                        CancellationToken::new(),
+                        CallSurfaceKind::Tool,
+                        call_body("pure"),
+                    )
                     .await
             }
         });
@@ -9575,6 +9655,185 @@ mod tests {
             subc_client_rs::HandlerOutcome::Response(b"pure-ok".to_vec())
         );
         assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mixed_provider_demuxes_each_bound_channel_to_its_surface() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let mut handler = harness.provider_handler(300_000);
+        Arc::get_mut(&mut handler)
+            .expect("new mixed handler has one owner")
+            .ops_modes
+            .insert("usage.get".to_string(), WireOpKind::Query);
+        handler
+            .bind_surface(
+                11,
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "fed:peer:remote".to_string(),
+                },
+            )
+            .unwrap();
+        handler
+            .bind_surface(
+                12,
+                &subc_protocol::RouteTarget::ManagementSurface {
+                    module_id: "fed:peer:remote".to_string(),
+                },
+            )
+            .unwrap();
+
+        let tool_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(11, CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+        let management_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(
+                        12,
+                        CancellationToken::new(),
+                        management_call_body("usage.get"),
+                    )
+                    .await
+            }
+        });
+
+        let mut saw_tool = false;
+        let mut saw_management = false;
+        for _ in 0..2 {
+            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+            let (effect, surface, mutating, watermark) = take_call_surface(frame);
+            assert_eq!(mutating, Some(false));
+            assert_eq!(watermark, None);
+            match surface {
+                CallSurface::Tool => {
+                    saw_tool = true;
+                    assert_eq!(body["name"], "pure");
+                }
+                CallSurface::Management => {
+                    saw_management = true;
+                    assert_eq!(body["method"], "usage.get");
+                }
+                CallSurface::Unknown(raw) => panic!("unexpected surface {raw}"),
+            }
+            harness
+                .send_terminal(&effect, "response", b"ok".to_vec())
+                .await;
+        }
+        assert!(saw_tool && saw_management);
+        assert_eq!(
+            tool_task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"ok".to_vec())
+        );
+        assert_eq!(
+            management_task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"ok".to_vec())
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mixed_provider_ledgers_mutations_on_both_bound_surfaces() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let mut handler = harness.provider_handler(300_000);
+        Arc::get_mut(&mut handler)
+            .expect("new mixed handler has one owner")
+            .ops_modes
+            .insert("usage.reset".to_string(), WireOpKind::Mutate);
+        handler
+            .bind_surface(
+                21,
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "fed:peer:remote".to_string(),
+                },
+            )
+            .unwrap();
+        handler
+            .bind_surface(
+                22,
+                &subc_protocol::RouteTarget::ManagementSurface {
+                    module_id: "fed:peer:remote".to_string(),
+                },
+            )
+            .unwrap();
+
+        let tool_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(21, CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        let tool_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (tool_effect, tool_surface, tool_mutating, _) = take_call_surface(tool_frame);
+        assert_eq!(tool_surface, CallSurface::Tool);
+        assert_eq!(tool_mutating, Some(true));
+        harness
+            .send_terminal(&tool_effect, "response", b"tool-ok".to_vec())
+            .await;
+        assert_eq!(
+            tool_task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"tool-ok".to_vec())
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&tool_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "recorded"
+        );
+
+        let management_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(
+                        22,
+                        CancellationToken::new(),
+                        management_call_body("usage.reset"),
+                    )
+                    .await
+            }
+        });
+        let management_frame = loop {
+            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            if matches!(frame.header, FedHeader::Call { .. }) {
+                break frame;
+            }
+        };
+        let (management_effect, management_surface, management_mutating, watermark) =
+            take_call_surface(management_frame);
+        assert_eq!(management_surface, CallSurface::Management);
+        assert_eq!(management_mutating, Some(true));
+        assert_eq!(watermark, Some(tool_effect));
+        harness
+            .send_terminal(&management_effect, "response", b"management-ok".to_vec())
+            .await;
+        assert_eq!(
+            management_task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"management-ok".to_vec())
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&management_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "recorded"
+        );
         harness.cleanup();
     }
 
