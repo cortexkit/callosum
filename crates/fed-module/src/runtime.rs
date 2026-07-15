@@ -58,7 +58,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     forwarder::{
-        CallSurfaceKind, EffectAdmission, Forwarder, InboundCall, OutboundCallFrame, RingAdmission,
+        CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
+        OutboundCallFrame, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerReachability, LedgerRetention},
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
@@ -66,7 +67,10 @@ use crate::{
         pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
         RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
     },
-    reexport::{reexport_manifest, reexportable},
+    reexport::{
+        reexport_manifest, reexportable, translated_manifest_bytes, validate_class_a,
+        CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
+    },
     store::{FedStore, LedgerAnswer, SendLogRow, SentTransition, SettlementTransition},
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, PeerDispatch},
 };
@@ -125,6 +129,7 @@ pub struct Shared {
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
+    catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 impl Default for HealthState {
@@ -132,6 +137,7 @@ impl Default for HealthState {
         Self {
             peers: std::sync::Mutex::new(HashMap::new()),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
+            catalog_modules: std::sync::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -163,6 +169,8 @@ pub struct PeerHealthEntry {
     pub gate_closed_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poisoned_ledger_epoch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_refusal_reason: Option<String>,
 }
 
 impl HealthState {
@@ -199,6 +207,9 @@ impl HealthState {
         let poisoned_ledger_epoch = peers
             .get(peer_name)
             .and_then(|entry| entry.poisoned_ledger_epoch.clone());
+        let catalog_refusal_reason = peers
+            .get(peer_name)
+            .and_then(|entry| entry.catalog_refusal_reason.clone());
         let gate_closed = tunnel != "established";
         peers.insert(
             peer_name.to_string(),
@@ -206,6 +217,7 @@ impl HealthState {
                 gate_closed_reason: gate_closed.then(|| tunnel.clone()),
                 gate_closed,
                 poisoned_ledger_epoch,
+                catalog_refusal_reason,
                 tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
@@ -241,6 +253,60 @@ impl HealthState {
         }
     }
 
+    fn set_catalog_refusal(&self, peer_name: &str, reason: Option<String>) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.catalog_refusal_reason = reason;
+        }
+    }
+
+    fn reserve_catalog_modules(
+        self: &Arc<Self>,
+        peer_fp: &str,
+        candidate_modules: usize,
+    ) -> Result<CatalogReservation, CatalogCapViolation> {
+        let mut modules = self
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let previous = modules.get(peer_fp).copied();
+        let current_total: usize = modules.values().copied().sum();
+        let observed = current_total
+            .saturating_sub(previous.unwrap_or(0))
+            .saturating_add(candidate_modules);
+        if observed > CLASS_B_TOTAL_MODULES {
+            return Err(CatalogCapViolation {
+                dimension: "total_modules",
+                observed,
+                limit: CLASS_B_TOTAL_MODULES,
+            });
+        }
+        modules.insert(peer_fp.to_string(), candidate_modules);
+        Ok(CatalogReservation {
+            health: Arc::clone(self),
+            peer_fp: peer_fp.to_string(),
+            previous,
+            committed: false,
+        })
+    }
+
+    fn release_catalog_modules(&self, peer_fp: &str) {
+        self.catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(peer_fp);
+    }
+
+    #[cfg(test)]
+    fn catalog_module_total(&self) -> usize {
+        self.catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .copied()
+            .sum()
+    }
+
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
         *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner()) = status;
     }
@@ -263,6 +329,47 @@ impl HealthState {
             .count();
         let degraded = peers.values().any(|p| p.tunnel != "established");
         (total > 0 && available == 0, degraded)
+    }
+}
+
+struct CatalogReservation {
+    health: Arc<HealthState>,
+    peer_fp: String,
+    previous: Option<usize>,
+    committed: bool,
+}
+
+impl CatalogReservation {
+    fn commit(mut self, actual_modules: usize) {
+        let mut modules = self
+            .health
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if actual_modules == 0 {
+            modules.remove(&self.peer_fp);
+        } else {
+            modules.insert(self.peer_fp.clone(), actual_modules);
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for CatalogReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut modules = self
+            .health
+            .catalog_modules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = self.previous {
+            modules.insert(self.peer_fp.clone(), previous);
+        } else {
+            modules.remove(&self.peer_fp);
+        }
     }
 }
 
@@ -1500,7 +1607,13 @@ impl PeerAdmission {
         Some((generation, fence))
     }
 
-    fn final_install(&self, generation: u64, slot: &PeerLinkHandle) -> bool {
+    fn final_install(
+        &self,
+        generation: u64,
+        slot: &PeerLinkHandle,
+        execution_budget: &ExecutionBudget,
+        max_in_flight: usize,
+    ) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let valid = !state.tombstoned
             && state.session.as_ref().is_some_and(|session| {
@@ -1525,6 +1638,9 @@ impl PeerAdmission {
             session.facts.peer_max_body,
         );
         let exact_handle = session.handle.clone();
+        // Resize while the authority lock still keeps this session closed to
+        // inbound dispatch, so the new primary and its capacity linearize once.
+        execution_budget.resize(max_in_flight);
         state.gate = MutationGateState::Open;
         state.generations.entry(generation).or_default().minting = true;
         slot.install(exact_handle);
@@ -2488,9 +2604,11 @@ struct PeerLink {
     peer_fp: String,
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
+    execution_budget: Arc<ExecutionBudget>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
     providers: StdMutex<Option<ProviderSet>>,
+    catalog_processing: Arc<Mutex<()>>,
     recovery_lock: Arc<Mutex<()>>,
 }
 
@@ -2499,6 +2617,7 @@ impl PeerLink {
         let peer_fp = runtime.peer.public_key.fingerprint();
         let session = PeerLinkHandle::new();
         let admission = Arc::clone(&runtime.admission);
+        let execution_budget = ExecutionBudget::new(runtime.peer.max_in_flight as usize);
         let outbound = Arc::new(Mutex::new(HashMap::new()));
         let providers = ProviderSet::new(
             Arc::clone(&runtime.shared),
@@ -2513,9 +2632,11 @@ impl PeerLink {
             peer_fp,
             session,
             admission,
+            execution_budget,
             outbound,
             pending_status: pending_status_queries(),
             providers: StdMutex::new(Some(providers)),
+            catalog_processing: Arc::new(Mutex::new(())),
             recovery_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -2528,8 +2649,13 @@ impl PeerLink {
         }
     }
 
-    async fn activate_session(&self, generation: u64) -> bool {
-        self.admission.final_install(generation, &self.session)
+    async fn activate_session(&self, generation: u64, max_in_flight: usize) -> bool {
+        self.admission.final_install(
+            generation,
+            &self.session,
+            &self.execution_budget,
+            max_in_flight,
+        )
     }
 
     fn enter_dormant(&self, deadline: Instant, queue_capacity: usize) -> Arc<DormantDemandGate> {
@@ -2595,6 +2721,17 @@ impl PeerLink {
                 .load(std::sync::atomic::Ordering::Relaxed);
         });
         attempts
+    }
+
+    async fn process_catalog(&self, generation: u64, body: &[u8]) -> Result<(), String> {
+        let _peer_parse = self.catalog_processing.lock().await;
+        // TODO: Limit concurrent catalog parsing process-wide to prevent memory
+        // exhaustion once frame assembly supports shared credit tracking
+        // (fed-wire §7.2; docs/design/f4-catalog-cardinality-bounds.md).
+        let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
+        validate_class_a(&modules).map_err(|error| error.to_string())?;
+        self.reconcile_providers(generation, modules).await;
+        Ok(())
     }
 
     async fn reconcile_providers(&self, generation: u64, modules: Vec<RemoteModule>) {
@@ -3598,6 +3735,7 @@ impl ConnectionManager {
         let peer = self.peer();
         let peer_fp = peer.public_key.fingerprint();
         let negotiated = prepared.negotiated.clone();
+        let local_max_in_flight = prepared.ours.max_in_flight as usize;
         let carrier = prepared.carrier;
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
@@ -3748,7 +3886,11 @@ impl ConnectionManager {
             driver_abort.abort();
             return None;
         }
-        if !self.link.activate_session(admission_generation).await {
+        if !self
+            .link
+            .activate_session(admission_generation, local_max_in_flight)
+            .await
+        {
             task.abort();
             let _ = task.await;
             driver_abort.abort();
@@ -4245,12 +4387,12 @@ impl PeerSession {
         } else {
             Arc::new(RingAdmission::new())
         };
-        let forwarder = Arc::new(Forwarder::new(
+        let forwarder = Arc::new(Forwarder::with_execution_budget(
             dispatch,
             admission,
             Arc::clone(&self.shared.store),
             fingerprint.clone(),
-            peer.max_in_flight as usize,
+            Arc::clone(&self.link.execution_budget),
             Duration::from_millis(peer.ledger_dispatch_max_ms),
             self.negotiated.peer_supports_effects(),
             self.negotiated.peer_max_body_bytes,
@@ -4635,15 +4777,12 @@ impl PeerSession {
                     body_omitted,
                 }));
             }
-            FedHeader::Catalog { generation } => match translate_snapshot(&frame.body) {
-                Ok(modules) => {
-                    self.link.reconcile_providers(generation, modules).await;
-                }
-                Err(e) => {
-                    log::warn!("peer snapshot rejected: {e}");
+            FedHeader::Catalog { generation } => {
+                if let Err(error) = self.link.process_catalog(generation, &frame.body).await {
+                    log::warn!("peer snapshot rejected: {error}");
                     let _ = self.handle.bye("fed_protocol_violation").await;
                 }
-            },
+            }
             FedHeader::EffectStatus { effect } => {
                 self.on_effect_status(effect).await;
             }
@@ -5046,6 +5185,45 @@ impl ProviderSet {
             .filter(|module| reexportable(self.peer_verified, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
+        let manifest_bytes =
+            match translated_manifest_bytes(&self.fingerprint, incoming.values().copied()) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    log::error!(
+                        "translated manifest serialization failed for peer {}: {error}",
+                        self.fingerprint
+                    );
+                    usize::MAX
+                }
+            };
+        if manifest_bytes > CLASS_B_MANIFEST_BYTES_PER_PEER {
+            let violation = CatalogCapViolation {
+                dimension: "translated_manifest_bytes",
+                observed: manifest_bytes,
+                limit: CLASS_B_MANIFEST_BYTES_PER_PEER,
+            };
+            let reason = format!("catalog_local_refusal:{violation}");
+            self.shared
+                .health
+                .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
+            log::warn!("peer {} catalog locally refused: {reason}", self.peer_name);
+            return;
+        }
+        let catalog_reservation = match self
+            .shared
+            .health
+            .reserve_catalog_modules(&self.fingerprint, incoming.len())
+        {
+            Ok(reservation) => reservation,
+            Err(violation) => {
+                let reason = format!("catalog_local_refusal:{violation}");
+                self.shared
+                    .health
+                    .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
+                log::warn!("peer {} catalog locally refused: {reason}", self.peer_name);
+                return;
+            }
+        };
 
         // Removed modules → GOODBYE (drop the provider connection).
         let removed: Vec<String> = self
@@ -5154,6 +5332,10 @@ impl ProviderSet {
                 }
             }
         }
+        catalog_reservation.commit(self.providers.len());
+        self.shared
+            .health
+            .set_catalog_refusal(&self.peer_name, None);
         if reconciliation_succeeded {
             self.last_applied_generation = Some(generation);
         }
@@ -5176,18 +5358,6 @@ impl ProviderSet {
         if !self.admission.activate_provider(authority_generation) {
             return Err("peer authority refused provider activation".to_string());
         }
-        let surface_kind = if module.tools.is_empty() {
-            CallSurfaceKind::Management
-        } else {
-            if module.management.is_some() {
-                log::info!(
-                    "re-export fed:{}:{remote_id} omits the remote management surface for this mixed module until multi-surface loopback routing lands",
-                    self.fingerprint
-                );
-            }
-            CallSurfaceKind::Tool
-        };
-
         #[cfg(test)]
         if self
             .fake_provider_spawn
@@ -5226,7 +5396,7 @@ impl ProviderSet {
             store: Arc::clone(&self.shared.store),
             peer_fp: self.fingerprint.clone(),
             remote_module: remote_id.to_string(),
-            surface_kind,
+            route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
             tool_modes: tool_modes.clone(),
             ops_modes: ops_modes.clone(),
             mutating_lane: Arc::clone(&self.mutating_lane),
@@ -5320,6 +5490,9 @@ impl ProviderSet {
             );
         }
         self.last_applied_generation = None;
+        self.shared
+            .health
+            .release_catalog_modules(&self.fingerprint);
     }
 }
 
@@ -5432,7 +5605,8 @@ fn module_hash(module: &RemoteModule) -> u64 {
             format!("{:?}", tool.execution_mode).hash(&mut hasher);
             tool.schema.to_string().hash(&mut hasher);
         }
-    } else if let Some(management) = module.management.as_ref() {
+    }
+    if let Some(management) = module.management.as_ref() {
         for operation in &management.operations {
             operation.name.hash(&mut hasher);
             format!("{:?}", operation.kind).hash(&mut hasher);
@@ -5453,10 +5627,8 @@ struct ReexportHandler {
     store: Arc<FedStore>,
     peer_fp: String,
     remote_module: String,
-    /// Surface actually re-exported on this loopback provider connection.
-    /// Mixed remote modules are exposed here as tool-only because this handler
-    /// cannot yet split one remote module into separate local route kinds.
-    surface_kind: CallSurfaceKind,
+    /// Surface kind keyed by the loopback route channel selected by the local daemon.
+    route_surfaces: Arc<StdMutex<HashMap<u16, CallSurfaceKind>>>,
     /// Execution modes for re-exported tool calls, copied from the peer's
     /// translated export snapshot.
     tool_modes: HashMap<String, WireExecutionMode>,
@@ -5469,24 +5641,57 @@ struct ReexportHandler {
 }
 
 impl ReexportHandler {
+    fn bind_surface(
+        &self,
+        channel: u16,
+        target: &subc_protocol::RouteTarget,
+    ) -> Result<(), &'static str> {
+        let surface = match target {
+            subc_protocol::RouteTarget::ToolProvider { .. } => CallSurfaceKind::Tool,
+            subc_protocol::RouteTarget::ManagementSurface { .. } => CallSurfaceKind::Management,
+            subc_protocol::RouteTarget::InternalService { .. } => {
+                return Err("re-export providers do not serve internal-service routes")
+            }
+        };
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(channel, surface);
+        Ok(())
+    }
+
+    fn surface_for_channel(&self, channel: u16) -> Option<CallSurfaceKind> {
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&channel)
+            .copied()
+    }
+
     #[cfg(test)]
     async fn handle_request(
         &self,
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_request_with_provider(cancellation, body, None, None)
+        let surface_kind = if self.tool_modes.is_empty() && !self.ops_modes.is_empty() {
+            CallSurfaceKind::Management
+        } else {
+            CallSurfaceKind::Tool
+        };
+        self.handle_request_with_provider(cancellation, surface_kind, body, None, None)
             .await
     }
 
     async fn handle_request_with_provider(
         &self,
         cancellation: CancellationToken,
+        surface_kind: CallSurfaceKind,
         body: Vec<u8>,
         provider_generation: Option<u64>,
         provider_facts: Option<SessionFacts>,
     ) -> subc_client_rs::HandlerOutcome {
-        let (call_name, mutating) = self.origin_call_mutability(&body);
+        let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
         let mut mutation = if mutating {
             self.session.notify_demand();
             match self
@@ -5623,7 +5828,7 @@ impl ReexportHandler {
         } else {
             None
         };
-        let surface = match self.surface_kind {
+        let surface = match surface_kind {
             CallSurfaceKind::Tool => CallSurface::Tool,
             CallSurfaceKind::Management => CallSurface::Management,
         };
@@ -5781,9 +5986,26 @@ impl ReexportHandler {
         }
     }
 
+    async fn handle_bound_request(
+        &self,
+        channel: u16,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        let Some(surface_kind) = self.surface_for_channel(channel) else {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_bad_route".to_string(),
+                message: "re-export route channel has no bound call surface".to_string(),
+            };
+        };
+        self.handle_provider_request(cancellation, surface_kind, body)
+            .await
+    }
+
     async fn handle_provider_request(
         &self,
         cancellation: CancellationToken,
+        surface_kind: CallSurfaceKind,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
         let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
@@ -5802,6 +6024,7 @@ impl ReexportHandler {
             },
             outcome = self.handle_request_with_provider(
                 cancellation,
+                surface_kind,
                 body,
                 Some(permit.provider_generation),
                 Some(facts),
@@ -5809,8 +6032,12 @@ impl ReexportHandler {
         }
     }
 
-    fn origin_call_mutability(&self, body: &[u8]) -> (Option<String>, bool) {
-        let name_field = match self.surface_kind {
+    fn origin_call_mutability(
+        &self,
+        surface_kind: CallSurfaceKind,
+        body: &[u8],
+    ) -> (Option<String>, bool) {
+        let name_field = match surface_kind {
             CallSurfaceKind::Tool => "name",
             CallSurfaceKind::Management => "method",
         };
@@ -5822,7 +6049,7 @@ impl ReexportHandler {
                     .and_then(|name| name.as_str())
                     .map(str::to_string)
             });
-        let mutating = match self.surface_kind {
+        let mutating = match surface_kind {
             CallSurfaceKind::Tool => call_name
                 .as_ref()
                 .and_then(|name| self.tool_modes.get(name))
@@ -6047,8 +6274,34 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_provider_request(ctx.cancellation_token(), body)
+        self.handle_bound_request(ctx.route_handle().channel, ctx.cancellation_token(), body)
             .await
+    }
+
+    async fn on_bind(
+        &self,
+        request: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        match self.bind_surface(request.handle.channel, &request.target) {
+            Ok(()) => subc_client_rs::BindDecision::accept(),
+            Err(message) => subc_client_rs::BindDecision::reject("fed_bad_route", message),
+        }
+    }
+
+    async fn on_bound(&self, handle: &subc_client_rs::RouteHandle) {
+        if self.surface_for_channel(handle.channel).is_none() {
+            log::error!(
+                "re-export route channel {} completed binding without a call surface",
+                handle.channel
+            );
+        }
+    }
+
+    async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        self.route_surfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&handle.channel);
     }
 }
 
@@ -6197,9 +6450,13 @@ mod tests {
             .admission
             .bind_session(second.handle.clone(), &second.negotiated, false)
             .expect("replacement session binds through admission activation");
-        assert!(first
-            .admission
-            .final_install(replacement_generation, &first.link_handle));
+        let replacement_budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(first.admission.final_install(
+            replacement_generation,
+            &first.link_handle,
+            &replacement_budget,
+            DEFAULT_MAX_IN_FLIGHT as usize,
+        ));
         resume_tx.send(()).unwrap();
         let outcome = task.await.unwrap();
 
@@ -6422,7 +6679,13 @@ mod tests {
             let (generation, _) = admission
                 .bind_session(handle.clone(), &origin_negotiated, false)
                 .expect("test peer is not tombstoned");
-            assert!(admission.final_install(generation, &link_handle));
+            let execution_budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+            assert!(admission.final_install(
+                generation,
+                &link_handle,
+                &execution_budget,
+                DEFAULT_MAX_IN_FLIGHT as usize,
+            ));
             let peer_negotiated = peer_negotiated.unwrap();
 
             Self {
@@ -6554,7 +6817,7 @@ mod tests {
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
                 remote_module: "remote".to_string(),
-                surface_kind: CallSurfaceKind::Tool,
+                route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
                 tool_modes,
                 ops_modes: HashMap::new(),
                 mutating_lane: Arc::clone(&self.lane),
@@ -6587,7 +6850,7 @@ mod tests {
                 store: Arc::clone(&self.store),
                 peer_fp: self.peer_fp.clone(),
                 remote_module: "remote".to_string(),
-                surface_kind: CallSurfaceKind::Management,
+                route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
                 tool_modes: HashMap::new(),
                 ops_modes: HashMap::from([
                     ("usage.get".to_string(), WireOpKind::Query),
@@ -6754,6 +7017,14 @@ mod tests {
                 30_000,
             );
             let frame = encode_frame(&header, &call_body("mutate"));
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
+        }
+
+        async fn send_catalog(&mut self, generation: u64, body: Vec<u8>) {
+            let frame = encode_frame(&catalog_header(generation), &body);
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
                 .await
@@ -9179,6 +9450,159 @@ mod tests {
         }
     }
 
+    fn provider_catalog_body(modules: Vec<serde_json::Value>) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "modules": modules })).unwrap()
+    }
+
+    fn provider_catalog_module(module_id: String, schema: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "module_id": module_id,
+            "module_version": "1",
+            "concurrency": "serial",
+            "tools": [{
+                "name": "read",
+                "execution_mode": "pure",
+                "schema": schema,
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn class_a_rejects_the_whole_catalog_before_provider_mutation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let incumbent = provider_catalog_body(vec![provider_catalog_module(
+            "incumbent".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(1, &incumbent).await.unwrap();
+        assert_eq!(link.provider_registration_attempts(), 1);
+
+        let oversized = provider_catalog_body(
+            (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+                .map(|index| {
+                    provider_catalog_module(
+                        format!("candidate-{index}"),
+                        serde_json::json!({"type": "object"}),
+                    )
+                })
+                .collect(),
+        );
+        let error = link.process_catalog(1, &oversized).await.unwrap_err();
+        assert!(error.contains("modules_per_peer"));
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(1));
+            assert!(providers.providers.contains_key("incumbent"));
+            assert_eq!(providers.providers.len(), 1);
+        });
+        assert_eq!(
+            link.provider_registration_attempts(),
+            1,
+            "a Class A violation must not apply a truncated candidate"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn class_a_catalog_cap_sends_protocol_violation_bye() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let session_task = tokio::spawn(session.run(events));
+        let oversized = provider_catalog_body(
+            (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+                .map(|index| {
+                    provider_catalog_module(
+                        format!("candidate-{index}"),
+                        serde_json::json!({"type": "object"}),
+                    )
+                })
+                .collect(),
+        );
+        harness.send_catalog(1, oversized).await;
+
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
+        ));
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("protocol violation did not close the peer session")
+            .unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn class_b_refusal_preserves_incumbent_providers() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let incumbent = provider_catalog_body(vec![provider_catalog_module(
+            "incumbent".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        link.process_catalog(1, &incumbent).await.unwrap();
+        assert_eq!(harness.health.catalog_module_total(), 1);
+
+        let oversized_manifest = provider_catalog_body(vec![provider_catalog_module(
+            "replacement".to_string(),
+            serde_json::json!({
+                "type": "object",
+                "padding": "x".repeat(CLASS_B_MANIFEST_BYTES_PER_PEER),
+            }),
+        )]);
+        link.process_catalog(2, &oversized_manifest).await.unwrap();
+
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(1));
+            assert!(providers.providers.contains_key("incumbent"));
+            assert_eq!(providers.providers.len(), 1);
+        });
+        assert_eq!(link.provider_registration_attempts(), 1);
+        assert_eq!(harness.health.catalog_module_total(), 1);
+        let snapshot = harness.health.snapshot();
+        let reason = snapshot["peers"]["peer"]["catalog_refusal_reason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("dimension"), "reason was {reason}");
+        assert!(reason.contains("translated_manifest_bytes"));
+        assert!(reason.contains("observed="));
+        assert!(reason.contains("limit=1048576"));
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[test]
+    fn class_b_total_cap_preflight_never_evicts_incumbents() {
+        let health = Arc::new(HealthState::default());
+        for index in 0..8 {
+            health
+                .reserve_catalog_modules(&format!("incumbent-{index}"), 64)
+                .unwrap()
+                .commit(64);
+        }
+        assert_eq!(health.catalog_module_total(), CLASS_B_TOTAL_MODULES);
+
+        assert_eq!(
+            health
+                .reserve_catalog_modules("candidate", 1)
+                .err()
+                .unwrap(),
+            CatalogCapViolation {
+                dimension: "total_modules",
+                observed: CLASS_B_TOTAL_MODULES + 1,
+                limit: CLASS_B_TOTAL_MODULES,
+            }
+        );
+        assert_eq!(
+            health.catalog_module_total(),
+            CLASS_B_TOTAL_MODULES,
+            "aggregate refusal must preserve every incumbent reservation"
+        );
+    }
+
     #[tokio::test]
     async fn cancelled_removed_provider_hands_generation_to_retirement() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -9323,7 +9747,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_management_mutability_flip_is_not_an_unchanged_provider_snapshot() {
+    fn mixed_module_hash_covers_both_surfaces() {
         fn mixed_module(kind: WireOpKind) -> RemoteModule {
             RemoteModule {
                 module_id: "mixed".to_string(),
@@ -9346,22 +9770,30 @@ mod tests {
         }
 
         let old = mixed_module(WireOpKind::Query);
-        let new = mixed_module(WireOpKind::Mutate);
+        let mut changed_operation = mixed_module(WireOpKind::Mutate);
         let (tool_modes, ops_modes) = provider_modes(&old);
-        assert_eq!(
+        assert_ne!(
             module_hash(&old),
-            module_hash(&new),
-            "the legacy mixed-module hash intentionally demonstrates the masked flip"
+            module_hash(&changed_operation),
+            "a mixed module hash must include management operation kinds"
         );
         assert!(
             !provider_snapshot_unchanged(
                 module_hash(&old),
                 &tool_modes,
                 &ops_modes,
-                module_hash(&new),
-                &new,
+                module_hash(&changed_operation),
+                &changed_operation,
             ),
             "a management Query-to-Mutate flip must take provider re-registration"
+        );
+
+        changed_operation.management.as_mut().unwrap().config_schema =
+            serde_json::json!({"type": "object", "required": ["token"]});
+        assert_ne!(
+            module_hash(&old),
+            module_hash(&changed_operation),
+            "a mixed module hash must include the management config schema"
         );
     }
 
@@ -9473,7 +9905,11 @@ mod tests {
             let handler = Arc::clone(&handler);
             async move {
                 handler
-                    .handle_provider_request(CancellationToken::new(), call_body("pure"))
+                    .handle_provider_request(
+                        CancellationToken::new(),
+                        CallSurfaceKind::Tool,
+                        call_body("pure"),
+                    )
                     .await
             }
         });
@@ -9542,6 +9978,185 @@ mod tests {
             subc_client_rs::HandlerOutcome::Response(b"pure-ok".to_vec())
         );
         assert!(harness.store.send_log_get(&effect).unwrap().is_none());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mixed_provider_demuxes_each_bound_channel_to_its_surface() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let mut handler = harness.provider_handler(300_000);
+        Arc::get_mut(&mut handler)
+            .expect("new mixed handler has one owner")
+            .ops_modes
+            .insert("usage.get".to_string(), WireOpKind::Query);
+        handler
+            .bind_surface(
+                11,
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "fed:peer:remote".to_string(),
+                },
+            )
+            .unwrap();
+        handler
+            .bind_surface(
+                12,
+                &subc_protocol::RouteTarget::ManagementSurface {
+                    module_id: "fed:peer:remote".to_string(),
+                },
+            )
+            .unwrap();
+
+        let tool_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(11, CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+        let management_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(
+                        12,
+                        CancellationToken::new(),
+                        management_call_body("usage.get"),
+                    )
+                    .await
+            }
+        });
+
+        let mut saw_tool = false;
+        let mut saw_management = false;
+        for _ in 0..2 {
+            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+            let (effect, surface, mutating, watermark) = take_call_surface(frame);
+            assert_eq!(mutating, Some(false));
+            assert_eq!(watermark, None);
+            match surface {
+                CallSurface::Tool => {
+                    saw_tool = true;
+                    assert_eq!(body["name"], "pure");
+                }
+                CallSurface::Management => {
+                    saw_management = true;
+                    assert_eq!(body["method"], "usage.get");
+                }
+                CallSurface::Unknown(raw) => panic!("unexpected surface {raw}"),
+            }
+            harness
+                .send_terminal(&effect, "response", b"ok".to_vec())
+                .await;
+        }
+        assert!(saw_tool && saw_management);
+        assert_eq!(
+            tool_task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"ok".to_vec())
+        );
+        assert_eq!(
+            management_task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"ok".to_vec())
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn mixed_provider_ledgers_mutations_on_both_bound_surfaces() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let mut handler = harness.provider_handler(300_000);
+        Arc::get_mut(&mut handler)
+            .expect("new mixed handler has one owner")
+            .ops_modes
+            .insert("usage.reset".to_string(), WireOpKind::Mutate);
+        handler
+            .bind_surface(
+                21,
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "fed:peer:remote".to_string(),
+                },
+            )
+            .unwrap();
+        handler
+            .bind_surface(
+                22,
+                &subc_protocol::RouteTarget::ManagementSurface {
+                    module_id: "fed:peer:remote".to_string(),
+                },
+            )
+            .unwrap();
+
+        let tool_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(21, CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        let tool_frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (tool_effect, tool_surface, tool_mutating, _) = take_call_surface(tool_frame);
+        assert_eq!(tool_surface, CallSurface::Tool);
+        assert_eq!(tool_mutating, Some(true));
+        harness
+            .send_terminal(&tool_effect, "response", b"tool-ok".to_vec())
+            .await;
+        assert_eq!(
+            tool_task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"tool-ok".to_vec())
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&tool_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "recorded"
+        );
+
+        let management_task = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(
+                        22,
+                        CancellationToken::new(),
+                        management_call_body("usage.reset"),
+                    )
+                    .await
+            }
+        });
+        let management_frame = loop {
+            let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+            if matches!(frame.header, FedHeader::Call { .. }) {
+                break frame;
+            }
+        };
+        let (management_effect, management_surface, management_mutating, watermark) =
+            take_call_surface(management_frame);
+        assert_eq!(management_surface, CallSurface::Management);
+        assert_eq!(management_mutating, Some(true));
+        assert_eq!(watermark, Some(tool_effect));
+        harness
+            .send_terminal(&management_effect, "response", b"management-ok".to_vec())
+            .await;
+        assert_eq!(
+            management_task.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"management-ok".to_vec())
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&management_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "recorded"
+        );
         harness.cleanup();
     }
 

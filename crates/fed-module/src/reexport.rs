@@ -12,6 +12,70 @@ use subc_protocol::manifest::{
 
 use crate::subc::{to_subc_concurrency, to_subc_execution_mode, to_subc_operation_kind};
 
+pub(crate) const CLASS_A_MODULES_PER_PEER: usize = 64;
+pub(crate) const CLASS_A_TOOLS_PER_MODULE: usize = 256;
+pub(crate) const CLASS_A_OPERATIONS_PER_MODULE: usize = 256;
+pub(crate) const CLASS_B_MANIFEST_BYTES_PER_PEER: usize = 1024 * 1024;
+pub(crate) const CLASS_B_TOTAL_MODULES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatalogCapViolation {
+    pub dimension: &'static str,
+    pub observed: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for CatalogCapViolation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "dimension={} observed={} limit={}",
+            self.dimension, self.observed, self.limit
+        )
+    }
+}
+
+pub(crate) fn validate_class_a(modules: &[RemoteModule]) -> Result<(), CatalogCapViolation> {
+    if modules.len() > CLASS_A_MODULES_PER_PEER {
+        return Err(CatalogCapViolation {
+            dimension: "modules_per_peer",
+            observed: modules.len(),
+            limit: CLASS_A_MODULES_PER_PEER,
+        });
+    }
+    for module in modules {
+        if module.tools.len() > CLASS_A_TOOLS_PER_MODULE {
+            return Err(CatalogCapViolation {
+                dimension: "tools_per_module",
+                observed: module.tools.len(),
+                limit: CLASS_A_TOOLS_PER_MODULE,
+            });
+        }
+        let operations = module
+            .management
+            .as_ref()
+            .map_or(0, |management| management.operations.len());
+        if operations > CLASS_A_OPERATIONS_PER_MODULE {
+            return Err(CatalogCapViolation {
+                dimension: "operations_per_module",
+                observed: operations,
+                limit: CLASS_A_OPERATIONS_PER_MODULE,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn translated_manifest_bytes<'a>(
+    fingerprint: &str,
+    modules: impl Iterator<Item = &'a RemoteModule>,
+) -> Result<usize, serde_json::Error> {
+    let manifests: Vec<_> = modules
+        .map(|module| reexport_manifest(fingerprint, module))
+        .collect();
+    serde_json::to_vec(&manifests).map(|bytes| bytes.len())
+}
+
 /// True when this build can re-export the remote module through a loopback
 /// provider connection.
 ///
@@ -58,10 +122,8 @@ fn provider_roles(module: &RemoteModule) -> Vec<ProviderRole> {
         provides.push(tool_provider_role(module));
     }
 
-    if module.tools.is_empty() {
-        if let Some(management) = module.management.as_ref() {
-            provides.push(management_provider_role(management));
-        }
+    if let Some(management) = module.management.as_ref() {
+        provides.push(management_provider_role(management));
     }
 
     provides
@@ -191,17 +253,90 @@ mod tests {
     }
 
     #[test]
-    fn mixed_module_reexports_only_the_tool_surface_for_now() {
+    fn mixed_module_reexports_both_surviving_roles() {
         let mut module = tool_module();
         module.management = management_only_module().management;
         assert!(reexportable(true, &module));
 
         let manifest = reexport_manifest("peer-fp", &module);
-        assert_eq!(manifest.provides.len(), 1);
+        assert_eq!(manifest.provides.len(), 2);
         assert!(matches!(
             &manifest.provides[0],
             ProviderRole::ToolProvider { tools, .. } if tools[0].name == "read"
         ));
+        assert!(matches!(
+            &manifest.provides[1],
+            ProviderRole::ManagementSurface { operations, .. }
+                if operations[0].name == "usage.get"
+        ));
+    }
+
+    #[test]
+    fn class_a_rejects_the_whole_snapshot_above_the_module_cap() {
+        let modules: Vec<_> = (0..=CLASS_A_MODULES_PER_PEER)
+            .map(|index| {
+                let mut module = tool_module();
+                module.module_id = format!("module-{index}");
+                module
+            })
+            .collect();
+
+        assert_eq!(
+            validate_class_a(&modules),
+            Err(CatalogCapViolation {
+                dimension: "modules_per_peer",
+                observed: CLASS_A_MODULES_PER_PEER + 1,
+                limit: CLASS_A_MODULES_PER_PEER,
+            })
+        );
+        assert_eq!(
+            modules.len(),
+            CLASS_A_MODULES_PER_PEER + 1,
+            "Class A rejects atomically instead of truncating the candidate"
+        );
+    }
+
+    #[test]
+    fn class_a_rejects_a_module_above_the_tool_cap() {
+        let mut module = tool_module();
+        module.tools = (0..=CLASS_A_TOOLS_PER_MODULE)
+            .map(|index| {
+                let mut tool = module.tools[0].clone();
+                tool.name = format!("tool-{index}");
+                tool
+            })
+            .collect();
+
+        assert_eq!(
+            validate_class_a(&[module]),
+            Err(CatalogCapViolation {
+                dimension: "tools_per_module",
+                observed: CLASS_A_TOOLS_PER_MODULE + 1,
+                limit: CLASS_A_TOOLS_PER_MODULE,
+            })
+        );
+    }
+
+    #[test]
+    fn class_a_rejects_a_module_above_the_operation_cap() {
+        let mut module = management_only_module();
+        let operation = module.management.as_ref().unwrap().operations[0].clone();
+        module.management.as_mut().unwrap().operations = (0..=CLASS_A_OPERATIONS_PER_MODULE)
+            .map(|index| {
+                let mut operation = operation.clone();
+                operation.name = format!("operation-{index}");
+                operation
+            })
+            .collect();
+
+        assert_eq!(
+            validate_class_a(&[module]),
+            Err(CatalogCapViolation {
+                dimension: "operations_per_module",
+                observed: CLASS_A_OPERATIONS_PER_MODULE + 1,
+                limit: CLASS_A_OPERATIONS_PER_MODULE,
+            })
+        );
     }
 
     #[test]
