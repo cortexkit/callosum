@@ -61,7 +61,7 @@ use crate::{
         CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
         OutboundCallFrame, RingAdmission,
     },
-    ledger::{LedgerAdmission, LedgerReachability, LedgerRetention},
+    ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
     recovery::{
         pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
@@ -153,6 +153,18 @@ pub enum RendezvousHealth {
 }
 
 #[derive(Clone, serde::Serialize)]
+pub struct LedgerCapacityHealth {
+    pub quota_bytes: u64,
+    pub reservation_bytes: u64,
+    pub capacity_ratio: f64,
+    pub guaranteed_concurrent_admissions: u64,
+    pub local_execution_target: u64,
+    pub reservation_full_observed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, serde::Serialize)]
 pub struct PeerHealthEntry {
     /// `dialing` | `awaiting_dial` | `established` | `dormant` | `closed:<reason>`
     pub tunnel: String,
@@ -171,6 +183,9 @@ pub struct PeerHealthEntry {
     pub poisoned_ledger_epoch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_refusal_reason: Option<String>,
+    /// Informational reservation capacity; warnings never close the serving gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_capacity: Option<LedgerCapacityHealth>,
 }
 
 impl HealthState {
@@ -210,6 +225,9 @@ impl HealthState {
         let catalog_refusal_reason = peers
             .get(peer_name)
             .and_then(|entry| entry.catalog_refusal_reason.clone());
+        let ledger_capacity = peers
+            .get(peer_name)
+            .and_then(|entry| entry.ledger_capacity.clone());
         let gate_closed = tunnel != "established";
         peers.insert(
             peer_name.to_string(),
@@ -218,6 +236,7 @@ impl HealthState {
                 gate_closed,
                 poisoned_ledger_epoch,
                 catalog_refusal_reason,
+                ledger_capacity,
                 tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
@@ -258,6 +277,77 @@ impl HealthState {
         if let Some(entry) = peers.get_mut(peer_name) {
             entry.catalog_refusal_reason = reason;
         }
+    }
+
+    fn set_ledger_capacity(
+        &self,
+        peer_name: &str,
+        quota_bytes: u64,
+        reservation_bytes: u64,
+        local_execution_target: u64,
+    ) {
+        let guaranteed = if reservation_bytes == 0 {
+            0
+        } else {
+            quota_bytes / reservation_bytes
+        };
+        let ratio = if reservation_bytes == 0 {
+            0.0
+        } else {
+            quota_bytes as f64 / reservation_bytes as f64
+        };
+        let mut warnings = Vec::new();
+        if reservation_bytes > quota_bytes {
+            warnings.push("peer_body_cap_exceeds_ledger_byte_quota".to_string());
+            log::warn!(
+                "peer {peer_name} body cap {reservation_bytes} exceeds ledger byte quota {quota_bytes}"
+            );
+        }
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(peer_name) {
+            entry.ledger_capacity = Some(LedgerCapacityHealth {
+                quota_bytes,
+                reservation_bytes,
+                capacity_ratio: ratio,
+                guaranteed_concurrent_admissions: guaranteed,
+                local_execution_target,
+                reservation_full_observed: false,
+                warnings,
+            });
+        }
+    }
+
+    fn observe_reservation_driven_ledger_full(&self, peer_name: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(capacity) = peers
+            .get_mut(peer_name)
+            .and_then(|entry| entry.ledger_capacity.as_mut())
+        else {
+            return;
+        };
+        capacity.reservation_full_observed = true;
+        if capacity.guaranteed_concurrent_admissions < capacity.local_execution_target
+            && !capacity
+                .warnings
+                .iter()
+                .any(|warning| warning == "observed_reservation_pressure_below_execution_target")
+        {
+            capacity
+                .warnings
+                .push("observed_reservation_pressure_below_execution_target".to_string());
+            log::warn!(
+                "peer {peer_name} observed reservation-driven fed_ledger_full with capacity {} below local execution target {}",
+                capacity.guaranteed_concurrent_admissions,
+                capacity.local_execution_target
+            );
+        }
+    }
+
+    fn ledger_quota_observer(self: &Arc<Self>, peer_name: &str) -> Arc<dyn LedgerQuotaObserver> {
+        Arc::new(HealthLedgerQuotaObserver {
+            health: Arc::clone(self),
+            peer_name: peer_name.to_string(),
+        })
     }
 
     fn reserve_catalog_modules(
@@ -329,6 +419,18 @@ impl HealthState {
             .count();
         let degraded = peers.values().any(|p| p.tunnel != "established");
         (total > 0 && available == 0, degraded)
+    }
+}
+
+struct HealthLedgerQuotaObserver {
+    health: Arc<HealthState>,
+    peer_name: String,
+}
+
+impl LedgerQuotaObserver for HealthLedgerQuotaObserver {
+    fn observe_reservation_driven_full(&self) {
+        self.health
+            .observe_reservation_driven_ledger_full(&self.peer_name);
     }
 }
 
@@ -4429,12 +4531,21 @@ impl PeerSession {
             Arc::clone(&reachability),
         ));
         let admission: Arc<dyn EffectAdmission> = if self.negotiated.peer_supports_effects() {
-            Arc::new(LedgerAdmission::with_reachability(
-                Arc::clone(&self.shared.store),
-                peer.max_ledger_rows_per_peer,
+            self.shared.health.set_ledger_capacity(
+                &peer.name,
                 peer.max_ledger_bytes_per_peer,
-                Arc::clone(&reachability),
-            ))
+                self.negotiated.peer_max_body_bytes,
+                peer.max_in_flight,
+            );
+            Arc::new(
+                LedgerAdmission::with_reachability(
+                    Arc::clone(&self.shared.store),
+                    peer.max_ledger_rows_per_peer,
+                    peer.max_ledger_bytes_per_peer,
+                    Arc::clone(&reachability),
+                )
+                .with_quota_observer(self.shared.health.ledger_quota_observer(&peer.name)),
+            )
         } else {
             Arc::new(RingAdmission::new())
         };
@@ -7119,12 +7230,21 @@ mod tests {
             peer.ledger_retention_grace_ms,
             Arc::clone(&reachability),
         ));
-        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::with_reachability(
-            Arc::clone(&session.shared.store),
-            peer.max_ledger_rows_per_peer,
+        session.shared.health.set_ledger_capacity(
+            &peer.name,
             peer.max_ledger_bytes_per_peer,
-            reachability,
-        ));
+            session.negotiated.peer_max_body_bytes,
+            peer.max_in_flight,
+        );
+        let admission: Arc<dyn EffectAdmission> = Arc::new(
+            LedgerAdmission::with_reachability(
+                Arc::clone(&session.shared.store),
+                peer.max_ledger_rows_per_peer,
+                peer.max_ledger_bytes_per_peer,
+                reachability,
+            )
+            .with_quota_observer(session.shared.health.ledger_quota_observer(&peer.name)),
+        );
         let (out, incoming) = mpsc::channel(8);
         let forwarder = Arc::new(Forwarder::with_execution_budget(
             Arc::new(PeerDispatch::new(dispatch, bind_identity)),
@@ -8603,6 +8723,54 @@ mod tests {
             snapshot["peers"]["peer-a"]["poisoned_ledger_epoch"],
             "poisoned-epoch"
         );
+    }
+
+    #[test]
+    fn ledger_capacity_health_is_informational_and_warns_only_for_defined_conditions() {
+        let health = HealthState::default();
+        health.set_established("peer-a", CarrierKind::Tcp);
+        health.set_ledger_capacity("peer-a", 100, 20, 5);
+        let snapshot = health.snapshot();
+        let capacity = &snapshot["peers"]["peer-a"]["ledger_capacity"];
+        assert_eq!(capacity["capacity_ratio"], 5.0);
+        assert_eq!(capacity["guaranteed_concurrent_admissions"], 5);
+        assert!(capacity.get("warnings").is_none());
+        assert_eq!(health.status(), (false, false));
+
+        health.observe_reservation_driven_ledger_full("peer-a");
+        let snapshot = health.snapshot();
+        let capacity = &snapshot["peers"]["peer-a"]["ledger_capacity"];
+        assert_eq!(capacity["reservation_full_observed"], true);
+        assert!(
+            capacity.get("warnings").is_none(),
+            "capacity equal to the local execution target is not a warning"
+        );
+
+        health.set_ledger_capacity("peer-a", 100, 20, 6);
+        health.observe_reservation_driven_ledger_full("peer-a");
+        let snapshot = health.snapshot();
+        assert_eq!(
+            snapshot["peers"]["peer-a"]["ledger_capacity"]["warnings"][0],
+            "observed_reservation_pressure_below_execution_target"
+        );
+        assert_eq!(health.status(), (false, false));
+    }
+
+    #[test]
+    fn body_cap_above_quota_warns_without_closing_health_gate() {
+        let health = HealthState::default();
+        health.set_established("peer-a", CarrierKind::Tcp);
+        health.set_ledger_capacity("peer-a", 10, 20, 4);
+        let snapshot = health.snapshot();
+        let capacity = &snapshot["peers"]["peer-a"]["ledger_capacity"];
+        assert_eq!(capacity["capacity_ratio"], 0.5);
+        assert_eq!(capacity["guaranteed_concurrent_admissions"], 0);
+        assert_eq!(
+            capacity["warnings"][0],
+            "peer_body_cap_exceeds_ledger_byte_quota"
+        );
+        assert_eq!(snapshot["peers"]["peer-a"]["gate_closed"], false);
+        assert_eq!(health.status(), (false, false));
     }
 
     #[tokio::test]
@@ -10606,33 +10774,126 @@ mod tests {
 
     #[tokio::test]
     async fn ledger_full_terminal_settles_not_sent_and_advances_watermark() {
-        let (mut harness, effect, outcome, _) =
-            run_ledgered_error_terminal("fed_ledger_full").await;
+        let mut origin = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = origin.spawn_origin_pump();
+        let handler = origin.handler(true, 300_000);
+        let request = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        let mut inbound = origin.next_peer_frame(Duration::from_secs(1)).await;
+        let effect = match &inbound.header {
+            FedHeader::Call { effect, .. } => effect.clone(),
+            other => panic!("expected call, got {other:?}"),
+        };
+        let fallback_watermark = EffectRef {
+            incarnation: effect.incarnation.clone(),
+            seq: effect.seq,
+        };
+        match &mut inbound.header {
+            FedHeader::Call {
+                confirmed_watermark,
+                ..
+            } => *confirmed_watermark = Some(fallback_watermark.clone()),
+            _ => unreachable!(),
+        }
+
+        let mut serving = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, forwarder, retention, mut terminals) = serving_path(&mut serving);
+        let quota = session.peer().max_ledger_bytes_per_peer;
+        let filler = EffectRef {
+            incarnation: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee".to_string(),
+            seq: 1,
+        };
+        serving
+            .store
+            .ledger_admit_reserved(&serving.peer_fp, &filler, quota, 0, None)
+            .unwrap();
+        assert_eq!(
+            serving
+                .store
+                .ledger_usage(&serving.peer_fp)
+                .unwrap()
+                .settled_bytes,
+            0,
+            "quota must be full from prospective reservations rather than stored bodies"
+        );
+
+        session.on_frame(inbound, &forwarder, &retention).await;
+        let refusal = timeout(Duration::from_secs(1), terminals.recv())
+            .await
+            .expect("serving refusal timed out")
+            .expect("serving terminal channel closed");
+        assert_eq!(refusal.kind, "error");
+        let refusal_body: subc_protocol::ErrorBody = serde_json::from_slice(&refusal.body).unwrap();
+        assert_eq!(refusal_body.code, "fed_ledger_full");
+        assert_eq!(forwarder.in_flight().await, 0);
+        let serving_health = serving.health.snapshot();
+        let capacity = &serving_health["peers"]["peer"]["ledger_capacity"];
+        assert_eq!(capacity["reservation_full_observed"], true);
+        assert!(capacity["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning == "observed_reservation_pressure_below_execution_target"));
+        assert_eq!(
+            serving
+                .store
+                .ledger_lookup(&serving.peer_fp, &effect)
+                .unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            },
+            "prospective quota refusal must not insert a serving row"
+        );
+        assert_eq!(
+            serving
+                .store
+                .ledger_meta_get(&serving.peer_fp, &fallback_watermark.incarnation)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(fallback_watermark.seq),
+            "the read-first refusal fallback must preserve the origin watermark"
+        );
+
+        origin
+            .send_terminal(&effect, refusal.kind, refusal.body)
+            .await;
+        let outcome = timeout(Duration::from_secs(2), request)
+            .await
+            .expect("ledger-full terminal should complete the origin call")
+            .unwrap();
         assert!(matches!(
             outcome,
             subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_ledger_full"
         ));
-        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        let row = origin.store.send_log_get(&effect).unwrap().unwrap();
         assert_eq!(row.state, "not_sent");
         assert_eq!(row.outcome_kind, None);
         assert_eq!(row.outcome_body, None);
         assert_eq!(
-            harness
+            origin
                 .store
-                .send_log_settled_watermark(&harness.peer_fp)
+                .send_log_settled_watermark(&origin.peer_fp)
                 .unwrap(),
             Some(effect.clone())
         );
-        assert!(harness.admission.obligations_clear());
+        assert!(origin.admission.obligations_clear());
 
-        let keepalive = harness.next_peer_frame(Duration::from_secs(2)).await;
+        let keepalive = origin.next_peer_frame(Duration::from_secs(2)).await;
         assert_eq!(
             keepalive.header,
             FedHeader::Keepalive {
                 confirmed_watermark: Some(effect)
             }
         );
-        harness.cleanup();
+        forwarder.shutdown();
+        drop(retention);
+        drop(forwarder);
+        serving.cleanup();
+        origin.cleanup();
     }
 
     #[tokio::test]
