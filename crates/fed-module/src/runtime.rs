@@ -10190,8 +10190,7 @@ mod tests {
             })
             .collect();
         let blocked =
-            tokio::time::timeout(Duration::from_millis(200), link.process_catalog(1, &body))
-                .await;
+            tokio::time::timeout(Duration::from_millis(200), link.process_catalog(1, &body)).await;
         assert!(
             blocked.is_err(),
             "catalog parse proceeded while every process-wide permit was held"
