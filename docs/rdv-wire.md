@@ -1,16 +1,20 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r3 — DRAFT r2 of the amendment batch (gate round 1 folded,
-oracle bg_03aa8109: 5 BLOCKERs prescribed + folded — A-C2 durable
-dispatch-queue state machine replacing the false atomic-actor claim +
-session-staleness split + first-snapshot session barrier & per-session
-cursor; A-C5 fresh-receipt-per-ack replacing cached-receipt idempotence
-(lost-receipt wedge) + §8.2 ack authority + backlog saturation admission
-rules; A-B6 mandatory per-direction byte budget replacing the unsound
-staleness-reaping bound. Rollout: BOTH A-C5 and A-C8 are SERVER-FIRST
-(old clients ignore of_seq / never send acks; a new client against an
-old server would get 4008 on device_joined_ack). relay_ready has NO
-server_seq anywhere. Awaiting gate round 2.)
+**Status:** r3 — DRAFT r3 of the amendment batch (round 2 folded, oracle
+bg_58972a70: session-rollover generation fencing with burned
+reservations + rematerialization-from-source-state; dispatcher
+materializes final wire bytes for plain AND enveloped frames, high-water
+advances at reservation, retire-head-only; verified-snapshot exception
+to gap quarantine + plain-frame gap rule + different-bytes-at-seen-n
+violation; saturation rewritten as one total atomic ladder with durable
+per-recipient resync markers on every unacked eviction; A-B6 budget is
+LIFETIME-per-pipe, never credited/reset — windowed schemes readmit the
+unbounded queue and healthy high-throughput pipes hitting 4010 is
+explicitly accepted capacity policy; §5.1 gains device_joined_receipt +
+resync_required as enveloped; §8.2 gains device_joined_ack authority
+row; enrollment HTTP snapshot cursor-inert; 13a scope qualified; 6.6
+example completed. Rollout: A-C5 and A-C8 SERVER-FIRST. Awaiting gate
+round 3 (final verify).)
 **Owner:** FED (subc-federation). **Normative parents:**
 `subconscious/docs/subc-federation-phase3-design.md` v2.1 (locked
 decisions), `docs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
@@ -311,40 +315,68 @@ There is no two-valid-token window (design [#10]).
     NOT atomic across awaits; async signing opens the input gate, so
     assign-then-sign-then-send MUST be a persisted state machine, not an
     in-memory sequence): (1) in ONE synchronous SQL transaction, reserve
-    n = counter+1 and insert the dispatch-intent row (recipient, n,
-    UNSIGNED payload intent) — no await between reserve and commit;
-    (2) sign exactly that head row (enveloped types) and persist the
-    signed bytes to the row under a CAS/version check; (3) send only the
-    persisted head; NEVER dispatch n+1 to a recipient while its n is
-    pending; (4) advance/delete the row only after the local ws.send
-    call succeeds. A crash between steps may re-deliver an EXACT
-    DUPLICATE n (same bytes) — never a gap, never different payload
-    bytes under the same n. Persisted backlog/queue rows are UNSIGNED
-    intents; signing happens at dispatch (a pre-signed stored envelope
+    n = counter+1 — the durable per-recipient HIGH-WATER advances at
+    RESERVATION — and insert the dispatch-intent row (recipient, n,
+    session_generation, UNSIGNED payload intent) — no await between
+    reserve and commit; (2) materialize the FINAL WIRE BYTES for exactly
+    that head row (sign for enveloped types; serialize for plain types
+    alike) and persist them to the row under a CAS/version check;
+    (3) send only the persisted bytes; NEVER dispatch n+1 to a recipient
+    while its n is pending; (4) RETIRE THE HEAD ROW ONLY (advance/delete
+    that row, nothing else) after the local ws.send call succeeds. A
+    crash between steps may re-deliver an EXACT DUPLICATE n (same
+    bytes) — never a gap, never different payload bytes under the same
+    n. Persisted backlog/queue rows are UNSIGNED intents; final bytes
+    are materialized only at dispatch (a pre-signed stored envelope
     would freeze a server_seq before dispatch order is known).
-  - SESSION STALENESS: account-state intents (snapshot, delta,
-    tombstone, device_joined, receipt, resync_required) survive
-    reconnect — they dispatch on whichever control session is live.
-    Request-correlated messages carrying a session-local `of_seq`
-    (refusals, opener relay_grants) are BOUND to the control session
-    whose request they answer: if that session is gone, the intent is
-    DROPPED (never replayed onto a new session, where its of_seq would
-    correlate to the wrong request).
+  - SESSION ROLLOVER (generation fencing — what happens to a pending
+    queue when the control session dies or is superseded): every
+    dispatch-intent row is stamped with the session_generation it was
+    reserved under; a new proven hello bumps the generation. Old-
+    generation rows are FENCED: their reserved numbers are BURNED
+    (never sent — the recipient's next session starts from the current
+    high-water; burned reservations are legal because the cursor is
+    per-session and seeds from the barrier snapshot, so the recipient
+    never observes the hole). Fencing disposition by intent class:
+    of_seq-bound intents (refusals, opener grants) are DROPPED with
+    their session; LOGICAL account-state intents (tombstone,
+    device_joined, receipt, resync_required delivery obligations) are
+    NOT lost — their durable SOURCE state (backlog delivery rows,
+    §5.5) survives, and after the new session's barrier snapshot the
+    dispatcher REMATERIALIZES fresh intents from that source state
+    under the new generation with fresh numbers. Deltas/coalesced
+    updates rematerialize from current registry state (or are simply
+    superseded by the barrier snapshot itself).
+  - SESSION STALENESS (which intents may EVER cross sessions): none.
+    Intents are session-generation-scoped; only durable source state
+    crosses sessions, via rematerialization. of_seq-bound answers die
+    with the session whose request they answer (a replay onto a new
+    session would correlate to the wrong request).
   - CLIENT CURSOR (per-session, not persisted): after hello, the FIRST
     server_seq-carrying frame the DO sends MUST be a signed
     `registry_snapshot` — the session barrier; every backlog item,
     receipt, queued offer, and live message queues behind it. The
     client cursor is uninitialized until that snapshot verifies, then
-    `expected_next = snapshot.server_seq + 1`. A snapshot delivered
-    outside the control-WS (the enrollment HTTP response) does NOT seed
-    the cursor.
+    `expected_next = snapshot.server_seq + 1`. The snapshot embedded in
+    the enrollment HTTP response is CURSOR-INERT: it carries account
+    state but is outside the server_seq domain (its server_seq field,
+    if present, MUST be ignored for cursor purposes; only a control-WS
+    barrier snapshot seeds the cursor).
   - GAP: on `server_seq > expected_next`, verify the signature FIRST;
     if valid, do not act on the frame or any subsequent non-snapshot,
     close, reconnect, and reconcile the fresh session's barrier
     snapshot as authoritative (§5.5 resync semantics — including
     treating locally-known peers absent from it as tombstoned-
-    equivalent). Regression (`≤` last seen) or an exact duplicate →
-    drop + count, never act.
+    equivalent). EXCEPTION: a VERIFIED signed `registry_snapshot`
+    arriving with any server_seq is always authoritative — it resets
+    the cursor (below) and ends the quarantine without a reconnect.
+    Plain (unsigned) frames have no signature to verify: a plain frame
+    at a gap is quarantined by sequence alone. Regression (`≤` last
+    seen) or an exact duplicate → drop + count, never act — EXACT
+    DUPLICATE means byte-identical to the already-acted-on frame at
+    that n (the dispatcher crash-redelivery case); a DIFFERENT payload
+    at an already-seen n is a signing-authority violation → drop,
+    count, close.
   - An authoritative `registry_snapshot` RESETS the recipient cursor:
     `expected_next = snapshot.server_seq + 1`, even across a gap;
     backlog items are freshly dispatched (new contiguous numbers)
@@ -372,10 +404,12 @@ mismatch), re-canonicalize `payload`, and verify. Failure → drop,
 count, never act. **Enveloped types:** `registry_snapshot`,
 `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`
 (Oracle 7 — accepts assert candidate state and are signed in v1),
-`device_joined`. **Plain types** (no account-state assertion):
-`hello_challenge`, `relay_grant` (integrity: the grant is only usable
-with the device's own PoP; a forged grant fails at the relay),
-`refusal`, pongs.
+`device_joined`, `device_joined_receipt` (asserts backlog delivery
+state — A-C5), `resync_required` (asserts backlog validity — an
+unsigned resync would let a MITM force clients into snapshot churn).
+**Plain types** (no account-state assertion): `hello_challenge`,
+`relay_grant` (integrity: the grant is only usable with the device's
+own PoP; a forged grant fails at the relay), `refusal`, pongs.
 
 ### 5.2 Registry
 
@@ -456,23 +490,30 @@ to a pubkey absent from it as tombstoned-equivalent (close, refuse)
 until re-discovered. Account backlog quota: 10k rows; hitting it evicts
 oldest-acked first, never unacked tombstones (unacked tombstones are
 evicted only by the 90-day rule, which then forces resync semantics).
-**Saturation (A-C5 gate fix — the quota and the eviction protections
-must compose):** admission precedes mutation. An enrollment or
-re-enrollment whose protected `device_joined` fan-out cannot fit within
-the quota AFTER evicting acknowledged rows is REJECTED atomically with a
-typed `backlog_capacity` error (HTTP 429 on the enroll route) — the
-device set does not change, no partial fan-out persists. TOMBSTONES are
-never admission-rejected (revocation is the defensive action): if a
-tombstone's fan-out cannot fit even after evicting acknowledged rows,
-the DO evicts the OLDEST UNACKED `device_joined` rows (never unacked
-tombstones) to make room — join-notice delivery degrades to the 90-day
-resync path before revocation delivery ever blocks. If protected
-capacity is exhausted by unacked TOMBSTONES alone, the account is
-beyond the design envelope (>10k unacked revocations): the DO still
-admits the tombstone, evicts the oldest unacked tombstone, and the
-evicted recipient inherits resync-required semantics at next hello —
-revocation truth is preserved by the snapshot, only its push delivery
-degrades.
+**Saturation (A-C5 gate fix — one atomic admission ladder; the eviction
+protections above are the NORMAL-OPERATION rule, and this ladder is the
+sole exception path):** admission precedes mutation, and each admission
+runs the ladder atomically with the mutation it admits.
+- ENROLL / RE-ENROLL (needs a protected `device_joined` fan-out): evict
+  acknowledged rows (oldest first); if the fan-out still cannot fit,
+  REJECT atomically with a typed error — HTTP 429, body
+  `{"error":"backlog_capacity"}` — the device set does not change, no
+  partial fan-out persists. Enrollment NEVER evicts unacked rows.
+- TOMBSTONE (never admission-rejected — revocation is the defensive
+  action): evict acknowledged rows first; then oldest UNACKED
+  `device_joined` rows; then — only beyond the design envelope (>10k
+  unacked revocations) — oldest unacked TOMBSTONE rows. The ladder is
+  total: every admission either fits, fits-after-eviction, or (enroll
+  only) rejects typed.
+- EVERY unacked-row eviction stamps the evicted row's RECIPIENT with a
+  durable RESYNC GENERATION marker: at that device's next hello it
+  receives `resync_required` semantics (full snapshot as authoritative
+  truth) regardless of backlog age — the un-dismissible join-notice
+  obligation (§5.3) is then satisfied by snapshot reconciliation (the
+  joined device is IN the snapshot; the client surfaces
+  never-before-seen enrolled devices from a resync snapshot exactly as
+  it would a pushed `device_joined`). Revocation truth is likewise
+  preserved by the snapshot; only push delivery degrades.
 
 ### 5.6 `candidate_update` (device→DO — Oracle 14)
 
@@ -624,6 +665,8 @@ grant to each side:
 ```jsonc
 {
   "type": "relay_grant",
+  "server_seq": "…",
+  "of_seq": "…",                        // OPENER's copy only (A-C8): echoes relay_open.seq
   "pipe_id": "<ULID>",
   "relay_url": "wss://…/v1/pipe/<pipe_id>",
   "pipe_token": "<base64url, §7.1>",
@@ -633,6 +676,7 @@ grant to each side:
   "expires_at_ms": "…"                  // issued + 60s (redemption TTL)
 }
 ```
+The target's copy omits `of_seq` (unsolicited — A-C8).
 
 A replayed `relay_open` (same nonce within retention) →
 `duplicate_rejected`. Grants are single-redemption (§7.2).
@@ -701,21 +745,27 @@ message; the device answers with the dual PoP over the `relay` context
   determination 2026-07-16, workerd web-socket.c++ send/pump paths). The
   former "slow reader throttles writer" wording promised semantics the
   platform cannot deliver and is WITHDRAWN. In its place a MANDATORY
-  hard bound: the relay tracks a CUMULATIVE OUTSTANDING-BYTE BUDGET per
-  direction — bytes forwarded into a socket's outgoing queue are charged
-  at send using the existing metering counters; the budget is the bound
-  on what may sit queued for a slow reader. Exceeding it closes BOTH
-  ends `4010 pressure`, checked BEFORE forwarding each message. (The
-  end-point keepalive/staleness argument does NOT bound this: fed-wire
-  staleness resets on ANY authenticated inbound frame, and a peer can
-  keepalive forever while reading nothing — the two directions are
-  independent. The 16 MiB cap bounds one message, not the aggregate.)
-  The budget VALUE is capacity policy (B7 hard limits — conservative
-  default on the order of tens of MiB per direction); the bound's
-  existence and the 4010 close are NORMATIVE. Since workerd exposes no
-  drain signal, an implementation MAY approximate "outstanding" by
-  budgeting cumulative forwarded bytes per rolling window; what it MUST
-  NOT do is forward without any budget check. Supporting invariants:
+  hard bound: a LIFETIME PER-PIPE DIRECTIONAL BYTE BUDGET — every byte
+  forwarded into a socket's outgoing queue is charged against its
+  direction's budget at send (the existing metering counters), checked
+  BEFORE forwarding each message; the charge is NEVER credited back or
+  reset for the life of the pipe (workerd exposes no drain signal, so
+  "the reader consumed it" is unobservable — any windowed or resetting
+  scheme readmits unbounded queueing to a non-reader who stays under
+  the per-window allowance). Exceeding the budget closes BOTH ends
+  `4010 pressure`. (The end-point keepalive/staleness argument does NOT
+  bound this: fed-wire staleness resets on ANY authenticated inbound
+  frame, and a peer can keepalive forever while reading nothing — the
+  two directions are independent. The 16 MiB cap bounds one message,
+  not the aggregate.) The consequence is explicit and ACCEPTED: a
+  healthy long-lived high-throughput pipe eventually exhausts its
+  budget and receives 4010 — that is capacity policy (relay bytes are
+  a paid resource; both ends reconnect with a fresh relay_open, and
+  clients classify 4010 as partition, so recovery is the normal
+  reconnect path). The budget VALUE is B7 capacity policy (conservative
+  default on the order of hundreds of MiB per direction); the bound's
+  existence, its no-reset lifetime accounting, and the 4010 close are
+  NORMATIVE. Supporting invariants:
   the 16 MiB single-message cap (`4009`), the 10-minute idle teardown
   (§7.3), and per-pipe DO isolation (each pipe is its own RelayDO
   instance — a NAMESPACE isolation for state and grants; NOT claimed as
@@ -791,6 +841,7 @@ exist so later billing needs no wire or DO change.
 | `connect_accept` | an unexpired offer with this `offer_nonce` was issued TO this proven sender |
 | `relay_open` | same as connect_request + target online |
 | `tombstone_ack` | acking device = proven sender; (pubkey, generation) in its backlog |
+| `device_joined_ack` | acking device = proven sender; mutates ONLY delivery rows keyed (proven recipient, join_event_id); unknown/already-acked id = recipient-scoped no-op + fresh success receipt (A-C5) |
 | `hello` proofs | §2.3 hello context; token names the proven device |
 
 Everything else from a device is `bad_request`/`4008`.
@@ -880,8 +931,11 @@ upgrade; see §2.2.]
 
 Field sets for every rdv-v1 message. All numerics are decimal strings
 (§1.2). Every device→DO message carries `seq` (monotonic per WS
-session, §4); every DO→device message carries `server_seq` (§4), inside
-the signed bytes for enveloped types.
+session, §4). POST-HELLO AccountDO→device control messages carry
+`server_seq` (§4) inside the signed bytes for enveloped types;
+pre-auth challenges, RelayDO messages (`relay_ready`, relay
+challenges), and HTTP-response payloads are outside the server_seq
+domain (§4 scope rule).
 
 Shared **registry row**: `{x25519_pubkey_hex, ed25519_pubkey_hex, name,
 platform, candidates:[<candidate>], last_seen_ms, online,
@@ -946,29 +1000,45 @@ contiguity across mixed targeted+broadcast traffic (device B's offer
 does not advance device A's stream); false-gap regression test (the old
 account-global numbering MUST fail this vector); FIRST-frame-is-snapshot
 session barrier holds under concurrent live traffic; gap frame verified
-then quarantined (no action on it or subsequent non-snapshots; close +
-re-snapshot); regression / exact-duplicate dropped + counted; invalid
-signature never advances the cursor; dispatcher crash vectors at each
-state-machine step (reserve/sign-persist/send/advance) yield exact
+then quarantined (no action on it or subsequent non-snapshots) with the
+VERIFIED-SNAPSHOT EXCEPTION ending quarantine without reconnect; PLAIN
+frame at a gap quarantined by sequence alone; regression /
+exact-duplicate dropped + counted; DIFFERENT bytes at a seen n → drop +
+close (signing-authority violation); invalid signature never advances
+the cursor; dispatcher crash vectors at EACH state-machine step
+(post-reserve, post-materialize, post-send-pre-retire) yield exact
 duplicate n or clean retry — never a gap, never different bytes under
-one n; n+1 never dispatched while n pending; superseded-session
-handling (account-state intents follow to the new session;
-session-bound of_seq intents dropped); backlog re-dispatch AFTER
-snapshot carries fresh contiguous numbers; LOST-RECEIPT recovery: ack
-receipt lost, snapshot resets cursor, duplicate logical ack yields a
-FRESH receipt at the next server_seq (a cached-bytes replay MUST fail
-this vector); same-transport-frame seq replay still 4008;
-cross-recipient ack cannot mutate another recipient's delivery row
-(no-op + success receipt, no existence leak); backlog saturation:
-enroll rejected typed at protected-capacity exhaustion, tombstone still
-admitted with oldest-unacked-join eviction; ack keyed by join_event_id
-distinguishes two enrollments of the same fingerprint; two out-of-order
-opener grants correlate exactly by of_seq; unknown/stale of_seq grant
-discarded; target grant carries no of_seq and stays unsolicited;
-A-B6: a peer keepaliving-but-never-reading hits the per-direction byte
-budget → both ends 4010 (the keepalive/staleness argument MUST fail to
-bound this vector); client classifies 4010 as partition, 4000 as
-dormant.
+one n; duplicate n then valid n+1 accepted; n+1 never dispatched while
+n pending; high-water advances at reservation (a crashed reservation
+burns its number cleanly); SESSION ROLLOVER: old-generation heads at
+each state (unsigned intent / materialized / sent-unretired) during
+supersession are fenced — burned numbers, of_seq intents dropped,
+logical intents rematerialized from source state with fresh numbers
+after the new barrier; a stale signing completion (old-generation CAS
+landing after supersession) cannot dispatch; enrollment HTTP snapshot
+is cursor-inert; backlog re-dispatch AFTER snapshot carries fresh
+contiguous numbers; LOST-RECEIPT recovery: ack receipt lost, snapshot
+resets cursor, duplicate logical ack yields a FRESH receipt at the
+next server_seq (a cached-bytes replay MUST fail this vector); no-op
+acks (unknown id, already-acked id) each yield fresh same-shaped
+receipts; same-transport-frame seq replay still 4008; cross-recipient
+ack cannot mutate another recipient's delivery row (no-op + success
+receipt, no existence leak); backlog saturation LADDER: enroll rejected
+typed (429 backlog_capacity) at protected-capacity exhaustion;
+tombstone admitted via oldest-unacked-JOIN eviction; tombstone-only
+saturation admits via oldest-unacked-TOMBSTONE eviction; EVERY
+unacked eviction stamps the evicted recipient's durable resync marker
+(next hello → authoritative snapshot; a joined device evicted from
+push delivery is still surfaced from the resync snapshot); ack keyed
+by join_event_id distinguishes two enrollments of the same
+fingerprint; two out-of-order opener grants correlate exactly by
+of_seq; unknown/stale of_seq grant discarded; target grant carries no
+of_seq and stays unsolicited; A-B6: a peer keepaliving-but-never-
+reading hits the LIFETIME per-direction byte budget → both ends 4010
+(the keepalive/staleness argument MUST fail to bound this vector); a
+non-reader staying under any per-window rate still hits the lifetime
+budget (a windowed/resetting scheme MUST fail this vector); client
+classifies 4010 as partition, 4000 as dormant.
 Signing: every enveloped type verifies; bad sig / wrong key_id →
 dropped + lockout semantics (no action, loud surface, no auto-re-pair);
 non-canonical payload rejected both languages.
