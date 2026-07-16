@@ -895,7 +895,6 @@ where
                     )
                     .map_err(|e| ControlError::Protocol(format!("persist device_joined: {e}")))?;
             }
-            apply_registry_row(ws, shared, runtime, state, joined.device).await?;
         }
         SignedPayload::Tombstone(tombstone) => {
             let record = LocalTombstoneRecord {
@@ -1174,8 +1173,9 @@ mod tests {
         identity::DeviceKeypair,
         profile::Profile,
         rdv::{
-            parse_client_message, AccountSigningKeyPair, HelloChallenge, RelayGrant,
-            SignedEnvelope, Tombstone,
+            parse_client_message, AccountSigningKeyPair, CandidateKind, CandidateProvenance,
+            DeviceJoined, HelloChallenge, RawSignedEnvelope, RegistryChange, RegistryDelta,
+            RegistryRow, RegistrySnapshot, RelayGrant, SignedEnvelope, Tombstone,
         },
     };
     use futures_util::{Sink, SinkExt};
@@ -1288,6 +1288,83 @@ mod tests {
                 .to_raw()
                 .unwrap(),
         )
+    }
+
+    async fn deliver_signed_value(
+        runtime: &Arc<RendezvousRuntime>,
+        shared: &Arc<Shared>,
+        account_key: &AccountSigningKeyPair,
+        state: &mut SessionState,
+        sink: &mut RecordingSink,
+        payload: Value,
+    ) -> Result<(), ControlError> {
+        let server = ServerMessage::Signed(RawSignedEnvelope {
+            key_id: account_key.key_id().to_string(),
+            sig_hex: account_key.sign_value(&payload).unwrap(),
+            payload,
+        });
+        let bytes = canonical_json(&server).unwrap().into_bytes();
+        let credential = RendezvousCredential {
+            device_token: "unused-test-token".to_string(),
+            account_signing_key: account_key.pin(),
+            device_joined: Vec::new(),
+            acked_device_fingerprints: Vec::new(),
+            tombstones: Vec::new(),
+        };
+        let claims = DeviceTokenClaims {
+            account_id: "account-test".to_string(),
+            x25519_pubkey_hex: shared.keypair.public().to_hex(),
+            token_id: "token-test".to_string(),
+            token_version: "1".to_string(),
+            expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+        };
+        let config = fed_core::profile::RendezvousConfig {
+            account: true,
+            control_url: "wss://control.example/v1/ws".to_string(),
+            relay_base_url: "wss://relay.example".to_string(),
+            allow_insecure_relay: false,
+            device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
+        };
+        let context = ControlSessionContext {
+            shared,
+            runtime,
+            config: &config,
+            credential: &credential,
+            claims: &claims,
+        };
+        handle_server_message(
+            sink,
+            context,
+            state,
+            &mut PendingRelayGrants::new(),
+            server,
+            &bytes,
+        )
+        .await
+    }
+
+    fn registry_candidate(kind: CandidateKind, addr: Option<&str>, generation: u64) -> Candidate {
+        Candidate {
+            kind,
+            provenance: CandidateProvenance::Observed,
+            addr: addr.map(str::to_string),
+            generation: DecimalString::from(generation),
+            observed_at_ms: DecimalString::new("4102444700000").unwrap(),
+            expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+        }
+    }
+
+    fn registry_row(peer: PublicKey, candidates: Vec<Candidate>) -> RegistryRow {
+        RegistryRow {
+            x25519_pubkey_hex: peer.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: "peer".to_string(),
+            platform: "test".to_string(),
+            candidates,
+            last_seen_ms: DecimalString::new("4102444700000").unwrap(),
+            online: true,
+            reenrolled_after_tombstone: false,
+        }
     }
 
     async fn deliver_tombstone(
@@ -1546,6 +1623,132 @@ mod tests {
         assert!(shared.store.rdv_join_notices().unwrap()[0]
             .acked_at_ms
             .is_some());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn historical_device_joined_preserves_snapshot_candidates_and_receipt_time() {
+        let (root, shared, runtime) = test_runtime("joined-notice-only");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [10; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let current_candidates = vec![
+            registry_candidate(CandidateKind::Public, Some("203.0.113.9:7841"), 2),
+            registry_candidate(CandidateKind::Relay, None, 2),
+        ];
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![registry_row(peer, current_candidates.clone())],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let before = shared.store.rdv_candidates_with_timing(peer).unwrap();
+        assert!(before.iter().any(|(candidate, _)| {
+            candidate.generation == DecimalString::from(2)
+                && candidate.addr.as_deref() == Some("203.0.113.9:7841")
+        }));
+
+        let mut joined_payload = serde_json::to_value(SignedPayload::DeviceJoined(DeviceJoined {
+            server_seq: DecimalString::from(2),
+            device: registry_row(
+                peer,
+                vec![registry_candidate(CandidateKind::Relay, None, 1)],
+            ),
+            issued_at_ms: DecimalString::new("4102444700000").unwrap(),
+        }))
+        .unwrap();
+        joined_payload.as_object_mut().unwrap().insert(
+            "join_event_id".to_string(),
+            Value::String("join-event-test".to_string()),
+        );
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            joined_payload,
+        )
+        .await
+        .unwrap();
+
+        let notices = shared.store.rdv_join_notices().unwrap();
+        assert!(notices.iter().any(|notice| {
+            notice.join_event_id == "join-event-test" && notice.device_pubkey == peer.to_hex()
+        }));
+        assert_eq!(
+            shared.store.rdv_candidates_with_timing(peer).unwrap(),
+            before,
+            "historical join evidence must not replace candidates or refresh receipt times"
+        );
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn updated_registry_delta_discovers_an_unknown_peer() {
+        let (root, shared, runtime) = test_runtime("updated-delta-discovery");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [11; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: Vec::new(),
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runtime.peer_count(), 0);
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistryDelta(RegistryDelta {
+                server_seq: DecimalString::from(2),
+                device: registry_row(
+                    peer,
+                    vec![registry_candidate(
+                        CandidateKind::Public,
+                        Some("203.0.113.10:7841"),
+                        1,
+                    )],
+                ),
+                change: RegistryChange::Updated,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runtime.peer_count(), 1);
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
         std::fs::remove_dir_all(root).ok();
     }
 
