@@ -31,7 +31,9 @@ use crate::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
         FrameAssembler, FrameError,
     },
-    transport::{read_outer_record, write_outer_record, NoiseSession, TransportError},
+    transport::{
+        read_outer_record, write_outer_record, NoiseSession, TransportError, MAX_PLAINTEXT,
+    },
 };
 // Only the debug-assert header check and the tests parse headers; gating the
 // import to those builds keeps a --release build (debug_assertions off, tests
@@ -371,11 +373,92 @@ pub struct SessionDriver<S> {
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
     fence: Arc<SessionFence>,
+    frame_scratch: Vec<u8>,
 }
 
 /// Channel capacities: outbound commands and inbound events. Bounded so a
 /// stalled composition layer applies backpressure instead of growing queues.
 const CHANNEL_DEPTH: usize = 256;
+const FRAME_SEGMENT_COUNT: usize = 4;
+
+#[derive(Clone, Copy)]
+struct FrameChunkPiece {
+    segment: usize,
+    start: usize,
+    end: usize,
+}
+
+struct FrameChunk {
+    pieces: [FrameChunkPiece; FRAME_SEGMENT_COUNT],
+    piece_count: usize,
+    len: usize,
+}
+
+impl FrameChunk {
+    fn pieces(&self) -> &[FrameChunkPiece] {
+        &self.pieces[..self.piece_count]
+    }
+
+    fn single_piece(&self) -> Option<FrameChunkPiece> {
+        (self.piece_count == 1).then_some(self.pieces[0])
+    }
+}
+
+/// Plans the same full plaintext chunks that slicing an encoded fed-frame
+/// would produce, without first concatenating the frame's four segments.
+struct FrameChunkPlan {
+    segment_lengths: [usize; FRAME_SEGMENT_COUNT],
+    segment: usize,
+    offset: usize,
+}
+
+impl FrameChunkPlan {
+    fn new(header_len: usize, body_len: usize) -> Self {
+        Self {
+            segment_lengths: [4, header_len, 4, body_len],
+            segment: 0,
+            offset: 0,
+        }
+    }
+}
+
+impl Iterator for FrameChunkPlan {
+    type Item = FrameChunk;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let empty = FrameChunkPiece {
+            segment: 0,
+            start: 0,
+            end: 0,
+        };
+        let mut chunk = FrameChunk {
+            pieces: [empty; FRAME_SEGMENT_COUNT],
+            piece_count: 0,
+            len: 0,
+        };
+
+        while chunk.len < MAX_PLAINTEXT && self.segment < FRAME_SEGMENT_COUNT {
+            let segment_len = self.segment_lengths[self.segment];
+            if self.offset == segment_len {
+                self.segment += 1;
+                self.offset = 0;
+                continue;
+            }
+
+            let take = (segment_len - self.offset).min(MAX_PLAINTEXT - chunk.len);
+            chunk.pieces[chunk.piece_count] = FrameChunkPiece {
+                segment: self.segment,
+                start: self.offset,
+                end: self.offset + take,
+            };
+            chunk.piece_count += 1;
+            chunk.len += take;
+            self.offset += take;
+        }
+
+        (chunk.len > 0).then_some(chunk)
+    }
+}
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     /// Wire up a driver plus its handle/event pair.
@@ -398,6 +481,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 events: evt_tx,
                 commands: cmd_rx,
                 fence: Arc::clone(&fence),
+                frame_scratch: Vec::new(),
             },
             SessionHandle { tx: cmd_tx, fence },
             evt_rx,
@@ -487,8 +571,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 // checks first; this is the backstop.
                                 continue;
                             }
-                            let bytes = encode_frame(&frame.header_json, &frame.body);
-                            let write = self.send_bytes(&bytes);
+                            let write = self.send_frame(&frame.header_json, &frame.body);
                             tokio::select! {
                                 biased;
                                 () = fence.cancelled() => {
@@ -621,8 +704,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         self.send_bytes(&bytes).await
     }
 
+    async fn send_frame(&mut self, header_json: &[u8], body: &[u8]) -> Result<(), TransportError> {
+        let header_len = (header_json.len() as u32).to_le_bytes();
+        let body_len = (body.len() as u32).to_le_bytes();
+        let segments: [&[u8]; FRAME_SEGMENT_COUNT] = [&header_len, header_json, &body_len, body];
+
+        for chunk in FrameChunkPlan::new(header_json.len(), body.len()) {
+            if let Some(piece) = chunk.single_piece() {
+                let plaintext = &segments[piece.segment][piece.start..piece.end];
+                let ciphertext = self.noise.encrypt_message(plaintext)?;
+                write_outer_record(&mut self.stream, &ciphertext).await?;
+                continue;
+            }
+
+            self.frame_scratch.clear();
+            for piece in chunk.pieces() {
+                self.frame_scratch
+                    .extend_from_slice(&segments[piece.segment][piece.start..piece.end]);
+            }
+            debug_assert_eq!(self.frame_scratch.len(), chunk.len);
+            let ciphertext = self.noise.encrypt_message(&self.frame_scratch)?;
+            write_outer_record(&mut self.stream, &ciphertext).await?;
+        }
+        Ok(())
+    }
+
     async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        for chunk in bytes.chunks(crate::transport::MAX_PLAINTEXT) {
+        for chunk in bytes.chunks(MAX_PLAINTEXT) {
             let ciphertext = self.noise.encrypt_message(chunk)?;
             write_outer_record(&mut self.stream, &ciphertext).await?;
         }
@@ -891,6 +999,22 @@ mod tests {
         }
     }
 
+    fn planned_frame_chunks(header: &[u8], body: &[u8]) -> Vec<Vec<u8>> {
+        let header_len = (header.len() as u32).to_le_bytes();
+        let body_len = (body.len() as u32).to_le_bytes();
+        let segments: [&[u8]; FRAME_SEGMENT_COUNT] = [&header_len, header, &body_len, body];
+
+        FrameChunkPlan::new(header.len(), body.len())
+            .map(|chunk| {
+                let mut bytes = Vec::with_capacity(chunk.len);
+                for piece in chunk.pieces() {
+                    bytes.extend_from_slice(&segments[piece.segment][piece.start..piece.end]);
+                }
+                bytes
+            })
+            .collect()
+    }
+
     const INC_A: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
     const EPOCH_A: &str = "ledger-alice";
@@ -1078,6 +1202,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn streamed_frame_chunks_match_contiguous_encoding_at_every_boundary() {
+        let cases = [
+            (0, 0),
+            (3, 5),
+            (31, MAX_PLAINTEXT - 8 - 31),
+            (31, MAX_PLAINTEXT),
+            (31, MAX_PLAINTEXT + 1),
+            (MAX_PLAINTEXT - 7, 17),
+            (MAX_PLAINTEXT - 4, 17),
+            (127, MAX_PLAINTEXT * 3 + 23),
+            (211, 1024 * 1024),
+        ];
+
+        for (header_len, body_len) in cases {
+            let header = (0..header_len).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+            let body = (0..body_len)
+                .map(|i| ((i + 37) % 251) as u8)
+                .collect::<Vec<_>>();
+            let chunks = planned_frame_chunks(&header, &body);
+            let streamed = chunks.concat();
+            let contiguous = encode_frame(&header, &body);
+
+            assert_eq!(streamed, contiguous, "header={header_len}, body={body_len}");
+            assert!(chunks.iter().all(|chunk| chunk.len() <= MAX_PLAINTEXT));
+            assert!(chunks
+                .iter()
+                .take(chunks.len().saturating_sub(1))
+                .all(|chunk| chunk.len() == MAX_PLAINTEXT));
+            assert_eq!(&streamed[..4], &(header_len as u32).to_le_bytes());
+            let body_len_offset = 4 + header_len;
+            assert_eq!(
+                &streamed[body_len_offset..body_len_offset + 4],
+                &(body_len as u32).to_le_bytes()
+            );
+            assert_eq!(&streamed[body_len_offset + 4..], body);
+        }
+    }
+
     #[tokio::test]
     async fn frames_flow_between_two_drivers() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
@@ -1127,6 +1290,39 @@ mod tests {
                 SessionEvent::Frame(frame) => {
                     assert!(matches!(frame.header, FedHeader::CallFrame { .. }));
                     assert_eq!(frame.body, b"result");
+                }
+                other => panic!("expected frame, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_body_flows_between_session_drivers() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (da, ha, _ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(da.run());
+            tokio::spawn(db.run());
+
+            let body = (0..MAX_PLAINTEXT * 2 + 97)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>();
+            ha.send(OutboundFrame {
+                header_json: call_header(INC_A, 7, "stub", None, None, None, 300_000),
+                body: body.clone(),
+            })
+            .await
+            .unwrap();
+
+            match eb.recv().await.unwrap() {
+                SessionEvent::Frame(frame) => {
+                    let FedHeader::Call { effect, module, .. } = frame.header else {
+                        panic!("expected call, got {frame:?}");
+                    };
+                    assert_eq!(effect.seq, 7);
+                    assert_eq!(module, "stub");
+                    assert_eq!(frame.body, body);
                 }
                 other => panic!("expected frame, got {other:?}"),
             }
