@@ -433,6 +433,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     };
                 }
 
+                // Reap a peer that has gone silent past the staleness window
+                // (fed-wire §9). Ordered ahead of the inbound arm so a flood of
+                // records cannot starve these deadline checks under `biased`.
+                () = sleep_until(stale_at) => {
+                    return CloseReason::Stale;
+                }
+
+                // Close a session whose partial frame never completed within the
+                // 60s assembly budget (fed-wire §9). Ahead of inbound for the
+                // same anti-starvation reason as the staleness arm above.
+                () = sleep_until(assembly_at) => {
+                    return self.violation("frame assembly exceeded 60s budget").await;
+                }
+
                 // Inbound: one outer record at a time.
                 record = read_outer_record(&mut self.stream) => {
                     let ciphertext = match record {
@@ -531,16 +545,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     if self.noise.needs_rekey() {
                         return CloseReason::RekeyNeeded;
                     }
-                }
-
-                // Staleness reaper (§9).
-                () = sleep_until(stale_at) => {
-                    return CloseReason::Stale;
-                }
-
-                // Frame-assembly budget (§9).
-                () = sleep_until(assembly_at) => {
-                    return self.violation("frame assembly exceeded 60s budget").await;
                 }
             }
         }
@@ -1224,6 +1228,38 @@ mod tests {
                 other => panic!("expected watermark event, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn assembly_timeout_beats_sustained_ready_inbound() {
+        let mut alice = params("alice", INC_A);
+        alice.keepalive_interval_ms = 30_000;
+        let mut bob = params("bob", INC_B);
+        bob.keepalive_interval_ms = 30_000;
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+
+        // Leave one frame incomplete, then keep authenticated records ready so
+        // the assembly deadline must win without waiting for inbound to stop.
+        nb.send_chunk(&mut sb, &[0]).await.unwrap();
+        for _ in 0..4096 {
+            nb.send_chunk(&mut sb, &[]).await.unwrap();
+        }
+
+        let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, alice);
+        let driver_task = tokio::spawn(driver.run());
+        tokio::task::yield_now().await;
+        tokio::time::advance(ASSEMBLY_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+
+        match events.try_recv() {
+            Ok(SessionEvent::Closed(CloseReason::Violation { what })) => assert_eq!(
+                what, "frame assembly exceeded 60s budget",
+                "unexpected violation label"
+            ),
+            other => panic!("expected assembly-timeout violation, got {other:?}"),
+        }
+        driver_task.await.unwrap();
     }
 
     #[tokio::test]
