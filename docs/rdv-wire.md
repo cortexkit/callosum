@@ -1,11 +1,16 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r3 — DRAFT (r2 + phase-3b amendment batch: A-C2 (per-recipient
-server_seq), A-C5 (join_event_id + device_joined_ack + receipt), A-C8
-(relay_grant of_seq), A-B6 (§7.2 flow-control withdrawal + 4010 — the
-Cloudflare capability determination came back NEGATIVE: no server-side WS
-backpressure primitive exists, so the old wording was unimplementable).
-Batch gates adversarially before its dependent phase-3b items implement.)
+**Status:** r3 — DRAFT r2 of the amendment batch (gate round 1 folded,
+oracle bg_03aa8109: 5 BLOCKERs prescribed + folded — A-C2 durable
+dispatch-queue state machine replacing the false atomic-actor claim +
+session-staleness split + first-snapshot session barrier & per-session
+cursor; A-C5 fresh-receipt-per-ack replacing cached-receipt idempotence
+(lost-receipt wedge) + §8.2 ack authority + backlog saturation admission
+rules; A-B6 mandatory per-direction byte budget replacing the unsound
+staleness-reaping bound. Rollout: BOTH A-C5 and A-C8 are SERVER-FIRST
+(old clients ignore of_seq / never send acks; a new client against an
+old server would get 4008 on device_joined_ack). relay_ready has NO
+server_seq anywhere. Awaiting gate round 2.)
 **Owner:** FED (subc-federation). **Normative parents:**
 `subconscious/docs/subc-federation-phase3-design.md` v2.1 (locked
 decisions), `docs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
@@ -279,35 +284,67 @@ There is no two-valid-token window (design [#10]).
   the device answers with the dual PoP over the `hello` context (§2.3).
   Wrong/expired proof → close `4003 auth_failed`. Token version stale →
   `4001 revoked`.
-- After hello the DO sends `registry_snapshot` plus the backlog:
-  undelivered signed tombstones and join events (retention per §5.5).
+- After hello the DO sends `registry_snapshot` (the A-C2 session
+  barrier — always the first server_seq frame) followed by freshly
+  dispatched backlog intents: undelivered tombstones and join events
+  (retention per §5.5; persisted rows are unsigned intents, signed at
+  dispatch per A-C2 — never pre-signed stored envelopes).
 - One control-WS per device: a second successful hello closes the first
   (`4002 superseded`) — last-in wins.
 - **Seq discipline:** every device→DO message carries `seq` (decimal
   string, monotonic **per WS session**, starting "1"; the DO's
   last-seen resets with each new proven session — replay across
   sessions is foreclosed by the hello challenge, not the seq).
-  `seq ≤ last_seen` → close `4008`. DO→device messages carry
-  `server_seq` — **monotonic AND CONTIGUOUS PER RECIPIENT DEVICE**
-  (amendment A-C2; was "per account", which cannot support gap
+  `seq ≤ last_seen` → close `4008`. Post-hello AccountDO→device control
+  messages carry `server_seq` — **monotonic AND CONTIGUOUS PER RECIPIENT
+  DEVICE** (amendment A-C2; was "per account", which cannot support gap
   detection: targeted messages consume account-global numbers other
   devices never see, so every offer/grant/refusal would read as a false
-  gap elsewhere). Normative rules:
-  - The DO keeps ONE durable counter per (account, recipient device);
-    each recipient observes its own contiguous stream `1, 2, 3, …`
-    across ALL its control-WS DO→device messages, signed and plain
-    alike, including backlog replay.
-  - `server_seq` is assigned AND (for enveloped types) signed AT
-    DISPATCH by one serialized durable dispatcher per recipient — every
-    server_seq-carrying send flows through it (deltas, coalesced
-    flushes, backlog replay, queued offers, refusals). A dispatch
-    attempt that fails or goes stale after signing RETRIES WITHOUT
-    consuming the recipient sequence (assign-commit-send is atomic per
-    the DO's single-threaded actor; no burned numbers, no persisted
-    gaps).
-  - Gap detection: a recipient observing `server_seq >
-    expected_next` re-snapshots (§5.5 resync semantics). Regression
-    (`≤ last seen`) → drop + count, never act.
+  gap elsewhere). Scope: `hello_challenge` (pre-auth), RelayDO messages
+  (`relay_ready`, relay challenges), and HTTP-response payloads are
+  OUTSIDE the server_seq domain. Normative rules:
+  - COUNTER: one durable counter per (account_id, recipient
+    x25519_pubkey), surviving reconnects and control-session
+    supersession. A new pubkey (including a re-enrollment under a new
+    pubkey) starts at 0; the first dispatched message is `1`.
+  - DURABLE DISPATCH QUEUE (the atomicity mechanism — the DO actor is
+    NOT atomic across awaits; async signing opens the input gate, so
+    assign-then-sign-then-send MUST be a persisted state machine, not an
+    in-memory sequence): (1) in ONE synchronous SQL transaction, reserve
+    n = counter+1 and insert the dispatch-intent row (recipient, n,
+    UNSIGNED payload intent) — no await between reserve and commit;
+    (2) sign exactly that head row (enveloped types) and persist the
+    signed bytes to the row under a CAS/version check; (3) send only the
+    persisted head; NEVER dispatch n+1 to a recipient while its n is
+    pending; (4) advance/delete the row only after the local ws.send
+    call succeeds. A crash between steps may re-deliver an EXACT
+    DUPLICATE n (same bytes) — never a gap, never different payload
+    bytes under the same n. Persisted backlog/queue rows are UNSIGNED
+    intents; signing happens at dispatch (a pre-signed stored envelope
+    would freeze a server_seq before dispatch order is known).
+  - SESSION STALENESS: account-state intents (snapshot, delta,
+    tombstone, device_joined, receipt, resync_required) survive
+    reconnect — they dispatch on whichever control session is live.
+    Request-correlated messages carrying a session-local `of_seq`
+    (refusals, opener relay_grants) are BOUND to the control session
+    whose request they answer: if that session is gone, the intent is
+    DROPPED (never replayed onto a new session, where its of_seq would
+    correlate to the wrong request).
+  - CLIENT CURSOR (per-session, not persisted): after hello, the FIRST
+    server_seq-carrying frame the DO sends MUST be a signed
+    `registry_snapshot` — the session barrier; every backlog item,
+    receipt, queued offer, and live message queues behind it. The
+    client cursor is uninitialized until that snapshot verifies, then
+    `expected_next = snapshot.server_seq + 1`. A snapshot delivered
+    outside the control-WS (the enrollment HTTP response) does NOT seed
+    the cursor.
+  - GAP: on `server_seq > expected_next`, verify the signature FIRST;
+    if valid, do not act on the frame or any subsequent non-snapshot,
+    close, reconnect, and reconcile the fresh session's barrier
+    snapshot as authoritative (§5.5 resync semantics — including
+    treating locally-known peers absent from it as tombstoned-
+    equivalent). Regression (`≤` last seen) or an exact duplicate →
+    drop + count, never act.
   - An authoritative `registry_snapshot` RESETS the recipient cursor:
     `expected_next = snapshot.server_seq + 1`, even across a gap;
     backlog items are freshly dispatched (new contiguous numbers)
@@ -372,13 +409,24 @@ un-dismissible notice until acknowledged (`ck fed devices` banner +
 a stable `join_event_id` (ULID, minted once per enrollment EVENT — a
 re-enrollment of the same pubkey mints a NEW id, so fingerprint alone is
 never the ack key). The client acks with `device_joined_ack {type, seq,
-join_event_id}`. The DO answers with an IDEMPOTENT success receipt
-`device_joined_receipt {type, server_seq, join_event_id}` through the
-A-C2 dispatcher: acking an unknown or already-acked join_event_id
-returns the same receipt (no error) — the client's durable ack outbox
-clears a row ONLY on its receipt. A CLI ack addressed by fingerprint
-acks ALL pending join events for that fingerprint (client maps fp →
-pending join_event_ids).
+join_event_id}`. Semantics:
+- IDEMPOTENCE lives in the BACKLOG MUTATION, not in receipt bytes: every
+  syntactically valid ack with a fresh transport `seq` gets a FRESHLY
+  DISPATCHED `device_joined_receipt {type, server_seq, join_event_id}`
+  through the A-C2 dispatcher (next server_seq — never a cached/replayed
+  receipt, which a post-snapshot cursor would reject as a regression and
+  permanently wedge the client outbox). Replaying the same transport
+  frame (`seq ≤ last_seen`) still closes `4008`.
+- AUTHORITY (§8.2): an ack may mutate ONLY delivery rows addressed to
+  the proven sender — the key is (proven recipient, join_event_id).
+  Unknown or already-acked ids are recipient-scoped NO-OPS that return
+  the same indistinguishable success receipt (no existence bit leaks:
+  probing another device's join_event_id is a no-op with a success
+  receipt, and can never mutate another recipient's row).
+- The client's durable ack outbox clears a row ONLY on a receipt for
+  that join_event_id. A CLI ack addressed by fingerprint acks ALL
+  pending join events for that fingerprint (client maps fp → pending
+  join_event_ids).
 
 ### 5.4 Tombstones
 
@@ -408,6 +456,23 @@ to a pubkey absent from it as tombstoned-equivalent (close, refuse)
 until re-discovered. Account backlog quota: 10k rows; hitting it evicts
 oldest-acked first, never unacked tombstones (unacked tombstones are
 evicted only by the 90-day rule, which then forces resync semantics).
+**Saturation (A-C5 gate fix — the quota and the eviction protections
+must compose):** admission precedes mutation. An enrollment or
+re-enrollment whose protected `device_joined` fan-out cannot fit within
+the quota AFTER evicting acknowledged rows is REJECTED atomically with a
+typed `backlog_capacity` error (HTTP 429 on the enroll route) — the
+device set does not change, no partial fan-out persists. TOMBSTONES are
+never admission-rejected (revocation is the defensive action): if a
+tombstone's fan-out cannot fit even after evicting acknowledged rows,
+the DO evicts the OLDEST UNACKED `device_joined` rows (never unacked
+tombstones) to make room — join-notice delivery degrades to the 90-day
+resync path before revocation delivery ever blocks. If protected
+capacity is exhausted by unacked TOMBSTONES alone, the account is
+beyond the design envelope (>10k unacked revocations): the DO still
+admits the tombstone, evicts the oldest unacked tombstone, and the
+evicted recipient inherits resync-required semantics at next hello —
+revocation truth is preserved by the snapshot, only its push delivery
+degrades.
 
 ### 5.6 `candidate_update` (device→DO — Oracle 14)
 
@@ -621,7 +686,7 @@ message; the device answers with the dual PoP over the `relay` context
   no TOCTOU, design [C#1]). Second redemption of a consumed side →
   `4004 consumed`. Wrong device/side/bad MAC → `4003`.
 - Both sides redeemed → ready barrier → live: the RelayDO emits a plain
-  `{type:"relay_ready", server_seq?}` message to both authenticated sockets,
+  `{type:"relay_ready"}` message to both authenticated sockets,
   then marks the pipe live; each device MUST wait for `relay_ready` before
   sending the first fed-wire/Noise binary frame. `relay_ready` is only an
   untrusted timing signal: the Noise IK handshake remains the sole peer
@@ -635,20 +700,27 @@ message; the device answers with the dual PoP over the `relay` context
   internal outgoing queue is unbounded with no documented cap (capability
   determination 2026-07-16, workerd web-socket.c++ send/pump paths). The
   former "slow reader throttles writer" wording promised semantics the
-  platform cannot deliver and is WITHDRAWN. Bounded exposure instead comes
-  from the system's other invariants: (a) the 16 MiB single-message cap;
-  (b) END-POINT staleness reaping — relay traffic is fed-wire Noise
-  sessions with keepalives, so a peer that stops reading also stops its
-  own keepalives through the same pipe and its counterpart reaps the
-  session within the fed-wire staleness window, halting the writer at the
-  source within seconds; (c) the 10-minute idle teardown (§7.3); (d)
-  per-pipe isolation — each pipe is its own RelayDO instance, so runtime
-  memory exhaustion from a pathological writer evicts only that pipe's DO
-  (both ends drop; grants are single-redemption, so recovery is a fresh
-  relay_open). The relay MAY additionally enforce a per-direction
-  throughput ceiling as CAPACITY POLICY (B7 hard limits), closing both
-  ends with `4010 pressure`; clients treat 4010 as a partition-equivalent
-  close (not dormancy, not a protocol violation).
+  platform cannot deliver and is WITHDRAWN. In its place a MANDATORY
+  hard bound: the relay tracks a CUMULATIVE OUTSTANDING-BYTE BUDGET per
+  direction — bytes forwarded into a socket's outgoing queue are charged
+  at send using the existing metering counters; the budget is the bound
+  on what may sit queued for a slow reader. Exceeding it closes BOTH
+  ends `4010 pressure`, checked BEFORE forwarding each message. (The
+  end-point keepalive/staleness argument does NOT bound this: fed-wire
+  staleness resets on ANY authenticated inbound frame, and a peer can
+  keepalive forever while reading nothing — the two directions are
+  independent. The 16 MiB cap bounds one message, not the aggregate.)
+  The budget VALUE is capacity policy (B7 hard limits — conservative
+  default on the order of tens of MiB per direction); the bound's
+  existence and the 4010 close are NORMATIVE. Since workerd exposes no
+  drain signal, an implementation MAY approximate "outstanding" by
+  budgeting cumulative forwarded bytes per rolling window; what it MUST
+  NOT do is forward without any budget check. Supporting invariants:
+  the 16 MiB single-message cap (`4009`), the 10-minute idle teardown
+  (§7.3), and per-pipe DO isolation (each pipe is its own RelayDO
+  instance — a NAMESPACE isolation for state and grants; NOT claimed as
+  a memory-failure boundary). Clients treat `4010` as a
+  partition-equivalent close (not dormancy, not a protocol violation).
 
 ### 7.3 Pipe lifecycle
 
@@ -660,8 +732,9 @@ message; the device answers with the dual PoP over the `relay` context
 - **Idle teardown:** no binary message for `relay_idle_timeout` → close
   BOTH ends `4000 idle`. The timeout is fixed **10 minutes** in v1
   (the design's `max(10× keepalive, 5 min)` requires cadence knowledge
-  the relay cannot infer from ciphertext — 10 min ≥ 10× the fed-wire
-  default 5 s cadence with 12× margin, and ≥ the 5 min floor;
+  the relay cannot infer from ciphertext — 10 min = 10× the MAXIMUM
+  fed-wire keepalive_interval_ms of 60 s, so it holds for every legal
+  cadence incl. the 15 s default, and ≥ the 5 min floor;
   slice-G1 measurement may tune it UPWARD, the constant lives here.
   Do not lower it below the design formula's envelope: an idle timeout
   under 10× the keepalive cadence would tear down pipes that fed-wire
@@ -670,7 +743,8 @@ message; the device answers with the dual PoP over the `relay` context
   traffic — hibernation-compatible). The fed-module treats `4000` as
   **dormant, not partition** (design [C#3]; fed-module slice F2).
 - Other closes: `4005 peer_closed` (fed-wire partition
-  classification), `4001 revoked`, `4008 violation`, `4009 cap`.
+  classification), `4001 revoked`, `4008 violation`, `4009 cap`,
+  `4010 pressure` (A-B6 byte budget; partition classification).
 - After ANY teardown the pipe_id is retired (`4004` on future
   redemption). Reconnect = fresh `relay_open` → new pipe_id + grants.
 
@@ -836,7 +910,6 @@ DO→device, plain (no envelope):
 | `hello_challenge` / relay challenge | `{type, challenge_id, nonce, server_eph_x25519_pubkey, expires_at_ms}` |
 | `relay_grant` | `{type, server_seq, of_seq?, pipe_id, relay_url, pipe_token, side, peer, issued_at_ms, expires_at_ms}` (`of_seq` only on the opener's copy — A-C8) |
 | `relay_ready` | `{type}` (RelayDO→pipe socket; OUTSIDE the control-WS seq domain — A-C2 removed the meaningless optional server_seq) |
-| `device_joined_receipt` | `{type, server_seq, join_event_id}` (idempotent — A-C5) |
 | `refusal` | `{type, server_seq, of_type, of_seq, code, message, retry_after_ms?}` |
 
 DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
@@ -850,6 +923,7 @@ DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
 | `connect_accepted` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, issued_at_ms}` |
 | `device_joined` | `{type, server_seq, join_event_id, device:<row>, issued_at_ms}` (A-C5) |
 | `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, issued_at_ms}` |
+| `device_joined_receipt` | `{type, server_seq, join_event_id}` (A-C5; fresh dispatch per valid ack, never cached bytes) |
 | `resync_required` | `{type, server_seq}` |
 
 ## 14. Conformance checklist (v1)
@@ -867,17 +941,34 @@ Control WS: hello PoP forgery/splice rejected; token-version staleness
 cross-session replay (new session = new hello challenge); superseded →
 4002; backlog delivered post-offline; 90-day overflow → resync_required
 semantics; subprotocol mismatch → HTTP 426.
-Amendment batch (A-C2/A-C5/A-C8): per-recipient server_seq contiguity
-across mixed targeted+broadcast traffic (device B's offer does not
-advance device A's stream); false-gap regression test (the old
-account-global numbering MUST fail this vector); snapshot cursor reset
-across a forced gap; backlog re-dispatch AFTER snapshot carries fresh
-contiguous numbers; a failed post-sign dispatch retries without a
-burned number or persisted gap; device_joined_ack → receipt idempotence
-(unknown + duplicate acks return the same receipt); ack keyed by
-join_event_id distinguishes two enrollments of the same fingerprint;
-opener's relay_grant carries of_seq matching relay_open.seq while the
-target's carries none.
+Amendment batch (A-C2/A-C5/A-C8/A-B6): per-recipient server_seq
+contiguity across mixed targeted+broadcast traffic (device B's offer
+does not advance device A's stream); false-gap regression test (the old
+account-global numbering MUST fail this vector); FIRST-frame-is-snapshot
+session barrier holds under concurrent live traffic; gap frame verified
+then quarantined (no action on it or subsequent non-snapshots; close +
+re-snapshot); regression / exact-duplicate dropped + counted; invalid
+signature never advances the cursor; dispatcher crash vectors at each
+state-machine step (reserve/sign-persist/send/advance) yield exact
+duplicate n or clean retry — never a gap, never different bytes under
+one n; n+1 never dispatched while n pending; superseded-session
+handling (account-state intents follow to the new session;
+session-bound of_seq intents dropped); backlog re-dispatch AFTER
+snapshot carries fresh contiguous numbers; LOST-RECEIPT recovery: ack
+receipt lost, snapshot resets cursor, duplicate logical ack yields a
+FRESH receipt at the next server_seq (a cached-bytes replay MUST fail
+this vector); same-transport-frame seq replay still 4008;
+cross-recipient ack cannot mutate another recipient's delivery row
+(no-op + success receipt, no existence leak); backlog saturation:
+enroll rejected typed at protected-capacity exhaustion, tombstone still
+admitted with oldest-unacked-join eviction; ack keyed by join_event_id
+distinguishes two enrollments of the same fingerprint; two out-of-order
+opener grants correlate exactly by of_seq; unknown/stale of_seq grant
+discarded; target grant carries no of_seq and stays unsolicited;
+A-B6: a peer keepaliving-but-never-reading hits the per-direction byte
+budget → both ends 4010 (the keepalive/staleness argument MUST fail to
+bound this vector); client classifies 4010 as partition, 4000 as
+dormant.
 Signing: every enveloped type verifies; bad sig / wrong key_id →
 dropped + lockout semantics (no action, loud surface, no auto-re-pair);
 non-canonical payload rejected both languages.
