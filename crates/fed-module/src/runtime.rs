@@ -482,6 +482,7 @@ fn unix_now_ms() -> u64 {
 pub struct PeerRuntime {
     shared: Arc<Shared>,
     peer: Arc<Peer>,
+    origin: PeerOrigin,
     admission: Arc<PeerAdmission>,
     /// One mutating network-admission lane per peer. The current runtime has at
     /// most one live session per peer, so this single lane is the cross-session
@@ -519,6 +520,9 @@ enum PeerControl {
     /// from the store on its next loop turn; this only wakes a parked dial loop
     /// that would otherwise sit in `awaiting_dial` until a keepalive or offer.
     CandidatesRefreshed,
+    /// An authoritative registry snapshot withdrew rendezvous state for this
+    /// peer. Static profile configuration remains, but live sessions must close.
+    SnapshotWithdrawn,
     RelayGrant(Box<RelayGrantTicket>),
     Tombstone,
 }
@@ -532,11 +536,17 @@ pub struct RendezvousRuntime {
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerOrigin {
+    StaticProfile,
+    RendezvousDiscovered,
+}
+
 struct RendezvousPeerEntry {
     peer: Arc<Peer>,
     admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
+    origin: PeerOrigin,
 }
 
 /// Route an accepted connection to its peer runtime by authenticated key.
@@ -685,7 +695,7 @@ impl RendezvousRuntime {
         }
     }
 
-    fn add_peer_runtime(&self, peer: Peer) -> PeerRuntime {
+    fn add_peer_runtime(&self, peer: Peer, origin: PeerOrigin) -> PeerRuntime {
         let peer = Arc::new(peer);
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
@@ -703,6 +713,7 @@ impl RendezvousRuntime {
                 peer: Arc::clone(&peer),
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
+                origin,
             },
         );
         // Close both creation windows without nesting the peer-map and gate
@@ -725,6 +736,7 @@ impl RendezvousRuntime {
         PeerRuntime {
             shared: Arc::clone(&self.shared),
             peer,
+            origin,
             admission,
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
@@ -780,8 +792,52 @@ impl RendezvousRuntime {
             return;
         }
         let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
-        let runtime = self.add_peer_runtime(peer);
+        let runtime = self.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
         tokio::spawn(runtime.run());
+    }
+
+    /// Reconcile a verified registry snapshot as authoritative account state.
+    /// Candidate rows are session-state overlays, so absence withdraws them even
+    /// when the corresponding static profile peer remains configured locally.
+    pub async fn apply_registry_snapshot(&self, rows: &[RegistryRow]) {
+        let present = rows
+            .iter()
+            .filter_map(|row| PublicKey::from_hex(&row.x25519_pubkey_hex).ok())
+            .collect::<HashSet<_>>();
+        if let Err(error) = self
+            .shared
+            .store
+            .rdv_purge_candidates_absent_from(&present.iter().copied().collect::<Vec<_>>())
+        {
+            log::warn!("could not purge absent rendezvous candidates: {error}");
+        }
+
+        let withdrawals = {
+            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            let absent = peers
+                .iter()
+                .filter(|(pubkey, entry)| {
+                    !present.contains(pubkey) && entry.origin == PeerOrigin::RendezvousDiscovered
+                })
+                .map(|(pubkey, entry)| (*pubkey, entry.control.clone()))
+                .collect::<Vec<_>>();
+            for (pubkey, _) in &absent {
+                peers.remove(pubkey);
+            }
+            peers
+                .iter()
+                .filter(|(pubkey, _)| !present.contains(pubkey))
+                .map(|(pubkey, entry)| (*pubkey, entry.control.clone()))
+                .chain(absent)
+                .collect::<Vec<_>>()
+        };
+        for (pubkey, control) in withdrawals {
+            log::info!(
+                "withdrawing rendezvous state for peer {} absent from authoritative snapshot",
+                pubkey.fingerprint()
+            );
+            control.send(PeerControl::SnapshotWithdrawn).await;
+        }
     }
 
     pub async fn apply_live_candidates(&self, pubkey: PublicKey, candidates: Vec<Candidate>) {
@@ -944,7 +1000,8 @@ pub fn build_runtimes_with_control(
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
     let mut runtimes = Vec::new();
     for peer in &shared.profile.peers {
-        runtimes.push(control.add_peer_runtime(clone_profile_peer(peer)));
+        runtimes
+            .push(control.add_peer_runtime(clone_profile_peer(peer), PeerOrigin::StaticProfile));
     }
     (runtimes, router, control)
 }
@@ -1095,13 +1152,16 @@ impl CandidateSet {
             });
         }
 
-        match shared.store.rdv_candidates(peer.public_key) {
+        match shared.store.rdv_candidates_with_timing(peer.public_key) {
             Ok(candidates) => {
-                set.direct.extend(rendezvous_direct_candidates(
-                    &candidates,
-                    peer.verified,
-                    CandidateSource::PersistedDiscovery,
-                ));
+                for (candidate, received_at_ms) in candidates {
+                    set.direct.extend(rendezvous_direct_candidates(
+                        std::slice::from_ref(&candidate),
+                        peer.verified,
+                        CandidateSource::PersistedDiscovery,
+                        received_at_ms,
+                    ));
+                }
             }
             Err(e) => log::warn!(
                 "could not load persisted rendezvous candidates for {}: {e}",
@@ -1113,6 +1173,7 @@ impl CandidateSet {
             live_offers,
             peer.verified,
             CandidateSource::LiveOffer,
+            unix_now_ms(),
         ));
         set
     }
@@ -1165,13 +1226,33 @@ fn filter_dialable_candidates(
     candidates
 }
 
+fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64) -> bool {
+    let Ok(observed_at_ms) = candidate.observed_at_ms.as_str().parse::<u64>() else {
+        return false;
+    };
+    let Ok(expires_at_ms) = candidate.expires_at_ms.as_str().parse::<u64>() else {
+        return false;
+    };
+    let lifetime_ms = expires_at_ms.saturating_sub(observed_at_ms);
+    unix_now_ms().saturating_sub(received_at_ms) < lifetime_ms
+}
+
 fn rendezvous_direct_candidates(
     candidates: &[Candidate],
     peer_verified: bool,
     source: CandidateSource,
+    received_at_ms: u64,
 ) -> Vec<DirectCandidate> {
+    // Wire timestamps use server wall-clock time. The local receipt timestamp is
+    // the persisted anchor; comparing elapsed wall time against the server's
+    // expires_at-observed_at lifetime avoids trusting a skewed local clock.
+    let fresh = candidates
+        .iter()
+        .filter(|candidate| candidate_is_fresh(candidate, received_at_ms))
+        .cloned()
+        .collect::<Vec<_>>();
     let plan = DialPlan::new(
-        candidates,
+        &fresh,
         peer_verified,
         None,
         DIRECT_CANDIDATE_BUDGET.as_millis() as u64,
@@ -2922,6 +3003,7 @@ struct ConnectionManager {
     live_offers: Vec<Candidate>,
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
+    withdrawn: bool,
     #[cfg(test)]
     before_hello: StdMutex<Option<TestStageWait>>,
     #[cfg(test)]
@@ -2951,6 +3033,7 @@ impl ConnectionManager {
             live_offers: Vec::new(),
             winning_transport: None,
             has_connected_before: false,
+            withdrawn: false,
             #[cfg(test)]
             before_hello: StdMutex::new(None),
             #[cfg(test)]
@@ -3013,6 +3096,9 @@ impl ConnectionManager {
             self.drain_control(&mut active, &mut dormant).await;
             if self.runtime.shared.shutdown.is_cancelled() {
                 self.close_active_for_shutdown(active, dormant).await;
+                return;
+            }
+            if self.withdrawn {
                 return;
             }
 
@@ -4156,6 +4242,14 @@ impl ConnectionManager {
                 // turn re-reads them and dials without waiting out the backoff.
                 self.backoff = DIAL_BACKOFF_INITIAL;
             }
+            PeerControl::SnapshotWithdrawn => {
+                self.live_offers.clear();
+                self.close_active_for_snapshot_withdrawal(active, dormant)
+                    .await;
+                if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
+                    self.withdrawn = true;
+                }
+            }
             PeerControl::RelayGrant(ticket) => {
                 if let Some(dormant_state) = dormant.take() {
                     match self
@@ -4189,6 +4283,27 @@ impl ConnectionManager {
                 let name = self.peer().name.clone();
                 self.runtime.shared.health.set(&name, "closed:tombstoned");
             }
+        }
+    }
+
+    async fn close_active_for_snapshot_withdrawal(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        if dormant.take().is_some() {
+            self.link.teardown_reachable_close().await;
+        }
+        if let Some(active) = active.take() {
+            let carrier = active.carrier;
+            let _ = active.handle.bye("fed_rdv_snapshot_absent").await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.after_session_close(&reason, carrier).await;
         }
     }
 
@@ -6918,6 +7033,7 @@ mod tests {
             let runtime = PeerRuntime {
                 shared,
                 peer,
+                origin: PeerOrigin::StaticProfile,
                 admission: Arc::clone(&self.admission),
                 mutating_lane: Arc::clone(&self.lane),
                 accepted_rx,
@@ -7608,6 +7724,7 @@ mod tests {
                 peer: Arc::new(peer_for_tombstone_test(harness.peer_public)),
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
+                origin: PeerOrigin::StaticProfile,
             },
         )])));
         let record = LocalTombstoneRecord {
@@ -7703,7 +7820,7 @@ mod tests {
         });
         let add = tokio::task::spawn_blocking({
             let control = control.clone();
-            move || control.add_peer_runtime(peer)
+            move || control.add_peer_runtime(peer, PeerOrigin::StaticProfile)
         });
         tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
             .await
@@ -7750,6 +7867,7 @@ mod tests {
                 peer: Arc::new(peer_for_tombstone_test(harness.peer_public)),
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
+                origin: PeerOrigin::StaticProfile,
             },
         )])));
         let record = LocalTombstoneRecord {
@@ -8422,6 +8540,26 @@ mod tests {
     }
 
     #[test]
+    fn expired_rendezvous_candidate_is_excluded_from_dial_plan() {
+        let now = unix_now_ms();
+        let candidate = Candidate {
+            kind: CandidateKind::Public,
+            provenance: CandidateProvenance::Observed,
+            addr: Some("8.8.8.9:7841".to_string()),
+            generation: DecimalString::new("1").unwrap(),
+            observed_at_ms: DecimalString::new((now + 100_000).to_string()).unwrap(),
+            expires_at_ms: DecimalString::new((now + 110_000).to_string()).unwrap(),
+        };
+        let planned = rendezvous_direct_candidates(
+            &[candidate],
+            true,
+            CandidateSource::LiveOffer,
+            now.saturating_sub(20_000),
+        );
+        assert!(planned.is_empty());
+    }
+
+    #[test]
     fn relay_candidate_without_addr_survives_plan_and_order_gate() {
         let candidate = Candidate {
             kind: CandidateKind::Relay,
@@ -8431,7 +8569,12 @@ mod tests {
             observed_at_ms: DecimalString::new("1700000000000").unwrap(),
             expires_at_ms: DecimalString::new("4102444800000").unwrap(),
         };
-        let planned = rendezvous_direct_candidates(&[candidate], true, CandidateSource::LiveOffer);
+        let planned = rendezvous_direct_candidates(
+            &[candidate],
+            true,
+            CandidateSource::LiveOffer,
+            unix_now_ms(),
+        );
         assert_eq!(planned.len(), 1);
         assert_eq!(
             planned[0].kind,
@@ -8521,6 +8664,13 @@ mod tests {
                 &CloseReason::Transport {
                     what: "io reset".to_string()
                 },
+                CarrierKind::RelayWs,
+            ),
+            SessionCloseClass::Partition
+        );
+        assert_eq!(
+            classify_close(
+                &CloseReason::TransportClosed { code: Some(4010) },
                 CarrierKind::RelayWs,
             ),
             SessionCloseClass::Partition
@@ -9154,6 +9304,7 @@ mod tests {
         let mut manager = ConnectionManager::new(PeerRuntime {
             shared,
             peer,
+            origin: PeerOrigin::StaticProfile,
             admission: PeerAdmission::new_for_peer(Arc::clone(&health), "peer".to_string()),
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
@@ -9321,6 +9472,7 @@ mod tests {
         let runtime = PeerRuntime {
             shared,
             peer,
+            origin: PeerOrigin::StaticProfile,
             admission,
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,

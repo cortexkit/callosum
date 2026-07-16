@@ -18,14 +18,14 @@ use reqwest::{blocking::Client, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::rdv_control::{
-    load_credential, write_credential, DeviceJoinedNotice, RendezvousCredential,
-};
+use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
+use crate::store::{rdv_cli_join_notices, rdv_cli_request_join_acks};
 
 const EXIT_FAILURE: u8 = 1;
 const EXIT_UNVERIFIED: u8 = 2;
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:7841";
 const DEFAULT_HARNESS: &str = "fed";
+const FED_STORE_PATH_ENV: &str = "FED_STORE_PATH";
 
 pub fn run_from_env() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -566,60 +566,75 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
-    let Some(first) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck fed devices <credential-path> | ck fed devices ack <credential-path> <fingerprint>",
-        ));
-    };
-    if string_arg(first, "devices subcommand")? == "ack" {
-        if args.len() != 3 {
-            return Err(CliError::usage(
-                "usage: ck fed devices ack <credential-path> <fingerprint>",
-            ));
+    let usage = "usage: ck fed devices [<credential-path>] [--store <store-path>] | ck fed devices ack [<credential-path>] <fingerprint> [--store <store-path>]";
+    let is_ack = args
+        .first()
+        .map(|arg| string_arg(arg, "devices subcommand"))
+        .transpose()?
+        .is_some_and(|command| command == "ack");
+    let mut store_path = None;
+    let mut positional = Vec::new();
+    let mut i = usize::from(is_ack);
+    while i < args.len() {
+        if string_arg(&args[i], "devices argument")? == "--store" {
+            i += 1;
+            if i >= args.len() {
+                return Err(CliError::usage("--store requires a path"));
+            }
+            store_path = Some(PathBuf::from(&args[i]));
+        } else {
+            positional.push(args[i].clone());
         }
-        let path = Path::new(&args[1]);
-        let fp = string_arg(&args[2], "fingerprint")?;
-        let mut credential = load_credential(path)
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices ack failed: {e}")))?;
-        if !credential.acked_device_fingerprints.contains(&fp) {
-            credential.acked_device_fingerprints.push(fp.clone());
+        i += 1;
+    }
+    let env_store = std::env::var_os(FED_STORE_PATH_ENV).map(PathBuf::from);
+    let store_path = store_path.or(env_store);
+    if is_ack {
+        if positional.len() != 1 && positional.len() != 2 {
+            return Err(CliError::usage(usage));
         }
-        write_credential(path, &credential)
+        let fingerprint = string_arg(
+            positional.last().expect("validated fingerprint"),
+            "fingerprint",
+        )?;
+        let path = store_path.ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("devices ack requires --store <store-path> or {FED_STORE_PATH_ENV}"),
+            )
+        })?;
+        let count = rdv_cli_request_join_acks(&path, &fingerprint, unix_now_ms())
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices ack failed: {e}")))?;
-        println!("acked device banner: {fp}");
+        println!("ack requested for {count} device_joined event(s): {fingerprint}");
         return Ok(());
     }
 
-    if args.len() != 1 {
-        return Err(CliError::usage(
-            "usage: ck fed devices <credential-path> | ck fed devices ack <credential-path> <fingerprint>",
+    if positional.len() > 1 {
+        return Err(CliError::usage(usage));
+    }
+    let Some(path) = store_path else {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!("devices listing requires --store <store-path> or {FED_STORE_PATH_ENV}"),
         ));
-    }
-    let credential = load_credential(Path::new(first))
+    };
+    let notices = rdv_cli_join_notices(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
-    for joined in &credential.device_joined {
-        let status = if credential
-            .acked_device_fingerprints
-            .contains(&joined.fingerprint)
-        {
-            "acked"
-        } else {
-            "pending"
-        };
-        println!(
-            "device_joined {status} {} {} {} {}",
-            joined.fingerprint,
-            joined.name,
-            joined.platform,
-            joined.issued_at_ms.as_str()
-        );
+    let pending = notices.iter().filter(|notice| notice.acked_at_ms.is_none());
+    if notices.iter().any(|notice| notice.acked_at_ms.is_none()) {
+        println!("UNACKNOWLEDGED DEVICE JOIN NOTICES (ack required)");
     }
-    for tombstone in &credential.tombstones {
+    for notice in pending {
+        let fingerprint = PublicKey::from_hex(&notice.device_pubkey)
+            .map(|key| key.fingerprint())
+            .unwrap_or_else(|_| notice.device_pubkey.clone());
         println!(
-            "tombstone {} generation {} issued {}",
-            tombstone.x25519_pubkey_hex,
-            tombstone.generation.as_str(),
-            tombstone.issued_at_ms.as_str()
+            "device_joined pending {} {} {} {} {}",
+            fingerprint,
+            notice.device_name,
+            notice.platform,
+            notice.issued_at_ms,
+            notice.join_event_id
         );
     }
     Ok(())
@@ -1027,6 +1042,13 @@ fn default_enroll_device_name() -> String {
 
 fn default_enroll_platform() -> String {
     std::env::consts::OS.to_string()
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn parse_dev_operator_secret(raw: Option<String>) -> Result<Option<String>, CliError> {

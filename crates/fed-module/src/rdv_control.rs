@@ -5,12 +5,12 @@
 //! touch the data-plane SessionDriver or its staleness reaper.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt, fs,
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -27,12 +27,14 @@ use fed_core::{
 use futures_util::{Sink, SinkExt, StreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::time::sleep;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{
         client::IntoClientRequest,
         http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL},
+        protocol::frame::coding::CloseCode,
         Message,
     },
 };
@@ -46,6 +48,10 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const RDV_SUBPROTOCOL: &str = "rdv-v1";
+const CANDIDATE_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PENDING_RELAY_TTL: Duration = Duration::from_secs(60);
+const REQUEST_RETRY_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RendezvousCredential {
@@ -80,7 +86,24 @@ struct DeviceTokenClaims {
 struct SessionState {
     seq: u64,
     local_candidates: Vec<Candidate>,
-    requested: HashSet<PublicKey>,
+    requested: HashMap<PublicKey, Instant>,
+    server_cursor: ServerCursor,
+}
+
+#[derive(Debug, Default)]
+struct ServerCursor {
+    expected_next: Option<u64>,
+    legacy: bool,
+    quarantined: bool,
+    seen: HashMap<u64, Vec<u8>>,
+    duplicate_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorAction {
+    Process,
+    Drop,
+    Close,
 }
 
 impl SessionState {
@@ -88,24 +111,130 @@ impl SessionState {
         Self {
             seq: 0,
             local_candidates: Vec::new(),
-            requested: HashSet::new(),
+            requested: HashMap::new(),
+            server_cursor: ServerCursor::default(),
         }
+    }
+
+    fn prune_requested(&mut self) {
+        let now = Instant::now();
+        self.requested
+            .retain(|_, requested_at| now.duration_since(*requested_at) < REQUEST_RETRY_TTL);
     }
 
     fn next_seq(&mut self) -> Result<DecimalString, ControlError> {
         self.seq += 1;
         DecimalString::new(self.seq.to_string()).map_err(ControlError::Message)
     }
+
+    fn observe_server_frame(
+        &mut self,
+        server_seq: Option<u64>,
+        is_snapshot: bool,
+        bytes: &[u8],
+    ) -> CursorAction {
+        let Some(server_seq) = server_seq else {
+            if self.server_cursor.expected_next.is_none() && !self.server_cursor.legacy {
+                self.server_cursor.legacy = true;
+                log::info!(
+                    "rendezvous server did not provide a snapshot barrier; using legacy control sequencing"
+                );
+            }
+            return CursorAction::Process;
+        };
+
+        if self.server_cursor.legacy {
+            return CursorAction::Process;
+        }
+
+        if self.server_cursor.expected_next.is_none() {
+            if !is_snapshot {
+                self.server_cursor.legacy = true;
+                log::info!(
+                    "rendezvous session began without a registry_snapshot barrier; using legacy control sequencing"
+                );
+                return CursorAction::Process;
+            }
+            self.server_cursor.quarantined = false;
+            self.server_cursor.expected_next = Some(server_seq.saturating_add(1));
+            self.remember_server_frame(server_seq, bytes);
+            return CursorAction::Process;
+        }
+
+        // A verified registry snapshot resets gap/quarantine cursor state and
+        // defines the sequence baseline for this connection, even after a gap.
+        if is_snapshot {
+            self.server_cursor.quarantined = false;
+            self.server_cursor.expected_next = Some(server_seq.saturating_add(1));
+            self.server_cursor.seen.clear();
+            self.remember_server_frame(server_seq, bytes);
+            return CursorAction::Process;
+        }
+
+        if self.server_cursor.quarantined {
+            return CursorAction::Drop;
+        }
+
+        let expected = self.server_cursor.expected_next.expect("cursor seeded");
+        if server_seq == expected {
+            self.server_cursor.expected_next = Some(expected.saturating_add(1));
+            self.remember_server_frame(server_seq, bytes);
+            return CursorAction::Process;
+        }
+
+        if server_seq < expected {
+            self.server_cursor.duplicate_count =
+                self.server_cursor.duplicate_count.saturating_add(1);
+            if let Some(previous) = self.server_cursor.seen.get(&server_seq) {
+                if previous != bytes {
+                    log::error!(
+                        "rendezvous server_seq {} carried different bytes on a repeated frame; closing control WS",
+                        server_seq
+                    );
+                    return CursorAction::Close;
+                }
+                log::debug!(
+                    "dropping exact duplicate rendezvous server_seq {} (duplicate count {})",
+                    server_seq,
+                    self.server_cursor.duplicate_count
+                );
+            } else {
+                log::debug!(
+                    "dropping regressed rendezvous server_seq {} (duplicate count {})",
+                    server_seq,
+                    self.server_cursor.duplicate_count
+                );
+            }
+            return CursorAction::Drop;
+        }
+
+        self.server_cursor.quarantined = true;
+        log::warn!(
+            "rendezvous server_seq gap: expected {}, received {}; closing control WS",
+            expected,
+            server_seq
+        );
+        CursorAction::Close
+    }
+
+    fn remember_server_frame(&mut self, server_seq: u64, bytes: &[u8]) {
+        self.server_cursor.seen.insert(server_seq, bytes.to_vec());
+        if self.server_cursor.seen.len() > 4096 {
+            if let Some(oldest) = self.server_cursor.seen.keys().next().copied() {
+                self.server_cursor.seen.remove(&oldest);
+            }
+        }
+    }
 }
 
+type PendingRelay = (
+    PublicKey,
+    tokio::sync::oneshot::Sender<Result<RelayGrantTicket, RelayControlError>>,
+    Instant,
+);
+
 struct PendingRelayGrants {
-    by_seq: HashMap<
-        String,
-        (
-            PublicKey,
-            tokio::sync::oneshot::Sender<Result<RelayGrantTicket, RelayControlError>>,
-        ),
-    >,
+    by_seq: HashMap<String, PendingRelay>,
     by_peer: HashMap<PublicKey, String>,
 }
 
@@ -117,14 +246,30 @@ impl PendingRelayGrants {
         }
     }
 
+    fn prune_expired(&mut self) {
+        let now = Instant::now();
+        let expired = self
+            .by_seq
+            .iter()
+            .filter_map(|(seq, (_, _, deadline))| (*deadline <= now).then_some(seq.clone()))
+            .collect::<Vec<_>>();
+        for seq in expired {
+            if let Some((peer, response, _)) = self.by_seq.remove(&seq) {
+                self.by_peer.remove(&peer);
+                let _ = response.send(Err(RelayControlError::Disconnected));
+            }
+        }
+    }
+
     fn contains_live_peer(&mut self, peer: PublicKey) -> bool {
+        self.prune_expired();
         let Some(seq) = self.by_peer.get(&peer).cloned() else {
             return false;
         };
         let closed = self
             .by_seq
             .get(&seq)
-            .map(|(_, response)| response.is_closed())
+            .map(|(_, response, _)| response.is_closed())
             .unwrap_or(true);
         if closed {
             self.by_seq.remove(&seq);
@@ -140,36 +285,57 @@ impl PendingRelayGrants {
         seq: DecimalString,
         request: RelayOpenRequest,
     ) -> Result<(), RelayOpenRequest> {
+        self.prune_expired();
         if self.by_peer.contains_key(&request.peer) {
             return Err(request);
         }
         let seq = seq.as_str().to_string();
         self.by_peer.insert(request.peer, seq.clone());
-        self.by_seq.insert(seq, (request.peer, request.response));
+        self.by_seq.insert(
+            seq,
+            (
+                request.peer,
+                request.response,
+                Instant::now() + PENDING_RELAY_TTL,
+            ),
+        );
         Ok(())
     }
 
-    fn grant(&mut self, ticket: RelayGrantTicket) -> Option<RelayGrantTicket> {
-        let Ok(peer) = PublicKey::from_hex(&ticket.grant.peer) else {
-            return Some(ticket);
-        };
-        let Some(seq) = self.by_peer.remove(&peer) else {
-            return Some(ticket);
-        };
-        if let Some((_, response)) = self.by_seq.remove(&seq) {
-            let _ = response.send(Ok(ticket));
-            None
+    fn grant(
+        &mut self,
+        ticket: RelayGrantTicket,
+        of_seq: Option<&str>,
+    ) -> Option<RelayGrantTicket> {
+        self.prune_expired();
+        let seq = if let Some(of_seq) = of_seq {
+            if !self.by_seq.contains_key(of_seq) {
+                log::debug!("discarding stale relay_grant for unknown relay_open seq {of_seq}");
+                return None;
+            }
+            of_seq.to_string()
         } else {
-            Some(ticket)
-        }
+            let Ok(peer) = PublicKey::from_hex(&ticket.grant.peer) else {
+                return None;
+            };
+            let Some(seq) = self.by_peer.get(&peer).cloned() else {
+                return Some(ticket);
+            };
+            seq
+        };
+        let (peer, response, _) = self.by_seq.remove(&seq)?;
+        self.by_peer.remove(&peer);
+        let _ = response.send(Ok(ticket));
+        None
     }
 
     fn refusal(&mut self, refusal: &Refusal) -> bool {
+        self.prune_expired();
         if refusal.of_type != "relay_open" {
             return false;
         }
         let seq = refusal.of_seq.as_str();
-        let Some((peer, response)) = self.by_seq.remove(seq) else {
+        let Some((peer, response, _)) = self.by_seq.remove(seq) else {
             return false;
         };
         self.by_peer.remove(&peer);
@@ -183,7 +349,7 @@ impl PendingRelayGrants {
 
 impl Drop for PendingRelayGrants {
     fn drop(&mut self) {
-        for (_, (_, response)) in self.by_seq.drain() {
+        for (_, (_, response, _)) in self.by_seq.drain() {
             let _ = response.send(Err(RelayControlError::Disconnected));
         }
         self.by_peer.clear();
@@ -197,6 +363,8 @@ enum ControlError {
     Message(fed_core::rdv::MessageError),
     AccountKeyMismatch,
     TombstoneNotDurable,
+    SequenceViolation,
+    ResyncRequired,
 }
 
 impl fmt::Display for ControlError {
@@ -212,6 +380,10 @@ impl fmt::Display for ControlError {
                     "tombstone append was not durable; reconnecting for redelivery"
                 )
             }
+            Self::SequenceViolation => {
+                write!(f, "rendezvous server sequence requires a fresh barrier")
+            }
+            Self::ResyncRequired => write!(f, "rendezvous requested a fresh registry snapshot"),
         }
     }
 }
@@ -371,12 +543,34 @@ async fn run_control_session(
     );
 
     let mut pending_relay = PendingRelayGrants::new();
+    let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
+    let mut ack_outbox_poll = tokio::time::interval(ACK_OUTBOX_POLL_INTERVAL);
+    // tokio::interval fires once immediately; drop those ticks so candidate
+    // refresh and ACK polling wait for reconnect setup and the first verified snapshot.
+    candidate_refresh.tick().await;
+    ack_outbox_poll.tick().await;
     loop {
         tokio::select! {
+            _ = candidate_refresh.tick() => {
+                pending_relay.prune_expired();
+                send_candidate_update(&mut ws, &shared, &mut state).await?;
+            }
+            _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() || state.server_cursor.legacy => {
+                pending_relay.prune_expired();
+                drain_ack_outbox(&mut ws, &shared, &mut state).await?;
+            }
             message = ws.next() => {
                 let Some(message) = message else { break; };
                 let message = message
                     .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+                if let Message::Close(Some(frame)) = &message {
+                    if frame.code == CloseCode::from(4008) {
+                        log::warn!(
+                            "rendezvous server rejected device_joined_ack (legacy server); retaining ACK outbox rows"
+                        );
+                        break;
+                    }
+                }
                 let bytes = match message {
                     Message::Ping(_) | Message::Pong(_) => continue,
                     message => message_bytes(message)?,
@@ -389,8 +583,15 @@ async fn run_control_session(
                     credential: &credential,
                     claims: &claims,
                 };
-                handle_server_message(&mut ws, context, &mut state, &mut pending_relay, server)
-                    .await?;
+                handle_server_message(
+                    &mut ws,
+                    context,
+                    &mut state,
+                    &mut pending_relay,
+                    server,
+                    &bytes,
+                )
+                .await?;
             }
             request = relay_requests.recv() => {
                 let Some(request) = request else { break; };
@@ -415,6 +616,7 @@ async fn handle_server_message<W>(
     state: &mut SessionState,
     pending_relay: &mut PendingRelayGrants,
     server: ServerMessage,
+    bytes: &[u8],
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Unpin,
@@ -422,17 +624,61 @@ where
 {
     match server {
         ServerMessage::Signed(raw) => {
+            // Signature verification deliberately precedes sequence handling. A
+            // signed gap is actionable quarantine only after its authority is
+            // established; an invalid envelope is never allowed to influence the
+            // cursor or reconnect behavior.
             verify_signed_payload(
                 &context.credential.account_signing_key,
                 &raw.key_id,
                 &raw.payload,
                 &raw.sig_hex,
             )?;
-            let payload: SignedPayload = serde_json::from_value(raw.payload)
-                .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
-            handle_signed_payload(ws, context.shared, context.runtime, state, payload).await?;
+            let server_seq = signed_server_seq(&raw.payload)?;
+            let is_snapshot = raw
+                .payload
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "registry_snapshot");
+            match state.observe_server_frame(server_seq, is_snapshot, bytes) {
+                CursorAction::Process => {}
+                CursorAction::Drop => return Ok(()),
+                CursorAction::Close => return Err(ControlError::SequenceViolation),
+            }
+            if raw
+                .payload
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "device_joined_receipt")
+            {
+                handle_join_receipt(context.shared, &raw.payload)?;
+            } else {
+                let payload: SignedPayload = serde_json::from_value(raw.payload.clone())
+                    .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
+                handle_signed_payload(
+                    ws,
+                    context.shared,
+                    context.runtime,
+                    state,
+                    payload,
+                    &raw.payload,
+                )
+                .await?;
+            }
+            if is_snapshot {
+                drain_ack_outbox(ws, context.shared, state).await?;
+            }
         }
         ServerMessage::Refusal(refusal) => {
+            match state.observe_server_frame(
+                Some(decimal_u64(refusal.server_seq.as_str())?),
+                false,
+                bytes,
+            ) {
+                CursorAction::Process => {}
+                CursorAction::Drop => return Ok(()),
+                CursorAction::Close => return Err(ControlError::SequenceViolation),
+            }
             if !pending_relay.refusal(&refusal) {
                 log::warn!(
                     "rendezvous refused {} seq {} with {}: {}",
@@ -450,13 +696,30 @@ where
             }
         }
         ServerMessage::RelayGrant(grant) => {
+            match state.observe_server_frame(
+                Some(decimal_u64(grant.server_seq.as_str())?),
+                false,
+                bytes,
+            ) {
+                CursorAction::Process => {}
+                CursorAction::Drop => return Ok(()),
+                CursorAction::Close => return Err(ControlError::SequenceViolation),
+            }
+            let of_seq = serde_json::from_slice::<Value>(bytes)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("of_seq")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
             let ticket = RelayGrantTicket {
                 account_id: context.claims.account_id.clone(),
                 relay_base_url: context.config.relay_base_url.clone(),
                 allow_insecure_relay: context.config.allow_insecure_relay,
                 grant,
             };
-            if let Some(ticket) = pending_relay.grant(ticket) {
+            if let Some(ticket) = pending_relay.grant(ticket, of_seq.as_deref()) {
                 context.runtime.apply_relay_grant(ticket).await;
             }
         }
@@ -472,6 +735,24 @@ where
         }
     }
     Ok(())
+}
+
+fn decimal_u64(value: &str) -> Result<u64, ControlError> {
+    value.parse::<u64>().map_err(|e| {
+        ControlError::Protocol(format!("invalid rendezvous server_seq '{value}': {e}"))
+    })
+}
+
+fn signed_server_seq(payload: &Value) -> Result<Option<u64>, ControlError> {
+    payload
+        .get("server_seq")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| ControlError::Protocol("signed server_seq is not a string".into()))
+                .and_then(decimal_u64)
+        })
+        .transpose()
 }
 
 async fn send_relay_open<W>(
@@ -504,12 +785,62 @@ where
     Ok(())
 }
 
+fn handle_join_receipt(shared: &Arc<Shared>, raw_payload: &Value) -> Result<(), ControlError> {
+    let join_event_id = raw_payload
+        .get("join_event_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ControlError::Protocol("device_joined_receipt missing join_event_id".into())
+        })?;
+    shared
+        .store
+        .rdv_mark_join_receipt(join_event_id, unix_now_ms())
+        .map_err(|e| ControlError::Protocol(format!("persist device_joined receipt: {e}")))?;
+    Ok(())
+}
+
+async fn drain_ack_outbox<W>(
+    ws: &mut W,
+    shared: &Arc<Shared>,
+    state: &mut SessionState,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let rows = shared
+        .store
+        .rdv_ack_outbox()
+        .map_err(|e| ControlError::Protocol(format!("read rendezvous ack outbox: {e}")))?;
+    for row in rows {
+        let message = serde_json::json!({
+            "type": "device_joined_ack",
+            "seq": state.next_seq()?,
+            "join_event_id": row.join_event_id,
+        });
+        send_json_message(ws, &message).await?;
+    }
+    Ok(())
+}
+
+async fn send_json_message<W>(ws: &mut W, message: &Value) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let text = canonical_json(message).map_err(ControlError::Message)?;
+    ws.send(Message::Text(text.into()))
+        .await
+        .map_err(|e| ControlError::Protocol(format!("websocket write: {e}")))
+}
+
 async fn handle_signed_payload<W>(
     ws: &mut W,
     shared: &Arc<Shared>,
     runtime: &Arc<RendezvousRuntime>,
     state: &mut SessionState,
     payload: SignedPayload,
+    raw_payload: &Value,
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Unpin,
@@ -517,6 +848,7 @@ where
 {
     match payload {
         SignedPayload::RegistrySnapshot(snapshot) => {
+            runtime.apply_registry_snapshot(&snapshot.devices).await;
             for row in snapshot.devices {
                 apply_registry_row(ws, shared, runtime, state, row).await?;
             }
@@ -547,6 +879,22 @@ where
                 .await;
         }
         SignedPayload::DeviceJoined(joined) => {
+            if let Some(join_event_id) = raw_payload.get("join_event_id").and_then(Value::as_str) {
+                let pubkey =
+                    PublicKey::from_hex(&joined.device.x25519_pubkey_hex).map_err(|e| {
+                        ControlError::Protocol(format!("device_joined has invalid public key: {e}"))
+                    })?;
+                shared
+                    .store
+                    .rdv_insert_join_notice(
+                        join_event_id,
+                        pubkey,
+                        &joined.device.name,
+                        &joined.device.platform,
+                        joined.issued_at_ms.as_str(),
+                    )
+                    .map_err(|e| ControlError::Protocol(format!("persist device_joined: {e}")))?;
+            }
             apply_registry_row(ws, shared, runtime, state, joined.device).await?;
         }
         SignedPayload::Tombstone(tombstone) => {
@@ -567,7 +915,7 @@ where
             send_client_message(ws, &ack).await?;
         }
         SignedPayload::ResyncRequired(_) => {
-            log::warn!("rendezvous requested resync; waiting for the next snapshot");
+            return Err(ControlError::ResyncRequired);
         }
     }
     Ok(())
@@ -596,13 +944,22 @@ where
         row.candidates.len()
     );
     runtime.apply_registry_row(&row).await;
-    if lower_pubkey_initiates(shared.keypair.public(), pubkey) && state.requested.insert(pubkey) {
+    state.prune_requested();
+    if lower_pubkey_initiates(shared.keypair.public(), pubkey)
+        && !state.requested.contains_key(&pubkey)
+    {
         let request = ClientMessage::ConnectRequest(ConnectRequest {
             seq: state.next_seq()?,
             to: row.x25519_pubkey_hex,
             offer_nonce: mint_offer_nonce(),
         });
-        send_client_message(ws, &request).await?;
+        state.requested.insert(pubkey, Instant::now());
+        if let Err(error) = send_client_message(ws, &request).await {
+            // A failed write cannot establish a live request. Clear the marker
+            // so a later registry refresh can drive the peer again.
+            state.requested.remove(&pubkey);
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -678,6 +1035,13 @@ where
     ws.send(Message::Text(text.into()))
         .await
         .map_err(|e| ControlError::Protocol(format!("websocket write: {e}")))
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
@@ -810,7 +1174,8 @@ mod tests {
         identity::DeviceKeypair,
         profile::Profile,
         rdv::{
-            parse_client_message, AccountSigningKeyPair, HelloChallenge, SignedEnvelope, Tombstone,
+            parse_client_message, AccountSigningKeyPair, HelloChallenge, RelayGrant,
+            SignedEnvelope, Tombstone,
         },
     };
     use futures_util::{Sink, SinkExt};
@@ -965,6 +1330,7 @@ mod tests {
             &mut SessionState::new(),
             &mut PendingRelayGrants::new(),
             signed_tombstone(account_key, peer),
+            &[],
         )
         .await
     }
@@ -1146,6 +1512,133 @@ mod tests {
         drop(runtime);
         drop(shared);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn ack_outbox_is_retained_until_signed_receipt() {
+        let (root, shared, _runtime) = test_runtime("ack-outbox");
+        let device = DeviceKeypair::generate().unwrap().public();
+        shared
+            .store
+            .rdv_insert_join_notice("join-test", device, "tablet", "ios", "1000")
+            .unwrap();
+        shared
+            .store
+            .rdv_request_join_acks_for_fingerprint(&device.fingerprint(), 2000)
+            .unwrap();
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+        drain_ack_outbox(&mut sink, &shared, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(sink.sent.len(), 1);
+        assert_eq!(shared.store.rdv_ack_outbox().unwrap().len(), 1);
+        handle_join_receipt(
+            &shared,
+            &serde_json::json!({
+                "type": "device_joined_receipt",
+                "join_event_id": "join-test"
+            }),
+        )
+        .unwrap();
+        assert!(shared.store.rdv_ack_outbox().unwrap().is_empty());
+        assert!(shared.store.rdv_join_notices().unwrap()[0]
+            .acked_at_ms
+            .is_some());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn server_cursor_seeds_only_from_verified_snapshot_barrier() {
+        let mut state = SessionState::new();
+        assert_eq!(
+            state.observe_server_frame(Some(9), false, b"legacy"),
+            CursorAction::Process
+        );
+        assert!(state.server_cursor.legacy);
+        assert_eq!(state.server_cursor.expected_next, None);
+
+        let mut state = SessionState::new();
+        assert_eq!(
+            state.observe_server_frame(Some(9), true, b"snapshot"),
+            CursorAction::Process
+        );
+        assert_eq!(state.server_cursor.expected_next, Some(10));
+    }
+
+    #[test]
+    fn server_cursor_quarantines_gaps_until_authoritative_snapshot() {
+        let mut state = SessionState::new();
+        assert_eq!(
+            state.observe_server_frame(Some(1), true, b"snapshot-1"),
+            CursorAction::Process
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(3), false, b"gap"),
+            CursorAction::Close
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(4), false, b"quarantined"),
+            CursorAction::Drop
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(20), true, b"snapshot-20"),
+            CursorAction::Process
+        );
+        assert_eq!(state.server_cursor.expected_next, Some(21));
+    }
+
+    #[tokio::test]
+    async fn relay_grant_of_seq_targets_exact_pending_open_and_stale_grants_drop() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (response, receive) = tokio::sync::oneshot::channel();
+        let mut pending = PendingRelayGrants::new();
+        assert!(pending
+            .insert(
+                DecimalString::new("7").unwrap(),
+                RelayOpenRequest { peer, response },
+            )
+            .is_ok());
+        let ticket = RelayGrantTicket {
+            account_id: "account".to_string(),
+            relay_base_url: "wss://relay.example".to_string(),
+            allow_insecure_relay: false,
+            grant: RelayGrant {
+                server_seq: DecimalString::new("8").unwrap(),
+                pipe_id: "pipe".to_string(),
+                relay_url: "wss://relay.example/v1/pipe/pipe".to_string(),
+                pipe_token: "token".to_string(),
+                side: fed_core::rdv::PipeSide::A,
+                peer: peer.to_hex(),
+                issued_at_ms: DecimalString::new("1000").unwrap(),
+                expires_at_ms: DecimalString::new("61000").unwrap(),
+            },
+        };
+        assert!(pending.grant(ticket.clone(), Some("stale")).is_none());
+        assert!(pending.by_seq.contains_key("7"));
+        assert!(pending.grant(ticket, Some("7")).is_none());
+        assert!(receive.await.unwrap().is_ok());
+    }
+
+    #[test]
+    fn server_cursor_drops_exact_duplicates_and_closes_different_bytes() {
+        let mut state = SessionState::new();
+        assert_eq!(
+            state.observe_server_frame(Some(1), true, b"snapshot"),
+            CursorAction::Process
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(2), false, b"next"),
+            CursorAction::Process
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(2), false, b"next"),
+            CursorAction::Drop
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(2), false, b"different"),
+            CursorAction::Close
+        );
     }
 
     #[tokio::test]

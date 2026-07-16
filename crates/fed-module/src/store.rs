@@ -17,7 +17,12 @@
 //! - **serving dedup ledger** (fed-wire §8.8): per-origin metadata plus one
 //!   durable row per admitted mutating effect on the serving side.
 
-use std::{collections::BTreeSet, fmt, sync::Mutex};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    path::Path,
+    sync::Mutex,
+};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -204,6 +209,64 @@ const MIGRATIONS: &[Migration] = &[
             GROUP BY peer_fp;
         ",
     },
+    Migration {
+        version: 10,
+        statements: r#"
+            DROP INDEX rdv_candidates_peer;
+            ALTER TABLE rdv_candidates RENAME TO rdv_candidates_legacy;
+            CREATE TABLE rdv_candidates (
+                peer_pubkey_hex TEXT NOT NULL,
+                candidate_key TEXT NOT NULL,
+                candidate_json TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL,
+                received_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (peer_pubkey_hex, candidate_key)
+            );
+            CREATE INDEX rdv_candidates_peer
+                ON rdv_candidates (peer_pubkey_hex, updated_ms DESC);
+            INSERT INTO rdv_candidates
+                (peer_pubkey_hex, candidate_key, candidate_json, updated_ms, received_at_ms)
+            SELECT peer_pubkey_hex,
+                   json_extract(candidate_json, '$.kind') || '|' ||
+                   COALESCE(json_extract(candidate_json, '$.addr'), ''),
+                   candidate_json,
+                   updated_ms,
+                   updated_ms
+            FROM (
+                SELECT legacy.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY peer_pubkey_hex,
+                               json_extract(candidate_json, '$.kind'),
+                               COALESCE(json_extract(candidate_json, '$.addr'), '')
+                           ORDER BY CAST(json_extract(candidate_json, '$.generation') AS INTEGER) DESC,
+                                    updated_ms DESC
+                       ) AS row_number
+                FROM rdv_candidates_legacy AS legacy
+            )
+            WHERE row_number = 1;
+            DROP TABLE rdv_candidates_legacy;
+        "#,
+    },
+    Migration {
+        version: 11,
+        statements: r#"
+            CREATE TABLE rdv_join_notices (
+                join_event_id TEXT PRIMARY KEY,
+                device_pubkey TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                issued_at_ms TEXT NOT NULL,
+                acked_at_ms INTEGER NULL
+            );
+            CREATE INDEX rdv_join_notices_pending
+                ON rdv_join_notices (device_pubkey, acked_at_ms, issued_at_ms);
+            CREATE TABLE rdv_ack_outbox (
+                join_event_id TEXT PRIMARY KEY,
+                requested_at_ms INTEGER NOT NULL,
+                FOREIGN KEY (join_event_id) REFERENCES rdv_join_notices(join_event_id)
+            );
+        "#,
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -221,6 +284,101 @@ pub struct AuditEvent {
     pub decision: String,
     pub outcome: Option<String>,
     pub duration_ms: Option<u64>,
+}
+
+/// Row for a device-join event received by the control session and stored for
+/// later CLI or daemon acknowledgement handling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceJoinedNoticeRow {
+    pub join_event_id: String,
+    pub device_pubkey: String,
+    pub device_name: String,
+    pub platform: String,
+    pub issued_at_ms: String,
+    pub acked_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinAckOutboxRow {
+    pub join_event_id: String,
+    pub requested_at_ms: u64,
+}
+
+/// Read join notices from a separate CLI process without taking the daemon's
+/// single-writer lease. The daemon has already applied the `fed` migrations.
+pub fn rdv_cli_join_notices(path: &Path) -> Result<Vec<DeviceJoinedNoticeRow>, StoreError> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let mut statement = conn
+        .prepare(
+            "SELECT join_event_id, device_pubkey, device_name, platform,
+                    issued_at_ms, acked_at_ms
+             FROM rdv_join_notices ORDER BY issued_at_ms ASC, join_event_id ASC",
+        )
+        .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(DeviceJoinedNoticeRow {
+                join_event_id: row.get(0)?,
+                device_pubkey: row.get(1)?,
+                device_name: row.get(2)?,
+                platform: row.get(3)?,
+                issued_at_ms: row.get(4)?,
+                acked_at_ms: row.get::<_, Option<i64>>(5)?.map(|value| value as u64),
+            })
+        })
+        .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?;
+    Ok(rows)
+}
+
+/// Request all unacknowledged join events for a fingerprint from a separate
+/// CLI process. Only ACK-OUTBOX rows are written; receipt handling remains in
+/// the control session.
+pub fn rdv_cli_request_join_acks(
+    path: &Path,
+    fingerprint: &str,
+    requested_at_ms: u64,
+) -> Result<usize, StoreError> {
+    let mut conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let mut statement = conn
+        .prepare(
+            "SELECT join_event_id, device_pubkey
+             FROM rdv_join_notices WHERE acked_at_ms IS NULL",
+        )
+        .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| StoreError::Backend(format!("read pending join notices: {error}")))?;
+    drop(statement);
+    let transaction = conn
+        .transaction()
+        .map_err(|error| StoreError::Backend(format!("begin fed ack transaction: {error}")))?;
+    let mut requested = 0;
+    for (join_event_id, device_pubkey) in rows {
+        let Ok(pubkey) = PublicKey::from_hex(&device_pubkey) else {
+            continue;
+        };
+        if pubkey.fingerprint() == fingerprint {
+            requested += transaction
+                .execute(
+                    "INSERT OR IGNORE INTO rdv_ack_outbox
+                     (join_event_id, requested_at_ms) VALUES (?1, ?2)",
+                    rusqlite::params![join_event_id, requested_at_ms as i64],
+                )
+                .map_err(|error| StoreError::Backend(format!("write fed ack outbox: {error}")))?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit fed ack transaction: {error}")))?;
+    Ok(requested)
 }
 
 /// Durable origin-side row for one ledgered mutating call (fed-wire §8.8).
@@ -481,62 +639,228 @@ impl FedStore {
         &self.ledger_epoch
     }
 
-    /// Persist the latest rendezvous-discovered candidates for a peer.
+    /// Replace the latest rendezvous-discovered candidate set for a peer.
     ///
-    /// Rows are keyed by the candidate's stable wire identity so a snapshot or
-    /// delta refresh replaces expired addresses without creating duplicates.
+    /// A candidate key intentionally excludes generation: a fresh generation
+    /// replaces the old address row rather than growing one row per refresh.
     pub fn rdv_upsert_candidates(
         &self,
         peer_pubkey: PublicKey,
         candidates: &[Candidate],
     ) -> Result<(), StoreError> {
         let peer_hex = peer_pubkey.to_hex();
-        let updated_ms = now_unix_ms();
-        let rows = candidates
-            .iter()
-            .map(|candidate| {
-                let candidate_json = serde_json::to_string(candidate)
-                    .map_err(|e| StoreError::Backend(format!("candidate serialization: {e}")))?;
-                Ok((candidate_key(candidate), candidate_json))
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        self.store.with_conn(|conn| {
-            for (candidate_key, candidate_json) in &rows {
-                conn.execute(
+        let received_at_ms = now_unix_ms();
+        let mut deduped = HashMap::<String, (String, u64)>::new();
+        for candidate in candidates {
+            let candidate_json = serde_json::to_string(candidate)
+                .map_err(|e| StoreError::Backend(format!("candidate serialization: {e}")))?;
+            let generation = candidate.generation.as_str().parse::<u64>().map_err(|e| {
+                StoreError::Backend(format!("candidate generation is not decimal: {e}"))
+            })?;
+            let key = candidate_key(candidate);
+            if deduped
+                .get(&key)
+                .is_none_or(|(_, previous)| generation >= *previous)
+            {
+                deduped.insert(key, (candidate_json, generation));
+            }
+        }
+        with_write_transaction(self, |tx| {
+            tx.execute(
+                "DELETE FROM rdv_candidates WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_hex],
+            )?;
+            for (candidate_key, (candidate_json, _)) in &deduped {
+                tx.execute(
                     "INSERT INTO rdv_candidates
-                     (peer_pubkey_hex, candidate_key, candidate_json, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(peer_pubkey_hex, candidate_key) DO UPDATE SET
-                        candidate_json = excluded.candidate_json,
-                        updated_ms = excluded.updated_ms",
-                    rusqlite::params![peer_hex, candidate_key, candidate_json, updated_ms as i64],
+                     (peer_pubkey_hex, candidate_key, candidate_json, updated_ms, received_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        peer_hex,
+                        candidate_key,
+                        candidate_json,
+                        received_at_ms as i64,
+                        received_at_ms as i64
+                    ],
                 )?;
             }
             Ok(())
         })
     }
 
+    /// Remove rendezvous candidate overlays for peers absent from an authoritative
+    /// registry snapshot. Profile addresses are not stored in this table, so a
+    /// static peer's profile configuration remains untouched.
+    pub fn rdv_purge_candidates_absent_from(
+        &self,
+        present: &[PublicKey],
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            if present.is_empty() {
+                conn.execute("DELETE FROM rdv_candidates", [])?;
+                return Ok(());
+            }
+            let placeholders = std::iter::repeat_n("?", present.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql =
+                format!("DELETE FROM rdv_candidates WHERE peer_pubkey_hex NOT IN ({placeholders})");
+            let values = present
+                .iter()
+                .map(|pubkey| rusqlite::types::Value::Text(pubkey.to_hex()))
+                .collect::<Vec<_>>();
+            conn.execute(&sql, rusqlite::params_from_iter(values))?;
+            Ok(())
+        })
+    }
+
     /// Load the locally persisted rendezvous candidate overlay for one peer.
     pub fn rdv_candidates(&self, peer_pubkey: PublicKey) -> Result<Vec<Candidate>, StoreError> {
+        self.rdv_candidates_with_timing(peer_pubkey)
+            .map(|rows| rows.into_iter().map(|(candidate, _)| candidate).collect())
+    }
+
+    /// Load candidates together with the local receipt-time anchor used for
+    /// server-clock expiry approximation at dial time.
+    pub fn rdv_candidates_with_timing(
+        &self,
+        peer_pubkey: PublicKey,
+    ) -> Result<Vec<(Candidate, u64)>, StoreError> {
         let peer_hex = peer_pubkey.to_hex();
-        let json_rows = self.store.with_conn(|conn| {
+        let rows = self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT candidate_json FROM rdv_candidates
+                "SELECT candidate_json, received_at_ms FROM rdv_candidates
                  WHERE peer_pubkey_hex = ?1
                  ORDER BY updated_ms DESC, candidate_key ASC",
             )?;
             let rows = stmt
-                .query_map(rusqlite::params![peer_hex], |row| row.get::<_, String>(0))?
+                .query_map(rusqlite::params![peer_hex], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })?;
-        json_rows
-            .into_iter()
-            .map(|raw| {
+        rows.into_iter()
+            .map(|(raw, received_at_ms)| {
                 serde_json::from_str(&raw)
+                    .map(|candidate| (candidate, received_at_ms))
                     .map_err(|e| StoreError::Backend(format!("candidate deserialization: {e}")))
             })
             .collect()
+    }
+
+    /// Persist one join notice exactly once. A rematerialized evidence delivery
+    /// has the same join_event_id and therefore becomes a no-op.
+    pub fn rdv_insert_join_notice(
+        &self,
+        join_event_id: &str,
+        device_pubkey: PublicKey,
+        device_name: &str,
+        platform: &str,
+        issued_at_ms: &str,
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO rdv_join_notices
+                 (join_event_id, device_pubkey, device_name, platform, issued_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    join_event_id,
+                    device_pubkey.to_hex(),
+                    device_name,
+                    platform,
+                    issued_at_ms,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn rdv_join_notices(&self) -> Result<Vec<DeviceJoinedNoticeRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT join_event_id, device_pubkey, device_name, platform,
+                        issued_at_ms, acked_at_ms
+                 FROM rdv_join_notices ORDER BY issued_at_ms ASC, join_event_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(DeviceJoinedNoticeRow {
+                        join_event_id: row.get(0)?,
+                        device_pubkey: row.get(1)?,
+                        device_name: row.get(2)?,
+                        platform: row.get(3)?,
+                        issued_at_ms: row.get(4)?,
+                        acked_at_ms: row.get::<_, Option<i64>>(5)?.map(|value| value as u64),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Write ACK-OUTBOX rows for every currently unacknowledged enrollment of
+    /// one fingerprint. This intentionally does not set acked_at_ms.
+    pub fn rdv_request_join_acks_for_fingerprint(
+        &self,
+        fingerprint: &str,
+        requested_at_ms: u64,
+    ) -> Result<usize, StoreError> {
+        let notices = self.rdv_join_notices()?;
+        let mut requested = 0;
+        self.store.with_conn(|conn| {
+            for notice in notices {
+                let Ok(pubkey) = PublicKey::from_hex(&notice.device_pubkey) else {
+                    continue;
+                };
+                if notice.acked_at_ms.is_none() && pubkey.fingerprint() == fingerprint {
+                    requested += conn.execute(
+                        "INSERT OR IGNORE INTO rdv_ack_outbox
+                         (join_event_id, requested_at_ms) VALUES (?1, ?2)",
+                        rusqlite::params![notice.join_event_id, requested_at_ms as i64],
+                    )?;
+                }
+            }
+            Ok(requested)
+        })
+    }
+
+    pub fn rdv_ack_outbox(&self) -> Result<Vec<JoinAckOutboxRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT join_event_id, requested_at_ms
+                 FROM rdv_ack_outbox ORDER BY requested_at_ms ASC, join_event_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(JoinAckOutboxRow {
+                        join_event_id: row.get(0)?,
+                        requested_at_ms: row.get::<_, i64>(1)? as u64,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// A receipt is the only operation that clears an ACK-OUTBOX row.
+    pub fn rdv_mark_join_receipt(
+        &self,
+        join_event_id: &str,
+        acked_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            tx.execute(
+                "UPDATE rdv_join_notices SET acked_at_ms = ?2
+                 WHERE join_event_id = ?1 AND acked_at_ms IS NULL",
+                rusqlite::params![join_event_id, acked_at_ms as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM rdv_ack_outbox WHERE join_event_id = ?1",
+                rusqlite::params![join_event_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// Append a locally enforced tombstone fact. The table is append-only except
@@ -2235,11 +2559,9 @@ fn row_to_ledger_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerMeta> {
 
 fn candidate_key(candidate: &Candidate) -> String {
     format!(
-        "{:?}|{:?}|{}|{}",
+        "{:?}|{}",
         candidate.kind,
-        candidate.provenance,
-        candidate.addr.as_deref().unwrap_or(""),
-        candidate.generation.as_str()
+        candidate.addr.as_deref().unwrap_or("")
     )
 }
 
@@ -3773,6 +4095,97 @@ mod tests {
         assert_eq!(store.rdv_candidates(peer).unwrap(), vec![candidate]);
         assert_eq!(store.rdv_tombstone_for(peer).unwrap(), Some(tombstone));
         assert!(store.rdv_is_tombstoned(peer).unwrap());
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rdv_candidate_updates_replace_the_previous_set_and_keep_newest_generation() {
+        let dir = temp_dir("rdv-replace");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let old = Candidate {
+            kind: fed_core::rdv::CandidateKind::Public,
+            provenance: fed_core::rdv::CandidateProvenance::Observed,
+            addr: Some("192.0.2.1:7841".to_string()),
+            generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            observed_at_ms: fed_core::rdv::DecimalString::new("1000").unwrap(),
+            expires_at_ms: fed_core::rdv::DecimalString::new("4102444800000").unwrap(),
+        };
+        let newest = Candidate {
+            generation: fed_core::rdv::DecimalString::new("2").unwrap(),
+            addr: Some("192.0.2.2:7841".to_string()),
+            ..old.clone()
+        };
+        store
+            .rdv_upsert_candidates(peer, std::slice::from_ref(&old))
+            .unwrap();
+        store
+            .rdv_upsert_candidates(peer, std::slice::from_ref(&newest))
+            .unwrap();
+        assert_eq!(store.rdv_candidates(peer).unwrap(), vec![newest]);
+        assert_eq!(store.rdv_candidates_with_timing(peer).unwrap().len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rdv_snapshot_purge_removes_absent_candidates_without_tombstoning() {
+        let dir = temp_dir("rdv-purge");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let present = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let absent = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let candidate = Candidate {
+            kind: fed_core::rdv::CandidateKind::Public,
+            provenance: fed_core::rdv::CandidateProvenance::Observed,
+            addr: Some("192.0.2.3:7841".to_string()),
+            generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            observed_at_ms: fed_core::rdv::DecimalString::new("1000").unwrap(),
+            expires_at_ms: fed_core::rdv::DecimalString::new("4102444800000").unwrap(),
+        };
+        store
+            .rdv_upsert_candidates(absent, std::slice::from_ref(&candidate))
+            .unwrap();
+        store
+            .rdv_upsert_candidates(present, std::slice::from_ref(&candidate))
+            .unwrap();
+        store.rdv_purge_candidates_absent_from(&[present]).unwrap();
+        assert!(store.rdv_candidates(absent).unwrap().is_empty());
+        assert_eq!(store.rdv_candidates(present).unwrap(), vec![candidate]);
+        assert!(!store.rdv_is_tombstoned(absent).unwrap());
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rdv_join_ack_outbox_clears_only_after_receipt() {
+        let dir = temp_dir("rdv-ack-outbox");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let device = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        store
+            .rdv_insert_join_notice("join-1", device, "phone", "ios", "1000")
+            .unwrap();
+        assert_eq!(
+            rdv_cli_request_join_acks(&dir.join("store.db"), &device.fingerprint(), 2000,).unwrap(),
+            1
+        );
+        assert_eq!(
+            rdv_cli_join_notices(&dir.join("store.db")).unwrap().len(),
+            1
+        );
+        assert_eq!(store.rdv_ack_outbox().unwrap().len(), 1);
+        assert!(store.rdv_join_notices().unwrap()[0].acked_at_ms.is_none());
+        store.rdv_mark_join_receipt("join-1", 3000).unwrap();
+        assert!(store.rdv_ack_outbox().unwrap().is_empty());
+        assert_eq!(store.rdv_join_notices().unwrap()[0].acked_at_ms, Some(3000));
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
