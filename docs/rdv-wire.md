@@ -1,11 +1,11 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r3 — DRAFT (r2 + phase-3b amendment batch A-C2 (per-recipient
+**Status:** r3 — DRAFT (r2 + phase-3b amendment batch: A-C2 (per-recipient
 server_seq), A-C5 (join_event_id + device_joined_ack + receipt), A-C8
-(relay_grant of_seq); A-B6 (§7.2 backpressure) PENDING a Cloudflare
-primitive-capability determination — amended only if "slow reader
-throttles writer" is unimplementable on hibernatable WS. Batch gates
-adversarially before its dependent phase-3b items implement.)
+(relay_grant of_seq), A-B6 (§7.2 flow-control withdrawal + 4010 — the
+Cloudflare capability determination came back NEGATIVE: no server-side WS
+backpressure primitive exists, so the old wording was unimplementable).
+Batch gates adversarially before its dependent phase-3b items implement.)
 **Owner:** FED (subc-federation). **Normative parents:**
 `subconscious/docs/subc-federation-phase3-design.md` v2.1 (locked
 decisions), `docs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
@@ -627,9 +627,28 @@ message; the device answers with the dual PoP over the `relay` context
   untrusted timing signal: the Noise IK handshake remains the sole peer
   authenticity gate, so an early or lying relay can only make Noise fail
   closed, not forge peer identity. Live mode is verbatim binary bridging,
-  16 MiB max message (`4009` both ways on violation), WS backpressure
-  propagated end-to-end (slow reader throttles writer; no unbounded
-  buffering).
+  16 MiB max message (`4009` both ways on violation).
+  **Flow control (amendment A-B6).** The relay provides NO transport-level
+  flow control: Cloudflare's server-side WebSocket API (hibernatable and
+  non-hibernatable alike) exposes no backpressure signal — no
+  bufferedAmount, no flush promise, no pressure exception — and workerd's
+  internal outgoing queue is unbounded with no documented cap (capability
+  determination 2026-07-16, workerd web-socket.c++ send/pump paths). The
+  former "slow reader throttles writer" wording promised semantics the
+  platform cannot deliver and is WITHDRAWN. Bounded exposure instead comes
+  from the system's other invariants: (a) the 16 MiB single-message cap;
+  (b) END-POINT staleness reaping — relay traffic is fed-wire Noise
+  sessions with keepalives, so a peer that stops reading also stops its
+  own keepalives through the same pipe and its counterpart reaps the
+  session within the fed-wire staleness window, halting the writer at the
+  source within seconds; (c) the 10-minute idle teardown (§7.3); (d)
+  per-pipe isolation — each pipe is its own RelayDO instance, so runtime
+  memory exhaustion from a pathological writer evicts only that pipe's DO
+  (both ends drop; grants are single-redemption, so recovery is a fresh
+  relay_open). The relay MAY additionally enforce a per-direction
+  throughput ceiling as CAPACITY POLICY (B7 hard limits), closing both
+  ends with `4010 pressure`; clients treat 4010 as a partition-equivalent
+  close (not dormancy, not a protocol violation).
 
 ### 7.3 Pipe lifecycle
 
@@ -714,6 +733,7 @@ Everything else from a device is `bad_request`/`4008`.
 | 4005 | peer side closed (relay) |
 | 4008 | protocol violation (seq replay, authority violation, schema) |
 | 4009 | frame cap exceeded |
+| 4010 | pressure (relay capacity policy; partition-equivalent — A-B6) |
 | 426 (HTTP) | no common subprotocol version |
 
 ## 10. fed-wire r5 companion changes (land with fed-module slice F1)
@@ -874,7 +894,8 @@ Relay: token vectors (valid/wrong-device/wrong-side/expired/bad-MAC/
 truncated/unknown-version); PoP deadline closes 4003 without consuming;
 pending socket never blocks legitimate redemption; PoP success closes
 other pending sockets; uninitialized pipe_id → 4004; both-sides
-bridging byte-exact; 16 MiB cap → 4009; backpressure propagates;
+bridging byte-exact; 16 MiB cap → 4009; NO transport backpressure
+promise (A-B6) — a 4010 pressure close is handled as partition;
 idle → 4000 + pipe retired + alarm-driven (hibernation-compatible);
 revoke push closes ≤5s; 30-min backstop catches a dropped RPC;
 metering row on every close.
