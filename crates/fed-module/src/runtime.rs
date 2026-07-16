@@ -102,6 +102,22 @@ const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
 const EFFECT_STATUS_RATE_BURST: f64 = 32.0;
 
+/// Process-wide ceiling on catalog snapshots being DOM-parsed at once, across
+/// ALL peers. The per-peer `catalog_processing` lock already serializes one
+/// peer's parses; this bounds the cross-peer sum so peak catalog-parse memory
+/// is `CATALOG_PARSE_CONCURRENCY × MAX_CATALOG_BODY_BYTES` (~8 MiB) regardless
+/// of how many peers refresh simultaneously — catalog parsing is DOM-first, so
+/// this permit is the only allocation bound between the frame-size cap and the
+/// translated manifest. Kept as a per-daemon Semaphore, never a process-global
+/// static: shared mutable process state breaks test isolation under parallel
+/// test runs (a lesson this codebase already paid for once).
+const CATALOG_PARSE_CONCURRENCY: usize = 8;
+
+/// Build the per-daemon catalog-parse concurrency limiter shared across peers.
+pub fn new_catalog_parse_permits() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(CATALOG_PARSE_CONCURRENCY))
+}
+
 /// Catalog poll cadence rides the keepalive interval (broker guidance: no
 /// separate knob; catalog lag is bounded by a constant that already exists).
 fn catalog_poll_interval(peer: &Peer) -> Duration {
@@ -122,6 +138,9 @@ pub struct Shared {
     pub own_module_id: String,
     pub health: Arc<HealthState>,
     pub shutdown: CancellationToken,
+    /// Process-wide catalog-parse concurrency limiter (bounds peak parse memory
+    /// across all peers; see CATALOG_PARSE_CONCURRENCY).
+    pub catalog_parse_permits: Arc<Semaphore>,
 }
 
 /// Per-peer tunnel state for the health.check domain report (charter:
@@ -2833,6 +2852,7 @@ struct PeerLink {
     pending_status: PendingStatusQueries,
     providers: StdMutex<Option<ProviderSet>>,
     catalog_processing: Arc<Mutex<()>>,
+    catalog_parse_permits: Arc<Semaphore>,
     recovery_lock: Arc<Mutex<()>>,
 }
 
@@ -2861,6 +2881,7 @@ impl PeerLink {
             pending_status: pending_status_queries(),
             providers: StdMutex::new(Some(providers)),
             catalog_processing: Arc::new(Mutex::new(())),
+            catalog_parse_permits: Arc::clone(&runtime.shared.catalog_parse_permits),
             recovery_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -2949,11 +2970,22 @@ impl PeerLink {
 
     async fn process_catalog(&self, generation: u64, body: &[u8]) -> Result<(), String> {
         let _peer_parse = self.catalog_processing.lock().await;
-        // TODO: Limit concurrent catalog parsing process-wide to prevent memory
-        // exhaustion once frame assembly supports shared credit tracking
-        // (fed-wire §7.2; docs/design/f4-catalog-cardinality-bounds.md).
-        let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
-        validate_class_a(&modules).map_err(|error| error.to_string())?;
+        // Bound peak catalog-DOM memory across ALL peers: the parse+validate
+        // (the ~1 MiB DOM allocation) runs under a process-wide permit, so no
+        // matter how many peers refresh at once, at most CATALOG_PARSE_CONCURRENCY
+        // snapshots are materialized simultaneously. The permit is scoped to the
+        // memory-heavy parse only and released BEFORE provider reconciliation, so
+        // a slow provider spawn never holds a global parse permit.
+        let modules = {
+            let _parse_permit = self
+                .catalog_parse_permits
+                .acquire()
+                .await
+                .map_err(|_| "catalog parse limiter closed".to_string())?;
+            let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
+            validate_class_a(&modules).map_err(|error| error.to_string())?;
+            modules
+        };
         self.reconcile_providers(generation, modules).await;
         Ok(())
     }
@@ -7027,6 +7059,7 @@ mod tests {
                 own_module_id: "fed-test".to_string(),
                 health: Arc::clone(&self.health),
                 shutdown: CancellationToken::new(),
+                catalog_parse_permits: new_catalog_parse_permits(),
             });
             let (_accepted_tx, accepted_rx) = mpsc::channel(1);
             let (_control_tx, control_rx) = mpsc::channel(1);
@@ -7798,6 +7831,7 @@ mod tests {
             own_module_id: "fed-test".to_string(),
             health,
             shutdown: shutdown.clone(),
+            catalog_parse_permits: new_catalog_parse_permits(),
         });
         let router = AcceptRouter::new(Arc::clone(&store));
         let control = RendezvousRuntime::new(shared, router.clone());
@@ -9298,6 +9332,7 @@ mod tests {
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
+            catalog_parse_permits: new_catalog_parse_permits(),
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
@@ -9465,6 +9500,7 @@ mod tests {
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
+            catalog_parse_permits: new_catalog_parse_permits(),
         });
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
@@ -10131,6 +10167,41 @@ mod tests {
                 "schema": schema,
             }],
         })
+    }
+
+    #[tokio::test]
+    async fn catalog_parse_waits_for_a_process_wide_permit() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let body = provider_catalog_body(vec![provider_catalog_module(
+            "permit-bound".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+
+        // Drain every process-wide parse permit. process_catalog must now WAIT
+        // (proving the limiter sits on the parse path, not merely constructed):
+        // with the permits held, the parse cannot start within the window.
+        let held: Vec<_> = (0..CATALOG_PARSE_CONCURRENCY)
+            .map(|_| {
+                Arc::clone(&link.catalog_parse_permits)
+                    .try_acquire_owned()
+                    .expect("fresh limiter has all permits available")
+            })
+            .collect();
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(200), link.process_catalog(1, &body))
+                .await;
+        assert!(
+            blocked.is_err(),
+            "catalog parse proceeded while every process-wide permit was held"
+        );
+        assert_eq!(link.provider_registration_attempts(), 0);
+
+        // Releasing the permits unblocks parsing end-to-end.
+        drop(held);
+        link.process_catalog(1, &body).await.unwrap();
+        assert_eq!(link.provider_registration_attempts(), 1);
     }
 
     #[tokio::test]

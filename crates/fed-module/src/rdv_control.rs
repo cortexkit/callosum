@@ -1268,6 +1268,7 @@ mod tests {
             own_module_id: "fed-rdv-control-test".to_string(),
             health: Arc::new(HealthState::default()),
             shutdown: CancellationToken::new(),
+            catalog_parse_permits: crate::runtime::new_catalog_parse_permits(),
         });
         let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
         (root, shared, runtime)

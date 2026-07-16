@@ -228,6 +228,7 @@ async fn run_module() -> Result<(), String> {
         relay_control,
         health: Arc::clone(&health),
         shutdown: shutdown.clone(),
+        catalog_parse_permits: fed_module::runtime::new_catalog_parse_permits(),
     });
 
     // The WAN listener: the only non-loopback socket in the whole subc
