@@ -1,17 +1,16 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r3 — DRAFT r4 of the amendment batch (round 3 folded, oracle
-bg_773d399e: rollover made EXHAUSTIVE per message class (of_seq/signaling/
-receipts dropped with defined recovery paths; backlog-sourced
-rematerialize) + durable generation with atomic bump-fence-reserve +
-generation-predicated CAS + idempotent rematerialization dedup key +
-same-generation-crash-never-burns; evicted-join obligation preserved via
-ackable JOIN-EVIDENCE sidecar rows (outside the 10k quota, counted at
-enrollment admission, rematerialized as the original device_joined after
-every barrier — a snapshot cannot carry the notice for a revoked or
-re-enrolled device); at-least-once-with-fresh-numbers stated explicitly;
-plan docs aligned. Rollout: A-C5 and A-C8 SERVER-FIRST. Awaiting gate
-round 4 (final verify).)
+**Status:** r3 — GATED amendment batch at r5 (round 4, oracle
+bg_3129e794: generation/rollover/bounding/receipt/plan folds all PASS;
+one clustered MAJOR folded here — evidence rows store the FULL original
+device_joined payload (identity-only fields could not recreate the
+original notice), rematerialized notices are NOTICE EVIDENCE ONLY (never
+overwrite registry truth: no revoked-device resurrection, no clobbering
+a re-enrolled row), stale join→resync/snapshot recovery wording removed
+from the ladder + rollover + vectors (the sidecar exists precisely
+because snapshots cannot carry those notices). Demotion-converts-not-
+creates bound argument verified. Rollout: A-C5 and A-C8 SERVER-FIRST.
+The batch is LOCKED; phase-3b C2/C5/C8/B6 implement against it.)
 **Owner:** FED (subc-federation). **Normative parents:**
 `subconscious/docs/subc-federation-phase3-design.md` v2.1 (locked
 decisions), `docs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
@@ -351,10 +350,11 @@ There is no two-valid-token window (design [#10]).
       dial failure / relay_open retry are the recovery paths, exactly
       as if the message were lost in flight).
     * Backlog-sourced logical state (`tombstone`, `device_joined`,
-      evicted-join resync events): NOT lost — the durable SOURCE rows
-      (§5.5 delivery state) survive; after the new session's barrier
-      snapshot the dispatcher REMATERIALIZES fresh intents from source
-      state under the new generation with fresh numbers.
+      JOIN-EVIDENCE-backed device_joined redeliveries — §5.5): NOT
+      lost — the durable SOURCE rows (§5.5 delivery state + evidence
+      sidecar) survive; after the new session's barrier snapshot the
+      dispatcher REMATERIALIZES fresh intents from source state under
+      the new generation with fresh numbers.
       Rematerialization is IDEMPOTENT by construction: dedup key
       (recipient, generation, source-kind, source-id) — a crash
       between generation bump and rematerialization just re-runs the
@@ -525,22 +525,34 @@ runs the ladder atomically with the mutation it admits.
   cannot mint unbounded join obligations by cycling enroll/revoke.
 - TOMBSTONE (never admission-rejected — revocation is the defensive
   action): evict acknowledged rows first; then DEMOTE oldest unacked
-  `device_joined` delivery rows to JOIN-EVIDENCE rows (below); then —
-  only beyond the design envelope (>10k unacked revocations) — evict
-  oldest unacked TOMBSTONE rows. The ladder is total: every admission
-  either fits, fits-after-eviction/demotion, or (enroll only) rejects
-  typed.
+  `device_joined` delivery rows to JOIN-EVIDENCE rows (below —
+  demotion, not loss: the notice obligation survives in the sidecar);
+  then — only beyond the design envelope (>10k unacked revocations) —
+  evict oldest unacked TOMBSTONE rows. The ladder is total: every
+  admission either fits, fits-after-demotion/eviction, or (enroll only)
+  rejects typed. Resync-marker stamping applies ONLY to the
+  unacked-TOMBSTONE arm (join notices need no marker — their evidence
+  rows redeliver the original notice; a revoked or re-enrolled
+  device's join notice is NOT recoverable from any snapshot, which is
+  exactly why the sidecar exists).
 - **JOIN EVIDENCE (gate-r3 BLOCKER fix — eviction must not destroy the
-  ackable obligation):** demoting an unacked join preserves a compact
-  durable row {recipient, join_event_id, joined device pubkeys + name +
-  platform, issued_at_ms} in a sidecar OUTSIDE the 10k backlog quota
-  (bounded: enrollment admission counts it, so total unacked join
-  obligations stay within the protected envelope; the 90-day rule
-  applies to evidence rows too). Evidence rows stay ACKABLE
-  (`device_joined_ack` by join_event_id; ack deletes the row) and are
-  REMATERIALIZED after every session barrier as the ORIGINAL
-  `device_joined` (fresh server_seq, original join_event_id + payload).
-  This closes the enroll→act→revoke laundering hole: a snapshot cannot
+  ackable obligation):** demoting an unacked join preserves a durable
+  row {recipient, join_event_id, device:<the FULL original registry
+  row as carried by the original device_joined>, issued_at_ms} in a
+  sidecar OUTSIDE the 10k backlog quota (bounded: demotion CONVERTS an
+  already-admitted obligation, never creates one — only enrollment
+  increases the count, and enrollment admission counts evidence rows;
+  the 90-day rule applies to evidence rows too). Evidence rows stay
+  ACKABLE (`device_joined_ack` by join_event_id; ack deletes the row)
+  and are REMATERIALIZED after every session barrier as the ORIGINAL
+  `device_joined` (original join_event_id + original device payload,
+  fresh server_seq + fresh signature at dispatch). A rematerialized
+  historical `device_joined` is NOTICE EVIDENCE ONLY: it MUST NOT
+  overwrite registry truth from the barrier snapshot or deltas — it
+  neither resurrects a revoked device nor overwrites a same-pubkey
+  re-enrollment's current row; clients surface the notice and take
+  device state exclusively from snapshot/delta reconciliation. This
+  closes the enroll→act→revoke laundering hole: a snapshot cannot
   carry the notice (the revoked device is absent from it, and a
   same-pubkey re-enrollment is not "never-before-seen"), so the
   un-dismissible §5.3 obligation rides the rematerialized
@@ -1076,11 +1088,17 @@ receipts; same-transport-frame seq replay still 4008; cross-recipient
 ack cannot mutate another recipient's delivery row (no-op + success
 receipt, no existence leak); backlog saturation LADDER: enroll rejected
 typed (429 backlog_capacity) at protected-capacity exhaustion;
-tombstone admitted via oldest-unacked-JOIN eviction; tombstone-only
-saturation admits via oldest-unacked-TOMBSTONE eviction; EVERY
-unacked eviction stamps the evicted recipient's durable resync marker
-(next hello → authoritative snapshot; a joined device evicted from
-push delivery is still surfaced from the resync snapshot); ack keyed
+tombstone admitted via demotion of oldest unacked JOINS to evidence
+rows (the notice obligation survives; a demoted-then-acked
+join_event_id deletes the evidence row); tombstone-only saturation
+admits via oldest-unacked-TOMBSTONE eviction; ONLY the
+unacked-TOMBSTONE arm stamps the evicted recipient's durable resync
+marker (next hello → authoritative snapshot; absence = tombstoned-
+equivalent); a rematerialized historical device_joined never
+overwrites registry truth (neither resurrects a revoked device nor
+clobbers a same-pubkey re-enrollment's current row — vector: replay
+after revoke + after re-enroll, registry state unchanged, notice
+surfaced); ack keyed
 by join_event_id distinguishes two enrollments of the same
 fingerprint; two out-of-order opener grants correlate exactly by
 of_seq; unknown/stale of_seq grant discarded; target grant carries no
