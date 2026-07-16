@@ -1,8 +1,11 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r2 — DRAFT (r1 + Oracle pass folded: 6 blockers, 10 majors,
-2 minors; two [UPSTREAM] items escalated to broker — §12 reset path,
-§7.5 revocation push)
+**Status:** r3 — DRAFT (r2 + phase-3b amendment batch A-C2 (per-recipient
+server_seq), A-C5 (join_event_id + device_joined_ack + receipt), A-C8
+(relay_grant of_seq); A-B6 (§7.2 backpressure) PENDING a Cloudflare
+primitive-capability determination — amended only if "slow reader
+throttles writer" is unimplementable on hibernatable WS. Batch gates
+adversarially before its dependent phase-3b items implement.)
 **Owner:** FED (subc-federation). **Normative parents:**
 `subconscious/docs/subc-federation-phase3-design.md` v2.1 (locked
 decisions), `docs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
@@ -285,8 +288,30 @@ There is no two-valid-token window (design [#10]).
   last-seen resets with each new proven session — replay across
   sessions is foreclosed by the hello challenge, not the seq).
   `seq ≤ last_seen` → close `4008`. DO→device messages carry
-  `server_seq` (monotonic per account, persisted) so devices detect
-  gaps and re-snapshot.
+  `server_seq` — **monotonic AND CONTIGUOUS PER RECIPIENT DEVICE**
+  (amendment A-C2; was "per account", which cannot support gap
+  detection: targeted messages consume account-global numbers other
+  devices never see, so every offer/grant/refusal would read as a false
+  gap elsewhere). Normative rules:
+  - The DO keeps ONE durable counter per (account, recipient device);
+    each recipient observes its own contiguous stream `1, 2, 3, …`
+    across ALL its control-WS DO→device messages, signed and plain
+    alike, including backlog replay.
+  - `server_seq` is assigned AND (for enveloped types) signed AT
+    DISPATCH by one serialized durable dispatcher per recipient — every
+    server_seq-carrying send flows through it (deltas, coalesced
+    flushes, backlog replay, queued offers, refusals). A dispatch
+    attempt that fails or goes stale after signing RETRIES WITHOUT
+    consuming the recipient sequence (assign-commit-send is atomic per
+    the DO's single-threaded actor; no burned numbers, no persisted
+    gaps).
+  - Gap detection: a recipient observing `server_seq >
+    expected_next` re-snapshots (§5.5 resync semantics). Regression
+    (`≤ last seen`) → drop + count, never act.
+  - An authoritative `registry_snapshot` RESETS the recipient cursor:
+    `expected_next = snapshot.server_seq + 1`, even across a gap;
+    backlog items are freshly dispatched (new contiguous numbers)
+    AFTER the snapshot, never replayed with pre-snapshot numbers.
 - Heartbeat: WS ping/pong per platform; the DO may hibernate.
   Signaling budgets (§6.4) absorb cold wake.
 
@@ -343,6 +368,18 @@ in the backlog (§5.5), and MUST be surfaced by clients as an
 un-dismissible notice until acknowledged (`ck fed devices` banner +
 `devices ack <fp>` — design [#17]).
 
+**Join acknowledgement (amendment A-C5).** Every `device_joined` carries
+a stable `join_event_id` (ULID, minted once per enrollment EVENT — a
+re-enrollment of the same pubkey mints a NEW id, so fingerprint alone is
+never the ack key). The client acks with `device_joined_ack {type, seq,
+join_event_id}`. The DO answers with an IDEMPOTENT success receipt
+`device_joined_receipt {type, server_seq, join_event_id}` through the
+A-C2 dispatcher: acking an unknown or already-acked join_event_id
+returns the same receipt (no error) — the client's durable ack outbox
+clears a row ONLY on its receipt. A CLI ack addressed by fingerprint
+acks ALL pending join events for that fingerprint (client maps fp →
+pending join_event_ids).
+
 ### 5.4 Tombstones
 
 `{type:"tombstone", x25519_pubkey_hex, enrollment_id, generation,
@@ -359,6 +396,9 @@ scoped to the acking device (Oracle 8).
 Per-recipient delivery state: each backlog item (tombstone,
 device_joined) is retained until the recipient acks it or **90 days**,
 whichever first; the ≥30-day design floor is met with headroom.
+Delivery rows for `device_joined` key off `join_event_id` (A-C5);
+unacked join notices share the tombstone eviction protection (evicted
+only by the 90-day rule, never by quota pressure).
 Compaction: acknowledged tombstones compact to the highest generation
 per pubkey (the tombstone FACT is permanent in the device-record table;
 only backlog delivery rows compact). A device offline beyond 90 days
@@ -531,6 +571,14 @@ grant to each side:
 
 A replayed `relay_open` (same nonce within retention) →
 `duplicate_rejected`. Grants are single-redemption (§7.2).
+
+**Grant correlation (amendment A-C8).** The grant delivered to the
+OPENER echoes `of_seq` = the `relay_open.seq` it answers (same pattern
+as `refusal.of_seq`), so a client with multiple outstanding opens
+correlates exactly and a stale grant (for an open the client has
+abandoned) is discarded instead of completing the wrong slot. The grant
+delivered to the TARGET side carries NO `of_seq` (it answers no message
+from that device; the target treats it as unsolicited, as today).
 
 ## 7. Relay
 
@@ -759,14 +807,16 @@ Device→DO:
 | `connect_accept` | `{type, seq, offer_nonce, candidates:[<candidate>]}` (no `to`; offer resolved by (offer_nonce, proven sender)) |
 | `relay_open` | `{type, seq, to, nonce}` |
 | `tombstone_ack` | `{type, seq, x25519_pubkey_hex, generation}` |
+| `device_joined_ack` | `{type, seq, join_event_id}` (A-C5) |
 
 DO→device, plain (no envelope):
 
 | message | fields |
 |---|---|
 | `hello_challenge` / relay challenge | `{type, challenge_id, nonce, server_eph_x25519_pubkey, expires_at_ms}` |
-| `relay_grant` | `{type, server_seq, pipe_id, relay_url, pipe_token, side, peer, issued_at_ms, expires_at_ms}` |
-| `relay_ready` | `{type, server_seq?}` |
+| `relay_grant` | `{type, server_seq, of_seq?, pipe_id, relay_url, pipe_token, side, peer, issued_at_ms, expires_at_ms}` (`of_seq` only on the opener's copy — A-C8) |
+| `relay_ready` | `{type}` (RelayDO→pipe socket; OUTSIDE the control-WS seq domain — A-C2 removed the meaningless optional server_seq) |
+| `device_joined_receipt` | `{type, server_seq, join_event_id}` (idempotent — A-C5) |
 | `refusal` | `{type, server_seq, of_type, of_seq, code, message, retry_after_ms?}` |
 
 DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
@@ -778,7 +828,7 @@ DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
 | `registry_delta` | `{type, server_seq, device:<row>, change:"added"|"removed"|"updated"|"online"|"offline"}` |
 | `connect_offer` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, snapshot_hash, issued_at_ms, expires_at_ms}` |
 | `connect_accepted` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, issued_at_ms}` |
-| `device_joined` | `{type, server_seq, device:<row>, issued_at_ms}` |
+| `device_joined` | `{type, server_seq, join_event_id, device:<row>, issued_at_ms}` (A-C5) |
 | `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, issued_at_ms}` |
 | `resync_required` | `{type, server_seq}` |
 
@@ -797,6 +847,17 @@ Control WS: hello PoP forgery/splice rejected; token-version staleness
 cross-session replay (new session = new hello challenge); superseded →
 4002; backlog delivered post-offline; 90-day overflow → resync_required
 semantics; subprotocol mismatch → HTTP 426.
+Amendment batch (A-C2/A-C5/A-C8): per-recipient server_seq contiguity
+across mixed targeted+broadcast traffic (device B's offer does not
+advance device A's stream); false-gap regression test (the old
+account-global numbering MUST fail this vector); snapshot cursor reset
+across a forced gap; backlog re-dispatch AFTER snapshot carries fresh
+contiguous numbers; a failed post-sign dispatch retries without a
+burned number or persisted gap; device_joined_ack → receipt idempotence
+(unknown + duplicate acks return the same receipt); ack keyed by
+join_event_id distinguishes two enrollments of the same fingerprint;
+opener's relay_grant carries of_seq matching relay_open.seq while the
+target's carries none.
 Signing: every enveloped type verifies; bad sig / wrong key_id →
 dropped + lockout semantics (no action, loud surface, no auto-re-pair);
 non-canonical payload rejected both languages.
