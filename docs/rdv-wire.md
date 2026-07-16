@@ -1,20 +1,17 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r3 — DRAFT r3 of the amendment batch (round 2 folded, oracle
-bg_58972a70: session-rollover generation fencing with burned
-reservations + rematerialization-from-source-state; dispatcher
-materializes final wire bytes for plain AND enveloped frames, high-water
-advances at reservation, retire-head-only; verified-snapshot exception
-to gap quarantine + plain-frame gap rule + different-bytes-at-seen-n
-violation; saturation rewritten as one total atomic ladder with durable
-per-recipient resync markers on every unacked eviction; A-B6 budget is
-LIFETIME-per-pipe, never credited/reset — windowed schemes readmit the
-unbounded queue and healthy high-throughput pipes hitting 4010 is
-explicitly accepted capacity policy; §5.1 gains device_joined_receipt +
-resync_required as enveloped; §8.2 gains device_joined_ack authority
-row; enrollment HTTP snapshot cursor-inert; 13a scope qualified; 6.6
-example completed. Rollout: A-C5 and A-C8 SERVER-FIRST. Awaiting gate
-round 3 (final verify).)
+**Status:** r3 — DRAFT r4 of the amendment batch (round 3 folded, oracle
+bg_773d399e: rollover made EXHAUSTIVE per message class (of_seq/signaling/
+receipts dropped with defined recovery paths; backlog-sourced
+rematerialize) + durable generation with atomic bump-fence-reserve +
+generation-predicated CAS + idempotent rematerialization dedup key +
+same-generation-crash-never-burns; evicted-join obligation preserved via
+ackable JOIN-EVIDENCE sidecar rows (outside the 10k quota, counted at
+enrollment admission, rematerialized as the original device_joined after
+every barrier — a snapshot cannot carry the notice for a revoked or
+re-enrolled device); at-least-once-with-fresh-numbers stated explicitly;
+plan docs aligned. Rollout: A-C5 and A-C8 SERVER-FIRST. Awaiting gate
+round 4 (final verify).)
 **Owner:** FED (subc-federation). **Normative parents:**
 `subconscious/docs/subc-federation-phase3-design.md` v2.1 (locked
 decisions), `docs/phase-3-plan.md` r2, `docs/fed-wire.md` r4.1 (the peer
@@ -330,28 +327,53 @@ There is no two-valid-token window (design [#10]).
     are materialized only at dispatch (a pre-signed stored envelope
     would freeze a server_seq before dispatch order is known).
   - SESSION ROLLOVER (generation fencing — what happens to a pending
-    queue when the control session dies or is superseded): every
-    dispatch-intent row is stamped with the session_generation it was
-    reserved under; a new proven hello bumps the generation. Old-
-    generation rows are FENCED: their reserved numbers are BURNED
-    (never sent — the recipient's next session starts from the current
-    high-water; burned reservations are legal because the cursor is
-    per-session and seeds from the barrier snapshot, so the recipient
-    never observes the hole). Fencing disposition by intent class:
-    of_seq-bound intents (refusals, opener grants) are DROPPED with
-    their session; LOGICAL account-state intents (tombstone,
-    device_joined, receipt, resync_required delivery obligations) are
-    NOT lost — their durable SOURCE state (backlog delivery rows,
-    §5.5) survives, and after the new session's barrier snapshot the
-    dispatcher REMATERIALIZES fresh intents from that source state
-    under the new generation with fresh numbers. Deltas/coalesced
-    updates rematerialize from current registry state (or are simply
-    superseded by the barrier snapshot itself).
+    queue when the control session dies or is superseded):
+    `session_generation` is DURABLE (persisted with the recipient's
+    counter row). A new proven hello runs ONE synchronous transaction:
+    bump the generation, fence all old-generation intent rows, and
+    reserve the new barrier snapshot's number under the new generation.
+    The materialize-CAS and the send step are both PREDICATED on the
+    row's generation being the active one — a stale old-generation
+    signing completion (its await landing after supersession) fails its
+    CAS and cannot dispatch. Old-generation rows are FENCED: their
+    reserved numbers are BURNED — never sent; legal because the cursor
+    is per-session and seeds from the barrier snapshot, so the
+    recipient never observes the hole. (Burning is a ROLLOVER-ONLY
+    event: a same-generation crash never burns — the dispatcher resumes
+    the durable head per the crash rule above.)
+    EXHAUSTIVE fencing disposition — every dispatched class:
+    * of_seq-bound (refusals, the OPENER's relay_grant): DROPPED with
+      their session (a replay onto a new session would correlate to
+      the wrong request).
+    * Signaling without of_seq (`connect_offer`, `connect_accepted`,
+      the TARGET's unsolicited relay_grant): DROPPED — they answer a
+      live signaling exchange whose peers re-drive it (offer expiry /
+      dial failure / relay_open retry are the recovery paths, exactly
+      as if the message were lost in flight).
+    * Backlog-sourced logical state (`tombstone`, `device_joined`,
+      evicted-join resync events): NOT lost — the durable SOURCE rows
+      (§5.5 delivery state) survive; after the new session's barrier
+      snapshot the dispatcher REMATERIALIZES fresh intents from source
+      state under the new generation with fresh numbers.
+      Rematerialization is IDEMPOTENT by construction: dedup key
+      (recipient, generation, source-kind, source-id) — a crash
+      between generation bump and rematerialization just re-runs the
+      source scan; a sent-but-unretired old head rematerializes too,
+      which is AT-LEAST-ONCE backlog delivery with fresh numbers
+      (explicitly legal; NOT a same-n different-bytes violation — that
+      rule constrains one n, not one logical item).
+    * `device_joined_receipt`: DROPPED — a receipt's source is the
+      (recipient, join_event_id) delivery-row state itself. If the ack
+      mutated the row before the crash, the CLIENT recovers by
+      re-acking (fresh receipt per A-C5 no-op semantics); the DO never
+      rematerializes receipts.
+    * `resync_required` and `registry_delta`/coalesced updates:
+      superseded by the new barrier snapshot itself (the snapshot IS
+      the resync; deltas rematerialize from current registry state
+      only if newer than the snapshot, else nothing).
   - SESSION STALENESS (which intents may EVER cross sessions): none.
     Intents are session-generation-scoped; only durable source state
-    crosses sessions, via rematerialization. of_seq-bound answers die
-    with the session whose request they answer (a replay onto a new
-    session would correlate to the wrong request).
+    crosses sessions, via rematerialization.
   - CLIENT CURSOR (per-session, not persisted): after hello, the FIRST
     server_seq-carrying frame the DO sends MUST be a signed
     `registry_snapshot` — the session barrier; every backlog item,
@@ -498,22 +520,39 @@ runs the ladder atomically with the mutation it admits.
   acknowledged rows (oldest first); if the fan-out still cannot fit,
   REJECT atomically with a typed error — HTTP 429, body
   `{"error":"backlog_capacity"}` — the device set does not change, no
-  partial fan-out persists. Enrollment NEVER evicts unacked rows.
+  partial fan-out persists. Enrollment NEVER evicts unacked rows. The
+  admission count includes JOIN-EVIDENCE rows (below): an account
+  cannot mint unbounded join obligations by cycling enroll/revoke.
 - TOMBSTONE (never admission-rejected — revocation is the defensive
-  action): evict acknowledged rows first; then oldest UNACKED
-  `device_joined` rows; then — only beyond the design envelope (>10k
-  unacked revocations) — oldest unacked TOMBSTONE rows. The ladder is
-  total: every admission either fits, fits-after-eviction, or (enroll
-  only) rejects typed.
-- EVERY unacked-row eviction stamps the evicted row's RECIPIENT with a
-  durable RESYNC GENERATION marker: at that device's next hello it
-  receives `resync_required` semantics (full snapshot as authoritative
-  truth) regardless of backlog age — the un-dismissible join-notice
-  obligation (§5.3) is then satisfied by snapshot reconciliation (the
-  joined device is IN the snapshot; the client surfaces
-  never-before-seen enrolled devices from a resync snapshot exactly as
-  it would a pushed `device_joined`). Revocation truth is likewise
-  preserved by the snapshot; only push delivery degrades.
+  action): evict acknowledged rows first; then DEMOTE oldest unacked
+  `device_joined` delivery rows to JOIN-EVIDENCE rows (below); then —
+  only beyond the design envelope (>10k unacked revocations) — evict
+  oldest unacked TOMBSTONE rows. The ladder is total: every admission
+  either fits, fits-after-eviction/demotion, or (enroll only) rejects
+  typed.
+- **JOIN EVIDENCE (gate-r3 BLOCKER fix — eviction must not destroy the
+  ackable obligation):** demoting an unacked join preserves a compact
+  durable row {recipient, join_event_id, joined device pubkeys + name +
+  platform, issued_at_ms} in a sidecar OUTSIDE the 10k backlog quota
+  (bounded: enrollment admission counts it, so total unacked join
+  obligations stay within the protected envelope; the 90-day rule
+  applies to evidence rows too). Evidence rows stay ACKABLE
+  (`device_joined_ack` by join_event_id; ack deletes the row) and are
+  REMATERIALIZED after every session barrier as the ORIGINAL
+  `device_joined` (fresh server_seq, original join_event_id + payload).
+  This closes the enroll→act→revoke laundering hole: a snapshot cannot
+  carry the notice (the revoked device is absent from it, and a
+  same-pubkey re-enrollment is not "never-before-seen"), so the
+  un-dismissible §5.3 obligation rides the rematerialized
+  device_joined itself — revocation never erases the evidence that a
+  device joined.
+- Unacked-TOMBSTONE eviction (the beyond-envelope arm only) stamps the
+  evicted row's RECIPIENT with a durable RESYNC GENERATION marker: at
+  that device's next hello it receives `resync_required` semantics
+  (full snapshot as authoritative truth) regardless of backlog age —
+  revocation truth is preserved by §5.5 authoritative-absence
+  reconciliation (a pubkey absent from the snapshot is
+  tombstoned-equivalent); only push delivery degrades.
 
 ### 5.6 `candidate_update` (device→DO — Oracle 14)
 
@@ -1009,13 +1048,25 @@ the cursor; dispatcher crash vectors at EACH state-machine step
 (post-reserve, post-materialize, post-send-pre-retire) yield exact
 duplicate n or clean retry — never a gap, never different bytes under
 one n; duplicate n then valid n+1 accepted; n+1 never dispatched while
-n pending; high-water advances at reservation (a crashed reservation
-burns its number cleanly); SESSION ROLLOVER: old-generation heads at
+n pending; high-water advances at reservation; a SAME-GENERATION crash
+resumes the durable head — exact duplicate n, numbers burn ONLY at
+generation rollover; SESSION ROLLOVER: old-generation heads at
 each state (unsigned intent / materialized / sent-unretired) during
-supersession are fenced — burned numbers, of_seq intents dropped,
-logical intents rematerialized from source state with fresh numbers
-after the new barrier; a stale signing completion (old-generation CAS
-landing after supersession) cannot dispatch; enrollment HTTP snapshot
+supersession are fenced — burned numbers; of_seq + signaling + receipt
+intents dropped; backlog-sourced intents rematerialized from source
+state with fresh numbers after the new barrier (a sent-unretired head
+rematerialized = at-least-once delivery with fresh numbers, explicitly
+legal); crash BETWEEN generation bump and rematerialization re-runs the
+source scan idempotently (dedup key recipient+generation+source-kind+
+source-id); a stale signing completion (old-generation CAS landing
+after supersession) cannot dispatch; no-op receipt at rollover
+recovered by client re-ack (receipts never rematerialize);
+EVICTED-JOIN EVIDENCE: a demoted join rematerializes as the ORIGINAL
+device_joined (original join_event_id, fresh server_seq) after every
+barrier, stays ackable, survives the joined device's revocation AND a
+same-pubkey re-enrollment (distinct join_event_ids), and counts
+against enrollment admission (enroll/revoke cycling cannot mint
+unbounded obligations); enrollment HTTP snapshot
 is cursor-inert; backlog re-dispatch AFTER snapshot carries fresh
 contiguous numbers; LOST-RECEIPT recovery: ack receipt lost, snapshot
 resets cursor, duplicate logical ack yields a FRESH receipt at the
