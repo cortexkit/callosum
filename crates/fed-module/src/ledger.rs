@@ -7,14 +7,16 @@ use crate::{
     forwarder::{
         AdmissionDecision, EffectAdmission, InboundCall, RingAdmission, TypedAdmissionResult,
     },
-    store::{FedStore, LedgerAdmitDecision, LedgerAnswer},
+    store::{FedStore, LedgerAdmitDecision, LedgerAnswer, LedgerRetentionResult},
 };
 
 /// Per-peer accumulator for time when a serving ledger is reachable.
 ///
 /// The clock advances only while its owning session is active. Ledger writes can
 /// accrue the elapsed time in their own transaction so each row is stamped at the
-/// reachable-time value that was current when it was admitted or recorded.
+/// reachable-time value that was current when it was admitted or recorded. Time
+/// stays in memory until real ledger work can fold it into a commit; a crash can
+/// therefore only lose pending time and retain outcomes longer, never prune early.
 pub struct LedgerReachability {
     store: Arc<FedStore>,
     peer_fp: String,
@@ -23,7 +25,20 @@ pub struct LedgerReachability {
 
 struct ReachabilityState {
     active: bool,
-    last_accounted: Instant,
+    last_sampled: Instant,
+    pending_ms: u64,
+}
+
+impl ReachabilityState {
+    fn sample(&mut self, now: Instant) {
+        if !self.active {
+            return;
+        }
+        let elapsed_ms =
+            u64::try_from(now.duration_since(self.last_sampled).as_millis()).unwrap_or(u64::MAX);
+        self.pending_ms = self.pending_ms.saturating_add(elapsed_ms);
+        self.last_sampled = now;
+    }
 }
 
 impl LedgerReachability {
@@ -33,15 +48,10 @@ impl LedgerReachability {
             peer_fp,
             state: StdMutex::new(ReachabilityState {
                 active: true,
-                last_accounted: Instant::now(),
+                last_sampled: Instant::now(),
+                pending_ms: 0,
             }),
         }
-    }
-
-    /// Run a ledger write with elapsed reachable time while holding the per-peer clock lock.
-    /// The accounted instant advances only after the write commits successfully.
-    pub fn accrue_within<T, E>(&self, f: impl FnOnce(u64) -> Result<T, E>) -> Result<T, E> {
-        self.accrue_within_committed(f, |_| true)
     }
 
     pub fn accrue_within_committed<T, E>(
@@ -50,36 +60,28 @@ impl LedgerReachability {
         committed: impl FnOnce(&T) -> bool,
     ) -> Result<T, E> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Instant::now();
-        let elapsed_ms = if state.active {
-            now.duration_since(state.last_accounted).as_millis() as u64
-        } else {
-            0
-        };
-        let result = f(elapsed_ms);
-        if result.as_ref().is_ok_and(committed) && elapsed_ms > 0 {
-            state.last_accounted = now;
+        state.sample(Instant::now());
+        let pending_ms = state.pending_ms;
+        let result = f(pending_ms);
+        if result.as_ref().is_ok_and(committed) {
+            state.pending_ms = 0;
         }
         result
     }
 
-    pub fn checkpoint(&self) {
+    fn prune_due(&self, retention_grace_ms: u64) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.active {
-            return;
-        }
-        let now = Instant::now();
-        let elapsed_ms = now.duration_since(state.last_accounted).as_millis() as u64;
-        if elapsed_ms == 0 {
-            return;
-        }
+        state.sample(Instant::now());
         match self
             .store
-            .ledger_accrue_reachable_time(&self.peer_fp, elapsed_ms)
+            .ledger_prune_due(&self.peer_fp, state.pending_ms, retention_grace_ms)
         {
-            Ok(()) => state.last_accounted = now,
+            Ok(LedgerRetentionResult::Committed { accrued_ms, .. }) => {
+                state.pending_ms = state.pending_ms.saturating_sub(accrued_ms);
+            }
+            Ok(LedgerRetentionResult::Noop) => {}
             Err(error) => log::error!(
-                "serving ledger reachable-time update failed for {}: {}",
+                "serving ledger retention pass failed for {}: {}",
                 self.peer_fp,
                 error
             ),
@@ -87,8 +89,24 @@ impl LedgerReachability {
     }
 
     pub fn close(&self) {
-        self.checkpoint();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.sample(Instant::now());
+        match self
+            .store
+            .ledger_flush_reachable_time(&self.peer_fp, state.pending_ms)
+        {
+            Ok(LedgerRetentionResult::Committed { accrued_ms, .. }) => {
+                state.pending_ms = state.pending_ms.saturating_sub(accrued_ms);
+            }
+            Ok(LedgerRetentionResult::Noop) => {}
+            Err(error) => log::error!(
+                "serving ledger reachable-time close flush failed for {}: {}",
+                self.peer_fp,
+                error
+            ),
+        }
+        // A failed flush may lose only unpersisted reachable time. That delays
+        // pruning, which is conservative; disconnected time must never accrue.
         state.active = false;
     }
 }
@@ -160,37 +178,7 @@ impl LedgerRetention {
     }
 
     pub fn prune_due(&self) {
-        self.reachability.checkpoint();
-        let metas = match self.store.ledger_meta_for_peer(&self.peer_fp) {
-            Ok(metas) => metas,
-            Err(error) => {
-                log::error!(
-                    "serving ledger metadata scan failed for {}: {}",
-                    self.peer_fp,
-                    error
-                );
-                return;
-            }
-        };
-        for entry in metas {
-            let Some(watermark_seq) = entry.meta.confirmed_watermark_seq else {
-                continue;
-            };
-            if let Err(error) = self.store.ledger_prune(
-                &self.peer_fp,
-                &entry.incarnation,
-                watermark_seq,
-                self.retention_grace_ms,
-            ) {
-                log::error!(
-                    "serving ledger prune failed for {}:{} up to {}: {}",
-                    self.peer_fp,
-                    entry.incarnation,
-                    watermark_seq,
-                    error
-                );
-            }
-        }
+        self.reachability.prune_due(self.retention_grace_ms);
     }
 }
 
@@ -363,15 +351,18 @@ impl EffectAdmission for LedgerAdmission {
     ) -> Result<(), String> {
         if matches!(call.mutating, Some(true)) {
             let result = if let Some(reachability) = &self.reachability {
-                reachability.accrue_within(|delta| {
-                    self.store
-                        .ledger_record(peer_fp, &call.effect, outcome_kind, body, delta)
-                })
+                reachability.accrue_within_committed(
+                    |delta| {
+                        self.store
+                            .ledger_record(peer_fp, &call.effect, outcome_kind, body, delta)
+                    },
+                    |result| result.committed(),
+                )
             } else {
                 self.store
                     .ledger_record(peer_fp, &call.effect, outcome_kind, body, 0)
             };
-            result.map_err(|error| {
+            result.map(|_| ()).map_err(|error| {
                 format!(
                     "serving ledger outcome write failed for {}:{}: {error}",
                     call.effect.incarnation, call.effect.seq
@@ -464,6 +455,47 @@ mod tests {
         }
     }
 
+    fn effect(incarnation: &str, seq: u64) -> EffectRef {
+        EffectRef {
+            incarnation: incarnation.to_string(),
+            seq,
+        }
+    }
+
+    fn seed_recorded(store: &FedStore, peer_fp: &str, effect: &EffectRef) {
+        store.ledger_admit(peer_fp, effect, 0, None).unwrap();
+        store
+            .ledger_record(peer_fp, effect, "response", b"ok", 0)
+            .unwrap();
+    }
+
+    fn frozen_reachability(
+        store: Arc<FedStore>,
+        peer_fp: &str,
+        pending_ms: u64,
+    ) -> Arc<LedgerReachability> {
+        let reachability = Arc::new(LedgerReachability::new(store, peer_fp.to_string()));
+        {
+            let mut state = reachability
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.active = false;
+            state.last_sampled = Instant::now();
+            state.pending_ms = pending_ms;
+        }
+        reachability
+    }
+
+    fn make_retention(
+        store: Arc<FedStore>,
+        peer_fp: &str,
+        grace_ms: u64,
+        reachability: Arc<LedgerReachability>,
+    ) -> LedgerRetention {
+        LedgerRetention::with_reachability(store, peer_fp.to_string(), grace_ms, reachability)
+    }
+
     fn exposed_profile() -> Profile {
         let own = fed_core::identity::DeviceKeypair::generate()
             .unwrap()
@@ -498,7 +530,7 @@ mod tests {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .last_accounted;
+            .pending_ms;
         std::thread::sleep(std::time::Duration::from_millis(2));
         let refused: Result<crate::store::LedgerAdmitResult, ()> = reachability
             .accrue_within_committed(
@@ -517,8 +549,8 @@ mod tests {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .last_accounted;
-        assert_eq!(after_refusal, before);
+            .pending_ms;
+        assert!(after_refusal > before);
 
         std::thread::sleep(std::time::Duration::from_millis(2));
         let admitted: Result<crate::store::LedgerAdmitResult, ()> = reachability
@@ -536,9 +568,520 @@ mod tests {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .last_accounted;
-        assert!(after_commit > before);
+            .pending_ms;
+        assert_eq!(after_commit, 0);
         drop(reachability);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn idle_retention_with_only_expired_floors_never_writes() {
+        let (store, dir) = temp_store("retention-idle-no-write");
+        let peer_fp = "peer-idle";
+        let effect = effect(INCARNATION, 1);
+        seed_recorded(&store, peer_fp, &effect);
+        store
+            .ledger_note_confirmed_watermark(peer_fp, &effect)
+            .unwrap();
+        store
+            .ledger_prune(peer_fp, &effect.incarnation, effect.seq, 0)
+            .unwrap();
+        let durable_time = store
+            .ledger_meta_get(peer_fp, &effect.incarnation)
+            .unwrap()
+            .unwrap()
+            .reachable_time_ms;
+        let commits = store.durable_transaction_commit_count();
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 500);
+        let retention = make_retention(
+            Arc::clone(&store),
+            peer_fp,
+            1_000,
+            Arc::clone(&reachability),
+        );
+
+        retention.prune_due();
+        retention.prune_due();
+
+        assert_eq!(store.durable_transaction_commit_count(), commits);
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            durable_time
+        );
+        assert_eq!(
+            reachability
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending_ms,
+            500
+        );
+        drop(retention);
+        drop(reachability);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn non_actionable_retention_candidates_never_write() {
+        for (tag, seq, watermark, pending_ms, grace_ms) in [
+            ("no-watermark", 1, None, 1_000, 100),
+            ("above-watermark", 2, Some(1), 1_000, 100),
+            ("below-grace", 1, Some(1), 99, 100),
+        ] {
+            let (store, dir) = temp_store(&format!("retention-{tag}"));
+            let peer_fp = format!("peer-{tag}");
+            let effect = effect(INCARNATION, seq);
+            seed_recorded(&store, &peer_fp, &effect);
+            if let Some(watermark) = watermark {
+                store
+                    .ledger_note_confirmed_watermark(
+                        &peer_fp,
+                        &EffectRef {
+                            incarnation: INCARNATION.to_string(),
+                            seq: watermark,
+                        },
+                    )
+                    .unwrap();
+            }
+            let commits = store.durable_transaction_commit_count();
+            let reachability = frozen_reachability(Arc::clone(&store), &peer_fp, pending_ms);
+            let retention = make_retention(
+                Arc::clone(&store),
+                &peer_fp,
+                grace_ms,
+                Arc::clone(&reachability),
+            );
+
+            retention.prune_due();
+
+            assert_eq!(
+                store.durable_transaction_commit_count(),
+                commits,
+                "{tag} must remain a read-only retention pass"
+            );
+            assert!(matches!(
+                store.ledger_lookup(&peer_fp, &effect).unwrap(),
+                LedgerAnswer::Recorded { .. }
+            ));
+            drop(retention);
+            drop(reachability);
+            drop(store);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn folded_admission_and_record_consume_pending_time_once() {
+        let (store, dir) = temp_store("retention-no-double-accrual");
+        let peer_fp = "peer-fold-once";
+        let effect = effect(INCARNATION, 1);
+        store
+            .ledger_meta_set(
+                peer_fp,
+                &effect.incarnation,
+                &crate::store::LedgerMeta {
+                    reachable_time_ms: 10,
+                    ..crate::store::LedgerMeta::default()
+                },
+            )
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 7);
+        let mut acquire = || true;
+        let admitted = reachability
+            .accrue_within_committed(
+                |pending_ms| {
+                    store.ledger_admit_typed(
+                        peer_fp,
+                        &effect,
+                        4_096,
+                        64,
+                        u64::MAX,
+                        pending_ms,
+                        None,
+                        &mut acquire,
+                    )
+                },
+                |result| result.committed,
+            )
+            .unwrap();
+        assert!(admitted.committed);
+        assert_eq!(
+            store.ledger_row_reachable_stamps(peer_fp, &effect).unwrap(),
+            (17, None)
+        );
+
+        reachability
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending_ms = 5;
+        reachability
+            .accrue_within_committed(
+                |pending_ms| store.ledger_record(peer_fp, &effect, "response", b"ok", pending_ms),
+                |result| result.committed(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.ledger_row_reachable_stamps(peer_fp, &effect).unwrap(),
+            (17, Some(22))
+        );
+        let commits = store.durable_transaction_commit_count();
+        let retention = make_retention(Arc::clone(&store), peer_fp, 100, Arc::clone(&reachability));
+        retention.prune_due();
+        reachability.close();
+
+        assert_eq!(store.durable_transaction_commit_count(), commits);
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            22
+        );
+        drop(retention);
+        drop(reachability);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn failed_fold_retains_pending_time_for_retry() {
+        let (store, dir) = temp_store("retention-failed-fold");
+        let peer_fp = "peer-failed-fold";
+        let effect = effect(INCARNATION, 1);
+        store
+            .ledger_meta_set(
+                peer_fp,
+                &effect.incarnation,
+                &crate::store::LedgerMeta {
+                    reachable_time_ms: 10,
+                    ..crate::store::LedgerMeta::default()
+                },
+            )
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 7);
+        store
+            .fault_hooks()
+            .arm(crate::store::FaultPoint::BeforeLedgerCommit);
+        let mut acquire = || true;
+        let failed = reachability.accrue_within_committed(
+            |pending_ms| {
+                store.ledger_admit_typed(
+                    peer_fp,
+                    &effect,
+                    4_096,
+                    64,
+                    u64::MAX,
+                    pending_ms,
+                    None,
+                    &mut acquire,
+                )
+            },
+            |result| result.committed,
+        );
+        assert!(failed.is_err());
+        assert_eq!(
+            reachability
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending_ms,
+            7
+        );
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            10
+        );
+
+        let mut acquire = || true;
+        reachability
+            .accrue_within_committed(
+                |pending_ms| {
+                    store.ledger_admit_typed(
+                        peer_fp,
+                        &effect,
+                        4_096,
+                        64,
+                        u64::MAX,
+                        pending_ms,
+                        None,
+                        &mut acquire,
+                    )
+                },
+                |result| result.committed,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            17
+        );
+        assert_eq!(
+            reachability
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending_ms,
+            0
+        );
+        drop(reachability);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn crash_drops_only_pending_time_and_cannot_prune_early() {
+        let (store, dir) = temp_store("retention-crash-under-account");
+        let peer_fp = "peer-crash";
+        let effect = effect(INCARNATION, 1);
+        seed_recorded(&store, peer_fp, &effect);
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 500);
+        let retention = make_retention(Arc::clone(&store), peer_fp, 500, Arc::clone(&reachability));
+        retention.prune_due();
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            0
+        );
+        drop(retention);
+        drop(reachability);
+        drop(store);
+
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            0
+        );
+        store
+            .ledger_note_confirmed_watermark(peer_fp, &effect)
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 0);
+        make_retention(Arc::clone(&store), peer_fp, 500, Arc::clone(&reachability)).prune_due();
+        assert!(matches!(
+            store.ledger_lookup(peer_fp, &effect).unwrap(),
+            LedgerAnswer::Recorded { .. }
+        ));
+        drop(reachability);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn close_flush_survives_reconnect_without_counting_disconnected_time() {
+        let (store, dir) = temp_store("retention-close-reconnect");
+        let peer_fp = "peer-close";
+        let effect = effect(INCARNATION, 1);
+        seed_recorded(&store, peer_fp, &effect);
+        store
+            .ledger_note_confirmed_watermark(peer_fp, &effect)
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 60);
+        reachability.close();
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            60
+        );
+        drop(reachability);
+        drop(store);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            60,
+            "disconnected wall time must not advance reachable time"
+        );
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 40);
+        make_retention(Arc::clone(&store), peer_fp, 100, Arc::clone(&reachability)).prune_due();
+        assert_eq!(
+            store.ledger_lookup(peer_fp, &effect).unwrap(),
+            LedgerAnswer::Expired
+        );
+        drop(reachability);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn in_memory_due_boundary_accrues_and_prunes_atomically() {
+        let (store, dir) = temp_store("retention-due-boundary");
+        let peer_fp = "peer-boundary";
+        let effect = effect(INCARNATION, 1);
+        seed_recorded(&store, peer_fp, &effect);
+        store
+            .ledger_note_confirmed_watermark(peer_fp, &effect)
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 99);
+        let retention = make_retention(Arc::clone(&store), peer_fp, 100, Arc::clone(&reachability));
+        let commits = store.durable_transaction_commit_count();
+
+        retention.prune_due();
+        assert_eq!(store.durable_transaction_commit_count(), commits);
+        assert!(matches!(
+            store.ledger_lookup(peer_fp, &effect).unwrap(),
+            LedgerAnswer::Recorded { .. }
+        ));
+        reachability
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending_ms = 100;
+        retention.prune_due();
+
+        assert_eq!(store.durable_transaction_commit_count(), commits + 1);
+        assert_eq!(store.ledger_usage(peer_fp).unwrap().row_count, 0);
+        let meta = store
+            .ledger_meta_get(peer_fp, &effect.incarnation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.reachable_time_ms, 100);
+        assert_eq!(meta.expired_floor_seq, Some(effect.seq));
+        assert_eq!(
+            reachability
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending_ms,
+            0
+        );
+        drop(retention);
+        drop(reachability);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn due_prune_is_incarnation_scoped_but_accrual_is_peer_wide() {
+        let (store, dir) = temp_store("retention-incarnation-isolation");
+        let peer_fp = "peer-incarnation-isolation";
+        let effect_a = effect("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 1);
+        let effect_b = effect("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", 1);
+        seed_recorded(&store, peer_fp, &effect_a);
+        seed_recorded(&store, peer_fp, &effect_b);
+        store
+            .ledger_note_confirmed_watermark(peer_fp, &effect_a)
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 100);
+        make_retention(Arc::clone(&store), peer_fp, 100, Arc::clone(&reachability)).prune_due();
+
+        assert_eq!(
+            store.ledger_lookup(peer_fp, &effect_a).unwrap(),
+            LedgerAnswer::Expired
+        );
+        assert!(matches!(
+            store.ledger_lookup(peer_fp, &effect_b).unwrap(),
+            LedgerAnswer::Recorded { .. }
+        ));
+        assert_eq!(store.ledger_usage(peer_fp).unwrap().row_count, 1);
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect_a.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            100
+        );
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect_b.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            100
+        );
+        drop(reachability);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn real_due_prune_uses_one_durable_commit() {
+        let (store, dir) = temp_store("retention-one-commit");
+        let peer_fp = "peer-one-commit";
+        let effect = effect(INCARNATION, 1);
+        seed_recorded(&store, peer_fp, &effect);
+        store
+            .ledger_note_confirmed_watermark(peer_fp, &effect)
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 100);
+        let retention = make_retention(Arc::clone(&store), peer_fp, 100, Arc::clone(&reachability));
+        let commits = store.durable_transaction_commit_count();
+
+        retention.prune_due();
+
+        assert_eq!(store.durable_transaction_commit_count(), commits + 1);
+        assert_eq!(
+            store.ledger_lookup(peer_fp, &effect).unwrap(),
+            LedgerAnswer::Expired
+        );
+        drop(retention);
+        drop(reachability);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn queued_orphan_release_triggers_one_maintenance_commit() {
+        let (store, dir) = temp_store("retention-orphan-maintenance");
+        let peer_fp = "peer-orphan-maintenance";
+        let effect = effect(INCARNATION, 1);
+        store.ledger_admit(peer_fp, &effect, 0, None).unwrap();
+        store.abandon_admitted(peer_fp, &effect);
+        let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 10);
+        let retention = make_retention(Arc::clone(&store), peer_fp, 100, Arc::clone(&reachability));
+        let commits = store.durable_transaction_commit_count();
+
+        retention.prune_due();
+
+        assert_eq!(store.durable_transaction_commit_count(), commits + 1);
+        assert_eq!(store.ledger_usage(peer_fp).unwrap().reserved_bytes, 0);
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, &effect.incarnation)
+                .unwrap()
+                .unwrap()
+                .reachable_time_ms,
+            10
+        );
+        assert_eq!(
+            reachability
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending_ms,
+            0
+        );
+        drop(retention);
+        drop(reachability);
+        drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
 
