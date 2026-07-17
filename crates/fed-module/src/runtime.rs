@@ -18,7 +18,10 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, Weak,
+    },
     time::{Duration, Instant},
 };
 
@@ -51,7 +54,7 @@ use subc_client_rs::{serve_with_handle, ModuleHandle};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot, Mutex, Notify, Semaphore},
+    sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore},
     time::sleep,
 };
 use tokio_util::sync::CancellationToken;
@@ -72,7 +75,7 @@ use crate::{
         CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
     store::{FedStore, LedgerAnswer, SettlementTransition},
-    subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, PeerDispatch},
+    subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
 
 trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -118,10 +121,21 @@ pub fn new_catalog_parse_permits() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(CATALOG_PARSE_CONCURRENCY))
 }
 
-/// Catalog poll cadence rides the keepalive interval (broker guidance: no
-/// separate knob; catalog lag is bounded by a constant that already exists).
-fn catalog_poll_interval(peer: &Peer) -> Duration {
-    Duration::from_millis(peer.keepalive_interval_ms)
+const CATALOG_SEED_ATTEMPTS: usize = 3;
+const CATALOG_SEED_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompatibleTerminal {
+    pub message: String,
+}
+
+pub type CatalogWatchValue = Option<Result<Arc<LocalCatalog>, IncompatibleTerminal>>;
+
+/// Create the retained process-wide catalog stream. `None` is preserved until
+/// startup obtains a real daemon catalog; an empty synthetic snapshot is unsafe
+/// because peers would interpret it as a re-export withdrawal.
+pub fn new_catalog_watch() -> watch::Sender<CatalogWatchValue> {
+    watch::channel(None).0
 }
 
 /// Everything shared by all peers of one fed-module process.
@@ -130,6 +144,13 @@ pub struct Shared {
     pub profile: Profile,
     pub store: Arc<FedStore>,
     pub catalog: CatalogClient,
+    /// Retained catalog sender. It lives here so dropping the poller cannot make
+    /// receiver closure look like an incompatible daemon.
+    pub catalog_tx: watch::Sender<CatalogWatchValue>,
+    /// Established sessions only, keyed by the pinned peer fingerprint.
+    pub active_peers: StdMutex<HashMap<String, u64>>,
+    /// Wakes the hub whenever the active-set cadence may have changed.
+    pub catalog_hub_wake: Notify,
     pub dispatch: Arc<ConsumerDispatchShared>,
     pub relay_control: Option<RelayControlHandle>,
     pub connection_file: PathBuf,
@@ -143,12 +164,166 @@ pub struct Shared {
     pub catalog_parse_permits: Arc<Semaphore>,
 }
 
+impl Shared {
+    fn catalog_poll_interval(&self) -> Duration {
+        let keepalive_ms = self
+            .active_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(DEFAULT_KEEPALIVE_MS);
+        Duration::from_millis(keepalive_ms)
+    }
+
+    fn register_active_peer(&self, peer: &Peer) {
+        let fingerprint = peer.public_key.fingerprint();
+        let previous = self
+            .active_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(fingerprint.clone(), peer.keepalive_interval_ms);
+        debug_assert!(previous.is_none(), "peer {fingerprint} was already active");
+        self.catalog_hub_wake.notify_one();
+    }
+
+    fn unregister_active_peer(&self, peer: &Peer) {
+        let fingerprint = peer.public_key.fingerprint();
+        let removed = self
+            .active_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&fingerprint);
+        debug_assert!(removed.is_some(), "peer {fingerprint} was not active");
+        if removed.is_some() {
+            self.catalog_hub_wake.notify_one();
+        }
+    }
+}
+
+fn publish_catalog_if_changed(shared: &Shared, local: LocalCatalog) {
+    let changed = !matches!(
+        &*shared.catalog_tx.borrow(),
+        Some(Ok(current)) if current.generation == local.generation
+    );
+    if changed {
+        shared.catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+    }
+}
+
+fn record_successful_catalog_poll(shared: &Shared) {
+    shared.health.set_last_successful_poll_ms(unix_now_ms());
+}
+
+/// Obtain a real initial catalog before any peer runtime can become established.
+pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
+    for attempt in 1..=CATALOG_SEED_ATTEMPTS {
+        match shared.catalog.list().await {
+            Ok(local) => {
+                record_successful_catalog_poll(shared);
+                publish_catalog_if_changed(shared, local);
+                return Ok(());
+            }
+            Err(CatalogClientError::IncompatibleDaemon(message)) => {
+                return Err(format!(
+                    "catalog daemon is incompatible; refusing startup: {message}"
+                ));
+            }
+            Err(error) if attempt < CATALOG_SEED_ATTEMPTS => {
+                log::warn!(
+                    "startup catalog.list attempt {attempt}/{CATALOG_SEED_ATTEMPTS} failed: {error}"
+                );
+                sleep(CATALOG_SEED_RETRY_DELAY).await;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "startup catalog.list failed after {CATALOG_SEED_ATTEMPTS} attempts: {error}"
+                ));
+            }
+        }
+    }
+    unreachable!("the bounded startup catalog loop always returns")
+}
+
+struct BeforeIncompatibleCancel {
+    published: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+async fn run_catalog_hub(shared: Arc<Shared>) {
+    run_catalog_hub_loop(shared, None).await;
+}
+
+async fn run_catalog_hub_loop(
+    shared: Arc<Shared>,
+    mut before_incompatible_cancel: Option<BeforeIncompatibleCancel>,
+) {
+    let cadence = shared.catalog_poll_interval();
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            () = shared.shutdown.cancelled() => return,
+            () = shared.catalog_hub_wake.notified() => {
+                let cadence = shared.catalog_poll_interval();
+                tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            }
+            _ = tick.tick() => {
+                match shared.catalog.list().await {
+                    Ok(local) => {
+                        record_successful_catalog_poll(&shared);
+                        publish_catalog_if_changed(&shared, local);
+                    }
+                    Err(CatalogClientError::IncompatibleDaemon(message)) => {
+                        log::error!("catalog daemon wire-version incompatibility; refusing to retry: {message}");
+                        shared.catalog_tx.send_replace(Some(Err(IncompatibleTerminal { message })));
+                        if let Some(hook) = before_incompatible_cancel.take() {
+                            let _ = hook.published.send(());
+                            let _ = hook.release.await;
+                        }
+                        shared.shutdown.cancel();
+                        return;
+                    }
+                    Err(error) => {
+                        log::warn!("catalog.list failed: {error}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Spawn the single catalog poller and a supervisor that makes a poller panic
+/// process-fatal instead of silently freezing catalog updates for every peer.
+pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    let hub = tokio::spawn(run_catalog_hub(shared));
+    tokio::spawn(async move {
+        match hub.await {
+            Ok(()) => {}
+            Err(error) if error.is_panic() => {
+                log::error!("process-wide catalog hub panicked: {error}");
+                // Deployment is assumed to have an external daemon supervisor
+                // that restarts aborted modules; without one, a loud stop is still
+                // safer and more diagnosable than a silently frozen catalog.
+                std::process::abort();
+            }
+            Err(error) => {
+                log::error!("process-wide catalog hub stopped unexpectedly: {error}");
+            }
+        }
+    })
+}
+
 /// Per-peer tunnel state for the health.check domain report (charter:
 /// health from day one — per-peer tunnel state, keepalive freshness proxy).
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
+    last_successful_poll_ms: AtomicU64,
 }
 
 impl Default for HealthState {
@@ -157,6 +332,7 @@ impl Default for HealthState {
             peers: std::sync::Mutex::new(HashMap::new()),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
+            last_successful_poll_ms: AtomicU64::new(0),
         }
     }
 }
@@ -416,11 +592,21 @@ impl HealthState {
         *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner()) = status;
     }
 
+    fn set_last_successful_poll_ms(&self, timestamp_ms: u64) {
+        self.last_successful_poll_ms
+            .store(timestamp_ms, Ordering::Relaxed);
+    }
+
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
-        serde_json::json!({ "peers": peers.clone(), "rendezvous": rendezvous })
+        let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
+        serde_json::json!({
+            "peers": peers.clone(),
+            "rendezvous": rendezvous,
+            "last_successful_poll_ms": last_successful_poll_ms,
+        })
     }
 
     /// Overall status: failing when every configured peer tunnel is down,
@@ -3219,7 +3405,9 @@ impl ConnectionManager {
             if let Some(state) = dormant.take() {
                 match self.run_dormant_turn(state).await {
                     DormantTransition::Remain(state) => dormant = Some(state),
-                    DormantTransition::Promoted(session) => active = Some(session),
+                    DormantTransition::Promoted(session) => {
+                        self.install_active_session(&mut active, session)
+                    }
                     DormantTransition::Cleared => {}
                     DormantTransition::Shutdown => return,
                 }
@@ -3262,7 +3450,7 @@ impl ConnectionManager {
                 let Some(prepared) = self.prepare_session(raw).await else {
                     continue;
                 };
-                active = self.admit_prepared(active, prepared).await;
+                self.admit_prepared(&mut active, prepared).await;
                 continue;
             }
 
@@ -3283,7 +3471,7 @@ impl ConnectionManager {
                         self.peer().name,
                         current_carrier
                     );
-                    active = None;
+                    self.take_active_session(&mut active);
                     if self.after_session_close(&reason, current_carrier).await
                         == SessionCloseClass::Dormant
                     {
@@ -3301,14 +3489,14 @@ impl ConnectionManager {
                         })
                         .await
                     {
-                        active = self.admit_prepared(active, prepared).await;
+                        self.admit_prepared(&mut active, prepared).await;
                     }
                 }
                 ActiveEvent::AcceptedClosed => {
                     self.link
                         .admission
                         .close("accepted connection channel closed");
-                    if let Some(active_session) = active.take() {
+                    if let Some(active_session) = self.take_active_session(&mut active) {
                         let carrier = active_session.carrier;
                         let _ = active_session.handle.bye(SHUTDOWN_BYE).await;
                         let reason = active_session.task.await.unwrap_or_else(|error| {
@@ -3974,13 +4162,44 @@ impl ConnectionManager {
         })
     }
 
+    /// Install the manager's authoritative active slot and update hub cadence in
+    /// the same non-awaiting operation. Every activation path funnels through here.
+    fn install_active_session(
+        &self,
+        active: &mut Option<ActivePeerSession>,
+        session: ActivePeerSession,
+    ) {
+        assert!(
+            active.is_none(),
+            "active session slot must be empty before install"
+        );
+        *active = Some(session);
+        self.runtime.shared.register_active_peer(self.peer());
+    }
+
+    /// Remove the manager's authoritative active slot and active-set entry
+    /// together. Every close, dormancy, shutdown, and replacement path uses this.
+    fn take_active_session(
+        &self,
+        active: &mut Option<ActivePeerSession>,
+    ) -> Option<ActivePeerSession> {
+        let session = active.take();
+        if session.is_some() {
+            self.runtime.shared.unregister_active_peer(self.peer());
+        }
+        session
+    }
+
     async fn admit_prepared(
         &mut self,
-        active: Option<ActivePeerSession>,
+        active: &mut Option<ActivePeerSession>,
         mut prepared: PreparedSession,
-    ) -> Option<ActivePeerSession> {
-        let Some(active_session) = active else {
-            return self.activate_prepared(prepared).await;
+    ) {
+        let Some(active_session) = active.as_ref() else {
+            if let Some(session) = self.activate_prepared(prepared).await {
+                self.install_active_session(active, session);
+            }
+            return;
         };
 
         let winner = choose_session_winner(&active_session.candidate, &prepared.candidate)
@@ -3994,22 +4213,26 @@ impl ConnectionManager {
                     "duplicate session lost deterministic arbitration",
                 )
                 .await;
-                Some(active_session)
             }
             SessionWinner::Second => {
+                let active_session = self
+                    .take_active_session(active)
+                    .expect("replacement winner requires an active session");
                 self.link
                     .admission
                     .close("active session lost duplicate arbitration");
                 let _ = active_session.handle.bye(DUPLICATE_SESSION_BYE).await;
+                let carrier = active_session.carrier;
                 let reason = active_session
                     .task
                     .await
                     .unwrap_or_else(|e| CloseReason::Transport {
                         what: format!("session task failed: {e}"),
                     });
-                self.after_session_close(&reason, active_session.carrier)
-                    .await;
-                self.activate_prepared(prepared).await
+                self.after_session_close(&reason, carrier).await;
+                if let Some(session) = self.activate_prepared(prepared).await {
+                    self.install_active_session(active, session);
+                }
             }
         }
     }
@@ -4128,6 +4351,10 @@ impl ConnectionManager {
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
             #[cfg(test)]
             startup_buffered: None,
+            #[cfg(test)]
+            snapshot_send_failures: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
         };
         let task = tokio::spawn(async move {
             let reason = session.run(events).await;
@@ -4328,7 +4555,9 @@ impl ConnectionManager {
                     {
                         Some(raw) => {
                             match self.prepare_and_promote_dormant(dormant_state, raw).await {
-                                DormantTransition::Promoted(session) => *active = Some(session),
+                                DormantTransition::Promoted(session) => {
+                                    self.install_active_session(active, session)
+                                }
                                 DormantTransition::Remain(state) => *dormant = Some(state),
                                 DormantTransition::Cleared | DormantTransition::Shutdown => {}
                             }
@@ -4343,7 +4572,7 @@ impl ConnectionManager {
                     .await
                 {
                     if let Some(prepared) = self.prepare_session(raw).await {
-                        *active = self.admit_prepared(active.take(), prepared).await;
+                        self.admit_prepared(active, prepared).await;
                     }
                 }
             }
@@ -4364,7 +4593,7 @@ impl ConnectionManager {
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
-        if let Some(active) = active.take() {
+        if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
             let _ = active.handle.bye("fed_rdv_snapshot_absent").await;
             let reason = active
@@ -4386,7 +4615,7 @@ impl ConnectionManager {
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
-        if let Some(active) = active.take() {
+        if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
             let _ = active.handle.bye(TOMBSTONE_BYE).await;
             let reason = active
@@ -4401,14 +4630,14 @@ impl ConnectionManager {
 
     async fn close_active_for_shutdown(
         self,
-        active: Option<ActivePeerSession>,
+        mut active: Option<ActivePeerSession>,
         dormant: Option<DormantPeerState>,
     ) {
         self.link.admission.close("peer runtime shutting down");
         if dormant.is_some() {
             self.link.teardown_reachable_close().await;
         }
-        if let Some(active) = active {
+        if let Some(active) = self.take_active_session(&mut active) {
             let carrier = active.carrier;
             let _ = active.handle.bye(SHUTDOWN_BYE).await;
             let reason = active
@@ -4545,6 +4774,10 @@ struct PeerSession {
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
     #[cfg(test)]
     startup_buffered: Option<Arc<Notify>>,
+    #[cfg(test)]
+    snapshot_send_failures: Arc<AtomicU64>,
+    #[cfg(test)]
+    snapshot_send_attempts: Arc<AtomicU64>,
 }
 
 struct EffectStatusLimiter {
@@ -4687,6 +4920,7 @@ impl PeerSession {
 
     async fn run(mut self, mut events: mpsc::Receiver<SessionEvent>) -> CloseReason {
         let startup_barrier = self.startup_barrier.take();
+        let mut catalog_rx = self.shared.catalog_tx.subscribe();
         let peer = self.peer();
         let fingerprint = peer.public_key.fingerprint();
         let close_reason: CloseReason;
@@ -4745,7 +4979,7 @@ impl PeerSession {
         let mut buffered_events = VecDeque::new();
         if let Some(barrier) = startup_barrier {
             if let Some(reason) = self
-                .wait_for_startup_barrier(&mut events, &mut buffered_events, barrier)
+                .wait_for_startup_barrier(&mut events, &mut buffered_events, barrier, &catalog_rx)
                 .await
             {
                 forwarder.shutdown();
@@ -4753,20 +4987,23 @@ impl PeerSession {
             }
         }
 
-        // Initial exposed-catalog snapshot (§7.1).
+        // A newly established peer reads the retained value explicitly because
+        // watch::Receiver::changed does not report values published before subscribe.
         let mut last_sent_generation: Option<u64> = None;
-        if let Err(error) = self.send_snapshot(&mut last_sent_generation).await {
-            log::error!("catalog daemon wire-version incompatibility; refusing to retry: {error}");
-            self.shared.shutdown.cancel();
+        let initial_catalog = catalog_rx.borrow_and_update().clone();
+        if let Some(reason) = self
+            .handle_catalog_value(initial_catalog, &mut last_sent_generation)
+            .await
+        {
             retention.close_reachable_time();
             forwarder.shutdown();
-            return CloseReason::LocalBye {
-                code: INCOMPATIBLE_DAEMON_BYE.to_string(),
-            };
+            return reason;
         }
 
-        let mut catalog_tick = tokio::time::interval(catalog_poll_interval(peer));
-        catalog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut catalog_open = true;
+        let mut prune_tick =
+            tokio::time::interval(Duration::from_millis(peer.keepalive_interval_ms));
+        prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             if let Some(event) = buffered_events.pop_front() {
@@ -4816,15 +5053,32 @@ impl PeerSession {
                     );
                     let _ = self.handle.send(OutboundFrame { header_json: header, body }).await;
                 }
-                // Catalog change detection (generation-compare poll).
-                _ = catalog_tick.tick() => {
-                    if let Err(error) = self.send_snapshot(&mut last_sent_generation).await {
-                        log::error!("catalog daemon wire-version incompatibility; refusing to retry: {error}");
-                        self.shared.shutdown.cancel();
-                        close_reason = CloseReason::LocalBye {
-                            code: INCOMPATIBLE_DAEMON_BYE.to_string(),
-                        };
+                changed = catalog_rx.changed(), if catalog_open => {
+                    let catalog = match changed {
+                        Ok(()) => catalog_rx.borrow_and_update().clone(),
+                        Err(_) => {
+                            // Sender closure is benign. Consume the final retained
+                            // value once, then leave catalog updates disabled while
+                            // the session continues until its own shutdown signal.
+                            catalog_open = false;
+                            catalog_rx.borrow().clone()
+                        }
+                    };
+                    if let Some(reason) = self
+                        .handle_catalog_value(catalog, &mut last_sent_generation)
+                        .await
+                    {
+                        close_reason = reason;
                         break;
+                    }
+                }
+                _ = prune_tick.tick() => {
+                    let catalog = { catalog_rx.borrow().clone() };
+                    match catalog {
+                        Some(Ok(catalog)) if last_sent_generation != Some(catalog.generation) => {
+                            self.send_snapshot(&catalog, &mut last_sent_generation).await;
+                        }
+                        Some(Ok(_)) | Some(Err(_)) | None => {}
                     }
                     retention.prune_due();
                 }
@@ -4841,10 +5095,7 @@ impl PeerSession {
                     break;
                 }
                 () = self.shared.shutdown.cancelled() => {
-                    let _ = self.handle.bye(SHUTDOWN_BYE).await;
-                    close_reason = CloseReason::LocalBye {
-                        code: SHUTDOWN_BYE.to_string(),
-                    };
+                    close_reason = self.shutdown_close_reason(&catalog_rx).await;
                     break;
                 }
             }
@@ -4862,6 +5113,7 @@ impl PeerSession {
         events: &mut mpsc::Receiver<SessionEvent>,
         buffered_events: &mut VecDeque<SessionEvent>,
         mut barrier: StartupBarrier,
+        catalog_rx: &watch::Receiver<CatalogWatchValue>,
     ) -> Option<CloseReason> {
         loop {
             tokio::select! {
@@ -4895,10 +5147,7 @@ impl PeerSession {
                     }
                 },
                 () = self.shared.shutdown.cancelled() => {
-                    let _ = self.handle.bye(SHUTDOWN_BYE).await;
-                    return Some(CloseReason::LocalBye {
-                        code: SHUTDOWN_BYE.to_string(),
-                    });
+                    return Some(self.shutdown_close_reason(catalog_rx).await);
                 }
             }
         }
@@ -4984,24 +5233,52 @@ impl PeerSession {
         }
     }
 
-    /// Build + send the exposed snapshot if the local catalog moved (or
-    /// `force` via `last_sent == None`). The daemon generation gates the
-    /// EXPENSIVE part (diffing our filtered subset); the wire generation is
-    /// our OWN persisted counter (§7.1), independent of the daemon's.
-    async fn send_snapshot(
+    async fn handle_catalog_value(
         &self,
+        catalog: CatalogWatchValue,
         last_sent_generation: &mut Option<u64>,
-    ) -> Result<(), CatalogClientError> {
-        let local = match self.shared.catalog.list().await {
-            Ok(l) => l,
-            Err(error @ CatalogClientError::IncompatibleDaemon(_)) => return Err(error),
-            Err(e) => {
-                log::warn!("catalog.list failed: {e}");
-                return Ok(());
+    ) -> Option<CloseReason> {
+        match catalog {
+            Some(Ok(local)) => {
+                self.send_snapshot(&local, last_sent_generation).await;
+                None
             }
+            Some(Err(terminal)) => {
+                log::error!(
+                    "catalog daemon wire-version incompatibility; refusing to retry: {}",
+                    terminal.message
+                );
+                let _ = self.handle.bye(INCOMPATIBLE_DAEMON_BYE).await;
+                Some(CloseReason::LocalBye {
+                    code: INCOMPATIBLE_DAEMON_BYE.to_string(),
+                })
+            }
+            None => None,
+        }
+    }
+
+    async fn shutdown_close_reason(
+        &self,
+        catalog_rx: &watch::Receiver<CatalogWatchValue>,
+    ) -> CloseReason {
+        let incompatible = matches!(&*catalog_rx.borrow(), Some(Err(_)));
+        let code = if incompatible {
+            INCOMPATIBLE_DAEMON_BYE
+        } else {
+            SHUTDOWN_BYE
         };
+        let _ = self.handle.bye(code).await;
+        CloseReason::LocalBye {
+            code: code.to_string(),
+        }
+    }
+
+    /// Build and send the peer-filtered snapshot for a new daemon generation.
+    /// The wire generation remains independently minted per peer. Failed sends
+    /// deliberately leave the daemon generation stale so the prune tick retries.
+    async fn send_snapshot(&self, local: &LocalCatalog, last_sent_generation: &mut Option<u64>) {
         if *last_sent_generation == Some(local.generation) {
-            return Ok(()); // nothing changed daemon-side
+            return;
         }
 
         let body_value = build_snapshot(
@@ -5014,7 +5291,7 @@ impl PeerSession {
             Ok(g) => g,
             Err(e) => {
                 log::error!("catalog generation mint failed: {e}");
-                return Ok(());
+                return;
             }
         };
         if body.len() as u64 > self.negotiated.peer_max_body_bytes {
@@ -5022,20 +5299,34 @@ impl PeerSession {
                 "exposed snapshot ({} bytes) exceeds peer cap; not sending",
                 body.len()
             );
-            return Ok(());
+            return;
         }
         if self
-            .handle
-            .send(OutboundFrame {
+            .send_catalog_frame(OutboundFrame {
                 header_json: catalog_header(generation),
                 body,
             })
             .await
-            .is_ok()
         {
             *last_sent_generation = Some(local.generation);
         }
-        Ok(())
+    }
+
+    async fn send_catalog_frame(&self, frame: OutboundFrame) -> bool {
+        #[cfg(test)]
+        {
+            self.snapshot_send_attempts.fetch_add(1, Ordering::Relaxed);
+            if self
+                .snapshot_send_failures
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return false;
+            }
+        }
+        self.handle.send(frame).await.is_ok()
     }
 
     async fn on_frame(
@@ -6681,7 +6972,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use crate::store::LedgerMeta;
+    use crate::{store::LedgerMeta, subc::ScriptedCatalogResult};
     use std::{collections::VecDeque, path::PathBuf};
     use tokio::{
         io::{AsyncWriteExt, DuplexStream},
@@ -6691,6 +6982,408 @@ mod tests {
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    fn local_catalog(generation: u64) -> LocalCatalog {
+        LocalCatalog {
+            generation,
+            modules: Vec::new(),
+        }
+    }
+
+    fn catalog_test_shared(
+        label: &str,
+        results: Vec<ScriptedCatalogResult>,
+    ) -> (PathBuf, Arc<Shared>) {
+        let root = temp_dir(label);
+        let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+        let profile = Profile::parse(
+            r#"{
+              "device_key_path": "/tmp/fed-catalog-hub-test.key",
+              "peers": []
+            }"#,
+            keypair.public(),
+        )
+        .unwrap();
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let health = Arc::new(HealthState::default());
+        (
+            root.clone(),
+            Arc::new(Shared {
+                keypair,
+                profile,
+                store,
+                catalog: CatalogClient::scripted(results),
+                catalog_tx: new_catalog_watch(),
+                active_peers: Default::default(),
+                catalog_hub_wake: Default::default(),
+                dispatch: ConsumerDispatchShared::disconnected(),
+                relay_control: None,
+                connection_file: root.join("unused-connection.json"),
+                own_module_id: "fed-catalog-hub-test".to_string(),
+                health,
+                shutdown: CancellationToken::new(),
+                catalog_parse_permits: new_catalog_parse_permits(),
+            }),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_catalog_seed_exhausts_transient_retries_without_fabricating_catalog() {
+        let (root, shared) = catalog_test_shared(
+            "catalog-seed-transient",
+            vec![
+                ScriptedCatalogResult::Transient("first".to_string()),
+                ScriptedCatalogResult::Transient("second".to_string()),
+                ScriptedCatalogResult::Transient("third".to_string()),
+            ],
+        );
+        let seeded = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move { seed_catalog_hub(&shared).await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(CATALOG_SEED_RETRY_DELAY).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(CATALOG_SEED_RETRY_DELAY).await;
+
+        let error = seeded.await.unwrap().unwrap_err();
+        assert!(error.contains("failed after 3 attempts"), "{error}");
+        assert_eq!(shared.catalog.poll_count(), CATALOG_SEED_ATTEMPTS);
+        assert!(shared.catalog_tx.borrow().is_none());
+        assert_eq!(shared.health.snapshot()["last_successful_poll_ms"], 0);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn incompatible_catalog_seed_fails_startup_without_retry() {
+        let (root, shared) = catalog_test_shared(
+            "catalog-seed-incompatible",
+            vec![ScriptedCatalogResult::Incompatible(
+                "wire version mismatch".to_string(),
+            )],
+        );
+
+        let error = seed_catalog_hub(&shared).await.unwrap_err();
+        assert!(error.contains("refusing startup"), "{error}");
+        assert_eq!(shared.catalog.poll_count(), 1);
+        assert!(shared.catalog_tx.borrow().is_none());
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_hub_short_join_retimes_one_poll_and_fans_out_one_generation() {
+        let (root, shared) = catalog_test_shared(
+            "catalog-single-flight",
+            vec![
+                ScriptedCatalogResult::Catalog(local_catalog(1)),
+                ScriptedCatalogResult::Catalog(local_catalog(2)),
+            ],
+        );
+        seed_catalog_hub(&shared).await.unwrap();
+        let mut first_rx = shared.catalog_tx.subscribe();
+        let mut second_rx = shared.catalog_tx.subscribe();
+        assert!(matches!(
+            &*first_rx.borrow_and_update(),
+            Some(Ok(catalog)) if catalog.generation == 1
+        ));
+        assert!(matches!(
+            &*second_rx.borrow_and_update(),
+            Some(Ok(catalog)) if catalog.generation == 1
+        ));
+
+        let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+        tokio::task::yield_now().await;
+        let mut long_peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        long_peer.keepalive_interval_ms = 10_000;
+        shared.register_active_peer(&long_peer);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(shared.catalog.poll_count(), 1);
+
+        let mut short_peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        short_peer.keepalive_interval_ms = 1_000;
+        shared.register_active_peer(&short_peer);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert_eq!(shared.catalog.poll_count(), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        first_rx.changed().await.unwrap();
+        second_rx.changed().await.unwrap();
+
+        assert_eq!(
+            shared.catalog.poll_count(),
+            2,
+            "one hub tick must issue one RPC"
+        );
+        assert!(matches!(
+            &*first_rx.borrow_and_update(),
+            Some(Ok(catalog)) if catalog.generation == 2
+        ));
+        assert!(matches!(
+            &*second_rx.borrow_and_update(),
+            Some(Ok(catalog)) if catalog.generation == 2
+        ));
+        assert_eq!(
+            shared
+                .active_peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            2
+        );
+
+        shared.shutdown.cancel();
+        hub.await.unwrap();
+        drop(first_rx);
+        drop(second_rx);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_success_refreshes_health_and_transient_poll_retains_catalog() {
+        let (root, shared) = catalog_test_shared(
+            "catalog-health-retain",
+            vec![
+                ScriptedCatalogResult::Catalog(local_catalog(4)),
+                ScriptedCatalogResult::Catalog(local_catalog(4)),
+                ScriptedCatalogResult::Transient("temporary control failure".to_string()),
+            ],
+        );
+        seed_catalog_hub(&shared).await.unwrap();
+        shared.health.set_last_successful_poll_ms(1);
+        let mut rx = shared.catalog_tx.subscribe();
+        let _ = rx.borrow_and_update();
+        let mut peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        peer.keepalive_interval_ms = 1_000;
+        shared.register_active_peer(&peer);
+        let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(shared.catalog.poll_count(), 2);
+        assert!(
+            shared.health.snapshot()["last_successful_poll_ms"]
+                .as_u64()
+                .unwrap()
+                > 1,
+            "an unchanged generation is still a successful health poll"
+        );
+        assert!(
+            !rx.has_changed().unwrap(),
+            "unchanged generation must not wake peers"
+        );
+
+        let health_after_success = shared.health.snapshot()["last_successful_poll_ms"]
+            .as_u64()
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(shared.catalog.poll_count(), 3);
+        assert_eq!(
+            shared.health.snapshot()["last_successful_poll_ms"],
+            health_after_success
+        );
+        assert!(matches!(
+            &*shared.catalog_tx.borrow(),
+            Some(Ok(catalog)) if catalog.generation == 4
+        ));
+        assert!(
+            !rx.has_changed().unwrap(),
+            "transient error must retain the watch value"
+        );
+
+        shared.shutdown.cancel();
+        hub.await.unwrap();
+        drop(rx);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn seeded_catalog_is_force_sent_and_failed_entry_send_retries_on_prune_tick() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(local_catalog(7)))));
+        session.snapshot_send_failures.store(1, Ordering::Relaxed);
+        let attempts = Arc::clone(&session.snapshot_send_attempts);
+        let shutdown = session.shared.shutdown.clone();
+        let task = tokio::spawn(session.run(events));
+
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(frame.header, FedHeader::Catalog { .. }));
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            2,
+            "entry send failure must leave the generation stale for prune retry"
+        );
+
+        shutdown.cancel();
+        let reason = task.await.unwrap();
+        assert!(matches!(reason, CloseReason::LocalBye { ref code } if code == SHUTDOWN_BYE));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn hub_terminal_reaches_peer_wire_before_process_shutdown() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session_with_catalog(
+            None,
+            None,
+            CatalogClient::scripted(vec![
+                ScriptedCatalogResult::Catalog(local_catalog(1)),
+                ScriptedCatalogResult::Incompatible("wire version mismatch".to_string()),
+            ]),
+        );
+        seed_catalog_hub(&session.shared).await.unwrap();
+        session
+            .shared
+            .active_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session.peer.public_key.fingerprint(), 1);
+        let shared = Arc::clone(&session.shared);
+        let task = tokio::spawn(session.run(events));
+        assert!(matches!(
+            harness.next_peer_frame(Duration::from_secs(1)).await.header,
+            FedHeader::Catalog { .. }
+        ));
+
+        let (published_tx, published_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let hub = tokio::spawn(run_catalog_hub_loop(
+            Arc::clone(&shared),
+            Some(BeforeIncompatibleCancel {
+                published: published_tx,
+                release: release_rx,
+            }),
+        ));
+        timeout(Duration::from_secs(1), published_rx)
+            .await
+            .expect("hub did not publish terminal")
+            .unwrap();
+        assert!(
+            !shared.shutdown.is_cancelled(),
+            "terminal publication must precede process cancellation"
+        );
+        let bye = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(matches!(
+            bye.header,
+            FedHeader::Bye { ref code, .. } if code == INCOMPATIBLE_DAEMON_BYE
+        ));
+
+        release_tx.send(()).unwrap();
+        hub.await.unwrap();
+        assert!(shared.shutdown.is_cancelled());
+        let reason = task.await.unwrap();
+        assert!(matches!(
+            reason,
+            CloseReason::LocalBye { ref code } if code == INCOMPATIBLE_DAEMON_BYE
+        ));
+        harness.cleanup();
+    }
+
+    fn registry_test_manager(shared: Arc<Shared>) -> ConnectionManager {
+        let peer = Arc::new(peer_for_tombstone_test(
+            DeviceKeypair::generate().unwrap().public(),
+        ));
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        ConnectionManager::new(PeerRuntime {
+            shared,
+            peer,
+            origin: PeerOrigin::StaticProfile,
+            admission: PeerAdmission::new(),
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        })
+    }
+
+    fn active_registry_len(shared: &Shared) -> usize {
+        shared
+            .active_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    async fn finish_test_active(
+        active: ActivePeerSession,
+        peer: tokio::task::JoinHandle<CloseReason>,
+        code: &str,
+    ) {
+        let _ = active.handle.bye(code).await;
+        let _ = active.task.await.unwrap();
+        let _ = peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_registry_tracks_ordinary_dormant_tombstone_replacement_and_shutdown_teardown() {
+        let (root, shared) = catalog_test_shared("active-registry-audit", Vec::new());
+        let mut manager = registry_test_manager(Arc::clone(&shared));
+        let mut active = None;
+
+        let (ordinary, ordinary_peer) = active_tcp_session(1_000).await;
+        manager.install_active_session(&mut active, ordinary);
+        assert_eq!(active_registry_len(&shared), 1);
+        let ordinary = manager.take_active_session(&mut active).unwrap();
+        assert_eq!(active_registry_len(&shared), 0);
+        finish_test_active(ordinary, ordinary_peer, "ordinary_close").await;
+
+        let (mut dormant, dormant_peer) = active_tcp_session(1_000).await;
+        dormant.carrier = CarrierKind::RelayWs;
+        manager.install_active_session(&mut active, dormant);
+        assert_eq!(active_registry_len(&shared), 1);
+        let dormant = manager.take_active_session(&mut active).unwrap();
+        let dormant_state = manager.enter_dormant(dormant.negotiated.clone());
+        assert_eq!(active_registry_len(&shared), 0);
+        finish_test_active(dormant, dormant_peer, "dormant_transition").await;
+        manager
+            .close_active_for_snapshot_withdrawal(&mut active, &mut Some(dormant_state))
+            .await;
+        assert_eq!(active_registry_len(&shared), 0);
+
+        let (tombstoned, tombstoned_peer) = active_tcp_session(1_000).await;
+        manager.install_active_session(&mut active, tombstoned);
+        assert_eq!(active_registry_len(&shared), 1);
+        manager
+            .close_active_for_tombstone(&mut active, &mut None)
+            .await;
+        assert_eq!(active_registry_len(&shared), 0);
+        let _ = tombstoned_peer.await.unwrap();
+
+        let (replaced, replaced_peer) = active_tcp_session(1_000).await;
+        manager.install_active_session(&mut active, replaced);
+        let replaced = manager.take_active_session(&mut active).unwrap();
+        finish_test_active(replaced, replaced_peer, DUPLICATE_SESSION_BYE).await;
+        let (replacement, replacement_peer) = active_tcp_session(1_000).await;
+        manager.install_active_session(&mut active, replacement);
+        assert_eq!(
+            active_registry_len(&shared),
+            1,
+            "replacement must leave exactly its survivor registered"
+        );
+        let replacement = manager.take_active_session(&mut active).unwrap();
+        finish_test_active(replacement, replacement_peer, "replacement_close").await;
+        assert_eq!(active_registry_len(&shared), 0);
+
+        let (shutdown_active, shutdown_peer) = active_tcp_session(1_000).await;
+        manager.install_active_session(&mut active, shutdown_active);
+        assert_eq!(active_registry_len(&shared), 1);
+        manager.close_active_for_shutdown(active, None).await;
+        assert_eq!(active_registry_len(&shared), 0);
+        let _ = shutdown_peer.await.unwrap();
+
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
 
     #[tokio::test]
     async fn mutation_guard_state_is_authority_owned_across_external_close() {
@@ -7161,6 +7854,21 @@ mod tests {
             Arc<ConsumerDispatchShared>,
             Arc<PeerLink>,
         ) {
+            let catalog = CatalogClient::new(&self.root.join("missing-connection.json"));
+            self.peer_session_with_catalog(startup_barrier, startup_buffered, catalog)
+        }
+
+        fn peer_session_with_catalog(
+            &mut self,
+            startup_barrier: Option<StartupBarrier>,
+            startup_buffered: Option<Arc<Notify>>,
+            catalog: CatalogClient,
+        ) -> (
+            PeerSession,
+            mpsc::Receiver<SessionEvent>,
+            Arc<ConsumerDispatchShared>,
+            Arc<PeerLink>,
+        ) {
             let own_keypair = Arc::new(DeviceKeypair::generate().unwrap());
             let raw_profile = format!(
                 r#"{{
@@ -7194,7 +7902,10 @@ mod tests {
                 keypair: own_keypair,
                 profile,
                 store: Arc::clone(&self.store),
-                catalog: CatalogClient::new(&self.root.join("missing-connection.json")),
+                catalog,
+                catalog_tx: new_catalog_watch(),
+                active_peers: Default::default(),
+                catalog_hub_wake: Default::default(),
                 dispatch: Arc::clone(&dispatch),
                 relay_control: None,
                 connection_file: self.root.join("missing-connection.json"),
@@ -7237,6 +7948,8 @@ mod tests {
                 tombstone_token: self.admission.tombstone_token(),
                 effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
                 startup_buffered,
+                snapshot_send_failures: Arc::new(AtomicU64::new(0)),
+                snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
             };
             let events = self
                 .events
@@ -7967,6 +8680,9 @@ mod tests {
             profile,
             store: Arc::clone(&store),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            catalog_tx: new_catalog_watch(),
+            active_peers: Default::default(),
+            catalog_hub_wake: Default::default(),
             dispatch: ConsumerDispatchShared::disconnected(),
             relay_control: None,
             connection_file: root.join("missing-connection.json"),
@@ -9344,6 +10060,9 @@ mod tests {
             profile,
             store: Arc::clone(&store),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            catalog_tx: new_catalog_watch(),
+            active_peers: Default::default(),
+            catalog_hub_wake: Default::default(),
             dispatch: ConsumerDispatchShared::disconnected(),
             relay_control: None,
             connection_file: root.join("missing-connection.json"),
@@ -9691,6 +10410,9 @@ mod tests {
             profile,
             store: Arc::clone(&store),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            catalog_tx: new_catalog_watch(),
+            active_peers: Default::default(),
+            catalog_hub_wake: Default::default(),
             dispatch: ConsumerDispatchShared::disconnected(),
             relay_control: None,
             connection_file: root.join("missing-connection.json"),
@@ -9859,6 +10581,9 @@ mod tests {
             profile,
             store: Arc::clone(&store),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            catalog_tx: new_catalog_watch(),
+            active_peers: Default::default(),
+            catalog_hub_wake: Default::default(),
             dispatch: ConsumerDispatchShared::disconnected(),
             relay_control: None,
             connection_file: root.join("missing-connection.json"),

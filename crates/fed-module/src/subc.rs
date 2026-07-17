@@ -37,6 +37,21 @@ pub struct CatalogClient {
     connection_file_path: std::path::PathBuf,
     stream: Mutex<Option<TcpStream>>,
     next_corr: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    scripted: Option<ScriptedCatalog>,
+}
+
+#[cfg(test)]
+pub(crate) enum ScriptedCatalogResult {
+    Catalog(LocalCatalog),
+    Transient(String),
+    Incompatible(String),
+}
+
+#[cfg(test)]
+struct ScriptedCatalog {
+    results: std::sync::Mutex<std::collections::VecDeque<ScriptedCatalogResult>>,
+    poll_count: std::sync::atomic::AtomicUsize,
 }
 
 /// One `catalog.list` result: the daemon's own generation counter plus the
@@ -53,7 +68,34 @@ impl CatalogClient {
             connection_file_path: connection_file_path.to_path_buf(),
             stream: Mutex::new(None),
             next_corr: std::sync::atomic::AtomicU64::new(1),
+            #[cfg(test)]
+            scripted: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scripted(results: Vec<ScriptedCatalogResult>) -> Self {
+        Self {
+            connection_file_path: std::path::PathBuf::new(),
+            stream: Mutex::new(None),
+            next_corr: std::sync::atomic::AtomicU64::new(1),
+            scripted: Some(ScriptedCatalog {
+                results: std::sync::Mutex::new(results.into()),
+                poll_count: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_count(&self) -> usize {
+        self.scripted
+            .as_ref()
+            .map(|scripted| {
+                scripted
+                    .poll_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0)
     }
 
     /// `catalog.list` → generation + modules with any federatable surface.
@@ -63,6 +105,25 @@ impl CatalogClient {
     /// dropped here: re-exporting a re-export would loop catalogs between
     /// peers, and §7.1 forbids `:` in snapshot module ids anyway.
     pub async fn list(&self) -> Result<LocalCatalog, CatalogClientError> {
+        #[cfg(test)]
+        if let Some(scripted) = self.scripted.as_ref() {
+            scripted
+                .poll_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let result = scripted
+                .results
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front()
+                .expect("scripted catalog client exhausted");
+            return match result {
+                ScriptedCatalogResult::Catalog(catalog) => Ok(catalog),
+                ScriptedCatalogResult::Transient(message) => Err(CatalogClientError::Io(message)),
+                ScriptedCatalogResult::Incompatible(message) => {
+                    Err(CatalogClientError::IncompatibleDaemon(message))
+                }
+            };
+        }
         self.list_with_timeout(CONTROL_TIMEOUT).await
     }
 
