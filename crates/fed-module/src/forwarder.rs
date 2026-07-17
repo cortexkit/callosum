@@ -12,7 +12,7 @@
 //! no semantics.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
@@ -203,6 +203,7 @@ pub struct RingAdmission {
 
 struct EffectState {
     settled: VecDeque<EffectRef>,
+    settled_members: HashSet<EffectRef>,
 }
 
 impl RingAdmission {
@@ -210,6 +211,7 @@ impl RingAdmission {
         Self {
             settled: StdMutex::new(EffectState {
                 settled: VecDeque::with_capacity(SETTLED_RING),
+                settled_members: HashSet::with_capacity(SETTLED_RING),
             }),
         }
     }
@@ -237,19 +239,28 @@ impl EffectAdmission for RingAdmission {
         self.settled
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .settled
+            .settled_members
             .contains(effect)
     }
 
     fn settle_pure(&self, effect: &EffectRef) {
         let mut state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
-        if state.settled.contains(effect) {
+        if !state.settled_members.insert(effect.clone()) {
             return;
         }
         if state.settled.len() == SETTLED_RING {
-            state.settled.pop_front();
+            let evicted = state
+                .settled
+                .pop_front()
+                .expect("full settled-effect ring must have an oldest entry");
+            let removed = state.settled_members.remove(&evicted);
+            debug_assert!(
+                removed,
+                "settled-effect membership must track FIFO eviction"
+            );
         }
         state.settled.push_back(effect.clone());
+        debug_assert_eq!(state.settled_members.len(), state.settled.len());
     }
 
     fn settle(
@@ -2408,6 +2419,90 @@ mod tests {
         assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
         assert_eq!(store.verify_audit_chain().unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ring_admission_membership_matches_fifo_model_after_eviction() {
+        let admission = RingAdmission::new();
+        let mut reference = VecDeque::with_capacity(SETTLED_RING);
+        let total = SETTLED_RING + 32;
+
+        for seq in 0..total {
+            let current = effect(seq as u64);
+            admission.settle_pure(&current);
+            if reference.len() == SETTLED_RING {
+                reference.pop_front();
+            }
+            reference.push_back(current.clone());
+
+            assert!(admission.pure_is_settled(&current));
+            let state = admission
+                .settled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(state.settled, reference);
+            assert_eq!(state.settled_members.len(), state.settled.len());
+        }
+
+        for seq in 0..total {
+            let candidate = effect(seq as u64);
+            assert_eq!(
+                admission.pure_is_settled(&candidate),
+                reference.contains(&candidate),
+                "membership diverged for effect sequence {seq}"
+            );
+        }
+
+        assert_eq!(
+            admission.admit(
+                "fp",
+                &CallMeta {
+                    effect: effect(0),
+                    mutating: Some(false),
+                    confirmed_watermark: None,
+                },
+            ),
+            AdmissionDecision::Admit,
+            "the oldest evicted effect must become admissible again"
+        );
+        assert!(matches!(
+            admission.admit(
+                "fp",
+                &CallMeta {
+                    effect: effect((total - 1) as u64),
+                    mutating: Some(false),
+                    confirmed_watermark: None,
+                },
+            ),
+            AdmissionDecision::Refuse {
+                code: "fed_duplicate_effect",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ring_admission_duplicate_settle_does_not_double_insert() {
+        let admission = RingAdmission::new();
+        let settled = effect(7);
+        admission.settle_pure(&settled);
+        let before = {
+            let state = admission
+                .settled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.settled.clone(), state.settled_members.clone())
+        };
+
+        admission.settle_pure(&settled);
+
+        let state = admission
+            .settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(state.settled, before.0);
+        assert_eq!(state.settled_members, before.1);
+        assert_eq!(state.settled_members.len(), state.settled.len());
     }
 
     #[tokio::test]
