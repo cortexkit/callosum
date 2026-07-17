@@ -972,6 +972,27 @@ mod tests {
     }
 
     #[test]
+    fn one_byte_body_drip_does_not_reserve_the_declared_length() {
+        // The declared body length is attacker-controlled (up to the cap), so
+        // capacity must follow bytes that actually arrived. Reserving the full
+        // declaration on the first byte would let a peer hold megabytes of
+        // capacity per session with a single dripped byte.
+        let header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
+        let body = vec![b'x'; 1024 * 1024];
+        let wire = encode_frame(header, &body);
+        let body_start = 4 + header.len() + 4;
+        let mut assembler = FrameAssembler::new(body.len());
+
+        assert!(feed_all(&mut assembler, &wire[..body_start + 1]).is_empty());
+        assert_eq!(assembler.buffered_len(), 1);
+        assert!(
+            assembler.body_buf.capacity() < 4096,
+            "one dripped byte reserved {} bytes of the 1 MiB declaration",
+            assembler.body_buf.capacity()
+        );
+    }
+
+    #[test]
     fn header_capacity_is_reused_between_frames() {
         let first_header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
         let second_header = br#"{"type":"keepalive"}"#;
