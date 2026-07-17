@@ -553,6 +553,8 @@ pub struct RendezvousRuntime {
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
+    #[cfg(test)]
+    before_candidate_refresh: Arc<StdMutex<Option<OneShotTestHook>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,6 +693,8 @@ impl RendezvousRuntime {
             peers: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            before_candidate_refresh: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -706,6 +710,26 @@ impl RendezvousRuntime {
     fn run_before_peer_insert_hook(&self) {
         let hook = self
             .before_peer_insert
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_candidate_refresh_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_candidate_refresh
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_candidate_refresh_hook(&self) {
+        let hook = self
+            .before_candidate_refresh
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
@@ -796,6 +820,24 @@ impl RendezvousRuntime {
                 pubkey.fingerprint()
             );
         }
+        self.notify_registry_row_with_pubkey(row, pubkey).await;
+    }
+
+    pub(crate) async fn notify_registry_row(&self, row: &RegistryRow) {
+        let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
+            log::warn!(
+                "rendezvous registry row with invalid X25519 key ignored: {}",
+                row.x25519_pubkey_hex
+            );
+            return;
+        };
+        if pubkey == self.shared.keypair.public() {
+            return;
+        }
+        self.notify_registry_row_with_pubkey(row, pubkey).await;
+    }
+
+    async fn notify_registry_row_with_pubkey(&self, row: &RegistryRow, pubkey: PublicKey) {
         let existing_control = self
             .peers
             .lock()
@@ -807,6 +849,8 @@ impl RendezvousRuntime {
             // discovered earlier). Wake it so it re-reads the candidates we just
             // persisted — otherwise a peer that started with no dialable
             // candidate stays parked in `awaiting_dial` forever.
+            #[cfg(test)]
+            self.run_before_candidate_refresh_hook();
             control.send(PeerControl::CandidatesRefreshed).await;
             return;
         }
@@ -818,18 +862,36 @@ impl RendezvousRuntime {
     /// Reconcile a verified registry snapshot as authoritative account state.
     /// Candidate rows are session-state overlays, so absence withdraws them even
     /// when the corresponding static profile peer remains configured locally.
-    pub async fn apply_registry_snapshot(&self, rows: &[RegistryRow]) {
-        let present = rows
+    pub async fn apply_registry_snapshot(&self, rows: &[RegistryRow]) -> bool {
+        let parsed = rows
             .iter()
-            .filter_map(|row| PublicKey::from_hex(&row.x25519_pubkey_hex).ok())
+            .filter_map(|row| {
+                PublicKey::from_hex(&row.x25519_pubkey_hex)
+                    .ok()
+                    .map(|pubkey| (pubkey, row))
+            })
+            .collect::<Vec<_>>();
+        let present = parsed
+            .iter()
+            .map(|(pubkey, _)| *pubkey)
             .collect::<HashSet<_>>();
-        if let Err(error) = self
+        let present_rows = present.iter().copied().collect::<Vec<_>>();
+        let candidate_rows = parsed
+            .iter()
+            .filter(|(pubkey, _)| *pubkey != self.shared.keypair.public())
+            .map(|(pubkey, row)| (*pubkey, row.candidates.as_slice()))
+            .collect::<Vec<_>>();
+        let persisted = match self
             .shared
             .store
-            .rdv_purge_candidates_absent_from(&present.iter().copied().collect::<Vec<_>>())
+            .rdv_apply_registry_snapshot(&candidate_rows, &present_rows)
         {
-            log::warn!("could not purge absent rendezvous candidates: {error}");
-        }
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("could not persist rendezvous registry snapshot: {error}");
+                false
+            }
+        };
 
         let withdrawals = {
             let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
@@ -857,6 +919,7 @@ impl RendezvousRuntime {
             );
             control.send(PeerControl::SnapshotWithdrawn).await;
         }
+        persisted
     }
 
     pub async fn apply_live_candidates(&self, pubkey: PublicKey, candidates: Vec<Candidate>) {

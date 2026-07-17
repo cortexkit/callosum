@@ -17,12 +17,7 @@
 //! - **serving dedup ledger** (fed-wire §8.8): per-origin metadata plus one
 //!   durable row per admitted mutating effect on the serving side.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    fmt,
-    path::Path,
-    sync::Mutex,
-};
+use std::{collections::BTreeSet, fmt, path::Path, sync::Mutex};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -668,41 +663,29 @@ impl FedStore {
         peer_pubkey: PublicKey,
         candidates: &[Candidate],
     ) -> Result<(), StoreError> {
-        let peer_hex = peer_pubkey.to_hex();
-        let received_at_ms = now_unix_ms();
-        let mut deduped = HashMap::<String, (String, u64)>::new();
-        for candidate in candidates {
-            let candidate_json = serde_json::to_string(candidate)
-                .map_err(|e| StoreError::Backend(format!("candidate serialization: {e}")))?;
-            let generation = candidate.generation.as_str().parse::<u64>().map_err(|e| {
-                StoreError::Backend(format!("candidate generation is not decimal: {e}"))
-            })?;
-            let key = candidate_key(candidate);
-            if deduped
-                .get(&key)
-                .is_none_or(|(_, previous)| generation >= *previous)
-            {
-                deduped.insert(key, (candidate_json, generation));
-            }
-        }
+        let row = prepare_candidate_row(peer_pubkey, candidates)?;
+        with_write_transaction(self, |tx| replace_candidate_row(tx, &row))
+    }
+
+    /// Atomically replace candidate overlays from one authoritative registry snapshot.
+    ///
+    /// `authoritative_present` includes every valid registry row, while `rows`
+    /// contains only peers whose candidate overlays should be persisted. Keeping
+    /// these lists separate lets the local device remain present without storing
+    /// its own candidates.
+    pub fn rdv_apply_registry_snapshot(
+        &self,
+        rows: &[(PublicKey, &[Candidate])],
+        authoritative_present: &[PublicKey],
+    ) -> Result<(), StoreError> {
+        let rows = rows
+            .iter()
+            .map(|(peer, candidates)| prepare_candidate_row(*peer, candidates))
+            .collect::<Result<Vec<_>, _>>()?;
         with_write_transaction(self, |tx| {
-            tx.execute(
-                "DELETE FROM rdv_candidates WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer_hex],
-            )?;
-            for (candidate_key, (candidate_json, _)) in &deduped {
-                tx.execute(
-                    "INSERT INTO rdv_candidates
-                     (peer_pubkey_hex, candidate_key, candidate_json, updated_ms, received_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![
-                        peer_hex,
-                        candidate_key,
-                        candidate_json,
-                        received_at_ms as i64,
-                        received_at_ms as i64
-                    ],
-                )?;
+            purge_candidates_absent_from(tx, authoritative_present)?;
+            for row in &rows {
+                replace_candidate_row(tx, row)?;
             }
             Ok(())
         })
@@ -715,23 +698,8 @@ impl FedStore {
         &self,
         present: &[PublicKey],
     ) -> Result<(), StoreError> {
-        self.store.with_conn(|conn| {
-            if present.is_empty() {
-                conn.execute("DELETE FROM rdv_candidates", [])?;
-                return Ok(());
-            }
-            let placeholders = std::iter::repeat_n("?", present.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql =
-                format!("DELETE FROM rdv_candidates WHERE peer_pubkey_hex NOT IN ({placeholders})");
-            let values = present
-                .iter()
-                .map(|pubkey| rusqlite::types::Value::Text(pubkey.to_hex()))
-                .collect::<Vec<_>>();
-            conn.execute(&sql, rusqlite::params_from_iter(values))?;
-            Ok(())
-        })
+        self.store
+            .with_conn(|conn| purge_candidates_absent_from(conn, present))
     }
 
     /// Load the locally persisted rendezvous candidate overlay for one peer.
@@ -2931,6 +2899,89 @@ fn candidate_key(candidate: &Candidate) -> String {
     )
 }
 
+struct PreparedCandidateRow {
+    peer_hex: String,
+    received_at_ms: u64,
+    candidates: Vec<(String, String)>,
+}
+
+fn prepare_candidate_row(
+    peer: PublicKey,
+    candidates: &[Candidate],
+) -> Result<PreparedCandidateRow, StoreError> {
+    let candidates = candidates
+        .iter()
+        .map(|candidate| {
+            candidate.generation.as_str().parse::<u64>().map_err(|e| {
+                StoreError::Backend(format!("candidate generation is not decimal: {e}"))
+            })?;
+            let candidate_json = serde_json::to_string(candidate)
+                .map_err(|e| StoreError::Backend(format!("candidate serialization: {e}")))?;
+            Ok((candidate_key(candidate), candidate_json))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    Ok(PreparedCandidateRow {
+        peer_hex: peer.to_hex(),
+        received_at_ms: now_unix_ms(),
+        candidates,
+    })
+}
+
+fn replace_candidate_row(
+    conn: &rusqlite::Connection,
+    row: &PreparedCandidateRow,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM rdv_candidates WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![row.peer_hex],
+    )?;
+    for (candidate_key, candidate_json) in &row.candidates {
+        conn.execute(
+            "INSERT INTO rdv_candidates
+             (peer_pubkey_hex, candidate_key, candidate_json, updated_ms, received_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(peer_pubkey_hex, candidate_key) DO UPDATE SET
+                 candidate_json = excluded.candidate_json,
+                 updated_ms = excluded.updated_ms,
+                 received_at_ms = excluded.received_at_ms
+             WHERE length(json_extract(excluded.candidate_json, '$.generation'))
+                       > length(json_extract(rdv_candidates.candidate_json, '$.generation'))
+                OR (length(json_extract(excluded.candidate_json, '$.generation'))
+                       = length(json_extract(rdv_candidates.candidate_json, '$.generation'))
+                    AND json_extract(excluded.candidate_json, '$.generation')
+                       >= json_extract(rdv_candidates.candidate_json, '$.generation'))",
+            rusqlite::params![
+                row.peer_hex,
+                candidate_key,
+                candidate_json,
+                row.received_at_ms as i64,
+                row.received_at_ms as i64
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn purge_candidates_absent_from(
+    conn: &rusqlite::Connection,
+    present: &[PublicKey],
+) -> rusqlite::Result<()> {
+    if present.is_empty() {
+        conn.execute("DELETE FROM rdv_candidates", [])?;
+        return Ok(());
+    }
+    let placeholders = std::iter::repeat_n("?", present.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("DELETE FROM rdv_candidates WHERE peer_pubkey_hex NOT IN ({placeholders})");
+    let values = present
+        .iter()
+        .map(|pubkey| rusqlite::types::Value::Text(pubkey.to_hex()))
+        .collect::<Vec<_>>();
+    conn.execute(&sql, rusqlite::params_from_iter(values))?;
+    Ok(())
+}
+
 fn send_log_get_conn(
     conn: &rusqlite::Connection,
     effect: &EffectRef,
@@ -3142,6 +3193,17 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn rdv_candidate(addr: &str, generation: u64, observed_at_ms: u64) -> Candidate {
+        Candidate {
+            kind: fed_core::rdv::CandidateKind::Public,
+            provenance: fed_core::rdv::CandidateProvenance::Observed,
+            addr: Some(addr.to_string()),
+            generation: fed_core::rdv::DecimalString::from(generation),
+            observed_at_ms: fed_core::rdv::DecimalString::from(observed_at_ms),
+            expires_at_ms: fed_core::rdv::DecimalString::new("4102444800000").unwrap(),
+        }
     }
 
     fn age_ledger_wall_clock(store: &FedStore, peer_fp: &str, effect: &EffectRef, age_ms: u64) {
@@ -4495,6 +4557,118 @@ mod tests {
         assert_eq!(store.rdv_candidates_with_timing(peer).unwrap().len(), 1);
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rdv_bulk_snapshot_matches_serial_replacement_and_authoritative_purge() {
+        let serial_dir = temp_dir("rdv-snapshot-serial");
+        let bulk_dir = temp_dir("rdv-snapshot-bulk");
+        let serial = FedStore::open(&descriptor(&serial_dir)).unwrap();
+        let bulk = FedStore::open(&descriptor(&bulk_dir)).unwrap();
+        let new_peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let updated_peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let stale_peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let absent_peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+
+        let seed = rdv_candidate("192.0.2.1:7841", 1, 1000);
+        for store in [&serial, &bulk] {
+            for peer in [updated_peer, stale_peer, absent_peer] {
+                store
+                    .rdv_upsert_candidates(peer, std::slice::from_ref(&seed))
+                    .unwrap();
+            }
+        }
+
+        let snapshot_candidates = vec![
+            vec![rdv_candidate("192.0.2.2:7841", 1, 2000)],
+            vec![rdv_candidate("192.0.2.3:7841", 2, 2000)],
+            vec![
+                rdv_candidate("192.0.2.4:7841", 9, 2000),
+                rdv_candidate("192.0.2.4:7841", 3, 3000),
+            ],
+        ];
+        let present = vec![new_peer, updated_peer, stale_peer];
+        let rows = present
+            .iter()
+            .zip(&snapshot_candidates)
+            .map(|(peer, candidates)| (*peer, candidates.as_slice()))
+            .collect::<Vec<_>>();
+
+        serial.rdv_purge_candidates_absent_from(&present).unwrap();
+        for (peer, candidates) in &rows {
+            serial.rdv_upsert_candidates(*peer, candidates).unwrap();
+        }
+        bulk.rdv_apply_registry_snapshot(&rows, &present).unwrap();
+
+        for peer in [new_peer, updated_peer, stale_peer, absent_peer] {
+            assert_eq!(
+                bulk.rdv_candidates(peer).unwrap(),
+                serial.rdv_candidates(peer).unwrap(),
+                "bulk snapshot state differs for {}",
+                peer.fingerprint()
+            );
+        }
+        assert_eq!(
+            bulk.rdv_candidates(stale_peer).unwrap(),
+            vec![snapshot_candidates[2][0].clone()],
+            "a stale duplicate must not replace the newest candidate generation"
+        );
+        assert!(bulk.rdv_candidates(absent_peer).unwrap().is_empty());
+        assert!(!bulk.rdv_is_tombstoned(absent_peer).unwrap());
+
+        drop(serial);
+        drop(bulk);
+        std::fs::remove_dir_all(serial_dir).ok();
+        std::fs::remove_dir_all(bulk_dir).ok();
+    }
+
+    #[test]
+    fn rdv_bulk_snapshot_uses_one_durable_transaction() {
+        let dir = temp_dir("rdv-snapshot-one-commit");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peers = (0..5)
+            .map(|_| {
+                fed_core::identity::DeviceKeypair::generate()
+                    .unwrap()
+                    .public()
+            })
+            .collect::<Vec<_>>();
+        let candidates = (0..5)
+            .map(|index| {
+                vec![rdv_candidate(
+                    &format!("192.0.2.{}:7841", index + 10),
+                    1,
+                    1000,
+                )]
+            })
+            .collect::<Vec<_>>();
+        let rows = peers
+            .iter()
+            .zip(&candidates)
+            .map(|(peer, candidates)| (*peer, candidates.as_slice()))
+            .collect::<Vec<_>>();
+        let commits_before = store.durable_transaction_commit_count();
+
+        store.rdv_apply_registry_snapshot(&rows, &peers).unwrap();
+
+        assert_eq!(
+            store.durable_transaction_commit_count() - commits_before,
+            1,
+            "one registry snapshot must have one durable transaction boundary"
+        );
+        for (peer, candidates) in rows {
+            assert_eq!(store.rdv_candidates(peer).unwrap(), candidates);
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
