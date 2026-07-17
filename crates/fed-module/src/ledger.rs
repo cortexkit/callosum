@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     forwarder::{
-        AdmissionDecision, EffectAdmission, InboundCall, RingAdmission, TypedAdmissionResult,
+        AdmissionDecision, CallMeta, EffectAdmission, RingAdmission, TypedAdmissionResult,
     },
     store::{FedStore, LedgerAdmitDecision, LedgerAnswer, LedgerRetentionResult},
 };
@@ -231,7 +231,7 @@ impl LedgerAdmission {
         self
     }
 
-    fn admit_pure(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+    fn admit_pure(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
         match self.store.ledger_lookup(peer_fp, &call.effect) {
             Ok(LedgerAnswer::Recorded { kind, body }) => match recorded_kind(&kind) {
                 Some(kind) => AdmissionDecision::ReplayRecorded { kind, body },
@@ -262,14 +262,14 @@ impl LedgerAdmission {
 }
 
 impl EffectAdmission for LedgerAdmission {
-    fn admit(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+    fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
         self.admit_pure(peer_fp, call)
     }
 
     fn admit_ledgered(
         &self,
         peer_fp: &str,
-        call: &InboundCall,
+        call: &CallMeta,
         reservation_bytes: u64,
         try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<TypedAdmissionResult, String> {
@@ -345,7 +345,7 @@ impl EffectAdmission for LedgerAdmission {
     fn settle(
         &self,
         peer_fp: &str,
-        call: &InboundCall,
+        call: &CallMeta,
         outcome_kind: &str,
         body: &[u8],
     ) -> Result<(), String> {
