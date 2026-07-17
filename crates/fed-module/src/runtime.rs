@@ -1424,13 +1424,25 @@ struct DirectCandidate {
     addr: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct LiveOffer {
+    candidate: Candidate,
+    /// Live-offer freshness is measured from local receipt; replacement offers
+    /// get a new anchor, but refreshing the dial plan never re-stamps it.
+    received_at_ms: u64,
+}
+
 #[derive(Debug, Default)]
 struct CandidateSet {
     direct: Vec<DirectCandidate>,
 }
 
 impl CandidateSet {
-    fn refresh(shared: &Shared, peer: &Peer, live_offers: &[Candidate]) -> Self {
+    fn refresh(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
+        Self::refresh_at(shared, peer, live_offers, unix_now_ms())
+    }
+
+    fn refresh_at(shared: &Shared, peer: &Peer, live_offers: &[LiveOffer], now_ms: u64) -> Self {
         let mut set = Self::default();
         if let Some(address) = &peer.address {
             set.direct.push(DirectCandidate {
@@ -1449,6 +1461,7 @@ impl CandidateSet {
                         peer.verified,
                         CandidateSource::PersistedDiscovery,
                         received_at_ms,
+                        now_ms,
                     ));
                 }
             }
@@ -1458,12 +1471,15 @@ impl CandidateSet {
             ),
         }
 
-        set.direct.extend(rendezvous_direct_candidates(
-            live_offers,
-            peer.verified,
-            CandidateSource::LiveOffer,
-            unix_now_ms(),
-        ));
+        set.direct.extend(live_offers.iter().flat_map(|offer| {
+            rendezvous_direct_candidates(
+                std::slice::from_ref(&offer.candidate),
+                peer.verified,
+                CandidateSource::LiveOffer,
+                offer.received_at_ms,
+                now_ms,
+            )
+        }));
         set
     }
 }
@@ -1515,7 +1531,7 @@ fn filter_dialable_candidates(
     candidates
 }
 
-fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64) -> bool {
+fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64, now_ms: u64) -> bool {
     let Ok(observed_at_ms) = candidate.observed_at_ms.as_str().parse::<u64>() else {
         return false;
     };
@@ -1523,7 +1539,7 @@ fn candidate_is_fresh(candidate: &Candidate, received_at_ms: u64) -> bool {
         return false;
     };
     let lifetime_ms = expires_at_ms.saturating_sub(observed_at_ms);
-    unix_now_ms().saturating_sub(received_at_ms) < lifetime_ms
+    now_ms.saturating_sub(received_at_ms) < lifetime_ms
 }
 
 fn rendezvous_direct_candidates(
@@ -1531,13 +1547,14 @@ fn rendezvous_direct_candidates(
     peer_verified: bool,
     source: CandidateSource,
     received_at_ms: u64,
+    now_ms: u64,
 ) -> Vec<DirectCandidate> {
     // Wire timestamps use server wall-clock time. The local receipt timestamp is
     // the persisted anchor; comparing elapsed wall time against the server's
     // expires_at-observed_at lifetime avoids trusting a skewed local clock.
     let fresh = candidates
         .iter()
-        .filter(|candidate| candidate_is_fresh(candidate, received_at_ms))
+        .filter(|candidate| candidate_is_fresh(candidate, received_at_ms, now_ms))
         .cloned()
         .collect::<Vec<_>>();
     let plan = DialPlan::new(
@@ -3305,7 +3322,7 @@ struct ConnectionManager {
     runtime: PeerRuntime,
     link: Arc<PeerLink>,
     backoff: Duration,
-    live_offers: Vec<Candidate>,
+    live_offers: Vec<LiveOffer>,
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
     withdrawn: bool,
@@ -4555,7 +4572,14 @@ impl ConnectionManager {
     ) {
         match command {
             PeerControl::LiveCandidates(candidates) => {
-                self.live_offers = candidates;
+                let received_at_ms = unix_now_ms();
+                self.live_offers = candidates
+                    .into_iter()
+                    .map(|candidate| LiveOffer {
+                        candidate,
+                        received_at_ms,
+                    })
+                    .collect();
                 self.backoff = DIAL_BACKOFF_INITIAL;
             }
             PeerControl::CandidatesRefreshed => {
@@ -9609,12 +9633,57 @@ mod tests {
             true,
             CandidateSource::LiveOffer,
             now.saturating_sub(20_000),
+            now,
         );
         assert!(planned.is_empty());
     }
 
+    #[tokio::test]
+    async fn live_offer_expiry_survives_repeated_candidate_refreshes() {
+        let (root, shared) = catalog_test_shared("live-offer-expiry", vec![]);
+        let mut manager = registry_test_manager(shared);
+        let candidate = Candidate {
+            kind: CandidateKind::Public,
+            provenance: CandidateProvenance::Observed,
+            addr: Some("8.8.8.10:7841".to_string()),
+            generation: DecimalString::new("1").unwrap(),
+            observed_at_ms: DecimalString::new("1000").unwrap(),
+            expires_at_ms: DecimalString::new("1040").unwrap(),
+        };
+        let mut active = None;
+        let mut dormant = None;
+        manager
+            .apply_control(
+                PeerControl::LiveCandidates(vec![candidate]),
+                &mut active,
+                &mut dormant,
+            )
+            .await;
+
+        let received_at_ms = manager.live_offers[0].received_at_ms;
+        let first_refresh = CandidateSet::refresh_at(
+            &manager.runtime.shared,
+            manager.peer(),
+            &manager.live_offers,
+            received_at_ms,
+        );
+        assert_eq!(manager.dialable_candidates(&first_refresh).len(), 1);
+
+        let second_refresh = CandidateSet::refresh_at(
+            &manager.runtime.shared,
+            manager.peer(),
+            &manager.live_offers,
+            received_at_ms + 41,
+        );
+        assert!(manager.dialable_candidates(&second_refresh).is_empty());
+
+        manager.runtime.shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[test]
     fn relay_candidate_without_addr_survives_plan_and_order_gate() {
+        let now = unix_now_ms();
         let candidate = Candidate {
             kind: CandidateKind::Relay,
             provenance: CandidateProvenance::Observed,
@@ -9623,12 +9692,8 @@ mod tests {
             observed_at_ms: DecimalString::new("1700000000000").unwrap(),
             expires_at_ms: DecimalString::new("4102444800000").unwrap(),
         };
-        let planned = rendezvous_direct_candidates(
-            &[candidate],
-            true,
-            CandidateSource::LiveOffer,
-            unix_now_ms(),
-        );
+        let planned =
+            rendezvous_direct_candidates(&[candidate], true, CandidateSource::LiveOffer, now, now);
         assert_eq!(planned.len(), 1);
         assert_eq!(
             planned[0].kind,
