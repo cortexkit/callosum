@@ -269,9 +269,12 @@ async fn run_module() -> Result<(), String> {
     );
     let _rendezvous_runtime = rendezvous_runtime;
 
-    // The module normally lives until the daemon closes registration. A hub
-    // terminal also ends the process after peers have observed the retained
-    // incompatible marker and selected the distinct wire bye code.
+    // Two ways this process ends: the daemon closes the registration
+    // connection (normal supervision), or the catalog poller finds the daemon
+    // wire-incompatible and cancels the shutdown token. In the second case the
+    // poller publishes the incompatibility to every peer session first, so
+    // peers close their WAN sessions with the incompatible-daemon bye code
+    // rather than the generic shutdown code.
     let result = tokio::select! {
         served = serve_task => match served {
             Ok(Ok(())) => Ok(()),
