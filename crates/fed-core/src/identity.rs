@@ -349,6 +349,8 @@ struct KeyFile {
 }
 
 fn check_permissions(path: &Path) -> Result<(), IdentityError> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

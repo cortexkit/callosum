@@ -1115,6 +1115,8 @@ pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Resul
 }
 
 fn check_secret_file_permissions(path: &Path) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -567,8 +567,10 @@ pub fn encode_frame(header_json: &[u8], body: &[u8]) -> Vec<u8> {
 pub struct FrameAssembler {
     max_body_bytes: usize,
     state: AssemblerState,
-    /// Bytes buffered toward the incomplete frame (assembly-budget input, §9).
-    buffered: Vec<u8>,
+    length_buf: [u8; 4],
+    length_filled: usize,
+    header_buf: Vec<u8>,
+    body_buf: Vec<u8>,
 }
 
 enum AssemblerState {
@@ -589,19 +591,26 @@ impl FrameAssembler {
         Self {
             max_body_bytes,
             state: AssemblerState::HeaderLen,
-            buffered: Vec::new(),
+            length_buf: [0; 4],
+            length_filled: 0,
+            header_buf: Vec::new(),
+            body_buf: Vec::new(),
         }
     }
 
     /// True while a frame is partially assembled (drives the caller's §9
     /// assembly-timeout clock).
     pub fn in_progress(&self) -> bool {
-        !self.buffered.is_empty() || !matches!(self.state, AssemblerState::HeaderLen)
+        self.length_filled != 0 || !matches!(self.state, AssemblerState::HeaderLen)
     }
 
     /// Bytes currently buffered toward an incomplete frame (§9 buffer cap).
     pub fn buffered_len(&self) -> usize {
-        self.buffered.len()
+        match &self.state {
+            AssemblerState::HeaderLen | AssemblerState::BodyLen { .. } => self.length_filled,
+            AssemblerState::Header { .. } => self.header_buf.len(),
+            AssemblerState::Body { .. } => self.body_buf.len(),
+        }
     }
 
     /// Consume decrypted stream bytes, returning completed frames in order.
@@ -609,22 +618,35 @@ impl FrameAssembler {
         let mut frames = Vec::new();
         while !bytes.is_empty() {
             let needed = self.needed();
-            let take = needed.saturating_sub(self.buffered.len()).min(bytes.len());
+            let take = needed.saturating_sub(self.buffered_len()).min(bytes.len());
             let (chunk, rest) = bytes.split_at(take);
-            self.buffered.extend_from_slice(chunk);
+            match &self.state {
+                AssemblerState::HeaderLen | AssemblerState::BodyLen { .. } => {
+                    let end = self.length_filled + chunk.len();
+                    self.length_buf[self.length_filled..end].copy_from_slice(chunk);
+                    self.length_filled = end;
+                }
+                AssemblerState::Header { header_len } => {
+                    reserve_for_received(&mut self.header_buf, *header_len, chunk.len());
+                    self.header_buf.extend_from_slice(chunk);
+                }
+                AssemblerState::Body { body_len, .. } => {
+                    reserve_for_received(&mut self.body_buf, *body_len, chunk.len());
+                    self.body_buf.extend_from_slice(chunk);
+                }
+            }
             bytes = rest;
 
-            if self.buffered.len() < needed {
+            if self.buffered_len() < needed {
                 debug_assert!(bytes.is_empty());
                 break;
             }
 
             // A segment completed: advance the state machine.
-            let segment = std::mem::take(&mut self.buffered);
             match std::mem::replace(&mut self.state, AssemblerState::HeaderLen) {
                 AssemblerState::HeaderLen => {
-                    let header_len =
-                        u32::from_le_bytes(segment.try_into().expect("4-byte segment")) as usize;
+                    let header_len = u32::from_le_bytes(self.length_buf) as usize;
+                    self.length_filled = 0;
                     if header_len > MAX_HEADER_LEN {
                         return Err(FrameError::HeaderTooLarge {
                             declared: header_len,
@@ -636,12 +658,14 @@ impl FrameAssembler {
                     self.state = AssemblerState::Header { header_len };
                 }
                 AssemblerState::Header { .. } => {
-                    let header = parse_header(&segment).map_err(FrameError::Header)?;
+                    let parsed = parse_header(&self.header_buf).map_err(FrameError::Header);
+                    self.header_buf.clear();
+                    let header = parsed?;
                     self.state = AssemblerState::BodyLen { header };
                 }
                 AssemblerState::BodyLen { header } => {
-                    let body_len =
-                        u32::from_le_bytes(segment.try_into().expect("4-byte segment")) as usize;
+                    let body_len = u32::from_le_bytes(self.length_buf) as usize;
+                    self.length_filled = 0;
                     let effective_body_cap = if matches!(&header, FedHeader::Catalog { .. }) {
                         self.max_body_bytes.min(MAX_CATALOG_BODY_BYTES as usize)
                     } else {
@@ -660,7 +684,6 @@ impl FrameAssembler {
                             header,
                             body: Vec::new(),
                         });
-                        self.state = AssemblerState::HeaderLen;
                     } else {
                         self.state = AssemblerState::Body { header, body_len };
                     }
@@ -668,9 +691,8 @@ impl FrameAssembler {
                 AssemblerState::Body { header, .. } => {
                     frames.push(FedFrame {
                         header,
-                        body: segment,
+                        body: std::mem::take(&mut self.body_buf),
                     });
-                    self.state = AssemblerState::HeaderLen;
                 }
             }
         }
@@ -685,6 +707,17 @@ impl FrameAssembler {
             AssemblerState::Body { body_len, .. } => *body_len,
         }
     }
+}
+
+fn reserve_for_received(buffer: &mut Vec<u8>, declared_len: usize, incoming_len: usize) {
+    // Declared lengths can approach 4 GiB, so capacity follows authenticated bytes
+    // that actually arrived instead of turning a length field into an allocation.
+    let required = buffer.len() + incoming_len;
+    if buffer.capacity() >= required {
+        return;
+    }
+    let target = declared_len.min(required.checked_next_power_of_two().unwrap_or(declared_len));
+    buffer.reserve_exact(target - buffer.len());
 }
 
 fn header_type_name(header: &FedHeader) -> String {
@@ -766,6 +799,7 @@ impl Error for FrameError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::MAX_PLAINTEXT;
 
     fn feed_all(assembler: &mut FrameAssembler, bytes: &[u8]) -> Vec<FedFrame> {
         assembler.feed(bytes).expect("feed")
@@ -875,6 +909,82 @@ mod tests {
         );
         assert_eq!(frames[1].header, FedHeader::Catalog { generation: 7 });
         assert_eq!(frames[1].body, br#"{"modules":[]}"#);
+    }
+
+    #[test]
+    fn reassembles_patterned_frame_across_segment_and_record_cuts() {
+        let header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
+        let body: Vec<u8> = (0..MAX_PLAINTEXT * 3 + 123)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let wire = encode_frame(header, &body);
+        let header_end = 4 + header.len();
+        let body_start = header_end + 4;
+        let cuts = [
+            2,
+            header_end - 1,
+            header_end + 2,
+            body_start + MAX_PLAINTEXT - 2,
+            body_start + MAX_PLAINTEXT * 2 - 2,
+            body_start + MAX_PLAINTEXT * 3 - 2,
+            wire.len(),
+        ];
+
+        let mut assembler = FrameAssembler::new(body.len());
+        let mut frames = Vec::new();
+        let mut start = 0;
+        for end in cuts {
+            frames.extend(feed_all(&mut assembler, &wire[start..end]));
+            start = end;
+        }
+
+        assert_eq!(frames.len(), 1);
+        let frame = frames.pop().unwrap();
+        assert!(matches!(frame.header, FedHeader::Call { .. }));
+        assert_eq!(frame.body, body);
+        assert_eq!(encode_frame(header, &frame.body), wire);
+    }
+
+    #[test]
+    fn body_capacity_grows_from_received_bytes() {
+        let header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
+        let body = vec![b'x'; 1024 * 1024];
+        let wire = encode_frame(header, &body);
+        let body_start = 4 + header.len() + 4;
+        let mut assembler = FrameAssembler::new(body.len());
+
+        let frames = feed_all(&mut assembler, &wire[..body_start]);
+        assert!(frames.is_empty());
+        assert!(matches!(
+            assembler.state,
+            AssemblerState::Body { body_len, .. } if body_len == body.len()
+        ));
+        assert_eq!(assembler.body_buf.capacity(), 0);
+
+        let mut frames = Vec::new();
+        for chunk in wire[body_start..].chunks(MAX_PLAINTEXT) {
+            frames.extend(feed_all(&mut assembler, chunk));
+        }
+        assert_eq!(frames.len(), 1);
+        let frame = frames.pop().unwrap();
+        assert_eq!(frame.body, body);
+        assert!(frame.body.capacity() <= frame.body.len() + MAX_PLAINTEXT);
+    }
+
+    #[test]
+    fn header_capacity_is_reused_between_frames() {
+        let first_header = br#"{"type":"call","effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":1},"module":"stub","deadline_ms":300000}"#;
+        let second_header = br#"{"type":"keepalive"}"#;
+        let mut assembler = FrameAssembler::new(1024);
+
+        let frames = feed_all(&mut assembler, &encode_frame(first_header, &[]));
+        assert_eq!(frames.len(), 1);
+        let retained_capacity = assembler.header_buf.capacity();
+        assert!(retained_capacity >= first_header.len());
+
+        let frames = feed_all(&mut assembler, &encode_frame(second_header, &[]));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(assembler.header_buf.capacity(), retained_capacity);
     }
 
     #[test]
