@@ -134,17 +134,35 @@ pub struct TypedAdmissionResult {
     pub committed: bool,
 }
 
+/// Effect metadata shared by admission and settlement without the request body.
+#[derive(Debug, Clone)]
+pub struct CallMeta {
+    pub effect: EffectRef,
+    pub mutating: Option<bool>,
+    pub confirmed_watermark: Option<EffectRef>,
+}
+
+impl From<&InboundCall> for CallMeta {
+    fn from(call: &InboundCall) -> Self {
+        Self {
+            effect: call.effect.clone(),
+            mutating: call.mutating,
+            confirmed_watermark: call.confirmed_watermark.clone(),
+        }
+    }
+}
+
 /// Admission policy for ring-backed pure calls and transactional ledgered calls.
 pub trait EffectAdmission: Send + Sync + 'static {
     /// Classify a pure call without durable writes.
-    fn admit(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision;
+    fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision;
 
     /// Run the ledgered classification and durable admission transaction. The
     /// closure is invoked only after dedup and quota checks have passed.
     fn admit_ledgered(
         &self,
         peer_fp: &str,
-        call: &InboundCall,
+        call: &CallMeta,
         _reservation_bytes: u64,
         _try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<TypedAdmissionResult, String> {
@@ -166,7 +184,7 @@ pub trait EffectAdmission: Send + Sync + 'static {
     fn settle(
         &self,
         peer_fp: &str,
-        call: &InboundCall,
+        call: &CallMeta,
         outcome_kind: &str,
         body: &[u8],
     ) -> Result<(), String>;
@@ -198,7 +216,7 @@ impl Default for RingAdmission {
 }
 
 impl EffectAdmission for RingAdmission {
-    fn admit(&self, _peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+    fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
         let state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
         if state.settled.contains(&call.effect) {
             AdmissionDecision::Refuse {
@@ -213,7 +231,7 @@ impl EffectAdmission for RingAdmission {
     fn settle(
         &self,
         _peer_fp: &str,
-        call: &InboundCall,
+        call: &CallMeta,
         _outcome_kind: &str,
         _body: &[u8],
     ) -> Result<(), String> {
@@ -682,6 +700,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             return;
         }
 
+        let call_meta = CallMeta::from(&call);
         let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
 
         let (cancel, mut execution_permit, admitted_at) = if ledgered {
@@ -723,7 +742,7 @@ impl<D: LocalDispatch> Forwarder<D> {
 
             let admission = Arc::clone(&self.admission);
             let peer_fingerprint = self.peer_fingerprint.clone();
-            let record_call = call.clone();
+            let admission_call = call_meta.clone();
             let late_effect = effect.clone();
             let execution_budget = Arc::clone(&self.execution_budget);
             let blocking_precommit = Arc::clone(&precommit);
@@ -737,7 +756,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 };
                 let result = admission.admit_ledgered(
                     &peer_fingerprint,
-                    &record_call,
+                    &admission_call,
                     reservation_bytes,
                     &mut acquire,
                 );
@@ -878,7 +897,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             owner_guard.transferred();
             (cancel, Some(permit), Some(tokio::time::Instant::now()))
         } else {
-            let policy_decision = self.admission.admit(&self.peer_fingerprint, &call);
+            let policy_decision = self.admission.admit(&self.peer_fingerprint, &call_meta);
             let pure_admission = 'admission: {
                 match policy_decision {
                     AdmissionDecision::Admit => {}
@@ -970,10 +989,6 @@ impl<D: LocalDispatch> Forwarder<D> {
         let deadline = Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms));
         let ledger_dispatch_max = self.ledger_dispatch_max;
         let peer_max_body_bytes = self.peer_max_body_bytes;
-        let settle_call = InboundCall {
-            body: Vec::new(),
-            ..call.clone()
-        };
         let started = received_at;
 
         if !ledgered {
@@ -1057,7 +1072,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     && should_settle;
                 if should_settle {
                     if let Err(error) =
-                        admission.settle(&peer_fingerprint, &settle_call, frame.kind, &frame.body)
+                        admission.settle(&peer_fingerprint, &call_meta, frame.kind, &frame.body)
                     {
                         log::error!(
                             "forwarder settle failed for {}:{}: {error}",
@@ -1140,12 +1155,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                         .is_some()
                         && should_settle;
                     if settled {
-                        if let Err(error) = admission.settle(
-                            &peer_fingerprint,
-                            &settle_call,
-                            frame.kind,
-                            &frame.body,
-                        ) {
+                        if let Err(error) =
+                            admission.settle(&peer_fingerprint, &call_meta, frame.kind, &frame.body)
+                        {
                             admission.abandon_admitted(&peer_fingerprint, &effect);
                             log::error!(
                                 "forwarder settle failed for {}:{}: {error}",
@@ -1226,7 +1238,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                     );
                                     if let Err(error) = admission.settle(
                                         &peer_fingerprint,
-                                        &settle_call,
+                                        &call_meta,
                                         frame.kind,
                                         &frame.body,
                                     ) {
@@ -1774,14 +1786,14 @@ mod tests {
     }
 
     impl EffectAdmission for DelayedLedgerAdmission {
-        fn admit(&self, peer_fp: &str, call: &InboundCall) -> AdmissionDecision {
+        fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
             self.inner.admit(peer_fp, call)
         }
 
         fn admit_ledgered(
             &self,
             peer_fp: &str,
-            call: &InboundCall,
+            call: &CallMeta,
             reservation_bytes: u64,
             try_acquire: &mut dyn FnMut() -> bool,
         ) -> Result<TypedAdmissionResult, String> {
@@ -1799,7 +1811,7 @@ mod tests {
         fn settle(
             &self,
             peer_fp: &str,
-            call: &InboundCall,
+            call: &CallMeta,
             outcome_kind: &str,
             body: &[u8],
         ) -> Result<(), String> {
@@ -1810,7 +1822,7 @@ mod tests {
     struct RefusingAdmission;
 
     impl EffectAdmission for RefusingAdmission {
-        fn admit(&self, _peer_fp: &str, _call: &InboundCall) -> AdmissionDecision {
+        fn admit(&self, _peer_fp: &str, _call: &CallMeta) -> AdmissionDecision {
             AdmissionDecision::Refuse {
                 code: "fed_internal",
                 message: "sqlite failed at /private/ledger.db".to_string(),
@@ -1820,7 +1832,7 @@ mod tests {
         fn settle(
             &self,
             _peer_fp: &str,
-            _call: &InboundCall,
+            _call: &CallMeta,
             _outcome_kind: &str,
             _body: &[u8],
         ) -> Result<(), String> {
