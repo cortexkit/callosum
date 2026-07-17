@@ -443,10 +443,10 @@ Rules:
 - The `public` candidate is server-stamped from the control-WS's
   observed source IP + the device's advertised listen port (§5.6); a
   device-supplied `public` is overwritten unconditionally (design #9).
-- A device's writes touch only its OWN row (R6). Candidate updates are
-  coalesced: at most one `registry_delta` per device per 10 s window
-  (later updates supersede in place, flush at window end) — design
-  [#15].
+- A device's writes touch only its OWN row (R6). The updating device
+  receives its canonical self-row immediately; peer fan-out is coalesced
+  to at most one `registry_delta` per device per 10 s window (later
+  updates supersede in place, flush at window end) — design [#15].
 - `generation` (decimal string) increments per accepted candidate-set
   write; deltas carry the full new candidate set.
 - Device cap: 50 per account (`enroll_limit`). Registry reads exist
@@ -583,9 +583,10 @@ a public IP in `lan_candidates` is rejected `bad_request`), stamps the
 `public` candidate from observed source IP + `listen_port` (omitted
 when `listen_port` is "0"), always includes the `relay` candidate,
 assigns generation/observed_at/expires (candidate expiry: 24 h without
-refresh), coalesces per §5.2, and emits the signed delta (sender
-receives its own row's delta too — that is how a device learns its
-server-observed public candidate).
+refresh), and immediately emits the signed canonical row to the sender
+(that is how a device learns its server-observed public candidate).
+Delivery to peers is coalesced per §5.2; the 10 s window never delays
+the sender's self-row.
 
 **Candidate provenance (dual-stack fix).** Every stamped candidate
 carries `provenance` (a MANDATORY field on every candidate kind,

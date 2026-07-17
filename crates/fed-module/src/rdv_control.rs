@@ -1435,6 +1435,48 @@ mod tests {
         }
     }
 
+    fn refreshed_self_candidates(generation: u64) -> Vec<Candidate> {
+        let mut lan = registry_candidate(CandidateKind::Lan, Some("192.168.1.70:7841"), generation);
+        lan.provenance = CandidateProvenance::SelfReported;
+        vec![
+            lan,
+            registry_candidate(CandidateKind::Public, Some("203.0.113.70:7841"), generation),
+            registry_candidate(CandidateKind::Relay, None, generation),
+        ]
+    }
+
+    async fn deliver_self_delta(
+        runtime: &Arc<RendezvousRuntime>,
+        shared: &Arc<Shared>,
+        state: &mut SessionState,
+        sink: &mut RecordingSink,
+        candidates: Vec<Candidate>,
+    ) {
+        deliver_payload(
+            runtime,
+            shared,
+            state,
+            sink,
+            SignedPayload::RegistryDelta(RegistryDelta {
+                server_seq: DecimalString::new("1").unwrap(),
+                device: registry_row(shared.keypair.public(), candidates),
+                change: RegistryChange::Updated,
+            }),
+        )
+        .await;
+    }
+
+    fn sent_connect_accept(sink: &RecordingSink) -> ConnectAccept {
+        assert_eq!(sink.sent.len(), 1);
+        let Message::Text(text) = &sink.sent[0] else {
+            panic!("connect_accept must be sent as text");
+        };
+        match parse_client_message(text.as_bytes()).unwrap() {
+            ClientMessage::ConnectAccept(accept) => accept,
+            other => panic!("expected connect_accept, got {other:?}"),
+        }
+    }
+
     fn connect_offer(peer: PublicKey, candidates: Vec<Candidate>) -> SignedPayload {
         SignedPayload::ConnectOffer(ConnectOffer {
             server_seq: DecimalString::new("2").unwrap(),
@@ -1468,13 +1510,18 @@ mod tests {
             .apply_registry_row(&registry_row(peer, vec![]))
             .await;
         let offered = registry_candidate(CandidateKind::Public, Some("203.0.113.8:7841"), 2);
+        let self_candidates = refreshed_self_candidates(7);
         let mut state = SessionState::new();
-        state.local_candidates = vec![registry_candidate(
-            CandidateKind::Public,
-            Some("198.51.100.7:7841"),
-            1,
-        )];
         let mut sink = RecordingSink::default();
+        deliver_self_delta(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            self_candidates.clone(),
+        )
+        .await;
+        assert_eq!(state.local_candidates, self_candidates);
 
         deliver_payload(
             &runtime,
@@ -1506,8 +1553,17 @@ mod tests {
             unix_now_ms().saturating_add(60_000),
         )
         .unwrap();
+        let self_candidates = refreshed_self_candidates(8);
         let mut state = SessionState::new();
         let mut sink = RecordingSink::default();
+        deliver_self_delta(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            self_candidates.clone(),
+        )
+        .await;
 
         deliver_payload(
             &runtime,
@@ -1525,7 +1581,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(sink.sent.len(), 1);
+        assert_eq!(sent_connect_accept(&sink).candidates, self_candidates);
         assert_eq!(runtime.live_candidate_application_count(), 1);
         assert_eq!(shared.health.snapshot()["unverified_offers_dropped"], 0);
         shared.shutdown.cancel();
@@ -1536,8 +1592,17 @@ mod tests {
     async fn verified_static_peer_bypasses_pairing_window() {
         let peer = DeviceKeypair::generate().unwrap().public();
         let (root, shared, runtime) = test_runtime_with_peer("offer-verified", Some((peer, true)));
+        let self_candidates = refreshed_self_candidates(9);
         let mut state = SessionState::new();
         let mut sink = RecordingSink::default();
+        deliver_self_delta(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            self_candidates.clone(),
+        )
+        .await;
 
         deliver_payload(
             &runtime,
@@ -1548,7 +1613,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(sink.sent.len(), 1);
+        assert_eq!(sent_connect_accept(&sink).candidates, self_candidates);
         assert_eq!(runtime.live_candidate_application_count(), 1);
         assert_eq!(shared.health.snapshot()["unverified_offers_dropped"], 0);
         shared.shutdown.cancel();
