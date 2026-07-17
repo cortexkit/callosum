@@ -652,6 +652,19 @@ time; devices may display expiry but are never the authority.
   candidates:[…]}` (no `to` field — the DO resolves the offer by
   `(offer_nonce, proven sender)`; a claimed addressee would violate R6).
 
+**Pairing-window lifecycle (normative).** The window is PER-PEER, keyed
+by the peer's full X25519 pubkey, held durably in the device's local
+store (not the cloud): `ck fed pair --peer <fp> --window <secs>` opens
+(or replaces) that peer's window at `now + secs`; re-running replaces
+the expiry; a failed verify-code comparison deletes the window; a
+successful confirmation deletes it too (the peer is then `verified:
+true` in the profile, which bypasses the window permanently — the
+window exists only for the unverified interval of the ceremony). Expiry
+is the sole authority; stale rows are inert. A profile edit that sets
+`verified: true` propagates to a RUNNING daemon only on restart (live
+profile reload does not exist yet); the pairing runbook step is
+therefore confirm → restart the daemon.
+
 ### 6.3 Accept validation (anti-poisoning, design [#15])
 
 The DO validates: `offer_nonce` matches a live, unexpired offer issued
