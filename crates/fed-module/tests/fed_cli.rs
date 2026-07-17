@@ -6,6 +6,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_core::rdv::{
@@ -14,6 +15,7 @@ use fed_core::rdv::{
     RegistrySnapshot, SignedEnvelope, SignedPayload,
 };
 use fed_module::rdv_control::load_credential;
+use fed_module::store::FedStore;
 
 // The operator CLI is now the same binary subc supervises: `ck-fed <cmd>` with
 // no `--subc` runs in CLI mode. The Cargo bin name stays `fed-module`, so the
@@ -162,6 +164,85 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     let b_peer = &b_profile.peers[0];
     assert!(b_peer.verified);
     assert!(b_peer.exposes_tool("stub", "stub_echo"));
+}
+
+#[test]
+fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
+    let temp = TempDir::new("pair-window");
+    let local_key = temp.path.join("local.key");
+    let peer_key = temp.path.join("peer.key");
+    let profile_path = temp.path.join("profile.json");
+    let store_path = temp.path.join("store.db");
+    let (_local_pub, _) = keygen(&local_key);
+    let (peer_pub, _) = keygen(&peer_key);
+
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer_pub,
+    ]);
+    initialize_store(&store_path);
+
+    let initial = stdout(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    let code = initial.lines().next().unwrap().to_string();
+    assert!(pairing_window_open(&store_path, &peer_pub));
+
+    let mismatch = run(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        "00000 00000 00000 00000 00000 00000",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    assert_eq!(mismatch.status.code(), Some(2));
+    assert!(!pairing_window_open(&store_path, &peer_pub));
+
+    run_ok(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    assert!(pairing_window_open(&store_path, &peer_pub));
+
+    let confirmed = stdout(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        &code,
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    assert!(confirmed.contains("restart the federation daemon to load verified:true"));
+    assert!(!pairing_window_open(&store_path, &peer_pub));
+    assert!(load_profile(&profile_path).peers[0].verified);
 }
 
 #[test]
@@ -403,6 +484,37 @@ fn load_profile(path: &Path) -> Profile {
             DeviceKeypair::load(&key_path).unwrap().public()
         });
     Profile::parse(&raw, own_public_key).unwrap()
+}
+
+fn store_descriptor(path: &Path) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: "fed-cli-test".to_string(),
+        storage_namespace: "pair-window".to_string(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    }
+}
+
+fn initialize_store(path: &Path) {
+    drop(FedStore::open(&store_descriptor(path)).unwrap());
+}
+
+fn pairing_window_open(path: &Path, peer_pubkey_hex: &str) -> bool {
+    let store = FedStore::open(&store_descriptor(path)).unwrap();
+    store
+        .rdv_pairing_window_open(
+            peer_pubkey_hex,
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
 }
 
 fn stdout(args: &[&str]) -> String {

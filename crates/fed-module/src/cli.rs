@@ -19,7 +19,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
-use crate::store::{rdv_cli_join_notices, rdv_cli_request_join_acks};
+use crate::store::{
+    rdv_cli_delete_pairing_window, rdv_cli_join_notices, rdv_cli_request_join_acks,
+    rdv_cli_upsert_pairing_window,
+};
 
 const EXIT_FAILURE: u8 = 1;
 const EXIT_UNVERIFIED: u8 = 2;
@@ -587,8 +590,7 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
         }
         i += 1;
     }
-    let env_store = std::env::var_os(FED_STORE_PATH_ENV).map(PathBuf::from);
-    let store_path = store_path.or(env_store);
+    let store_path = resolve_store_path(store_path);
     if is_ack {
         if positional.len() != 1 && positional.len() != 2 {
             return Err(CliError::usage(usage));
@@ -643,13 +645,14 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>]",
+            "usage: ck fed pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>] [--store <store-path>]",
         ));
     };
     let profile_path = Path::new(profile_path);
     let mut peer_name = None;
     let mut window = None;
     let mut confirm_code = None;
+    let mut store_path = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
@@ -658,36 +661,62 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             "--confirm-code" => {
                 confirm_code = Some(parse_string_flag(args, &mut i, "--confirm-code")?)
             }
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck fed pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>])"
+                    "unexpected argument '{other}' (usage: ck fed pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>] [--store <store-path>])"
                 )));
             }
         }
     }
-    let _window_secs = require_flag(window, "--window")?
+    let window_secs = require_flag(window, "--window")?
         .parse::<u64>()
         .map_err(|_| CliError::usage("--window must be a decimal number of seconds"))?;
+    let store_path = resolve_store_path(store_path).ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("pair requires --store <store-path> or {FED_STORE_PATH_ENV}"),
+        )
+    })?;
     let mut loaded = load_profile(profile_path)?;
     normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
     let code = verification_code(loaded.own_public_key, peer.public_key);
+    let peer_pubkey_hex = peer.public_key.to_hex();
+    let peer_name = peer.name.clone();
     let Some(confirm_code) = confirm_code else {
+        let window_ms = window_secs
+            .checked_mul(1000)
+            .ok_or_else(|| CliError::usage("--window is too large to represent in milliseconds"))?;
+        let expires_at_ms = unix_now_ms()
+            .checked_add(window_ms)
+            .ok_or_else(|| CliError::usage("--window expiry is out of range"))?;
+        rdv_cli_upsert_pairing_window(&store_path, &peer_pubkey_hex, expires_at_ms)
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window open failed: {e}")))?;
         println!("{code}");
         println!("rerun with --confirm-code <verify-code>; bare yes/no is refused");
         return Ok(());
     };
     if confirm_code != code {
+        rdv_cli_delete_pairing_window(&store_path, &peer_pubkey_hex)
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
         return Err(CliError::new(
             EXIT_UNVERIFIED,
             "verify-code mismatch; pairing window remains unaccepted".to_string(),
         ));
     }
-    let peer_obj = find_peer_object_mut(&mut loaded.document, &peer.name)?;
+    let peer_obj = find_peer_object_mut(&mut loaded.document, &peer_name)?;
     peer_obj.insert("verified".to_string(), Value::Bool(true));
     write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)?;
-    println!("paired {} for {code}", peer.name);
+    rdv_cli_delete_pairing_window(&store_path, &peer_pubkey_hex)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
+    println!("paired {peer_name} for {code}");
+    println!("restart the federation daemon to load verified:true");
     Ok(())
+}
+
+fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    explicit.or_else(|| std::env::var_os(FED_STORE_PATH_ENV).map(PathBuf::from))
 }
 
 fn new_profile_document(device_key_path: &Path) -> Map<String, Value> {

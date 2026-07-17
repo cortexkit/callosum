@@ -262,6 +262,15 @@ const MIGRATIONS: &[Migration] = &[
             );
         "#,
     },
+    Migration {
+        version: 12,
+        statements: "
+            CREATE TABLE rdv_pairing_windows (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
+            );
+        ",
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -374,6 +383,38 @@ pub fn rdv_cli_request_join_acks(
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit fed ack transaction: {error}")))?;
     Ok(requested)
+}
+
+/// Open or replace one peer's pairing window from the separate CLI process.
+pub fn rdv_cli_upsert_pairing_window(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    expires_at_ms: u64,
+) -> Result<(), StoreError> {
+    let expires_at_ms = i64::try_from(expires_at_ms)
+        .map_err(|_| StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into()))?;
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute(
+        "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
+         VALUES (?1, ?2)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
+        rusqlite::params![peer_pubkey_hex, expires_at_ms],
+    )
+    .map_err(|error| StoreError::Backend(format!("write fed pairing window: {error}")))?;
+    Ok(())
+}
+
+/// Delete one peer's pairing window from the separate CLI process.
+pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Result<(), StoreError> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute(
+        "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![peer_pubkey_hex],
+    )
+    .map_err(|error| StoreError::Backend(format!("delete fed pairing window: {error}")))?;
+    Ok(())
 }
 
 /// Durable origin-side row for one ledgered mutating call (fed-wire §8.8).
@@ -735,6 +776,57 @@ impl FedStore {
                     .map_err(|e| StoreError::Backend(format!("candidate deserialization: {e}")))
             })
             .collect()
+    }
+
+    /// Open or replace the durable pairing window for one full peer public key.
+    pub fn rdv_upsert_pairing_window(
+        &self,
+        peer_pubkey_hex: &str,
+        expires_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let expires_at_ms = i64::try_from(expires_at_ms).map_err(|_| {
+            StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into())
+        })?;
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(peer_pubkey_hex) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
+                rusqlite::params![peer_pubkey_hex, expires_at_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Delete the pairing window after verification-code comparison succeeds or fails.
+    pub fn rdv_delete_pairing_window(&self, peer_pubkey_hex: &str) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_pubkey_hex],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Check the per-peer window at offer time. Expiry equal to the current time is closed.
+    pub fn rdv_pairing_window_open(
+        &self,
+        peer_pubkey_hex: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let now_ms = i64::try_from(now_ms)
+            .map_err(|_| StoreError::Backend("current time exceeds SQLite INTEGER".into()))?;
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM rdv_pairing_windows
+                    WHERE peer_pubkey_hex = ?1 AND expires_at_ms > ?2
+                 )",
+                rusqlite::params![peer_pubkey_hex, now_ms],
+                |row| row.get(0),
+            )
+        })
     }
 
     /// Persist one join notice exactly once. A rematerialized evidence delivery
@@ -4525,6 +4617,28 @@ mod tests {
         assert!(store.rdv_is_tombstoned(peer).unwrap());
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pairing_window_is_per_peer_replaceable_and_expires_strictly() {
+        let dir = temp_dir("pairing-window");
+        let desc = descriptor(&dir);
+        let store = FedStore::open(&desc).unwrap();
+        let first = "11".repeat(32);
+        let second = "22".repeat(32);
+
+        store.rdv_upsert_pairing_window(&first, 200).unwrap();
+        assert!(store.rdv_pairing_window_open(&first, 199).unwrap());
+        assert!(!store.rdv_pairing_window_open(&first, 200).unwrap());
+        assert!(!store.rdv_pairing_window_open(&second, 199).unwrap());
+
+        store.rdv_upsert_pairing_window(&first, 400).unwrap();
+        assert!(store.rdv_pairing_window_open(&first, 399).unwrap());
+        store.rdv_delete_pairing_window(&first).unwrap();
+        assert!(!store.rdv_pairing_window_open(&first, 399).unwrap());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

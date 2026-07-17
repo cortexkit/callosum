@@ -873,6 +873,31 @@ where
             let pubkey = PublicKey::from_hex(&offer.from).map_err(|e| {
                 ControlError::Protocol(format!("connect_offer.from is not a public key: {e}"))
             })?;
+            let verified = runtime.peer_verified(pubkey) == Some(true);
+            let window_open = if verified {
+                true
+            } else {
+                match shared
+                    .store
+                    .rdv_pairing_window_open(&pubkey.to_hex(), unix_now_ms())
+                {
+                    Ok(open) => open,
+                    Err(error) => {
+                        log::warn!(
+                            "pairing-window lookup failed for peer {}; dropping offer: {error}",
+                            pubkey.fingerprint()
+                        );
+                        false
+                    }
+                }
+            };
+            if !window_open {
+                // An unverified peer may exchange candidates only during its
+                // durable pairing window. A closed window drops the offer before
+                // candidate state or wire output can change.
+                shared.health.observe_unverified_offer_drop();
+                return Ok(());
+            }
             runtime
                 .apply_live_candidates(pubkey, offer.candidates.clone())
                 .await;
@@ -1202,8 +1227,8 @@ mod tests {
         profile::Profile,
         rdv::{
             parse_client_message, AccountSigningKeyPair, CandidateKind, CandidateProvenance,
-            DeviceJoined, HelloChallenge, RawSignedEnvelope, RegistryChange, RegistryDelta,
-            RegistryRow, RegistrySnapshot, RelayGrant, SignedEnvelope, Tombstone,
+            ConnectOffer, DeviceJoined, HelloChallenge, RawSignedEnvelope, RegistryChange,
+            RegistryDelta, RegistryRow, RegistrySnapshot, RelayGrant, SignedEnvelope, Tombstone,
         },
     };
     use futures_util::{Sink, SinkExt};
@@ -1216,7 +1241,7 @@ mod tests {
 
     use crate::{
         runtime::{build_runtimes_with_control, HealthState},
-        store::{FaultPoint, FedStore},
+        store::{rdv_cli_upsert_pairing_window, FaultPoint, FedStore},
         subc::{CatalogClient, ConsumerDispatchShared},
     };
 
@@ -1256,6 +1281,13 @@ mod tests {
     }
 
     fn test_runtime(tag: &str) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
+        test_runtime_with_peer(tag, None)
+    }
+
+    fn test_runtime_with_peer(
+        tag: &str,
+        peer: Option<(PublicKey, bool)>,
+    ) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
         let root = std::env::temp_dir().join(format!(
             "fed-rdv-control-{tag}-{}-{}",
             std::process::id(),
@@ -1266,14 +1298,26 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let keypair = Arc::new(DeviceKeypair::generate().unwrap());
-        let profile = Profile::parse(
-            r#"{
-              "device_key_path": "/tmp/fed-rdv-control.key",
-              "peers": []
-            }"#,
-            keypair.public(),
-        )
-        .unwrap();
+        let peers = peer
+            .map(|(public_key, verified)| {
+                vec![serde_json::json!({
+                    "name": "peer",
+                    "public_key_hex": public_key.to_hex(),
+                    "verified": verified,
+                    "bind_identity": {
+                        "project_root": "/tmp",
+                        "harness": "fed-test",
+                        "session": "rdv-control-test"
+                    }
+                })]
+            })
+            .unwrap_or_default();
+        let profile_raw = serde_json::json!({
+            "device_key_path": "/tmp/fed-rdv-control.key",
+            "peers": peers
+        })
+        .to_string();
+        let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();
         let store = Arc::new(
             FedStore::open(&StorageDescriptor {
                 module_id: "fed-rdv-control-test".to_string(),
@@ -1396,6 +1440,156 @@ mod tests {
             online: true,
             reenrolled_after_tombstone: false,
         }
+    }
+
+    fn connect_offer(peer: PublicKey, candidates: Vec<Candidate>) -> SignedPayload {
+        SignedPayload::ConnectOffer(ConnectOffer {
+            server_seq: DecimalString::new("2").unwrap(),
+            from: peer.to_hex(),
+            candidates,
+            offer_nonce: "00112233445566778899aabbccddeeff".to_string(),
+            snapshot_hash: "11".repeat(32),
+            issued_at_ms: DecimalString::new("4102444700000").unwrap(),
+            expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+        })
+    }
+
+    async fn deliver_payload(
+        runtime: &Arc<RendezvousRuntime>,
+        shared: &Arc<Shared>,
+        state: &mut SessionState,
+        sink: &mut RecordingSink,
+        payload: SignedPayload,
+    ) {
+        let raw_payload = serde_json::to_value(&payload).unwrap();
+        handle_signed_payload(sink, shared, runtime, state, payload, &raw_payload)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unverified_offer_without_window_is_silent_and_side_effect_free() {
+        let (root, shared, runtime) = test_runtime("offer-window-closed");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        runtime
+            .apply_registry_row(&registry_row(peer, vec![]))
+            .await;
+        let offered = registry_candidate(CandidateKind::Public, Some("203.0.113.8:7841"), 2);
+        let mut state = SessionState::new();
+        state.local_candidates = vec![registry_candidate(
+            CandidateKind::Public,
+            Some("198.51.100.7:7841"),
+            1,
+        )];
+        let mut sink = RecordingSink::default();
+
+        deliver_payload(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            connect_offer(peer, vec![offered]),
+        )
+        .await;
+
+        assert!(sink.sent.is_empty(), "drop-quietly must emit no wire frame");
+        assert_eq!(runtime.live_candidate_application_count(), 0);
+        assert!(shared.store.rdv_candidates(peer).unwrap().is_empty());
+        assert_eq!(shared.health.snapshot()["unverified_offers_dropped"], 1);
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn live_pairing_window_is_read_per_offer_without_reconnect() {
+        let (root, shared, runtime) = test_runtime("offer-window-open");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        runtime
+            .apply_registry_row(&registry_row(peer, vec![]))
+            .await;
+        rdv_cli_upsert_pairing_window(
+            &root.join("store.db"),
+            &peer.to_hex(),
+            unix_now_ms().saturating_add(60_000),
+        )
+        .unwrap();
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_payload(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            connect_offer(
+                peer,
+                vec![registry_candidate(
+                    CandidateKind::Public,
+                    Some("203.0.113.9:7841"),
+                    2,
+                )],
+            ),
+        )
+        .await;
+
+        assert_eq!(sink.sent.len(), 1);
+        assert_eq!(runtime.live_candidate_application_count(), 1);
+        assert_eq!(shared.health.snapshot()["unverified_offers_dropped"], 0);
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn verified_static_peer_bypasses_pairing_window() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) = test_runtime_with_peer("offer-verified", Some((peer, true)));
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_payload(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            connect_offer(peer, vec![]),
+        )
+        .await;
+
+        assert_eq!(sink.sent.len(), 1);
+        assert_eq!(runtime.live_candidate_application_count(), 1);
+        assert_eq!(shared.health.snapshot()["unverified_offers_dropped"], 0);
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn pairing_window_expiring_now_drops_the_offer_again() {
+        let (root, shared, runtime) = test_runtime("offer-window-expired");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        runtime
+            .apply_registry_row(&registry_row(peer, vec![]))
+            .await;
+        shared
+            .store
+            .rdv_upsert_pairing_window(&peer.to_hex(), unix_now_ms())
+            .unwrap();
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_payload(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            connect_offer(peer, vec![]),
+        )
+        .await;
+
+        assert!(sink.sent.is_empty());
+        assert_eq!(runtime.live_candidate_application_count(), 0);
+        assert_eq!(shared.health.snapshot()["unverified_offers_dropped"], 1);
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     async fn deliver_tombstone(

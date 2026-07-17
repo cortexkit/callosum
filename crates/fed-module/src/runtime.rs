@@ -324,6 +324,7 @@ pub struct HealthState {
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
+    unverified_offers_dropped: AtomicU64,
 }
 
 impl Default for HealthState {
@@ -333,6 +334,7 @@ impl Default for HealthState {
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
+            unverified_offers_dropped: AtomicU64::new(0),
         }
     }
 }
@@ -597,15 +599,22 @@ impl HealthState {
             .store(timestamp_ms, Ordering::Relaxed);
     }
 
+    pub(crate) fn observe_unverified_offer_drop(&self) {
+        self.unverified_offers_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
+        let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
         serde_json::json!({
             "peers": peers.clone(),
             "rendezvous": rendezvous,
             "last_successful_poll_ms": last_successful_poll_ms,
+            "unverified_offers_dropped": unverified_offers_dropped,
         })
     }
 
@@ -741,6 +750,8 @@ pub struct RendezvousRuntime {
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
     before_candidate_refresh: Arc<StdMutex<Option<OneShotTestHook>>>,
+    #[cfg(test)]
+    live_candidate_applications: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -881,6 +892,8 @@ impl RendezvousRuntime {
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             before_candidate_refresh: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            live_candidate_applications: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1116,8 +1129,16 @@ impl RendezvousRuntime {
             .get(&pubkey)
             .map(|entry| entry.control.clone());
         if let Some(control) = control {
+            #[cfg(test)]
+            self.live_candidate_applications
+                .fetch_add(1, Ordering::SeqCst);
             control.send(PeerControl::LiveCandidates(candidates)).await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_candidate_application_count(&self) -> u64 {
+        self.live_candidate_applications.load(Ordering::SeqCst)
     }
 
     pub async fn apply_relay_grant(&self, ticket: RelayGrantTicket) {
