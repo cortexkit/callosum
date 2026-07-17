@@ -4051,32 +4051,6 @@ impl ConnectionManager {
             (None, None)
         };
 
-        let recovery_task =
-            if recovery == ActivationRecovery::Background && negotiated.peer_supports_effects() {
-                let store = Arc::clone(&self.runtime.shared.store);
-                let recovery_peer_fp = peer_fp.clone();
-                let recovery_epoch = negotiated.peer_ledger_epoch.clone();
-                let recovery_handle = handle.clone();
-                let recovery_pending = Arc::clone(&pending_status);
-                let recovery_owner = self.link.recovery_owner();
-                let recovery_lock = Arc::clone(&self.link.recovery_lock);
-                Some(tokio::spawn(async move {
-                    let permit = RecoveryPermit::acquire(recovery_lock).await;
-                    reconcile_peer(
-                        store,
-                        recovery_peer_fp,
-                        recovery_epoch,
-                        recovery_handle,
-                        recovery_pending,
-                        Some(recovery_owner),
-                        &permit,
-                    )
-                    .await
-                }))
-            } else {
-                None
-            };
-
         let driver_abort = driver_task.abort_handle();
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
@@ -4094,9 +4068,6 @@ impl ConnectionManager {
         };
         let task = tokio::spawn(async move {
             let reason = session.run(events).await;
-            if let Some(task) = recovery_task {
-                task.abort();
-            }
             driver_task.abort();
             reason
         });
@@ -4120,6 +4091,10 @@ impl ConnectionManager {
                     None => recovery.await,
                 }
             }
+            // Background is selected only for a fresh authority with no durable
+            // unsettled rows, recorded sentinel, or generation obligations. This
+            // final scan preserves that clean-start invariant; wire reconciliation
+            // and owner delivery must remain synchronous and finish before admission opens.
             ActivationRecovery::Background => {
                 self.recovery_barrier(&peer_fp, &negotiated, None).await
             }
@@ -6922,6 +6897,110 @@ mod tests {
         Ws,
     }
 
+    struct ActivationPeer {
+        stream: DuplexStream,
+        noise: NoiseSession,
+        assembler: FrameAssembler,
+        pending: VecDeque<FedFrame>,
+    }
+
+    impl ActivationPeer {
+        async fn next_frame(&mut self, within: Duration) -> FedFrame {
+            if let Some(frame) = self.pending.pop_front() {
+                return frame;
+            }
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let mut plaintext = Vec::new();
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                timeout(
+                    remaining,
+                    self.noise.recv_chunk(&mut self.stream, &mut plaintext),
+                )
+                .await
+                .expect("activation peer frame timed out")
+                .unwrap();
+                self.pending
+                    .extend(self.assembler.feed(&plaintext).unwrap());
+                if let Some(frame) = self.pending.pop_front() {
+                    return frame;
+                }
+            }
+        }
+
+        async fn next_effect_frame(&mut self, within: Duration) -> FedFrame {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = self.next_frame(remaining).await;
+                if matches!(
+                    &frame.header,
+                    FedHeader::Call { .. } | FedHeader::EffectStatus { .. }
+                ) {
+                    return frame;
+                }
+            }
+        }
+
+        async fn no_effect_frame_for(&mut self, duration: Duration) -> bool {
+            let deadline = tokio::time::Instant::now() + duration;
+            loop {
+                while let Some(frame) = self.pending.pop_front() {
+                    if matches!(
+                        &frame.header,
+                        FedHeader::Call { .. } | FedHeader::EffectStatus { .. }
+                    ) {
+                        return false;
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return true;
+                }
+                let mut plaintext = Vec::new();
+                match timeout(
+                    remaining,
+                    self.noise.recv_chunk(&mut self.stream, &mut plaintext),
+                )
+                .await
+                {
+                    Err(_) => return true,
+                    Ok(Ok(_)) => self
+                        .pending
+                        .extend(self.assembler.feed(&plaintext).unwrap()),
+                    Ok(Err(_)) => return true,
+                }
+            }
+        }
+
+        async fn send_terminal(&mut self, effect: &EffectRef, body: &[u8]) {
+            let header = call_frame_header(
+                &effect.incarnation,
+                effect.seq,
+                "response",
+                false,
+                true,
+                false,
+            );
+            self.noise
+                .send_all(&mut self.stream, &encode_frame(&header, body))
+                .await
+                .unwrap();
+        }
+
+        async fn send_bye(&mut self) {
+            let header = serde_json::to_vec(&serde_json::json!({
+                "type": "bye",
+                "code": "test_done",
+            }))
+            .unwrap();
+            self.noise
+                .send_all(&mut self.stream, &encode_frame(&header, &[]))
+                .await
+                .unwrap();
+        }
+    }
+
     struct Harness {
         root: PathBuf,
         store: Arc<FedStore>,
@@ -9094,10 +9173,38 @@ mod tests {
             ActivationRecovery::SynchronousReconnect,
             "a non-dormant reconnect must replay recovery before startup traffic"
         );
+        let root = temp_dir("recreated-runtime-recovery-classifier");
+        let store = FedStore::open(&descriptor(&root)).unwrap();
+        let peer_fp = "recreated-runtime-peer";
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 1,
+        };
+        store
+            .send_log_intent(
+                peer_fp,
+                INC_B,
+                "peer-ledger-epoch",
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        let fresh_authority = PeerAdmission::new();
+        let durable_unsettled = store.send_log_has_unsettled_for_peer(peer_fp).unwrap();
+        let sentinel_present = store
+            .send_log_recorded_sentinel(peer_fp, "peer-ledger-epoch")
+            .unwrap()
+            .is_some();
         assert_eq!(
-            activation_recovery_for_state(false, true, false, true),
+            activation_recovery_for_state(
+                false,
+                durable_unsettled,
+                sentinel_present,
+                fresh_authority.obligations_clear(),
+            ),
             ActivationRecovery::SynchronousReconnect,
-            "first-connect durable rows must force the startup barrier"
+            "a recreated runtime must recover durable rows before opening its fresh authority"
         );
         assert_eq!(
             activation_recovery_for_state(false, false, false, false),
@@ -9105,6 +9212,201 @@ mod tests {
             "first-connect recovery-owned guards must force the startup barrier"
         );
         assert!(ActivationRecovery::SynchronousReconnect.is_synchronous());
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_clean_activation_does_not_reconcile_a_live_armed_intent() {
+        let root = temp_dir("first-clean-activation");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let local_public = local_key.public();
+        let peer_public = peer_key.public();
+        let peer_fp = peer_public.fingerprint();
+        let raw_profile = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "peers": [{{
+                "name": "peer",
+                "public_key_hex": "{}",
+                "verified": true,
+                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "bind_identity": {{
+                  "project_root": ".",
+                  "harness": "fed-test",
+                  "session": "first-clean-activation"
+                }}
+              }}]
+            }}"#,
+            peer_public.to_hex()
+        );
+        let profile = Profile::parse(&raw_profile, local_public).unwrap();
+        let peer = Arc::new(
+            Profile::parse(&raw_profile, local_public)
+                .unwrap()
+                .peers
+                .into_iter()
+                .next()
+                .unwrap(),
+        );
+        let (mut local_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
+        let pinned_local = [local_public];
+        let (local_noise, peer_noise) = tokio::join!(
+            initiate(&mut local_stream, &local_key, peer_public),
+            respond(&mut peer_stream, &peer_key, &pinned_local),
+        );
+        let (mut local_noise, mut peer_noise) = (local_noise.unwrap(), peer_noise.unwrap());
+        let local_hello = params("local", store.incarnation(), &[FEATURE_EFFECTS_V1], 1_000);
+        let peer_hello = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
+        let (local_negotiated, peer_negotiated) = tokio::join!(
+            exchange_hello(&mut local_stream, &mut local_noise, &local_hello),
+            exchange_hello(&mut peer_stream, &mut peer_noise, &peer_hello),
+        );
+        let local_negotiated = local_negotiated.unwrap();
+        let peer_negotiated = peer_negotiated.unwrap();
+        let mut peer_wire = ActivationPeer {
+            stream: peer_stream,
+            noise: peer_noise,
+            assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
+            pending: VecDeque::new(),
+        };
+
+        let health = Arc::new(HealthState::default());
+        let shutdown = CancellationToken::new();
+        let shared = Arc::new(Shared {
+            keypair: local_key,
+            profile,
+            store: Arc::clone(&store),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-test".to_string(),
+            health: Arc::clone(&health),
+            shutdown: shutdown.clone(),
+            catalog_parse_permits: new_catalog_parse_permits(),
+        });
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let admission = PeerAdmission::new_for_peer(Arc::clone(&health), peer.name.clone());
+        let runtime = PeerRuntime {
+            shared,
+            peer,
+            origin: PeerOrigin::StaticProfile,
+            admission,
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        };
+        let mut manager = ConnectionManager::new(runtime);
+        let durable_unsettled = store.send_log_has_unsettled_for_peer(&peer_fp).unwrap();
+        let sentinel_present = store
+            .send_log_recorded_sentinel(&peer_fp, &local_negotiated.peer_ledger_epoch)
+            .unwrap()
+            .is_some();
+        let recovery = activation_recovery_for_state(
+            manager.has_connected_before,
+            durable_unsettled,
+            sentinel_present,
+            manager.link.admission.obligations_clear(),
+        );
+        assert_eq!(recovery, ActivationRecovery::Background);
+        let prepared = PreparedSession {
+            stream: Box::new(local_stream),
+            noise: local_noise,
+            negotiated: local_negotiated,
+            ours: local_hello,
+            candidate: SessionCandidate {
+                is_rekey_replacement: false,
+                connection_attempt_id_hex: None,
+                initiator_pubkey: local_public,
+            },
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        let active = manager
+            .activate_prepared_with_recovery(prepared, recovery, None)
+            .await
+            .expect("clean first activation must install");
+
+        let handler = Arc::new(ReexportHandler {
+            session: manager.link.session.clone(),
+            admission: Arc::clone(&manager.link.admission),
+            health: Arc::clone(&health),
+            peer_name: "peer".to_string(),
+            outbound: Arc::clone(&manager.link.outbound),
+            store: Arc::clone(&store),
+            peer_fp: peer_fp.clone(),
+            remote_module: "remote".to_string(),
+            route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
+            tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
+            ops_modes: HashMap::new(),
+            mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
+            deadline_ms: 5_000,
+            provider_generation: 0,
+        });
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeTransmitTokenMint, move || {
+                let _ = entered_tx.send(());
+                release_rx.recv().expect("transmit release dropped");
+            });
+        let call = tokio::spawn(async move {
+            handler
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await
+        });
+        entered_rx.await.unwrap();
+        let rows = store.send_log_unsettled_for_peer(&peer_fp).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "intent");
+        assert!(
+            peer_wire
+                .no_effect_frame_for(Duration::from_millis(100))
+                .await,
+            "a clean first activation must not reconcile or transmit the parked live intent"
+        );
+
+        release_tx.send(()).unwrap();
+        let frame = peer_wire.next_effect_frame(Duration::from_secs(1)).await;
+        let effect = match frame.header {
+            FedHeader::Call {
+                effect,
+                mutating: Some(true),
+                ..
+            } => effect,
+            other => panic!("expected exactly one mutating call, got {other:?}"),
+        };
+        peer_wire.send_terminal(&effect, b"recorded").await;
+        assert_eq!(
+            call.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"recorded".to_vec())
+        );
+        assert_eq!(
+            store.send_log_get(&effect).unwrap().unwrap().state,
+            "recorded"
+        );
+        assert!(
+            peer_wire
+                .no_effect_frame_for(Duration::from_millis(100))
+                .await,
+            "the parked mutation must produce neither a duplicate call nor effect_status"
+        );
+
+        peer_wire.send_bye().await;
+        timeout(Duration::from_secs(1), active.task)
+            .await
+            .expect("activated session did not close")
+            .unwrap();
+        shutdown.cancel();
+        drop(manager);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }
 
     // This unit test drives reconcile_peer directly: it proves that recovery
