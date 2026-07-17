@@ -774,13 +774,22 @@ fn new_peer_value(
 }
 
 fn load_profile(path: &Path) -> Result<LoadedProfile, CliError> {
-    let raw = fs::read_to_string(path).map_err(|e| {
+    load_profile_with_reader(path, |path| fs::read_to_string(path))
+}
+
+fn load_profile_with_reader<R>(path: &Path, mut read: R) -> Result<LoadedProfile, CliError>
+where
+    R: FnMut(&Path) -> std::io::Result<String>,
+{
+    let raw = read(path).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
             format!("could not read profile '{}': {e}", path.display()),
         )
     })?;
-    let document = Value::Object(read_json_object(path, "profile")?);
+    // Keep the editable document and typed profile on one snapshot so operator
+    // confirmation cannot verify a peer key swapped in through the same path.
+    let document = Value::Object(parse_json_object(&raw, path, "profile")?);
     let own_public_key = load_profile_public_key(path, &document)?;
     let profile = Profile::parse(&raw, own_public_key).map_err(|e| {
         CliError::new(
@@ -917,7 +926,11 @@ fn read_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, CliE
             format!("could not read {label} '{}': {e}", path.display()),
         )
     })?;
-    let value: Value = serde_json::from_str(&raw).map_err(|e| {
+    parse_json_object(&raw, path, label)
+}
+
+fn parse_json_object(raw: &str, path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
+    let value: Value = serde_json::from_str(raw).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
             format!("{} '{}' is not valid JSON: {e}", label, path.display()),
@@ -1313,5 +1326,67 @@ impl ExposureAxis {
                 obj.get("operation").and_then(Value::as_str) == Some(operation.as_str())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_profile_keeps_typed_and_editable_peer_keys_on_one_snapshot() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "fed-cli-profile-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let device_key_path = temp_dir.join("device.key");
+        DeviceKeypair::generate()
+            .unwrap()
+            .save(&device_key_path)
+            .unwrap();
+
+        let first_peer_key = DeviceKeypair::generate().unwrap().public().to_hex();
+        let second_peer_key = DeviceKeypair::generate().unwrap().public().to_hex();
+        let snapshot = |peer_key: &str| {
+            serde_json::json!({
+                "device_key_path": device_key_path,
+                "listen_addr": "0.0.0.0:7841",
+                "peers": [{
+                    "name": "alice",
+                    "public_key_hex": peer_key,
+                    "verified": false,
+                    "expose": [],
+                    "bind_identity": {
+                        "project_root": "/srv/fed",
+                        "harness": "fed",
+                        "session": "fed-peer-alice"
+                    }
+                }]
+            })
+            .to_string()
+        };
+        let snapshots = [snapshot(&first_peer_key), snapshot(&second_peer_key)];
+        let mut read_count = 0;
+
+        let loaded = load_profile_with_reader(&temp_dir.join("profile.json"), |_| {
+            let raw = snapshots[read_count].clone();
+            read_count += 1;
+            Ok(raw)
+        })
+        .unwrap();
+
+        let typed_key = loaded.profile.peers[0].public_key.to_hex();
+        let editable_key = loaded.document["peers"][0]["public_key_hex"]
+            .as_str()
+            .unwrap();
+        assert_eq!(typed_key, editable_key);
+        assert_eq!(read_count, 1);
+
+        fs::remove_dir_all(temp_dir).unwrap();
     }
 }
