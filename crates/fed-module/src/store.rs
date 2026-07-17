@@ -438,6 +438,26 @@ pub struct LedgerAdmitResult {
     pub committed: bool,
 }
 
+/// Whether a store operation durably consumed its supplied reachability delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerApplyResult {
+    Committed,
+    Noop,
+}
+
+impl LedgerApplyResult {
+    pub fn committed(self) -> bool {
+        matches!(self, Self::Committed)
+    }
+}
+
+/// Result of one due-aware retention pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerRetentionResult {
+    Committed { accrued_ms: u64, pruned_rows: u64 },
+    Noop,
+}
+
 /// Result of a compare-and-set settlement. Conflicts never alter the durable row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettlementTransition {
@@ -933,6 +953,30 @@ impl FedStore {
     #[cfg(test)]
     pub(crate) fn durable_transaction_commit_count(&self) -> usize {
         self.durable_transaction_commits.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ledger_row_reachable_stamps(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+    ) -> Result<(u64, Option<u64>), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT admitted_reachable_ms, recorded_reachable_ms
+                 FROM dedup_ledger
+                 WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64],
+                |row| {
+                    Ok((
+                        nonnegative_i64(row.get(0)?, "admitted_reachable_ms")?,
+                        row.get::<_, Option<i64>>(1)?
+                            .map(|value| nonnegative_i64(value, "recorded_reachable_ms"))
+                            .transpose()?,
+                    ))
+                },
+            )
+        })
     }
 
     /// Mint the next effect seq (monotonic per incarnation, across all peers).
@@ -1850,7 +1894,7 @@ impl FedStore {
         kind: &str,
         body: &[u8],
         reachable_delta_ms: u64,
-    ) -> Result<(), LedgerRecordError> {
+    ) -> Result<LedgerApplyResult, LedgerRecordError> {
         let recorded_ms = now_unix_ms();
         let release_keys = self.pending_release_keys(peer_fp);
         let mut state_error = None;
@@ -1886,7 +1930,11 @@ impl FedStore {
                     if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                         return Err(fault_error(FaultPoint::BeforeLedgerCommit));
                     }
-                    return Ok(());
+                    return Ok(if reachable_delta_ms > 0 {
+                        LedgerApplyResult::Committed
+                    } else {
+                        LedgerApplyResult::Noop
+                    });
                 }
                 state_error = Some(LedgerRecordError::Conflict);
                 return Err(rusqlite::Error::InvalidQuery);
@@ -1954,15 +2002,15 @@ impl FedStore {
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
             }
-            Ok(())
+            Ok(LedgerApplyResult::Committed)
         });
 
         if let Some(error) = state_error {
             return Err(error);
         }
-        result.map_err(LedgerRecordError::Store)?;
+        let result = result.map_err(LedgerRecordError::Store)?;
         self.acknowledge_releases(&release_keys);
-        Ok(())
+        Ok(result)
     }
 
     /// Query one serving-side ledger effect answer.
@@ -2072,17 +2120,195 @@ impl FedStore {
     }
 
     /// Add reachable-session time to every serving-ledger incarnation for a peer.
+    ///
+    /// Production retention uses the due-aware operations below. This direct
+    /// operation remains for callers that explicitly require an immediate flush.
     pub fn ledger_accrue_reachable_time(
         &self,
         peer_fp: &str,
         reachable_ms: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<LedgerApplyResult, StoreError> {
         if reachable_ms == 0 {
-            return Ok(());
+            return Ok(LedgerApplyResult::Noop);
         }
         self.with_ledger_transaction(peer_fp, |conn| {
-            accrue_ledger_reachable_time(conn, peer_fp, reachable_ms)
+            let updated = accrue_ledger_reachable_time(conn, peer_fp, reachable_ms)?;
+            Ok(if updated > 0 {
+                LedgerApplyResult::Committed
+            } else {
+                LedgerApplyResult::Noop
+            })
         })
+    }
+
+    /// Flush pending reachable time at session close when retained rows exist.
+    pub fn ledger_flush_reachable_time(
+        &self,
+        peer_fp: &str,
+        pending_ms: u64,
+    ) -> Result<LedgerRetentionResult, StoreError> {
+        self.ledger_retention_maintenance(peer_fp, pending_ms, RetentionMaintenance::Flush)
+    }
+
+    /// Accrue pending reachable time and prune every due incarnation in one commit.
+    pub fn ledger_prune_due(
+        &self,
+        peer_fp: &str,
+        pending_ms: u64,
+        retention_grace_ms: u64,
+    ) -> Result<LedgerRetentionResult, StoreError> {
+        self.ledger_retention_maintenance(
+            peer_fp,
+            pending_ms,
+            RetentionMaintenance::Prune { retention_grace_ms },
+        )
+    }
+
+    fn ledger_retention_maintenance(
+        &self,
+        peer_fp: &str,
+        pending_ms: u64,
+        maintenance: RetentionMaintenance,
+    ) -> Result<LedgerRetentionResult, StoreError> {
+        let release_keys = self.pending_release_keys(peer_fp);
+        let should_write = self.store.with_conn(|conn| {
+            if !release_keys.is_empty() {
+                return Ok(true);
+            }
+            let Some(usage) = query_usage_row(conn, peer_fp)? else {
+                return Ok(false);
+            };
+            if checked_nonnegative(usage.row_count, "row_count")? == 0 {
+                return Ok(false);
+            }
+            match maintenance {
+                RetentionMaintenance::Flush => Ok(pending_ms > 0),
+                RetentionMaintenance::Prune { retention_grace_ms } => Ok(
+                    !eligible_retention_candidates(conn, peer_fp, pending_ms, retention_grace_ms)?
+                        .is_empty(),
+                ),
+            }
+        })?;
+        if !should_write {
+            return Ok(LedgerRetentionResult::Noop);
+        }
+
+        let result = self.store.with_conn(|conn| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
+
+            let has_rows = query_usage_row(&transaction, peer_fp)?
+                .map(|usage| checked_nonnegative(usage.row_count, "row_count"))
+                .transpose()?
+                .is_some_and(|row_count| row_count > 0);
+            let has_work = if !release_keys.is_empty() {
+                true
+            } else {
+                match maintenance {
+                    RetentionMaintenance::Flush => pending_ms > 0 && has_rows,
+                    RetentionMaintenance::Prune { retention_grace_ms } => {
+                        has_rows
+                            && !eligible_retention_candidates(
+                                &transaction,
+                                peer_fp,
+                                pending_ms,
+                                retention_grace_ms,
+                            )?
+                            .is_empty()
+                    }
+                }
+            };
+            if !has_work {
+                return Ok(LedgerRetentionResult::Noop);
+            }
+
+            let accrued_incarnations =
+                accrue_ledger_reachable_time(&transaction, peer_fp, pending_ms)?;
+            let mut totals = PrunedLedgerRows::default();
+            if let RetentionMaintenance::Prune { retention_grace_ms } = maintenance {
+                let candidates =
+                    eligible_retention_candidates(&transaction, peer_fp, 0, retention_grace_ms)?;
+                for candidate in candidates {
+                    let pruned = delete_eligible_ledger_rows(
+                        &transaction,
+                        peer_fp,
+                        &candidate.incarnation,
+                        candidate
+                            .meta
+                            .confirmed_watermark_seq
+                            .expect("retention candidate must have a watermark"),
+                        candidate.cutoff_reachable_ms,
+                    )?;
+                    if let Some(pruned_high) = pruned.high_seq {
+                        let mut meta = candidate.meta;
+                        meta.expired_floor_seq = Some(
+                            meta.expired_floor_seq
+                                .map_or(pruned_high, |floor| floor.max(pruned_high)),
+                        );
+                        upsert_ledger_meta(&transaction, peer_fp, &candidate.incarnation, &meta)?;
+                    }
+                    totals.merge(pruned)?;
+                }
+            }
+
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if totals.row_count > 0
+                && self
+                    .fault_hooks
+                    .fail(FaultPoint::AfterLedgerPruneRowsBeforeCounter)
+            {
+                return Err(fault_error(FaultPoint::AfterLedgerPruneRowsBeforeCounter));
+            }
+            if totals.row_count > 0 {
+                let usage = query_usage_row(&transaction, peer_fp)?.ok_or_else(|| {
+                    counter_error("pruned rows exist without ledger_peer_usage row")
+                })?;
+                update_usage_row(
+                    &transaction,
+                    peer_fp,
+                    LedgerUsageRow {
+                        row_count: checked_counter_sub(
+                            usage.row_count,
+                            totals.row_count,
+                            "row_count",
+                        )?,
+                        reserved_bytes: checked_counter_sub(
+                            usage.reserved_bytes,
+                            totals.reserved_bytes,
+                            "reserved_bytes",
+                        )?,
+                        settled_bytes: checked_counter_sub(
+                            usage.settled_bytes,
+                            totals.settled_bytes,
+                            "settled_bytes",
+                        )?,
+                    },
+                )?;
+            }
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
+                return Err(fault_error(FaultPoint::BeforeLedgerCommit));
+            }
+            transaction.commit()?;
+            #[cfg(test)]
+            self.durable_transaction_commits
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(LedgerRetentionResult::Committed {
+                accrued_ms: if accrued_incarnations > 0 {
+                    pending_ms
+                } else {
+                    0
+                },
+                pruned_rows: totals.row_count,
+            })
+        })?;
+        if matches!(result, LedgerRetentionResult::Committed { .. }) {
+            self.acknowledge_releases(&release_keys);
+        }
+        Ok(result)
     }
 
     /// Prune rows the watermark and reachable-time grace have both released,
@@ -2102,85 +2328,23 @@ impl FedStore {
                 return Ok(None);
             }
             let cutoff_reachable_ms = meta.reachable_time_ms - retention_grace_ms;
-            let (pruned_high, row_count, reserved_bytes, settled_bytes) = {
-                let mut statement = conn.prepare(
-                    "DELETE FROM dedup_ledger
-                     WHERE peer_fp = ?1
-                       AND incarnation = ?2
-                       AND seq <= ?3
-                       AND state IN ('recorded', 'admitted')
-                       AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
-                     RETURNING seq, state, reservation_bytes, LENGTH(outcome_body)",
-                )?;
-                let deleted = statement.query_map(
-                    rusqlite::params![
-                        peer_fp,
-                        incarnation,
-                        up_to_seq as i64,
-                        cutoff_reachable_ms as i64,
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
-                        ))
-                    },
-                )?;
-                let mut pruned_high = None;
-                let mut row_count = 0_u64;
-                let mut reserved_bytes = 0_u64;
-                let mut settled_bytes = 0_u64;
-                for row in deleted {
-                    let (seq, state, reservation, settled) = row?;
-                    let seq = nonnegative_i64(seq, "dedup_ledger.seq")?;
-                    let reservation = checked_nonnegative(reservation, "reservation_bytes")? as u64;
-                    match state.as_str() {
-                        "admitted" => {
-                            if settled.is_some() {
-                                return Err(counter_error(
-                                    "admitted row has a non-NULL outcome body",
-                                ));
-                            }
-                            reserved_bytes = checked_u64_add(
-                                reserved_bytes,
-                                reservation,
-                                "pruned reserved_bytes",
-                            )?;
-                        }
-                        "recorded" => {
-                            if reservation != 0 {
-                                return Err(counter_error(
-                                    "recorded row retains reservation_bytes",
-                                ));
-                            }
-                            let settled = settled.ok_or_else(|| {
-                                counter_error("recorded row has a NULL outcome body")
-                            })?;
-                            settled_bytes = checked_u64_add(
-                                settled_bytes,
-                                checked_nonnegative(settled, "outcome body length")? as u64,
-                                "pruned settled_bytes",
-                            )?;
-                        }
-                        _ => return Err(counter_error("unknown serving-ledger row state")),
-                    }
-                    row_count = checked_u64_add(row_count, 1, "pruned row_count")?;
-                    pruned_high = Some(pruned_high.map_or(seq, |high: u64| high.max(seq)));
-                }
-                (pruned_high, row_count, reserved_bytes, settled_bytes)
-            };
+            let pruned = delete_eligible_ledger_rows(
+                conn,
+                peer_fp,
+                incarnation,
+                up_to_seq,
+                cutoff_reachable_ms,
+            )?;
 
             #[cfg(any(test, feature = "fault-hooks"))]
-            if row_count > 0
+            if pruned.row_count > 0
                 && self
                     .fault_hooks
                     .fail(FaultPoint::AfterLedgerPruneRowsBeforeCounter)
             {
                 return Err(fault_error(FaultPoint::AfterLedgerPruneRowsBeforeCounter));
             }
-            if row_count > 0 {
+            if pruned.row_count > 0 {
                 let usage = query_usage_row(conn, peer_fp)?.ok_or_else(|| {
                     counter_error("pruned rows exist without ledger_peer_usage row")
                 })?;
@@ -2188,22 +2352,26 @@ impl FedStore {
                     conn,
                     peer_fp,
                     LedgerUsageRow {
-                        row_count: checked_counter_sub(usage.row_count, row_count, "row_count")?,
+                        row_count: checked_counter_sub(
+                            usage.row_count,
+                            pruned.row_count,
+                            "row_count",
+                        )?,
                         reserved_bytes: checked_counter_sub(
                             usage.reserved_bytes,
-                            reserved_bytes,
+                            pruned.reserved_bytes,
                             "reserved_bytes",
                         )?,
                         settled_bytes: checked_counter_sub(
                             usage.settled_bytes,
-                            settled_bytes,
+                            pruned.settled_bytes,
                             "settled_bytes",
                         )?,
                     },
                 )?;
             }
 
-            if let Some(pruned_high) = pruned_high {
+            if let Some(pruned_high) = pruned.high_seq {
                 meta.expired_floor_seq = Some(
                     meta.expired_floor_seq
                         .map_or(pruned_high, |floor| floor.max(pruned_high)),
@@ -2214,7 +2382,7 @@ impl FedStore {
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
             }
-            Ok(pruned_high)
+            Ok(pruned.high_seq)
         });
         if result.is_ok() {
             self.acknowledge_releases(&release_keys);
@@ -2271,6 +2439,192 @@ struct LedgerUsageRow {
     row_count: i64,
     reserved_bytes: i64,
     settled_bytes: i64,
+}
+
+#[derive(Clone, Copy)]
+enum RetentionMaintenance {
+    Flush,
+    Prune { retention_grace_ms: u64 },
+}
+
+struct RetentionCandidate {
+    incarnation: String,
+    meta: LedgerMeta,
+    cutoff_reachable_ms: u64,
+}
+
+#[derive(Default)]
+struct PrunedLedgerRows {
+    high_seq: Option<u64>,
+    row_count: u64,
+    reserved_bytes: u64,
+    settled_bytes: u64,
+}
+
+impl PrunedLedgerRows {
+    fn merge(&mut self, other: Self) -> rusqlite::Result<()> {
+        if let Some(high_seq) = other.high_seq {
+            self.high_seq = Some(self.high_seq.map_or(high_seq, |high| high.max(high_seq)));
+        }
+        self.row_count = checked_u64_add(self.row_count, other.row_count, "pruned row_count")?;
+        self.reserved_bytes = checked_u64_add(
+            self.reserved_bytes,
+            other.reserved_bytes,
+            "pruned reserved_bytes",
+        )?;
+        self.settled_bytes = checked_u64_add(
+            self.settled_bytes,
+            other.settled_bytes,
+            "pruned settled_bytes",
+        )?;
+        Ok(())
+    }
+}
+
+fn eligible_retention_candidates(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    pending_ms: u64,
+    retention_grace_ms: u64,
+) -> rusqlite::Result<Vec<RetentionCandidate>> {
+    let metas = {
+        let mut statement = conn.prepare_cached(
+            "SELECT incarnation, high_water_seq, expired_floor_seq,
+                    confirmed_watermark_seq, reachable_time_ms
+             FROM ledger_meta
+             WHERE peer_fp = ?1 AND confirmed_watermark_seq != ?2
+             ORDER BY incarnation ASC",
+        )?;
+        let metas = statement
+            .query_map(rusqlite::params![peer_fp, NONE_SEQ], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    LedgerMeta {
+                        high_water_seq: decode_seq_option(row.get::<_, i64>(1)?),
+                        expired_floor_seq: decode_seq_option(row.get::<_, i64>(2)?),
+                        confirmed_watermark_seq: decode_seq_option(row.get::<_, i64>(3)?),
+                        reachable_time_ms: nonnegative_i64(
+                            row.get::<_, i64>(4)?,
+                            "ledger_meta.reachable_time_ms",
+                        )?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        metas
+    };
+    let mut exists_statement = conn.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM dedup_ledger
+             WHERE peer_fp = ?1 AND incarnation = ?2 AND seq <= ?3
+               AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
+         )",
+    )?;
+    let mut candidates = Vec::new();
+    for (incarnation, meta) in metas {
+        let effective_reachable_ms = meta
+            .reachable_time_ms
+            .checked_add(pending_ms)
+            .ok_or_else(|| counter_error("reachable_time_ms overflow"))?;
+        if effective_reachable_ms < retention_grace_ms {
+            continue;
+        }
+        let cutoff_reachable_ms = effective_reachable_ms
+            .checked_sub(retention_grace_ms)
+            .ok_or_else(|| counter_error("reachable-time retention cutoff underflow"))?;
+        let watermark = meta
+            .confirmed_watermark_seq
+            .ok_or_else(|| counter_error("retention candidate has no confirmed watermark"))?;
+        let eligible = exists_statement.query_row(
+            rusqlite::params![
+                peer_fp,
+                incarnation,
+                i64::try_from(watermark).map_err(|_| counter_error(
+                    "confirmed watermark does not fit sqlite INTEGER"
+                ))?,
+                i64::try_from(cutoff_reachable_ms).map_err(|_| counter_error(
+                    "reachable-time retention cutoff does not fit sqlite INTEGER"
+                ))?,
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if eligible {
+            candidates.push(RetentionCandidate {
+                incarnation,
+                meta,
+                cutoff_reachable_ms,
+            });
+        }
+    }
+    Ok(candidates)
+}
+
+fn delete_eligible_ledger_rows(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+    up_to_seq: u64,
+    cutoff_reachable_ms: u64,
+) -> rusqlite::Result<PrunedLedgerRows> {
+    let mut statement = conn.prepare_cached(
+        "DELETE FROM dedup_ledger
+         WHERE peer_fp = ?1
+           AND incarnation = ?2
+           AND seq <= ?3
+           AND state IN ('recorded', 'admitted')
+           AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
+         RETURNING seq, state, reservation_bytes, LENGTH(outcome_body)",
+    )?;
+    let deleted = statement.query_map(
+        rusqlite::params![
+            peer_fp,
+            incarnation,
+            i64::try_from(up_to_seq)
+                .map_err(|_| counter_error("prune watermark does not fit sqlite INTEGER"))?,
+            i64::try_from(cutoff_reachable_ms).map_err(|_| counter_error(
+                "reachable-time retention cutoff does not fit sqlite INTEGER"
+            ))?,
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        },
+    )?;
+    let mut pruned = PrunedLedgerRows::default();
+    for row in deleted {
+        let (seq, state, reservation, settled) = row?;
+        let seq = nonnegative_i64(seq, "dedup_ledger.seq")?;
+        let reservation = checked_nonnegative(reservation, "reservation_bytes")? as u64;
+        match state.as_str() {
+            "admitted" => {
+                if settled.is_some() {
+                    return Err(counter_error("admitted row has a non-NULL outcome body"));
+                }
+                pruned.reserved_bytes =
+                    checked_u64_add(pruned.reserved_bytes, reservation, "pruned reserved_bytes")?;
+            }
+            "recorded" => {
+                if reservation != 0 {
+                    return Err(counter_error("recorded row retains reservation_bytes"));
+                }
+                let settled =
+                    settled.ok_or_else(|| counter_error("recorded row has a NULL outcome body"))?;
+                pruned.settled_bytes = checked_u64_add(
+                    pruned.settled_bytes,
+                    checked_nonnegative(settled, "outcome body length")? as u64,
+                    "pruned settled_bytes",
+                )?;
+            }
+            _ => return Err(counter_error("unknown serving-ledger row state")),
+        }
+        pruned.row_count = checked_u64_add(pruned.row_count, 1, "pruned row_count")?;
+        pruned.high_seq = Some(pruned.high_seq.map_or(seq, |high| high.max(seq)));
+    }
+    Ok(pruned)
 }
 
 fn query_usage_row(
@@ -2482,16 +2836,28 @@ fn accrue_ledger_reachable_time(
     conn: &rusqlite::Connection,
     peer_fp: &str,
     reachable_delta_ms: u64,
-) -> rusqlite::Result<()> {
-    if reachable_delta_ms > 0 {
-        conn.execute(
-            "UPDATE ledger_meta
-             SET reachable_time_ms = reachable_time_ms + ?2
-             WHERE peer_fp = ?1",
-            rusqlite::params![peer_fp, reachable_delta_ms as i64],
-        )?;
+) -> rusqlite::Result<usize> {
+    if reachable_delta_ms == 0 {
+        return Ok(0);
     }
-    Ok(())
+    let delta = i64::try_from(reachable_delta_ms)
+        .map_err(|_| counter_error("reachable-time delta does not fit sqlite INTEGER"))?;
+    let max_reachable = conn.query_row(
+        "SELECT MAX(reachable_time_ms) FROM ledger_meta WHERE peer_fp = ?1",
+        rusqlite::params![peer_fp],
+        |row| row.get::<_, Option<i64>>(0),
+    )?;
+    if let Some(max_reachable) = max_reachable {
+        checked_nonnegative(max_reachable, "ledger_meta.reachable_time_ms")?
+            .checked_add(delta)
+            .ok_or_else(|| counter_error("reachable_time_ms overflow"))?;
+    }
+    conn.execute(
+        "UPDATE ledger_meta
+         SET reachable_time_ms = reachable_time_ms + ?2
+         WHERE peer_fp = ?1",
+        rusqlite::params![peer_fp, delta],
+    )
 }
 
 fn query_ledger_meta(
