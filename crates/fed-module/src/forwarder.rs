@@ -154,6 +154,9 @@ impl From<&InboundCall> for CallMeta {
 
 /// Admission policy for ring-backed pure calls and transactional ledgered calls.
 pub trait EffectAdmission: Send + Sync + 'static {
+    /// Peer-scoped authority for pure reservations and settled effects.
+    fn pure_dedup(&self) -> Arc<PureDedupTracker>;
+
     /// Classify a pure call without durable writes.
     fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision;
 
@@ -196,55 +199,164 @@ pub trait EffectAdmission: Send + Sync + 'static {
     ) -> Result<(), String>;
 }
 
-/// Admission backed by the existing per-peer settled ring, unchanged from the current behavior.
-pub struct RingAdmission {
-    settled: StdMutex<EffectState>,
+/// A capability identifying one pure-effect reservation.
+///
+/// The token prevents cleanup from an older session from releasing a newer
+/// reservation for the same effect.
+#[derive(Debug, Clone)]
+pub(crate) struct PureReservation {
+    effect: EffectRef,
+    token: u64,
 }
 
-struct EffectState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PureOwner(u64);
+
+struct PureInFlight {
+    token: u64,
+    owner: PureOwner,
+    cancel: CancellationToken,
+}
+
+struct PureDedupState {
+    next_token: u64,
+    next_owner: u64,
+    in_flight: HashMap<EffectRef, PureInFlight>,
     settled: VecDeque<EffectRef>,
     settled_members: HashSet<EffectRef>,
 }
 
-impl RingAdmission {
-    pub fn new() -> Self {
-        Self {
-            settled: StdMutex::new(EffectState {
+/// Peer-scoped authority for pure-effect reservations and settled effects.
+///
+/// This tracker lives on `PeerLink`, so session replacement, rekey, reconnect,
+/// and dormancy preserve both live reservations and the settled ring. Process
+/// restart or full peer-runtime withdrawal creates a new tracker.
+pub struct PureDedupTracker {
+    state: StdMutex<PureDedupState>,
+}
+
+impl PureDedupTracker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(PureDedupState {
+                next_token: 0,
+                next_owner: 0,
+                in_flight: HashMap::new(),
                 settled: VecDeque::with_capacity(SETTLED_RING),
                 settled_members: HashSet::with_capacity(SETTLED_RING),
             }),
+        })
+    }
+
+    pub(crate) fn new_owner(&self) -> PureOwner {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let owner = PureOwner(state.next_owner);
+        state.next_owner = state
+            .next_owner
+            .checked_add(1)
+            .expect("pure dedup owner id overflow");
+        owner
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        effect: &EffectRef,
+        owner: PureOwner,
+        cancel: CancellationToken,
+    ) -> Option<PureReservation> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.in_flight.contains_key(effect) || state.settled_members.contains(effect) {
+            return None;
         }
-    }
-}
-
-impl Default for RingAdmission {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EffectAdmission for RingAdmission {
-    fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
-        if self.pure_is_settled(&call.effect) {
-            AdmissionDecision::Refuse {
-                code: "fed_duplicate_effect",
-                message: "effect id already used".to_string(),
-            }
-        } else {
-            AdmissionDecision::Admit
-        }
+        let token = state.next_token;
+        state.next_token = state
+            .next_token
+            .checked_add(1)
+            .expect("pure dedup reservation token overflow");
+        state.in_flight.insert(
+            effect.clone(),
+            PureInFlight {
+                token,
+                owner,
+                cancel,
+            },
+        );
+        Some(PureReservation {
+            effect: effect.clone(),
+            token,
+        })
     }
 
-    fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-        self.settled
+    pub(crate) fn contains(&self, effect: &EffectRef) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.in_flight.contains_key(effect) || state.settled_members.contains(effect)
+    }
+
+    pub(crate) fn is_settled(&self, effect: &EffectRef) -> bool {
+        self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .settled_members
             .contains(effect)
     }
 
-    fn settle_pure(&self, effect: &EffectRef) {
-        let mut state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
+    pub(crate) fn cancellation(
+        &self,
+        effect: &EffectRef,
+        owner: PureOwner,
+    ) -> Option<CancellationToken> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_flight
+            .get(effect)
+            .filter(|entry| entry.owner == owner)
+            .map(|entry| entry.cancel.clone())
+    }
+
+    pub(crate) fn settle_and_release(&self, reservation: &PureReservation) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !Self::remove_matching(&mut state, reservation) {
+            return false;
+        }
+        Self::remember_settled(&mut state, &reservation.effect);
+        true
+    }
+
+    pub(crate) fn release_ambiguous(&self, reservation: &PureReservation) -> bool {
+        Self::remove_matching(
+            &mut self.state.lock().unwrap_or_else(|p| p.into_inner()),
+            reservation,
+        )
+    }
+
+    pub(crate) fn in_flight_for(&self, owner: PureOwner) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_flight
+            .values()
+            .filter(|entry| entry.owner == owner)
+            .count()
+    }
+
+    fn remove_matching(state: &mut PureDedupState, reservation: &PureReservation) -> bool {
+        if !state
+            .in_flight
+            .get(&reservation.effect)
+            .is_some_and(|entry| entry.token == reservation.token)
+        {
+            return false;
+        }
+        state.in_flight.remove(&reservation.effect).is_some()
+    }
+
+    pub(crate) fn settle_without_reservation(&self, effect: &EffectRef) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Self::remember_settled(&mut state, effect);
+    }
+
+    fn remember_settled(state: &mut PureDedupState, effect: &EffectRef) {
         if !state.settled_members.insert(effect.clone()) {
             return;
         }
@@ -261,6 +373,52 @@ impl EffectAdmission for RingAdmission {
         }
         state.settled.push_back(effect.clone());
         debug_assert_eq!(state.settled_members.len(), state.settled.len());
+    }
+}
+
+/// Admission backed by the peer-scoped pure-effect tracker.
+pub struct RingAdmission {
+    pure_dedup: Arc<PureDedupTracker>,
+}
+
+impl RingAdmission {
+    pub fn new() -> Self {
+        Self::with_tracker(PureDedupTracker::new())
+    }
+
+    pub(crate) fn with_tracker(pure_dedup: Arc<PureDedupTracker>) -> Self {
+        Self { pure_dedup }
+    }
+}
+
+impl Default for RingAdmission {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EffectAdmission for RingAdmission {
+    fn pure_dedup(&self) -> Arc<PureDedupTracker> {
+        Arc::clone(&self.pure_dedup)
+    }
+
+    fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
+        if self.pure_is_settled(&call.effect) {
+            AdmissionDecision::Refuse {
+                code: "fed_duplicate_effect",
+                message: "effect id already used".to_string(),
+            }
+        } else {
+            AdmissionDecision::Admit
+        }
+    }
+
+    fn pure_is_settled(&self, effect: &EffectRef) -> bool {
+        self.pure_dedup.is_settled(effect)
+    }
+
+    fn settle_pure(&self, effect: &EffectRef) {
+        self.pure_dedup.settle_without_reservation(effect);
     }
 
     fn settle(
@@ -546,14 +704,16 @@ fn remove_pending(state: &mut ForwarderState, effect: &EffectRef, pending_id: u6
 pub struct Forwarder<D> {
     dispatch: Arc<D>,
     admission: Arc<dyn EffectAdmission>,
+    pure_dedup: Arc<PureDedupTracker>,
+    pure_owner: PureOwner,
     store: Arc<FedStore>,
     peer_fingerprint: String,
     execution_budget: Arc<ExecutionBudget>,
     ledger_dispatch_max: Duration,
     effects_v1: bool,
     peer_max_body_bytes: u64,
-    /// One lock keeps duplicate checks, settled-ring updates, and in-flight
-    /// registration atomic with respect to one another.
+    /// Ledgered ownership remains session-local. Whenever this lock and the
+    /// peer-wide pure tracker are both needed, this lock is acquired first.
     state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
     shutdown: CancellationToken,
@@ -567,7 +727,6 @@ struct ForwarderState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EffectClass {
-    Pure,
     Ledgered,
 }
 
@@ -649,9 +808,13 @@ impl<D: LocalDispatch> Forwarder<D> {
         peer_max_body_bytes: u64,
         out: mpsc::Sender<OutboundCallFrame>,
     ) -> Self {
+        let pure_dedup = admission.pure_dedup();
+        let pure_owner = pure_dedup.new_owner();
         Self {
             dispatch,
             admission,
+            pure_dedup,
+            pure_owner,
             store,
             peer_fingerprint,
             execution_budget,
@@ -757,7 +920,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let call_meta = CallMeta::from(&call);
         let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
 
-        let (cancel, mut execution_permit, admitted_at) = if ledgered {
+        let (cancel, mut execution_permit, admitted_at, pure_reservation) = if ledgered {
             let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             if elapsed_ms >= call.deadline_ms {
                 self.refuse(&effect, &call, "fed_deadline", "deadline exceeded")
@@ -772,8 +935,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 // whose effect key is pure-owned, before SQLite or dispatch. A
                 // ledgered-owned key is not rejected here because SQLite must classify
                 // it as a replay, fence, or expiry instead of a cross-class duplicate.
-                if state.owns(&effect, EffectClass::Pure) || self.admission.pure_is_settled(&effect)
-                {
+                // Lock order is session-local ForwarderState, then the peer-wide
+                // pure tracker. Pure admission uses the same order below.
+                if self.pure_dedup.contains(&effect) {
                     None
                 } else {
                     let id = state.next_pending_id;
@@ -954,7 +1118,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 } else {
                     match state.in_flight.entry(effect.clone()) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            if let Some(permit) = precommit.transfer() {
+                            if self.pure_dedup.contains(&effect) {
+                                (None, true)
+                            } else if let Some(permit) = precommit.transfer() {
                                 entry.insert(InFlightEntry {
                                     cancel: cancel.clone(),
                                     class: EffectClass::Ledgered,
@@ -987,7 +1153,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                 return;
             };
             owner_guard.transferred();
-            (cancel, Some(permit), Some(tokio::time::Instant::now()))
+            (
+                cancel,
+                Some(permit),
+                Some(tokio::time::Instant::now()),
+                None,
+            )
         } else {
             let policy_decision = self.admission.admit(&self.peer_fingerprint, &call_meta);
             let pure_admission = 'admission: {
@@ -1003,14 +1174,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                         message: "deadline exceeded".to_string(),
                     });
                 }
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                // The earlier policy check can become stale while a terminal moves into
-                // the settled ring or a ledgered call publishes a pending ownership
-                // claim. Repeat every ownership check under the state lock so the stale
-                // decision cannot admit a duplicate effect.
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                // Repeat the session-local ledgered checks before reserving in
+                // the peer-wide tracker. Both cross-class paths take locks in
+                // this ForwarderState-then-tracker order.
                 if state.in_flight.contains_key(&effect)
                     || state.pending_admissions.contains_key(&effect)
-                    || self.admission.pure_is_settled(&effect)
                 {
                     break 'admission Err(AdmissionDecision::Refuse {
                         code: "fed_duplicate_effect",
@@ -1024,16 +1193,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                     });
                 };
                 let cancel = CancellationToken::new();
-                state.in_flight.insert(
-                    effect.clone(),
-                    InFlightEntry {
-                        cancel: cancel.clone(),
-                        class: EffectClass::Pure,
-                    },
-                );
-                break 'admission Ok((cancel, permit));
+                let Some(reservation) =
+                    self.pure_dedup
+                        .reserve(&effect, self.pure_owner, cancel.clone())
+                else {
+                    drop(permit);
+                    break 'admission Err(AdmissionDecision::Refuse {
+                        code: "fed_duplicate_effect",
+                        message: "effect id already used".to_string(),
+                    });
+                };
+                break 'admission Ok((cancel, permit, reservation));
             };
-            let (cancel, permit) = match pure_admission {
+            let (cancel, permit, reservation) = match pure_admission {
                 Ok(admitted) => admitted,
                 Err(AdmissionDecision::Refuse { code, message }) => {
                     if code == "fed_internal" {
@@ -1055,7 +1227,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
                 Err(AdmissionDecision::Admit) => unreachable!(),
             };
-            (cancel, Some(permit), None)
+            (cancel, Some(permit), None, Some(reservation))
         };
 
         if !ledgered {
@@ -1070,10 +1242,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                 None
             };
             if let Some((code, message)) = release {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove_owner(&effect, EffectClass::Pure);
+                self.pure_dedup.release_ambiguous(
+                    pure_reservation
+                        .as_ref()
+                        .expect("admitted pure call must own a reservation"),
+                );
                 drop(execution_permit.take());
                 self.refuse(&effect, &call, code, message).await;
                 return;
@@ -1082,6 +1255,7 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let dispatch = Arc::clone(&self.dispatch);
         let admission = Arc::clone(&self.admission);
+        let pure_dedup = Arc::clone(&self.pure_dedup);
         let state = Arc::clone(&self.state);
         let out = self.out.clone();
         let shutdown = self.shutdown.clone();
@@ -1096,6 +1270,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         let started = received_at;
 
         if !ledgered {
+            let reservation =
+                pure_reservation.expect("admitted pure dispatch must own its reservation");
             let execution_permit = execution_permit
                 .take()
                 .expect("admitted pure dispatch must own its execution permit");
@@ -1172,14 +1348,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                     store
                         .fault_hooks()
                         .check(FaultPoint::AfterTerminalBeforeSettle);
-                    // A successfully terminating pure effect must remain in at least
-                    // one of {in_flight, settled ring} throughout this handoff.
-                    admission.settle_pure(&effect);
+                    // The peer-wide tracker performs the in-flight-to-settled
+                    // handoff under one lock, so no session can observe a gap.
+                    pure_dedup.settle_and_release(&reservation);
+                } else {
+                    pure_dedup.release_ambiguous(&reservation);
                 }
-                state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove_owner(&effect, EffectClass::Pure);
 
                 append_settled_audit(
                     &store,
@@ -1407,6 +1581,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             if let Some(entry) = state.in_flight.get(effect) {
                 tokens.push(entry.cancel.clone());
             }
+            if let Some(cancel) = self.pure_dedup.cancellation(effect, self.pure_owner) {
+                tokens.push(cancel);
+            }
             tokens
         };
         for token in tokens {
@@ -1422,11 +1599,13 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     /// In-flight count (health reporting).
     pub async fn in_flight(&self) -> usize {
-        self.state
+        let ledgered = self
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .in_flight
-            .len()
+            .len();
+        ledgered + self.pure_dedup.in_flight_for(self.pure_owner)
     }
 
     /// Refusal before the effect was admitted to in-flight (duplicate/busy or
@@ -1746,9 +1925,16 @@ mod tests {
         store::{FaultPoint, LedgerAnswer, LedgerMeta},
     };
     use cortexkit_store::{StorageBackend, StorageDescriptor};
-    use fed_core::profile::Profile;
+    use fed_core::{
+        identity::DeviceKeypair,
+        profile::Profile,
+        rdv::{choose_session_winner, SessionCandidate, SessionWinner},
+    };
     use serde_json::json;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Barrier,
+    };
 
     const INC: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
 
@@ -1865,6 +2051,67 @@ mod tests {
         }
     }
 
+    struct ShutdownGatedDispatch {
+        calls: AtomicUsize,
+        call_entered: Semaphore,
+        cancel_entered: Semaphore,
+        release_cancel: Semaphore,
+    }
+
+    impl ShutdownGatedDispatch {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                call_entered: Semaphore::new(0),
+                cancel_entered: Semaphore::new(0),
+                release_cancel: Semaphore::new(0),
+            }
+        }
+
+        async fn wait_call_entered(&self) {
+            self.call_entered
+                .acquire()
+                .await
+                .expect("call gate must remain open")
+                .forget();
+        }
+
+        async fn wait_cancel_entered(&self) {
+            self.cancel_entered
+                .acquire()
+                .await
+                .expect("cancel gate must remain open")
+                .forget();
+        }
+
+        fn release_cancel(&self) {
+            self.release_cancel.add_permits(1);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for ShutdownGatedDispatch {
+        async fn call(
+            &self,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _body: Vec<u8>,
+        ) -> DispatchOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.call_entered.add_permits(1);
+            std::future::pending().await
+        }
+
+        async fn cancel(&self, _module: &str) {
+            self.cancel_entered.add_permits(1);
+            self.release_cancel
+                .acquire()
+                .await
+                .expect("cancel release gate must remain open")
+                .forget();
+        }
+    }
+
     struct DelayedLedgerAdmission {
         inner: LedgerAdmission,
         delay: Duration,
@@ -1873,13 +2120,17 @@ mod tests {
     impl DelayedLedgerAdmission {
         fn new(store: Arc<FedStore>, delay: Duration) -> Self {
             Self {
-                inner: LedgerAdmission::new(store, 64, u64::MAX),
+                inner: LedgerAdmission::new(store, 64, u64::MAX, PureDedupTracker::new()),
                 delay,
             }
         }
     }
 
     impl EffectAdmission for DelayedLedgerAdmission {
+        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
+            self.inner.pure_dedup()
+        }
+
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
             self.inner.admit(peer_fp, call)
         }
@@ -1950,6 +2201,10 @@ mod tests {
     }
 
     impl EffectAdmission for ParkBeforeLedgerAdmission {
+        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
+            self.inner.pure_dedup()
+        }
+
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
             self.inner.admit(peer_fp, call)
         }
@@ -2027,6 +2282,10 @@ mod tests {
     }
 
     impl EffectAdmission for ParkSecondPureAdmit {
+        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
+            self.inner.pure_dedup()
+        }
+
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
             let decision = self.inner.admit(peer_fp, call);
             if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
@@ -2077,6 +2336,10 @@ mod tests {
     struct RefusingAdmission;
 
     impl EffectAdmission for RefusingAdmission {
+        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
+            PureDedupTracker::new()
+        }
+
         fn admit(&self, _peer_fp: &str, _call: &CallMeta) -> AdmissionDecision {
             AdmissionDecision::Refuse {
                 code: "fed_internal",
@@ -2263,6 +2526,29 @@ mod tests {
         )
     }
 
+    fn session_pure_forwarder<D: LocalDispatch>(
+        dispatch: Arc<D>,
+        pure_dedup: Arc<PureDedupTracker>,
+        store: Arc<FedStore>,
+        execution_budget: Arc<ExecutionBudget>,
+    ) -> (Forwarder<D>, mpsc::Receiver<OutboundCallFrame>) {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            Forwarder::with_execution_budget(
+                dispatch,
+                Arc::new(RingAdmission::with_tracker(pure_dedup)),
+                store,
+                "fp".to_string(),
+                execution_budget,
+                Duration::from_secs(30),
+                false,
+                u64::MAX,
+                tx,
+            ),
+            rx,
+        )
+    }
+
     fn park_pure_terminal(
         store: &FedStore,
     ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
@@ -2359,6 +2645,7 @@ mod tests {
                     store.clone(),
                     max_rows,
                     max_bytes,
+                    PureDedupTracker::new(),
                 )),
                 store,
                 "fp".to_string(),
@@ -2437,7 +2724,8 @@ mod tests {
 
             assert!(admission.pure_is_settled(&current));
             let state = admission
-                .settled
+                .pure_dedup
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert_eq!(state.settled, reference);
@@ -2488,7 +2776,8 @@ mod tests {
         admission.settle_pure(&settled);
         let before = {
             let state = admission
-                .settled
+                .pure_dedup
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (state.settled.clone(), state.settled_members.clone())
@@ -2497,12 +2786,170 @@ mod tests {
         admission.settle_pure(&settled);
 
         let state = admission
-            .settled
+            .pure_dedup
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(state.settled, before.0);
         assert_eq!(state.settled_members, before.1);
         assert_eq!(state.settled_members.len(), state.settled.len());
+    }
+
+    #[tokio::test]
+    async fn winning_replacement_refuses_effect_settled_on_loser_session() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"ok".to_vec(),
+        )));
+        let (store, dir) = temp_store("pure-replacement-settled");
+        let pure_dedup = PureDedupTracker::new();
+        let budget = ExecutionBudget::new(2);
+        let (loser, mut loser_rx) = session_pure_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&pure_dedup),
+            Arc::clone(&store),
+            Arc::clone(&budget),
+        );
+        let (winner, mut winner_rx) = session_pure_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&pure_dedup),
+            Arc::clone(&store),
+            Arc::clone(&budget),
+        );
+
+        let initiator = DeviceKeypair::generate().unwrap().public();
+        let loser_candidate = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: Some("0000000000000000000000000000000b".to_string()),
+            initiator_pubkey: initiator,
+        };
+        let winner_candidate = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: Some("0000000000000000000000000000000a".to_string()),
+            initiator_pubkey: initiator,
+        };
+        assert_eq!(
+            choose_session_winner(&loser_candidate, &winner_candidate).unwrap(),
+            SessionWinner::Second
+        );
+
+        loser.on_call(peer, pure_call(1, false)).await;
+        assert_eq!(loser_rx.recv().await.unwrap().kind, "response");
+        winner.on_call(peer, pure_call(1, false)).await;
+        assert_eq!(
+            error_code(&winner_rx.recv().await.expect("replacement refusal")),
+            "fed_duplicate_effect"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn winning_replacement_refuses_effect_while_loser_cleanup_is_alive() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(ShutdownGatedDispatch::new());
+        let (store, dir) = temp_store("pure-replacement-in-flight");
+        let pure_dedup = PureDedupTracker::new();
+        let budget = ExecutionBudget::new(2);
+        let (loser, mut loser_rx) = session_pure_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&pure_dedup),
+            Arc::clone(&store),
+            Arc::clone(&budget),
+        );
+        let (winner, mut winner_rx) = session_pure_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&pure_dedup),
+            Arc::clone(&store),
+            Arc::clone(&budget),
+        );
+
+        loser.on_call(peer, pure_call(1, false)).await;
+        dispatch.wait_call_entered().await;
+        loser.shutdown();
+        dispatch.wait_cancel_entered().await;
+
+        winner.on_call(peer, pure_call(1, false)).await;
+        let refusal = tokio::time::timeout(Duration::from_secs(1), winner_rx.recv())
+            .await
+            .expect("duplicate must be refused instead of entering dispatch")
+            .expect("in-flight refusal");
+        assert_eq!(error_code(&refusal), "fed_duplicate_effect");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+
+        dispatch.release_cancel();
+        assert_eq!(
+            error_code(&loser_rx.recv().await.expect("loser shutdown terminal")),
+            "fed_shutdown"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stale_reservation_release_cannot_remove_newer_owner() {
+        let tracker = PureDedupTracker::new();
+        let old_owner = tracker.new_owner();
+        let new_owner = tracker.new_owner();
+        let old_cancel = CancellationToken::new();
+        let old = tracker
+            .reserve(&effect(1), old_owner, old_cancel)
+            .expect("old session reserves the effect");
+        let stale_cleanup = old.clone();
+        assert!(tracker.release_ambiguous(&old));
+
+        let new_cancel = CancellationToken::new();
+        let new = tracker
+            .reserve(&effect(1), new_owner, new_cancel.clone())
+            .expect("new session reserves the released effect");
+        assert!(tracker.cancellation(&effect(1), old_owner).is_none());
+        assert!(tracker.cancellation(&effect(1), new_owner).is_some());
+        assert!(!tracker.release_ambiguous(&stale_cleanup));
+        assert!(tracker.contains(&effect(1)));
+        assert!(!new_cancel.is_cancelled());
+        assert!(tracker.release_ambiguous(&new));
+    }
+
+    #[test]
+    fn pure_reservation_to_ring_handoff_never_exposes_an_unowned_gap() {
+        let tracker = PureDedupTracker::new();
+        let effect = effect(1);
+        let original = tracker
+            .reserve(&effect, tracker.new_owner(), CancellationToken::new())
+            .expect("original reservation");
+        let start = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let observed_gap = Arc::new(AtomicBool::new(false));
+        let contender = {
+            let tracker = Arc::clone(&tracker);
+            let effect = effect.clone();
+            let start = Arc::clone(&start);
+            let stop = Arc::clone(&stop);
+            let observed_gap = Arc::clone(&observed_gap);
+            std::thread::spawn(move || {
+                let owner = tracker.new_owner();
+                start.wait();
+                while !stop.load(Ordering::SeqCst) {
+                    if tracker
+                        .reserve(&effect, owner, CancellationToken::new())
+                        .is_some()
+                    {
+                        observed_gap.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            })
+        };
+
+        start.wait();
+        assert!(tracker.settle_and_release(&original));
+        stop.store(true, Ordering::SeqCst);
+        contender.join().unwrap();
+        assert!(!observed_gap.load(Ordering::SeqCst));
+        assert!(tracker.is_settled(&effect));
     }
 
     #[tokio::test]
@@ -2581,7 +3028,8 @@ mod tests {
         assert_eq!(error_code(&refusal), "fed_bad_call");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert!(admission
-            .settled
+            .pure_dedup
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .settled
@@ -2655,7 +3103,12 @@ mod tests {
         let dispatch = Arc::new(FakeDispatch::quick(outcome));
         let (store, dir) = temp_store(tag);
         let admission: Arc<dyn EffectAdmission> = if effects_v1 {
-            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX))
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                PureDedupTracker::new(),
+            ))
         } else {
             Arc::new(RingAdmission::new())
         };
@@ -2718,7 +3171,12 @@ mod tests {
         )));
         let (store, dir) = temp_store(tag);
         let inner: Arc<dyn EffectAdmission> = if effects_v1 {
-            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX))
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                PureDedupTracker::new(),
+            ))
         } else {
             Arc::new(RingAdmission::new())
         };
@@ -2778,7 +3236,12 @@ mod tests {
             b"pure".to_vec(),
         )));
         let (store, dir) = temp_store("pure-first-ledger-collision");
-        let admission = Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX));
+        let admission = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            PureDedupTracker::new(),
+        ));
         let (forwarder, mut rx) = pure_forwarder_with_admission(
             Arc::clone(&dispatch),
             admission,
@@ -2828,7 +3291,12 @@ mod tests {
             b"pure".to_vec(),
         )));
         let (store, dir) = temp_store("pure-settled-ledger-collision");
-        let admission = Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX));
+        let admission = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            PureDedupTracker::new(),
+        ));
         let (forwarder, mut rx) = pure_forwarder_with_admission(
             Arc::clone(&dispatch),
             admission,
@@ -2864,8 +3332,12 @@ mod tests {
             b"ledgered".to_vec(),
         )));
         let (store, dir) = temp_store("ledger-pending-pure-collision");
-        let inner: Arc<dyn EffectAdmission> =
-            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX));
+        let inner: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            PureDedupTracker::new(),
+        ));
         let (admission, admission_parked, release_admission) =
             ParkBeforeLedgerAdmission::new(inner);
         let (tx, mut rx) = mpsc::channel(64);
@@ -2973,19 +3445,10 @@ mod tests {
         .await;
 
         let occupant = CancellationToken::new();
-        assert!(forwarder
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .in_flight
-            .insert(
-                effect(1),
-                InFlightEntry {
-                    cancel: occupant.clone(),
-                    class: EffectClass::Pure,
-                },
-            )
-            .is_none());
+        let _occupant_reservation = forwarder
+            .pure_dedup
+            .reserve(&effect(1), forwarder.pure_owner, occupant.clone())
+            .expect("test must install a pure owner before ledgered promotion");
         release_promotion
             .send(())
             .expect("committed promotion must still be parked");
@@ -2997,11 +3460,7 @@ mod tests {
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert!(!occupant.is_cancelled());
-        assert!(forwarder
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .owns(&effect(1), EffectClass::Pure));
+        assert!(forwarder.pure_dedup.contains(&effect(1)));
         assert_eq!(forwarder.execution_budget.available_permits(), 4);
         assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert_eq!(
@@ -3136,10 +3595,16 @@ mod tests {
         ));
         let (store, dir) = temp_store("execution-advisory");
         let budget = ExecutionBudget::new(1);
+        let pure_dedup = PureDedupTracker::new();
         let (first_tx, mut first_rx) = mpsc::channel(4);
         let first = Forwarder::with_execution_budget(
             Arc::clone(&dispatch),
-            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX)),
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                Arc::clone(&pure_dedup),
+            )),
             Arc::clone(&store),
             "fp".to_string(),
             Arc::clone(&budget),
@@ -3151,7 +3616,12 @@ mod tests {
         let (replacement_tx, mut replacement_rx) = mpsc::channel(4);
         let replacement = Forwarder::with_execution_budget(
             Arc::clone(&dispatch),
-            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX)),
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                Arc::clone(&pure_dedup),
+            )),
             Arc::clone(&store),
             "fp".to_string(),
             Arc::clone(&budget),
