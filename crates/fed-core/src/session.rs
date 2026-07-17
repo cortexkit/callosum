@@ -32,7 +32,8 @@ use crate::{
         FrameAssembler, FrameError,
     },
     transport::{
-        read_outer_record, write_outer_record, NoiseSession, TransportError, MAX_PLAINTEXT,
+        read_outer_record, write_outer_record, NoiseSession, OuterRecordReadState, TransportError,
+        MAX_PLAINTEXT,
     },
 };
 // Only the debug-assert header check and the tests parse headers; gating the
@@ -373,6 +374,10 @@ pub struct SessionDriver<S> {
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
     fence: Arc<SessionFence>,
+    // Inbound progress must outlive each `select!` iteration: any continuing
+    // command or timer arm cancels the read future after it may have consumed bytes.
+    record_reader: OuterRecordReadState,
+    plaintext_scratch: Vec<u8>,
     frame_scratch: Vec<u8>,
 }
 
@@ -481,6 +486,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 events: evt_tx,
                 commands: cmd_rx,
                 fence: Arc::clone(&fence),
+                record_reader: OuterRecordReadState::new(),
+                plaintext_scratch: Vec::new(),
                 frame_scratch: Vec::new(),
             },
             SessionHandle { tx: cmd_tx, fence },
@@ -532,19 +539,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 }
 
                 // Inbound: one outer record at a time.
-                record = read_outer_record(&mut self.stream) => {
-                    let ciphertext = match record {
-                        Ok(c) => c,
+                record = self.record_reader.read_next(&mut self.stream) => {
+                    if let Err(e) = record {
+                        return close_reason_from_transport(e);
+                    }
+                    let plaintext_len = match self.noise.decrypt_message_into(
+                        self.record_reader.ciphertext(),
+                        &mut self.plaintext_scratch,
+                    ) {
+                        Ok(len) => len,
                         Err(e) => return close_reason_from_transport(e),
                     };
-                    let plaintext = match self.noise.decrypt_message(&ciphertext) {
-                        Ok(p) => p,
-                        Err(e) => return CloseReason::Transport { what: e.to_string() },
-                    };
+                    debug_assert_eq!(plaintext_len, self.plaintext_scratch.len());
+                    self.record_reader.finish_record();
                     // Any authenticated inbound traffic resets staleness (§9).
                     stale_at = Instant::now() + staleness_window;
 
-                    let frames = match assembler.feed(&plaintext) {
+                    let frames = match assembler.feed(&self.plaintext_scratch) {
                         Ok(frames) => frames,
                         Err(e) => return self.violation(frame_error_label(&e)).await,
                     };
@@ -965,11 +976,82 @@ mod tests {
     use super::*;
     use crate::identity::DeviceKeypair;
     use crate::transport::{initiate, respond, WsCarrier};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncWriteExt, ReadBuf};
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}
 
     impl<T> TestIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+
+    struct ReadProgressStream<S> {
+        inner: S,
+        read: usize,
+        target: usize,
+        reached: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl<S> ReadProgressStream<S> {
+        fn new(inner: S, target: usize) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+            let (reached, receive_reached) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    inner,
+                    read: 0,
+                    target,
+                    reached: Some(reached),
+                },
+                receive_reached,
+            )
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for ReadProgressStream<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = output.filled().len();
+            let result = Pin::new(&mut self.inner).poll_read(context, output);
+            if matches!(result, Poll::Ready(Ok(()))) {
+                self.read += output.filled().len() - before;
+                if self.read >= self.target {
+                    if let Some(reached) = self.reached.take() {
+                        let _ = reached.send(());
+                    }
+                }
+            }
+            result
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for ReadProgressStream<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<Result<usize, std::io::Error>> {
+            Pin::new(&mut self.inner).poll_write(context, bytes)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            Pin::new(&mut self.inner).poll_flush(context)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            Pin::new(&mut self.inner).poll_shutdown(context)
+        }
+    }
 
     type TestStream = Box<dyn TestIo>;
 
@@ -1327,6 +1409,97 @@ mod tests {
                 other => panic!("expected frame, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn three_record_frame_reuses_inbound_buffers_and_assembles_identically() {
+        let ((_, mut alice_noise, alice_view), (_, mut bob_noise, _)) =
+            establish_pair(CarrierKind::Tcp).await;
+        let header = call_header(INC_B, 17, "stub", None, None, None, 300_000);
+        let body = (0..MAX_PLAINTEXT * 2 + 97)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let chunks = planned_frame_chunks(&header, &body);
+        assert_eq!(chunks.len(), 3);
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            let ciphertext = bob_noise.encrypt_message(&chunk).unwrap();
+            wire.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+            wire.extend_from_slice(&ciphertext);
+        }
+
+        let mut reader = wire.as_slice();
+        let mut record_reader = OuterRecordReadState::new();
+        let mut plaintext = Vec::new();
+        let mut assembler = FrameAssembler::new(alice_view.peer_max_body_bytes as usize);
+        let mut frames = Vec::new();
+        let mut stable_capacities = None;
+        for _ in 0..3 {
+            record_reader.read_next(&mut reader).await.unwrap();
+            alice_noise
+                .decrypt_message_into(record_reader.ciphertext(), &mut plaintext)
+                .unwrap();
+            let capacities = (record_reader.ciphertext_capacity(), plaintext.capacity());
+            if let Some(expected) = stable_capacities {
+                assert_eq!(capacities, expected);
+            } else {
+                stable_capacities = Some(capacities);
+            }
+            record_reader.finish_record();
+            frames.extend(assembler.feed(&plaintext).unwrap());
+        }
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames.remove(0).body, body);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_cancellation_preserves_a_partial_tcp_record() {
+        let mut alice = params("alice", INC_A);
+        alice.keepalive_interval_ms = 1_000;
+        let mut bob = params("bob", INC_B);
+        bob.keepalive_interval_ms = 1_000;
+        let ((alice_stream, alice_noise, alice_view), (mut bob_stream, mut bob_noise, _)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+
+        let body = br#"{"name":"stub_echo","arguments":{"partial":true}}"#.to_vec();
+        let frame = encode_frame(
+            &call_header(INC_B, 23, "stub", None, None, None, 300_000),
+            &body,
+        );
+        let ciphertext = bob_noise.encrypt_message(&frame).unwrap();
+        let split = ciphertext.len() / 2;
+        let consumed_target = 4 + split;
+        let (alice_stream, consumed) = ReadProgressStream::new(alice_stream, consumed_target);
+        let (driver, _handle, mut events) =
+            SessionDriver::new(alice_stream, alice_noise, alice_view, alice);
+        let driver_task = tokio::spawn(driver.run());
+
+        bob_stream
+            .write_all(&(ciphertext.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        bob_stream.write_all(&ciphertext[..split]).await.unwrap();
+        consumed
+            .await
+            .expect("driver consumed the gated record prefix");
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut keepalive = Vec::new();
+        noise_recv(&mut bob_stream, &mut bob_noise, &mut keepalive)
+            .await
+            .unwrap();
+        assert_eq!(keepalive, encode_frame(br#"{"type":"keepalive"}"#, &[]));
+
+        bob_stream.write_all(&ciphertext[split..]).await.unwrap();
+        bob_stream.shutdown().await.unwrap();
+
+        match events.recv().await.unwrap() {
+            SessionEvent::Frame(received) => assert_eq!(received.body, body),
+            other => panic!("expected frame before closure, got {other:?}"),
+        }
+        assert!(matches!(events.recv().await, Some(SessionEvent::Closed(_))));
+        driver_task.await.unwrap();
     }
 
     #[tokio::test]
