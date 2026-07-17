@@ -4852,6 +4852,7 @@ struct OutboundTerminal {
     body_omitted: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum LedgeredTerminalDisposition {
     Recorded,
     NotSent,
@@ -6785,6 +6786,7 @@ impl ReexportHandler {
             | "fed_unknown_module"
             | "fed_bad_call"
             | "fed_busy"
+            | "fed_duplicate_effect"
             | "fed_ledger_full"
             | "fed_target_unavailable"
             | "fed_internal" => LedgeredTerminalDisposition::NotSent,
@@ -12206,7 +12208,12 @@ mod tests {
 
     #[tokio::test]
     async fn proof_of_nonexecution_terminals_settle_not_sent() {
-        for code in ["fed_not_exposed", "fed_busy", "fed_internal"] {
+        for code in [
+            "fed_not_exposed",
+            "fed_busy",
+            "fed_duplicate_effect",
+            "fed_internal",
+        ] {
             let (harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
             assert!(matches!(
                 outcome,
@@ -12220,6 +12227,28 @@ mod tests {
             assert!(harness.admission.obligations_clear());
             harness.cleanup();
         }
+    }
+
+    #[test]
+    fn duplicate_effect_terminal_is_proven_not_sent() {
+        let effect = EffectRef {
+            incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+            seq: 1,
+        };
+        let terminal = OutboundTerminal {
+            kind: CallFrameKind::Error,
+            body: serde_json::to_vec(&subc_protocol::ErrorBody {
+                code: "fed_duplicate_effect".to_string(),
+                message: "effect id already used".to_string(),
+            })
+            .unwrap(),
+            body_omitted: false,
+        };
+
+        assert_eq!(
+            ReexportHandler::ledgered_terminal_disposition(&effect, &terminal),
+            LedgeredTerminalDisposition::NotSent
+        );
     }
 
     #[tokio::test]

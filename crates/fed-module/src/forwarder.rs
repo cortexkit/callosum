@@ -551,7 +551,33 @@ pub struct Forwarder<D> {
 struct ForwarderState {
     pending_admissions: HashMap<EffectRef, Vec<PendingAdmission>>,
     next_pending_id: u64,
-    in_flight: HashMap<EffectRef, CancellationToken>,
+    in_flight: HashMap<EffectRef, InFlightEntry>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectClass {
+    Pure,
+    Ledgered,
+}
+
+struct InFlightEntry {
+    cancel: CancellationToken,
+    class: EffectClass,
+}
+
+impl ForwarderState {
+    fn owns(&self, effect: &EffectRef, class: EffectClass) -> bool {
+        self.in_flight
+            .get(effect)
+            .is_some_and(|entry| entry.class == class)
+    }
+
+    fn remove_owner(&mut self, effect: &EffectRef, class: EffectClass) -> bool {
+        if !self.owns(effect, class) {
+            return false;
+        }
+        self.in_flight.remove(effect).is_some()
+    }
 }
 
 struct PendingAdmission {
@@ -731,20 +757,39 @@ impl<D: LocalDispatch> Forwarder<D> {
             let cancel = CancellationToken::new();
             let pending_id = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let id = state.next_pending_id;
-                state.next_pending_id = state
-                    .next_pending_id
-                    .checked_add(1)
-                    .expect("pending admission id overflow");
-                state
-                    .pending_admissions
-                    .entry(effect.clone())
-                    .or_default()
-                    .push(PendingAdmission {
-                        id,
-                        cancel: cancel.clone(),
-                    });
-                id
+                // docs/fed-wire.md §8.8 requires rejecting an incoming ledgered call
+                // whose effect key is pure-owned, before SQLite or dispatch. A
+                // ledgered-owned key is not rejected here because SQLite must classify
+                // it as a replay, fence, or expiry instead of a cross-class duplicate.
+                if state.owns(&effect, EffectClass::Pure) || self.admission.pure_is_settled(&effect)
+                {
+                    None
+                } else {
+                    let id = state.next_pending_id;
+                    state.next_pending_id = state
+                        .next_pending_id
+                        .checked_add(1)
+                        .expect("pending admission id overflow");
+                    state
+                        .pending_admissions
+                        .entry(effect.clone())
+                        .or_default()
+                        .push(PendingAdmission {
+                            id,
+                            cancel: cancel.clone(),
+                        });
+                    Some(id)
+                }
+            };
+            let Some(pending_id) = pending_id else {
+                self.refuse(
+                    &effect,
+                    &call,
+                    "fed_duplicate_effect",
+                    "effect id already used",
+                )
+                .await;
+                return;
             };
             let precommit = PrecommitState::new();
             let mut owner_guard = PendingOwnerGuard {
@@ -890,23 +935,42 @@ impl<D: LocalDispatch> Forwarder<D> {
                 return;
             }
 
-            let permit = {
+            let (permit, occupied) = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 let active = remove_pending(&mut state, &effect, pending_id);
-                let permit = active.then(|| precommit.transfer()).flatten();
-                if let Some(permit) = permit {
-                    state.in_flight.insert(effect.clone(), cancel.clone());
-                    Some(permit)
+                if !active {
+                    (None, false)
                 } else {
-                    None
+                    match state.in_flight.entry(effect.clone()) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            if let Some(permit) = precommit.transfer() {
+                                entry.insert(InFlightEntry {
+                                    cancel: cancel.clone(),
+                                    class: EffectClass::Ledgered,
+                                });
+                                (Some(permit), false)
+                            } else {
+                                (None, false)
+                            }
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => (None, true),
+                    }
                 }
             };
             let Some(permit) = permit else {
-                log::error!(
-                    "committed admission could not promote pending owner for {}:{}",
-                    effect.incarnation,
-                    effect.seq
-                );
+                if occupied {
+                    log::error!(
+                        "committed ledger admission collided with an existing in-flight owner for {}:{}",
+                        effect.incarnation,
+                        effect.seq
+                    );
+                } else {
+                    log::error!(
+                        "committed admission could not promote pending owner for {}:{}",
+                        effect.incarnation,
+                        effect.seq
+                    );
+                }
                 self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
                     .await;
                 return;
@@ -929,10 +993,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                     });
                 }
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                // The full policy decision above may have observed the ring before a
-                // terminal handoff. Re-check it while holding ForwarderState so a
-                // cached Admit cannot slip past an effect that just settled.
-                if state.in_flight.contains_key(&effect) || self.admission.pure_is_settled(&effect)
+                // The earlier policy check can become stale while a terminal moves into
+                // the settled ring or a ledgered call publishes a pending ownership
+                // claim. Repeat every ownership check under the state lock so the stale
+                // decision cannot admit a duplicate effect.
+                if state.in_flight.contains_key(&effect)
+                    || state.pending_admissions.contains_key(&effect)
+                    || self.admission.pure_is_settled(&effect)
                 {
                     break 'admission Err(AdmissionDecision::Refuse {
                         code: "fed_duplicate_effect",
@@ -946,7 +1013,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                     });
                 };
                 let cancel = CancellationToken::new();
-                state.in_flight.insert(effect.clone(), cancel.clone());
+                state.in_flight.insert(
+                    effect.clone(),
+                    InFlightEntry {
+                        cancel: cancel.clone(),
+                        class: EffectClass::Pure,
+                    },
+                );
                 break 'admission Ok((cancel, permit));
             };
             let (cancel, permit) = match pure_admission {
@@ -989,8 +1062,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 self.state
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .in_flight
-                    .remove(&effect);
+                    .remove_owner(&effect, EffectClass::Pure);
                 drop(execution_permit.take());
                 self.refuse(&effect, &call, code, message).await;
                 return;
@@ -1096,8 +1168,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 state
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .in_flight
-                    .remove(&effect);
+                    .remove_owner(&effect, EffectClass::Pure);
 
                 append_settled_audit(
                     &store,
@@ -1166,9 +1237,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     let settled = state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .in_flight
-                        .remove(&effect)
-                        .is_some()
+                        .remove_owner(&effect, EffectClass::Ledgered)
                         && should_settle;
                     if settled {
                         if let Err(error) =
@@ -1225,8 +1294,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .in_flight
-                        .remove(&effect);
+                        .remove_owner(&effect, EffectClass::Ledgered);
                     let _ = out.send(frame).await;
 
                     match tokio::select! {
@@ -1306,8 +1374,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     state
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .in_flight
-                        .remove(&effect);
+                        .remove_owner(&effect, EffectClass::Ledgered);
                     admission.abandon_admitted(&peer_fingerprint, &effect);
                 }
             }
@@ -1326,8 +1393,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .flatten()
                 .map(|pending| pending.cancel.clone())
                 .collect::<Vec<_>>();
-            if let Some(token) = state.in_flight.get(effect) {
-                tokens.push(token.clone());
+            if let Some(entry) = state.in_flight.get(effect) {
+                tokens.push(entry.cancel.clone());
             }
             tokens
         };
@@ -1826,6 +1893,81 @@ mod tests {
                 .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire);
             std::thread::sleep(self.delay);
             result
+        }
+
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
+            self.inner.abandon_admitted(peer_fp, effect);
+        }
+
+        fn settle(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            outcome_kind: &str,
+            body: &[u8],
+        ) -> Result<(), String> {
+            self.inner.settle(peer_fp, call, outcome_kind, body)
+        }
+    }
+
+    struct ParkBeforeLedgerAdmission {
+        inner: Arc<dyn EffectAdmission>,
+        parked: std::sync::mpsc::Sender<()>,
+        release: StdMutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ParkBeforeLedgerAdmission {
+        fn new(
+            inner: Arc<dyn EffectAdmission>,
+        ) -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (parked, parked_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            (
+                Self {
+                    inner,
+                    parked,
+                    release: StdMutex::new(release_rx),
+                },
+                parked_rx,
+                release,
+            )
+        }
+    }
+
+    impl EffectAdmission for ParkBeforeLedgerAdmission {
+        fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
+            self.inner.admit(peer_fp, call)
+        }
+
+        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
+            self.inner.pure_is_settled(effect)
+        }
+
+        fn settle_pure(&self, effect: &EffectRef) {
+            self.inner.settle_pure(effect);
+        }
+
+        fn admit_ledgered(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            reservation_bytes: u64,
+            try_acquire: &mut dyn FnMut() -> bool,
+        ) -> Result<TypedAdmissionResult, String> {
+            self.parked
+                .send(())
+                .expect("test must observe pending ledger admission");
+            self.release
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test must release pending ledger admission");
+            self.inner
+                .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire)
         }
 
         fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
@@ -2531,6 +2673,249 @@ mod tests {
     async fn authoritative_pure_recheck_rejects_stale_admit() {
         assert_authoritative_pure_recheck_rejects_stale_admit("pure-recheck-baseline", false).await;
         assert_authoritative_pure_recheck_rejects_stale_admit("pure-recheck-effects", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pure_in_flight_owner_refuses_ledgered_collision_before_durable_admission() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"pure".to_vec(),
+        )));
+        let (store, dir) = temp_store("pure-first-ledger-collision");
+        let admission = Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX));
+        let (forwarder, mut rx) = pure_forwarder_with_admission(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            true,
+        );
+        let (terminal_parked, release_terminal) = park_pure_terminal(&store);
+
+        forwarder.on_call(peer, pure_call(1, true)).await;
+        wait_for_test_signal(
+            terminal_parked,
+            "pure terminal must remain owned during the collision",
+        )
+        .await;
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+
+        assert_eq!(
+            error_code(&rx.recv().await.expect("ledgered collision refusal")),
+            "fed_duplicate_effect"
+        );
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+
+        release_terminal
+            .send(())
+            .expect("pure terminal must still be parked");
+        let pure_terminal = rx.recv().await.expect("pure terminal");
+        assert_eq!(pure_terminal.kind, "response");
+        assert_eq!(pure_terminal.body, b"pure");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pure_settled_ring_refuses_ledgered_collision_before_durable_admission() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"pure".to_vec(),
+        )));
+        let (store, dir) = temp_store("pure-settled-ledger-collision");
+        let admission = Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX));
+        let (forwarder, mut rx) = pure_forwarder_with_admission(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            true,
+        );
+
+        forwarder.on_call(peer, pure_call(1, true)).await;
+        assert_eq!(rx.recv().await.expect("pure terminal").kind, "response");
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+
+        assert_eq!(
+            error_code(&rx.recv().await.expect("ledgered collision refusal")),
+            "fed_duplicate_effect"
+        );
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_ledgered_owner_refuses_reverse_pure_collision() {
+        let profile = Arc::new(test_peer());
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"ledgered".to_vec(),
+        )));
+        let (store, dir) = temp_store("ledger-pending-pure-collision");
+        let inner: Arc<dyn EffectAdmission> =
+            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX));
+        let (admission, admission_parked, release_admission) =
+            ParkBeforeLedgerAdmission::new(inner);
+        let (tx, mut rx) = mpsc::channel(64);
+        let forwarder = Arc::new(Forwarder::new(
+            Arc::clone(&dispatch),
+            Arc::new(admission),
+            Arc::clone(&store),
+            "fp".to_string(),
+            4,
+            Duration::from_secs(30),
+            true,
+            4096,
+            tx,
+        ));
+
+        let ledgered_forwarder = Arc::clone(&forwarder);
+        let ledgered_profile = Arc::clone(&profile);
+        let ledgered = tokio::spawn(async move {
+            ledgered_forwarder
+                .on_call(
+                    &ledgered_profile.peers[0],
+                    effects_call(1, "stub", "stub_echo", true),
+                )
+                .await;
+        });
+        wait_for_test_signal(
+            admission_parked,
+            "ledgered admission must park after publishing its pending owner",
+        )
+        .await;
+
+        forwarder
+            .on_call(&profile.peers[0], pure_call(1, true))
+            .await;
+        assert_eq!(
+            error_code(&rx.recv().await.expect("pure collision refusal")),
+            "fed_duplicate_effect"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true
+            }
+        );
+
+        release_admission
+            .send(())
+            .expect("ledgered admission must still be parked");
+        ledgered.await.expect("ledgered admission task");
+        let terminal = rx.recv().await.expect("ledgered terminal");
+        assert_eq!(terminal.kind, "response");
+        assert_eq!(terminal.body, b"ledgered");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::Recorded { .. }
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn occupied_promotion_preserves_owner_and_abandons_committed_row() {
+        let profile = Arc::new(test_peer());
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"must-not-dispatch".to_vec(),
+        )));
+        let (store, dir) = temp_store("occupied-ledger-promotion");
+        let (forwarder, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let forwarder = Arc::new(forwarder);
+        let (promotion_parked, promotion_parked_rx) = std::sync::mpsc::channel();
+        let (release_promotion, release_promotion_rx) = std::sync::mpsc::channel();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::AfterAdmittedFsyncBeforeDispatch, move || {
+                promotion_parked
+                    .send(())
+                    .expect("test must observe committed promotion");
+                release_promotion_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test must release committed promotion");
+            });
+
+        let call_forwarder = Arc::clone(&forwarder);
+        let call_profile = Arc::clone(&profile);
+        let call = tokio::spawn(async move {
+            call_forwarder
+                .on_call(
+                    &call_profile.peers[0],
+                    effects_call(1, "stub", "stub_echo", true),
+                )
+                .await;
+        });
+        wait_for_test_signal(
+            promotion_parked_rx,
+            "committed ledger admission must park before promotion",
+        )
+        .await;
+
+        let occupant = CancellationToken::new();
+        assert!(forwarder
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight
+            .insert(
+                effect(1),
+                InFlightEntry {
+                    cancel: occupant.clone(),
+                    class: EffectClass::Pure,
+                },
+            )
+            .is_none());
+        release_promotion
+            .send(())
+            .expect("committed promotion must still be parked");
+        call.await.expect("ledgered promotion task");
+
+        assert_eq!(
+            error_code(&rx.recv().await.expect("defensive promotion refusal")),
+            "fed_internal"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert!(!occupant.is_cancelled());
+        assert!(forwarder
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .owns(&effect(1), EffectClass::Pure));
+        assert_eq!(forwarder.execution_budget.available_permits(), 4);
+        assert_eq!(store.queued_orphan_releases("fp"), 1);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
