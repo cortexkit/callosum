@@ -60,6 +60,7 @@ enum PinCheck {
 pub enum WsFramingError {
     EmptyMessage,
     PrefixMismatch { declared: usize, actual: usize },
+    OversizeRecord { declared: usize },
     NonBinaryMessage { kind: &'static str },
 }
 
@@ -74,6 +75,10 @@ impl fmt::Display for WsFramingError {
                 "websocket carrier expected {} record bytes from the length prefix, got {}",
                 4 + declared,
                 actual
+            ),
+            Self::OversizeRecord { declared } => write!(
+                f,
+                "websocket carrier record declared {declared} bytes (cap {MAX_NOISE_MESSAGE})"
             ),
             Self::NonBinaryMessage { kind } => {
                 write!(f, "websocket carrier requires binary messages, got {kind}")
@@ -274,6 +279,9 @@ fn validate_ws_message(bytes: &[u8]) -> Result<(), WsFramingError> {
         });
     }
     let declared = u32::from_le_bytes(bytes[..4].try_into().expect("prefix width")) as usize;
+    if declared > MAX_NOISE_MESSAGE {
+        return Err(WsFramingError::OversizeRecord { declared });
+    }
     if bytes.len() != 4 + declared {
         return Err(WsFramingError::PrefixMismatch {
             declared,
@@ -349,13 +357,28 @@ impl NoiseSession {
     /// Decrypt one outer-record payload. A failure is terminal for the
     /// session (nonce desync is unrecoverable by design).
     pub fn decrypt_message(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
-        let mut plaintext = vec![0u8; ciphertext.len()];
-        let n = self
-            .transport
-            .read_message(ciphertext, &mut plaintext)
-            .map_err(TransportError::noise)?;
-        plaintext.truncate(n);
+        let mut plaintext = Vec::new();
+        self.decrypt_message_into(ciphertext, &mut plaintext)?;
         Ok(plaintext)
+    }
+
+    /// Decrypt into caller-owned storage so a session can retain its allocation.
+    pub fn decrypt_message_into(
+        &mut self,
+        ciphertext: &[u8],
+        plaintext: &mut Vec<u8>,
+    ) -> Result<usize, TransportError> {
+        plaintext.resize(ciphertext.len(), 0);
+        match self.transport.read_message(ciphertext, plaintext) {
+            Ok(len) => {
+                plaintext.truncate(len);
+                Ok(len)
+            }
+            Err(error) => {
+                plaintext.clear();
+                Err(TransportError::noise(error))
+            }
+        }
     }
 
     /// Encrypt and write one plaintext chunk (≤ MAX_PLAINTEXT) as one outer
@@ -575,6 +598,113 @@ pub(crate) async fn read_outer_record<R: AsyncRead + Unpin>(
     Ok(payload)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OuterRecordReadPhase {
+    Header,
+    Payload,
+    Complete,
+}
+
+/// Resumable outer-record reader for a byte-stream session.
+///
+/// Every successful `read` is committed to this object before the next await.
+/// The session's `select!` may therefore cancel and recreate [`read_next`](Self::read_next)
+/// without discarding bytes already removed from the carrier.
+pub(crate) struct OuterRecordReadState {
+    prefix: [u8; 4],
+    prefix_filled: usize,
+    ciphertext: Vec<u8>,
+    expected_len: usize,
+    payload_filled: usize,
+    phase: OuterRecordReadPhase,
+}
+
+impl OuterRecordReadState {
+    pub(crate) fn new() -> Self {
+        Self {
+            prefix: [0; 4],
+            prefix_filled: 0,
+            ciphertext: Vec::new(),
+            expected_len: 0,
+            payload_filled: 0,
+            phase: OuterRecordReadPhase::Header,
+        }
+    }
+
+    /// Read until one record is complete. Progress survives cancellation.
+    pub(crate) async fn read_next<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<usize, TransportError> {
+        loop {
+            match self.phase {
+                OuterRecordReadPhase::Header => {
+                    let count = reader
+                        .read(&mut self.prefix[self.prefix_filled..])
+                        .await
+                        .map_err(TransportError::io)?;
+                    if count == 0 {
+                        return Err(unexpected_eof());
+                    }
+                    self.prefix_filled += count;
+                    if self.prefix_filled < self.prefix.len() {
+                        continue;
+                    }
+
+                    let declared = u32::from_le_bytes(self.prefix) as usize;
+                    if declared > MAX_NOISE_MESSAGE {
+                        return Err(TransportError::OversizeRecord { declared });
+                    }
+                    self.expected_len = declared;
+                    self.ciphertext.resize(declared, 0);
+                    self.payload_filled = 0;
+                    self.phase = if declared == 0 {
+                        OuterRecordReadPhase::Complete
+                    } else {
+                        OuterRecordReadPhase::Payload
+                    };
+                }
+                OuterRecordReadPhase::Payload => {
+                    let count = reader
+                        .read(&mut self.ciphertext[self.payload_filled..self.expected_len])
+                        .await
+                        .map_err(TransportError::io)?;
+                    if count == 0 {
+                        return Err(unexpected_eof());
+                    }
+                    self.payload_filled += count;
+                    if self.payload_filled == self.expected_len {
+                        self.phase = OuterRecordReadPhase::Complete;
+                    }
+                }
+                OuterRecordReadPhase::Complete => return Ok(self.expected_len),
+            }
+        }
+    }
+
+    pub(crate) fn ciphertext(&self) -> &[u8] {
+        debug_assert_eq!(self.phase, OuterRecordReadPhase::Complete);
+        &self.ciphertext[..self.expected_len]
+    }
+
+    pub(crate) fn finish_record(&mut self) {
+        debug_assert_eq!(self.phase, OuterRecordReadPhase::Complete);
+        self.prefix_filled = 0;
+        self.expected_len = 0;
+        self.payload_filled = 0;
+        self.phase = OuterRecordReadPhase::Header;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ciphertext_capacity(&self) -> usize {
+        self.ciphertext.capacity()
+    }
+}
+
+fn unexpected_eof() -> TransportError {
+    TransportError::io(io::Error::new(io::ErrorKind::UnexpectedEof, "early eof"))
+}
+
 #[derive(Debug)]
 pub enum TransportError {
     /// Initiator static not in the pinned set — caller drops silently (I2).
@@ -649,7 +779,89 @@ impl Error for TransportError {}
 mod tests {
     use super::*;
     use futures_util::SinkExt;
+    use std::{
+        pin::Pin,
+        sync::{Arc, Mutex},
+        task::{Context, Poll, Waker},
+    };
+    use tokio::io::ReadBuf;
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+    struct ReadGateState {
+        allowed: usize,
+        waker: Option<Waker>,
+    }
+
+    struct GatedReader {
+        bytes: Vec<u8>,
+        cursor: usize,
+        gate: Arc<Mutex<ReadGateState>>,
+        consumed: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    struct ReadGate {
+        gate: Arc<Mutex<ReadGateState>>,
+        total_len: usize,
+    }
+
+    impl GatedReader {
+        fn new(
+            bytes: Vec<u8>,
+            initially_allowed: usize,
+        ) -> (Self, ReadGate, tokio::sync::oneshot::Receiver<()>) {
+            let gate = Arc::new(Mutex::new(ReadGateState {
+                allowed: initially_allowed,
+                waker: None,
+            }));
+            let (consumed, receive_consumed) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    bytes,
+                    cursor: 0,
+                    gate: Arc::clone(&gate),
+                    consumed: Some(consumed),
+                },
+                ReadGate {
+                    gate,
+                    total_len: initially_allowed,
+                },
+                receive_consumed,
+            )
+        }
+    }
+
+    impl ReadGate {
+        fn release(&self, full_len: usize) {
+            let mut gate = self.gate.lock().unwrap();
+            debug_assert_eq!(gate.allowed, self.total_len);
+            gate.allowed = full_len;
+            if let Some(waker) = gate.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl AsyncRead for GatedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let allowed = self.gate.lock().unwrap().allowed.min(self.bytes.len());
+            if self.cursor >= allowed {
+                if let Some(consumed) = self.consumed.take() {
+                    let _ = consumed.send(());
+                }
+                self.gate.lock().unwrap().waker = Some(context.waker().clone());
+                return Poll::Pending;
+            }
+
+            let count = (allowed - self.cursor).min(output.remaining());
+            output.put_slice(&self.bytes[self.cursor..self.cursor + count]);
+            self.cursor += count;
+            Poll::Ready(Ok(()))
+        }
+    }
 
     /// Run initiator and responder concurrently over an in-memory duplex.
     async fn establish(
@@ -805,6 +1017,70 @@ mod tests {
         let mut buf = Vec::new();
         let err = resp.recv_chunk(&mut b, &mut buf).await;
         assert!(matches!(err, Err(TransportError::Noise(_))));
+    }
+
+    #[tokio::test]
+    async fn decrypt_into_clears_plaintext_after_authentication_failure() {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (init, resp, _a, _b) = establish(&alice, &bob, vec![alice.public()]).await;
+        let mut init = init.unwrap();
+        let mut resp = resp.unwrap();
+        let mut ciphertext = init.encrypt_message(b"authenticated payload").unwrap();
+        ciphertext[0] ^= 1;
+        let mut plaintext = b"stale plaintext".to_vec();
+
+        let result = resp.decrypt_message_into(&ciphertext, &mut plaintext);
+
+        assert!(matches!(result, Err(TransportError::Noise(_))));
+        assert!(
+            plaintext.is_empty(),
+            "failed authentication must clear output"
+        );
+    }
+
+    #[tokio::test]
+    async fn outer_record_reader_resumes_after_cancelled_partial_reads() {
+        let payload = (0..97).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+        let mut record = Vec::with_capacity(4 + payload.len());
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        record.extend_from_slice(&payload);
+        let boundaries = [1, 2, 3, 4, 5, 17, 4 + payload.len() / 2, record.len() - 1];
+
+        for boundary in boundaries {
+            let (mut reader, gate, mut consumed) = GatedReader::new(record.clone(), boundary);
+            let mut state = OuterRecordReadState::new();
+            {
+                let read = state.read_next(&mut reader);
+                tokio::pin!(read);
+                tokio::select! {
+                    biased;
+                    result = &mut read => panic!("read unexpectedly completed at {boundary}: {result:?}"),
+                    result = &mut consumed => result.expect("reader reached the gate"),
+                }
+            }
+
+            gate.release(record.len());
+            assert_eq!(state.read_next(&mut reader).await.unwrap(), payload.len());
+            assert_eq!(state.ciphertext(), payload, "boundary={boundary}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resumable_outer_record_rejects_oversize_before_resizing() {
+        let declared: u32 = 16 * 1024 * 1024;
+        let bytes = declared.to_le_bytes();
+        let mut reader = &bytes[..];
+        let mut state = OuterRecordReadState::new();
+
+        let result = state.read_next(&mut reader).await;
+
+        assert!(matches!(
+            result,
+            Err(TransportError::OversizeRecord { declared: value })
+                if value == declared as usize
+        ));
+        assert_eq!(state.ciphertext.capacity(), 0);
     }
 
     #[tokio::test]
@@ -972,6 +1248,26 @@ mod tests {
                 declared: 4,
                 actual: 6,
             }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn websocket_carrier_rejects_oversize_before_copying_payload() {
+        let (client, mut server) = websocket_pair().await;
+        let mut client = client.into_inner();
+        let declared: u32 = 16 * 1024 * 1024;
+        client
+            .send(Message::Binary(declared.to_le_bytes().to_vec().into()))
+            .await
+            .unwrap();
+
+        let error = read_outer_record(&mut server).await;
+
+        assert!(matches!(
+            error,
+            Err(TransportError::WsFraming(WsFramingError::OversizeRecord {
+                declared: value
+            })) if value == declared as usize
         ));
     }
 }
