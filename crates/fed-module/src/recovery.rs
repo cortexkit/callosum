@@ -168,6 +168,8 @@ pub(crate) async fn reconcile_peer(
     }
 
     // The highest recorded row is a same-epoch tripwire against false complete misses.
+    // Its outcome is already durable locally, so an omitted response body still
+    // proves that the peer has the row; recovery never consumes the answer body.
     let sentinel = match store.send_log_recorded_sentinel(&peer_fp, &peer_ledger_epoch) {
         Ok(sentinel) => sentinel,
         Err(error) => {
@@ -189,15 +191,8 @@ pub(crate) async fn reconcile_peer(
             return ReconcileResult::Incomplete;
         }
         match answer {
-            StatusQueryAnswer::Recorded {
-                body_omitted: false,
-                ..
-            }
-            | StatusQueryAnswer::Expired { .. } => {}
-            StatusQueryAnswer::Recorded {
-                body_omitted: true, ..
-            }
-            | StatusQueryAnswer::NotFound {
+            StatusQueryAnswer::Recorded { .. } | StatusQueryAnswer::Expired { .. } => {}
+            StatusQueryAnswer::NotFound {
                 ledger_complete: false,
                 ..
             }
@@ -887,6 +882,33 @@ mod tests {
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "ambiguous"
         );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn recorded_sentinel_accepts_an_omitted_body_as_existence_proof() {
+        let mut harness = Harness::new().await;
+        let sentinel = harness.insert_unsettled(4);
+        assert!(settle_recorded(
+            &harness.store,
+            &sentinel,
+            CallFrameKind::Response,
+            b"recorded"
+        ));
+        let recovery = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, sentinel);
+        harness
+            .send_status_with_body_omitted(
+                &sentinel,
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                true,
+                true,
+                vec![],
+            )
+            .await;
+
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
         harness.cleanup();
     }
 
