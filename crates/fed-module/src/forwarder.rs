@@ -2051,6 +2051,60 @@ mod tests {
         }
     }
 
+    /// Dispatch helper that announces entry and waits for the test to release
+    /// it, keeping the true terminal outcome behind an explicit synchronization
+    /// point while the advisory path is exercised.
+    struct ControlledDispatch {
+        calls: AtomicUsize,
+        call_entered: Semaphore,
+        release_call: Semaphore,
+        outcome: DispatchOutcome,
+    }
+
+    impl ControlledDispatch {
+        fn new(outcome: DispatchOutcome) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                call_entered: Semaphore::new(0),
+                release_call: Semaphore::new(0),
+                outcome,
+            }
+        }
+
+        async fn wait_call_entered(&self) {
+            self.call_entered
+                .acquire()
+                .await
+                .expect("dispatch entry gate must remain open")
+                .forget();
+        }
+
+        fn release_call(&self) {
+            self.release_call.add_permits(1);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for ControlledDispatch {
+        async fn call(
+            &self,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _body: Vec<u8>,
+        ) -> DispatchOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.call_entered.add_permits(1);
+            self.release_call
+                .acquire()
+                .await
+                .expect("dispatch release gate must remain open")
+                .forget();
+            self.outcome.clone()
+        }
+
+        async fn cancel(&self, _module: &str) {}
+    }
+
     struct ShutdownGatedDispatch {
         calls: AtomicUsize,
         call_entered: Semaphore,
@@ -3589,10 +3643,9 @@ mod tests {
     async fn ledgered_advisory_keeps_shared_execution_permit_across_sessions() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::slow(
-            DispatchOutcome::Response(b"truth".to_vec()),
-            Duration::from_millis(150),
-        ));
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response(
+            b"truth".to_vec(),
+        )));
         let (store, dir) = temp_store("execution-advisory");
         let budget = ExecutionBudget::new(1);
         let pure_dedup = PureDedupTracker::new();
@@ -3632,9 +3685,12 @@ mod tests {
         );
 
         let mut inbound = effects_call(1, "stub", "stub_echo", true);
-        inbound.deadline_ms = 10;
+        inbound.deadline_ms = 30_000;
         first.on_call(peer, inbound).await;
-        assert_eq!(error_code(&first_rx.recv().await.unwrap()), "fed_deadline");
+        dispatch.wait_call_entered().await;
+
+        first.on_cancel(&effect(1)).await;
+        assert_eq!(error_code(&first_rx.recv().await.unwrap()), "fed_cancelled");
         assert_eq!(budget.available_permits(), 0);
 
         replacement
@@ -3646,13 +3702,24 @@ mod tests {
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
 
+        dispatch.release_call();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while budget.available_permits() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            loop {
+                if matches!(
+                    store.ledger_lookup("fp", &effect(1)).unwrap(),
+                    LedgerAnswer::Recorded {
+                        ref kind,
+                        ref body,
+                    } if kind == "response" && body == b"truth"
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("the dispatch terminal must release its execution permit");
+        .expect("the released dispatch must settle the ledger");
+        assert_eq!(budget.available_permits(), 1);
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
