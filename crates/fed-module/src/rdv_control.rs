@@ -848,13 +848,26 @@ where
 {
     match payload {
         SignedPayload::RegistrySnapshot(snapshot) => {
-            runtime.apply_registry_snapshot(&snapshot.devices).await;
+            let persisted = runtime.apply_registry_snapshot(&snapshot.devices).await;
+            let persistence = if persisted {
+                RegistryRowPersistence::SnapshotCommitted
+            } else {
+                RegistryRowPersistence::SnapshotFailed
+            };
             for row in snapshot.devices {
-                apply_registry_row(ws, shared, runtime, state, row).await?;
+                apply_registry_row(ws, shared, runtime, state, row, persistence).await?;
             }
         }
         SignedPayload::RegistryDelta(delta) => {
-            apply_registry_row(ws, shared, runtime, state, delta.device).await?;
+            apply_registry_row(
+                ws,
+                shared,
+                runtime,
+                state,
+                delta.device,
+                RegistryRowPersistence::PerRow,
+            )
+            .await?;
         }
         SignedPayload::ConnectOffer(offer) => {
             let pubkey = PublicKey::from_hex(&offer.from).map_err(|e| {
@@ -920,12 +933,20 @@ where
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum RegistryRowPersistence {
+    PerRow,
+    SnapshotCommitted,
+    SnapshotFailed,
+}
+
 async fn apply_registry_row<W>(
     ws: &mut W,
     shared: &Arc<Shared>,
     runtime: &Arc<RendezvousRuntime>,
     state: &mut SessionState,
     row: RegistryRow,
+    persistence: RegistryRowPersistence,
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Unpin,
@@ -942,7 +963,11 @@ where
         pubkey.fingerprint(),
         row.candidates.len()
     );
-    runtime.apply_registry_row(&row).await;
+    match persistence {
+        RegistryRowPersistence::PerRow => runtime.apply_registry_row(&row).await,
+        RegistryRowPersistence::SnapshotCommitted => runtime.notify_registry_row(&row).await,
+        RegistryRowPersistence::SnapshotFailed => return Ok(()),
+    }
     state.prune_requested();
     if lower_pubkey_initiates(shared.keypair.public(), pubkey)
         && !state.requested.contains_key(&pubkey)
@@ -1167,6 +1192,7 @@ mod tests {
         convert::Infallible,
         path::PathBuf,
         pin::Pin,
+        sync::atomic::{AtomicBool, Ordering},
         task::{Context, Poll},
     };
 
@@ -1694,6 +1720,69 @@ mod tests {
             "historical join evidence must not replace candidates or refresh receipt times"
         );
 
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn snapshot_candidate_wake_observes_the_committed_bulk_state() {
+        let (root, shared, runtime) = test_runtime("snapshot-wake-after-commit");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [12; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let old = registry_candidate(CandidateKind::Public, Some("203.0.113.20:7841"), 1);
+        let newest = registry_candidate(CandidateKind::Public, Some("203.0.113.21:7841"), 2);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![registry_row(peer, vec![old])],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runtime.peer_count(), 1);
+
+        let wake_checked = Arc::new(AtomicBool::new(false));
+        runtime.set_before_candidate_refresh_hook({
+            let store = Arc::clone(&shared.store);
+            let newest = newest.clone();
+            let wake_checked = Arc::clone(&wake_checked);
+            move || {
+                assert_eq!(
+                    store.rdv_candidates(peer).unwrap(),
+                    vec![newest],
+                    "CandidatesRefreshed must not precede the snapshot commit"
+                );
+                wake_checked.store(true, Ordering::SeqCst);
+            }
+        });
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(2),
+                devices: vec![registry_row(peer, vec![newest])],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert!(wake_checked.load(Ordering::SeqCst));
         shared.shutdown.cancel();
         drop(runtime);
         drop(shared);
