@@ -22,7 +22,8 @@ use fed_module::cli;
 use fed_module::rdv_control::{load_credential, spawn_control_client};
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
-    build_runtimes_with_control, run_listener, HealthState, RendezvousHealth, Shared,
+    build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
+    spawn_catalog_hub, HealthState, RendezvousHealth, Shared,
 };
 use fed_module::store::FedStore;
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
@@ -218,6 +219,9 @@ async fn run_module() -> Result<(), String> {
     let shared = Arc::new(Shared {
         keypair: Arc::clone(&keypair),
         catalog: CatalogClient::new(&connection_file),
+        catalog_tx: new_catalog_watch(),
+        active_peers: Default::default(),
+        catalog_hub_wake: Default::default(),
         dispatch: ConsumerDispatchShared::connect(&connection_file)
             .await
             .map_err(|e| format!("consumer connect: {e}"))?,
@@ -230,6 +234,9 @@ async fn run_module() -> Result<(), String> {
         shutdown: shutdown.clone(),
         catalog_parse_permits: fed_module::runtime::new_catalog_parse_permits(),
     });
+
+    seed_catalog_hub(&shared).await?;
+    let catalog_hub_supervisor = spawn_catalog_hub(Arc::clone(&shared));
 
     // The WAN listener: the only non-loopback socket in the whole subc
     // deployment (fed-wire invariant I1), started only when the profile
@@ -262,12 +269,22 @@ async fn run_module() -> Result<(), String> {
     );
     let _rendezvous_runtime = rendezvous_runtime;
 
-    // The module lives until the daemon closes the registration connection.
-    match serve_task.await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(format!("serve loop: {e}")),
-        Err(e) => Err(format!("serve task: {e}")),
-    }
+    // The module normally lives until the daemon closes registration. A hub
+    // terminal also ends the process after peers have observed the retained
+    // incompatible marker and selected the distinct wire bye code.
+    let result = tokio::select! {
+        served = serve_task => match served {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!("serve loop: {e}")),
+            Err(e) => Err(format!("serve task: {e}")),
+        },
+        () = shutdown.cancelled() => {
+            Err("catalog hub requested process shutdown".to_string())
+        }
+    };
+    shutdown.cancel();
+    let _ = catalog_hub_supervisor.await;
+    result
 }
 
 /// Registration-connection handler: captures HELLO_ACK storage, serves the
