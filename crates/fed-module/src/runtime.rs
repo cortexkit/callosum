@@ -62,7 +62,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     forwarder::{
         CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
-        OutboundCallFrame, RingAdmission,
+        OutboundCallFrame, PureDedupTracker, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
@@ -3097,6 +3097,7 @@ struct PeerLink {
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
     execution_budget: Arc<ExecutionBudget>,
+    pure_dedup: Arc<PureDedupTracker>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
     providers: StdMutex<Option<ProviderSet>>,
@@ -3111,6 +3112,7 @@ impl PeerLink {
         let session = PeerLinkHandle::new();
         let admission = Arc::clone(&runtime.admission);
         let execution_budget = ExecutionBudget::new(runtime.peer.max_in_flight as usize);
+        let pure_dedup = PureDedupTracker::new();
         let outbound = Arc::new(Mutex::new(HashMap::new()));
         let providers = ProviderSet::new(
             Arc::clone(&runtime.shared),
@@ -3126,6 +3128,7 @@ impl PeerLink {
             session,
             admission,
             execution_budget,
+            pure_dedup,
             outbound,
             pending_status: pending_status_queries(),
             providers: StdMutex::new(Some(providers)),
@@ -4919,6 +4922,32 @@ impl PeerSession {
         &self.peer
     }
 
+    fn serving_admission(&self, reachability: Arc<LedgerReachability>) -> Arc<dyn EffectAdmission> {
+        let peer = self.peer();
+        if self.negotiated.peer_supports_effects() {
+            self.shared.health.set_ledger_capacity(
+                &peer.name,
+                peer.max_ledger_bytes_per_peer,
+                self.negotiated.peer_max_body_bytes,
+                peer.max_in_flight,
+            );
+            Arc::new(
+                LedgerAdmission::with_reachability(
+                    Arc::clone(&self.shared.store),
+                    peer.max_ledger_rows_per_peer,
+                    peer.max_ledger_bytes_per_peer,
+                    reachability,
+                    Arc::clone(&self.link.pure_dedup),
+                )
+                .with_quota_observer(self.shared.health.ledger_quota_observer(&peer.name)),
+            )
+        } else {
+            Arc::new(RingAdmission::with_tracker(Arc::clone(
+                &self.link.pure_dedup,
+            )))
+        }
+    }
+
     async fn run(mut self, mut events: mpsc::Receiver<SessionEvent>) -> CloseReason {
         let startup_barrier = self.startup_barrier.take();
         let mut catalog_rx = self.shared.catalog_tx.subscribe();
@@ -4946,25 +4975,7 @@ impl PeerSession {
             peer.ledger_retention_grace_ms,
             Arc::clone(&reachability),
         ));
-        let admission: Arc<dyn EffectAdmission> = if self.negotiated.peer_supports_effects() {
-            self.shared.health.set_ledger_capacity(
-                &peer.name,
-                peer.max_ledger_bytes_per_peer,
-                self.negotiated.peer_max_body_bytes,
-                peer.max_in_flight,
-            );
-            Arc::new(
-                LedgerAdmission::with_reachability(
-                    Arc::clone(&self.shared.store),
-                    peer.max_ledger_rows_per_peer,
-                    peer.max_ledger_bytes_per_peer,
-                    Arc::clone(&reachability),
-                )
-                .with_quota_observer(self.shared.health.ledger_quota_observer(&peer.name)),
-            )
-        } else {
-            Arc::new(RingAdmission::new())
-        };
+        let admission = self.serving_admission(Arc::clone(&reachability));
         let forwarder = Arc::new(Forwarder::with_execution_budget(
             dispatch,
             admission,
@@ -6974,8 +6985,16 @@ mod tests {
     };
     use serde_json::json;
 
-    use crate::{store::LedgerMeta, subc::ScriptedCatalogResult};
-    use std::{collections::VecDeque, path::PathBuf};
+    use crate::{
+        forwarder::{DispatchOutcome, InboundCall, LocalDispatch, OutboundCallFrame},
+        store::LedgerMeta,
+        subc::ScriptedCatalogResult,
+    };
+    use std::{
+        collections::VecDeque,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    };
     use tokio::{
         io::{AsyncWriteExt, DuplexStream},
         net::TcpListener,
@@ -8206,6 +8225,125 @@ mod tests {
         }
     }
 
+    struct CountingPureDispatch {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for CountingPureDispatch {
+        async fn call(
+            &self,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _body: Vec<u8>,
+        ) -> DispatchOutcome {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            DispatchOutcome::Response(b"ok".to_vec())
+        }
+
+        async fn cancel(&self, _module: &str) {}
+    }
+
+    fn pure_inbound(effect: EffectRef) -> InboundCall {
+        InboundCall {
+            effect,
+            module: "remote".to_string(),
+            surface: CallSurface::Tool,
+            mutating: None,
+            confirmed_watermark: None,
+            peer_mgmt_v1: false,
+            deadline_ms: 5_000,
+            body: br#"{"name":"mutate","arguments":{}}"#.to_vec(),
+        }
+    }
+
+    fn frame_error_code(frame: &OutboundCallFrame) -> String {
+        serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn winning_replacement_uses_peer_link_pure_authority() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 17,
+        };
+        let first = session.serving_admission(Arc::new(LedgerReachability::new(
+            Arc::clone(&session.shared.store),
+            link.peer_fp.clone(),
+        )));
+        let replacement = session.serving_admission(Arc::new(LedgerReachability::new(
+            Arc::clone(&session.shared.store),
+            link.peer_fp.clone(),
+        )));
+        let dispatch = Arc::new(CountingPureDispatch {
+            calls: AtomicUsize::new(0),
+        });
+        let (first_out, mut first_rx) = mpsc::channel(2);
+        let first_forwarder = Forwarder::new(
+            Arc::clone(&dispatch),
+            first,
+            Arc::clone(&session.shared.store),
+            link.peer_fp.clone(),
+            2,
+            Duration::from_secs(30),
+            false,
+            u64::MAX,
+            first_out,
+        );
+        let (replacement_out, mut replacement_rx) = mpsc::channel(2);
+        let replacement_forwarder = Forwarder::new(
+            Arc::clone(&dispatch),
+            replacement,
+            Arc::clone(&session.shared.store),
+            link.peer_fp.clone(),
+            2,
+            Duration::from_secs(30),
+            false,
+            u64::MAX,
+            replacement_out,
+        );
+        let initiator = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            choose_session_winner(
+                &SessionCandidate {
+                    is_rekey_replacement: false,
+                    connection_attempt_id_hex: Some(
+                        "0000000000000000000000000000000b".to_string(),
+                    ),
+                    initiator_pubkey: initiator,
+                },
+                &SessionCandidate {
+                    is_rekey_replacement: false,
+                    connection_attempt_id_hex: Some(
+                        "0000000000000000000000000000000a".to_string(),
+                    ),
+                    initiator_pubkey: initiator,
+                },
+            )
+            .unwrap(),
+            SessionWinner::Second
+        );
+
+        first_forwarder
+            .on_call(&session.peer, pure_inbound(effect.clone()))
+            .await;
+        assert_eq!(first_rx.recv().await.unwrap().kind, "response");
+        replacement_forwarder
+            .on_call(&session.peer, pure_inbound(effect))
+            .await;
+        assert_eq!(
+            frame_error_code(&replacement_rx.recv().await.unwrap()),
+            "fed_duplicate_effect"
+        );
+        assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 1);
+        harness.cleanup();
+    }
+
     fn serving_path(
         harness: &mut Harness,
     ) -> (
@@ -8244,6 +8382,7 @@ mod tests {
                 peer.max_ledger_rows_per_peer,
                 peer.max_ledger_bytes_per_peer,
                 reachability,
+                Arc::clone(&session.link.pure_dedup),
             )
             .with_quota_observer(session.shared.health.ledger_quota_observer(&peer.name)),
         );

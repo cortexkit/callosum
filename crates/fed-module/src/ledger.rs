@@ -5,7 +5,8 @@ use std::{
 
 use crate::{
     forwarder::{
-        AdmissionDecision, CallMeta, EffectAdmission, RingAdmission, TypedAdmissionResult,
+        AdmissionDecision, CallMeta, EffectAdmission, PureDedupTracker, RingAdmission,
+        TypedAdmissionResult,
     },
     store::{FedStore, LedgerAdmitDecision, LedgerAnswer, LedgerRetentionResult},
 };
@@ -129,7 +130,7 @@ impl LedgerRetention {
         Self::with_reachability(store, peer_fp, retention_grace_ms, reachability)
     }
 
-    pub fn with_reachability(
+    pub(crate) fn with_reachability(
         store: Arc<FedStore>,
         peer_fp: String,
         retention_grace_ms: u64,
@@ -191,7 +192,7 @@ pub trait LedgerQuotaObserver: Send + Sync + 'static {
 
 pub struct LedgerAdmission {
     store: Arc<FedStore>,
-    inner: RingAdmission,
+    pure_dedup: Arc<PureDedupTracker>,
     max_rows_per_peer: u64,
     max_bytes_per_peer: u64,
     reachability: Option<Arc<LedgerReachability>>,
@@ -199,10 +200,15 @@ pub struct LedgerAdmission {
 }
 
 impl LedgerAdmission {
-    pub fn new(store: Arc<FedStore>, max_rows_per_peer: u64, max_bytes_per_peer: u64) -> Self {
+    pub fn new(
+        store: Arc<FedStore>,
+        max_rows_per_peer: u64,
+        max_bytes_per_peer: u64,
+        pure_dedup: Arc<PureDedupTracker>,
+    ) -> Self {
         Self {
             store,
-            inner: RingAdmission::new(),
+            pure_dedup,
             max_rows_per_peer,
             max_bytes_per_peer,
             reachability: None,
@@ -215,10 +221,11 @@ impl LedgerAdmission {
         max_rows_per_peer: u64,
         max_bytes_per_peer: u64,
         reachability: Arc<LedgerReachability>,
+        pure_dedup: Arc<PureDedupTracker>,
     ) -> Self {
         Self {
             store,
-            inner: RingAdmission::new(),
+            pure_dedup,
             max_rows_per_peer,
             max_bytes_per_peer,
             reachability: Some(reachability),
@@ -248,7 +255,9 @@ impl LedgerAdmission {
                 code: "fed_seq_fenced",
                 message: "effect id already exists in the serving ledger".to_string(),
             },
-            Ok(LedgerAnswer::NotFound { .. }) => self.inner.admit(peer_fp, call),
+            Ok(LedgerAnswer::NotFound { .. }) => {
+                RingAdmission::with_tracker(Arc::clone(&self.pure_dedup)).admit(peer_fp, call)
+            }
             Ok(LedgerAnswer::Expired) => AdmissionDecision::Refuse {
                 code: "fed_outcome_expired",
                 message: "outcome expired from the serving ledger".to_string(),
@@ -262,16 +271,20 @@ impl LedgerAdmission {
 }
 
 impl EffectAdmission for LedgerAdmission {
+    fn pure_dedup(&self) -> Arc<PureDedupTracker> {
+        Arc::clone(&self.pure_dedup)
+    }
+
     fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
         self.admit_pure(peer_fp, call)
     }
 
     fn pure_is_settled(&self, effect: &fed_core::frame::EffectRef) -> bool {
-        self.inner.pure_is_settled(effect)
+        self.pure_dedup.is_settled(effect)
     }
 
     fn settle_pure(&self, effect: &fed_core::frame::EffectRef) {
-        self.inner.settle_pure(effect);
+        self.pure_dedup.settle_without_reservation(effect);
     }
 
     fn admit_ledgered(
@@ -1107,7 +1120,12 @@ mod tests {
         let (out, mut incoming) = tokio::sync::mpsc::channel(1);
         let forwarder = Forwarder::new(
             Arc::clone(&dispatch),
-            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX)),
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                PureDedupTracker::new(),
+            )),
             Arc::clone(&store),
             "peer-fp".to_string(),
             4,
