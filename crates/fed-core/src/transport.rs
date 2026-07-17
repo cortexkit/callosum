@@ -18,7 +18,7 @@ use std::{
 use futures_util::{Sink, Stream};
 use snow::{Builder, HandshakeState, TransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 use crate::identity::{DeviceKeypair, PublicKey, KEY_LEN};
 
@@ -114,7 +114,7 @@ impl Error for WsClosed {}
 /// speaks.
 pub struct WsCarrier<S> {
     stream: S,
-    read_buf: Vec<u8>,
+    read_buf: Bytes,
     read_pos: usize,
     write_buf: Vec<u8>,
     eof: bool,
@@ -125,7 +125,7 @@ impl<S> WsCarrier<S> {
     pub fn new(stream: S) -> Self {
         Self {
             stream,
-            read_buf: Vec::new(),
+            read_buf: Bytes::new(),
             read_pos: 0,
             write_buf: Vec::new(),
             eof: false,
@@ -141,7 +141,7 @@ impl<S> WsCarrier<S> {
         match message {
             Message::Binary(bytes) => {
                 validate_ws_message(&bytes)?;
-                self.read_buf = bytes.to_vec();
+                self.read_buf = bytes;
                 self.read_pos = 0;
                 Ok(())
             }
@@ -178,7 +178,7 @@ where
                 buf.put_slice(&remaining[..take]);
                 self.read_pos += take;
                 if self.read_pos == self.read_buf.len() {
-                    self.read_buf.clear();
+                    self.read_buf = Bytes::new();
                     self.read_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -940,6 +940,45 @@ mod tests {
         let mut buf = Vec::new();
         resp.recv_chunk(&mut b, &mut buf).await.unwrap();
         assert_eq!(buf, b"hello over websocket");
+    }
+
+    #[tokio::test]
+    async fn websocket_carrier_retains_partial_record_between_small_reads() {
+        let (sender, mut receiver) = websocket_pair().await;
+        let mut sender = sender.into_inner();
+        let payload = b"split across reads";
+        let mut record = Vec::with_capacity(4 + payload.len());
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        record.extend_from_slice(payload);
+        sender
+            .send(Message::Binary(record.clone().into()))
+            .await
+            .unwrap();
+
+        let mut received = Vec::with_capacity(record.len());
+        while received.len() < record.len() {
+            let mut chunk = [0_u8; 3];
+            let count = std::future::poll_fn(|context| {
+                let mut read_buf = ReadBuf::new(&mut chunk);
+                match Pin::new(&mut receiver).poll_read(context, &mut read_buf) {
+                    Poll::Ready(result) => Poll::Ready(result.map(|()| read_buf.filled().len())),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+            .unwrap();
+            assert!(count > 0);
+            received.extend_from_slice(&chunk[..count]);
+
+            if received.len() < record.len() {
+                assert_eq!(receiver.read_pos, received.len());
+                assert_eq!(receiver.read_buf.len(), record.len());
+            } else {
+                assert_eq!(receiver.read_pos, 0);
+                assert!(receiver.read_buf.is_empty());
+            }
+        }
+        assert_eq!(received, record);
     }
 
     #[tokio::test]
