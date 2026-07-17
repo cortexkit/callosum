@@ -2467,11 +2467,18 @@ impl FedStore {
     }
 
     fn pending_release_keys(&self, peer_fp: &str) -> Vec<LedgerKey> {
+        let start = LedgerKey {
+            peer_fp: peer_fp.to_string(),
+            incarnation: String::new(),
+            seq: 0,
+        };
+        // LedgerKey orders by peer_fp first, so one peer's keys are contiguous
+        // in the orphan-release BTreeSet.
         self.orphan_releases
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter(|key| key.peer_fp == peer_fp)
+            .range(start..)
+            .take_while(|key| key.peer_fp == peer_fp)
             .cloned()
             .collect()
     }
@@ -4965,6 +4972,77 @@ mod tests {
         ));
         assert_eq!(store.queued_orphan_releases(peer_fp), 0);
         assert_usage_matches_rows(&store, peer_fp);
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pending_release_keys_returns_only_one_peers_contiguous_range() {
+        let dir = temp_dir("pending-release-range");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+
+        for seq in 1..=2 {
+            store.abandon_admitted(
+                "aa",
+                &EffectRef {
+                    incarnation: format!("aa-{seq}"),
+                    seq,
+                },
+            );
+        }
+        for seq in 1..=3 {
+            store.abandon_admitted(
+                "bb",
+                &EffectRef {
+                    incarnation: format!("bb-{seq}"),
+                    seq,
+                },
+            );
+        }
+        store.abandon_admitted(
+            "bb0",
+            &EffectRef {
+                incarnation: "bb0-1".to_string(),
+                seq: 1,
+            },
+        );
+        store.abandon_admitted(
+            "bbx",
+            &EffectRef {
+                incarnation: "bbx-1".to_string(),
+                seq: 1,
+            },
+        );
+        store.abandon_admitted(
+            "cc",
+            &EffectRef {
+                incarnation: "cc-1".to_string(),
+                seq: 1,
+            },
+        );
+
+        let actual = store.pending_release_keys("bb");
+        let expected = BTreeSet::from([
+            LedgerKey {
+                peer_fp: "bb".to_string(),
+                incarnation: "bb-1".to_string(),
+                seq: 1,
+            },
+            LedgerKey {
+                peer_fp: "bb".to_string(),
+                incarnation: "bb-2".to_string(),
+                seq: 2,
+            },
+            LedgerKey {
+                peer_fp: "bb".to_string(),
+                incarnation: "bb-3".to_string(),
+                seq: 3,
+            },
+        ]);
+
+        assert_eq!(actual.len(), 3);
+        assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(), expected);
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
