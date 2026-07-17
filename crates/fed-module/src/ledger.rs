@@ -266,6 +266,14 @@ impl EffectAdmission for LedgerAdmission {
         self.admit_pure(peer_fp, call)
     }
 
+    fn pure_is_settled(&self, effect: &fed_core::frame::EffectRef) -> bool {
+        self.inner.pure_is_settled(effect)
+    }
+
+    fn settle_pure(&self, effect: &fed_core::frame::EffectRef) {
+        self.inner.settle_pure(effect);
+    }
+
     fn admit_ledgered(
         &self,
         peer_fp: &str,
@@ -369,9 +377,8 @@ impl EffectAdmission for LedgerAdmission {
                 )
             })
         } else {
-            self.inner
-                .settle(peer_fp, call, outcome_kind, body)
-                .map_err(|error| format!("ring settle failed unexpectedly: {error}"))
+            self.settle_pure(&call.effect);
+            Ok(())
         }
     }
 }

@@ -157,6 +157,12 @@ pub trait EffectAdmission: Send + Sync + 'static {
     /// Classify a pure call without durable writes.
     fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision;
 
+    /// Check the pure-call ring without performing I/O.
+    fn pure_is_settled(&self, effect: &EffectRef) -> bool;
+
+    /// Publish a pure-call terminal to the in-memory ring without performing I/O.
+    fn settle_pure(&self, effect: &EffectRef);
+
     /// Run the ledgered classification and durable admission transaction. The
     /// closure is invoked only after dedup and quota checks have passed.
     fn admit_ledgered(
@@ -217,8 +223,7 @@ impl Default for RingAdmission {
 
 impl EffectAdmission for RingAdmission {
     fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
-        let state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
-        if state.settled.contains(&call.effect) {
+        if self.pure_is_settled(&call.effect) {
             AdmissionDecision::Refuse {
                 code: "fed_duplicate_effect",
                 message: "effect id already used".to_string(),
@@ -228,6 +233,25 @@ impl EffectAdmission for RingAdmission {
         }
     }
 
+    fn pure_is_settled(&self, effect: &EffectRef) -> bool {
+        self.settled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .settled
+            .contains(effect)
+    }
+
+    fn settle_pure(&self, effect: &EffectRef) {
+        let mut state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
+        if state.settled.contains(effect) {
+            return;
+        }
+        if state.settled.len() == SETTLED_RING {
+            state.settled.pop_front();
+        }
+        state.settled.push_back(effect.clone());
+    }
+
     fn settle(
         &self,
         _peer_fp: &str,
@@ -235,14 +259,7 @@ impl EffectAdmission for RingAdmission {
         _outcome_kind: &str,
         _body: &[u8],
     ) -> Result<(), String> {
-        let mut state = self.settled.lock().unwrap_or_else(|p| p.into_inner());
-        if state.settled.contains(&call.effect) {
-            return Ok(());
-        }
-        if state.settled.len() == SETTLED_RING {
-            state.settled.pop_front();
-        }
-        state.settled.push_back(call.effect.clone());
+        self.settle_pure(&call.effect);
         Ok(())
     }
 }
@@ -912,7 +929,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                     });
                 }
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if state.in_flight.contains_key(&effect) {
+                // The full policy decision above may have observed the ring before a
+                // terminal handoff. Re-check it while holding ForwarderState so a
+                // cached Admit cannot slip past an effect that just settled.
+                if state.in_flight.contains_key(&effect) || self.admission.pure_is_settled(&effect)
+                {
                     break 'admission Err(AdmissionDecision::Refuse {
                         code: "fed_duplicate_effect",
                         message: "effect id already used".to_string(),
@@ -1063,25 +1084,20 @@ impl<D: LocalDispatch> Forwarder<D> {
                     }
                 };
 
-                let should_settle = state
+                if should_settle {
+                    #[cfg(any(test, feature = "fault-hooks"))]
+                    store
+                        .fault_hooks()
+                        .check(FaultPoint::AfterTerminalBeforeSettle);
+                    // A successfully terminating pure effect must remain in at least
+                    // one of {in_flight, settled ring} throughout this handoff.
+                    admission.settle_pure(&effect);
+                }
+                state
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .in_flight
-                    .remove(&effect)
-                    .is_some()
-                    && should_settle;
-                if should_settle {
-                    if let Err(error) =
-                        admission.settle(&peer_fingerprint, &call_meta, frame.kind, &frame.body)
-                    {
-                        log::error!(
-                            "forwarder settle failed for {}:{}: {error}",
-                            effect.incarnation,
-                            effect.seq
-                        );
-                        return;
-                    }
-                }
+                    .remove(&effect);
 
                 append_settled_audit(
                     &store,
@@ -1790,6 +1806,14 @@ mod tests {
             self.inner.admit(peer_fp, call)
         }
 
+        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
+            self.inner.pure_is_settled(effect)
+        }
+
+        fn settle_pure(&self, effect: &EffectRef) {
+            self.inner.settle_pure(effect);
+        }
+
         fn admit_ledgered(
             &self,
             peer_fp: &str,
@@ -1819,6 +1843,84 @@ mod tests {
         }
     }
 
+    struct ParkSecondPureAdmit {
+        inner: Arc<dyn EffectAdmission>,
+        calls: AtomicUsize,
+        parked: std::sync::mpsc::Sender<()>,
+        release: StdMutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ParkSecondPureAdmit {
+        fn new(
+            inner: Arc<dyn EffectAdmission>,
+        ) -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (parked, parked_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            (
+                Self {
+                    inner,
+                    calls: AtomicUsize::new(0),
+                    parked,
+                    release: StdMutex::new(release_rx),
+                },
+                parked_rx,
+                release,
+            )
+        }
+    }
+
+    impl EffectAdmission for ParkSecondPureAdmit {
+        fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
+            let decision = self.inner.admit(peer_fp, call);
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.parked.send(()).expect("test must observe stale Admit");
+                self.release
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test must release stale Admit");
+            }
+            decision
+        }
+
+        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
+            self.inner.pure_is_settled(effect)
+        }
+
+        fn settle_pure(&self, effect: &EffectRef) {
+            self.inner.settle_pure(effect);
+        }
+
+        fn admit_ledgered(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            reservation_bytes: u64,
+            try_acquire: &mut dyn FnMut() -> bool,
+        ) -> Result<TypedAdmissionResult, String> {
+            self.inner
+                .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire)
+        }
+
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
+            self.inner.abandon_admitted(peer_fp, effect);
+        }
+
+        fn settle(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            outcome_kind: &str,
+            body: &[u8],
+        ) -> Result<(), String> {
+            self.inner.settle(peer_fp, call, outcome_kind, body)
+        }
+    }
+
     struct RefusingAdmission;
 
     impl EffectAdmission for RefusingAdmission {
@@ -1827,6 +1929,14 @@ mod tests {
                 code: "fed_internal",
                 message: "sqlite failed at /private/ledger.db".to_string(),
             }
+        }
+
+        fn pure_is_settled(&self, _effect: &EffectRef) -> bool {
+            false
+        }
+
+        fn settle_pure(&self, _effect: &EffectRef) {
+            unreachable!("a refused call cannot settle")
         }
 
         fn settle(
@@ -1975,6 +2085,60 @@ mod tests {
             ),
             rx,
         )
+    }
+
+    fn pure_forwarder_with_admission<D: LocalDispatch>(
+        dispatch: Arc<D>,
+        admission: Arc<dyn EffectAdmission>,
+        store: Arc<FedStore>,
+        effects_v1: bool,
+    ) -> (Arc<Forwarder<D>>, mpsc::Receiver<OutboundCallFrame>) {
+        let (tx, rx) = mpsc::channel(64);
+        (
+            Arc::new(Forwarder::new(
+                dispatch,
+                admission,
+                store,
+                "fp".to_string(),
+                4,
+                Duration::from_secs(30),
+                effects_v1,
+                u64::MAX,
+                tx,
+            )),
+            rx,
+        )
+    }
+
+    fn park_pure_terminal(
+        store: &FedStore,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (parked, parked_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::AfterTerminalBeforeSettle, move || {
+                parked.send(()).expect("test must observe terminal handoff");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test must release terminal handoff");
+            });
+        (parked_rx, release)
+    }
+
+    async fn wait_for_test_signal(signal: std::sync::mpsc::Receiver<()>, message: &'static str) {
+        tokio::task::spawn_blocking(move || signal.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("test signal waiter must not panic")
+            .expect(message);
+    }
+
+    fn pure_call(seq: u64, effects_v1: bool) -> InboundCall {
+        if effects_v1 {
+            effects_call(seq, "stub", "stub_echo", false)
+        } else {
+            call(seq, "stub", "stub_echo")
+        }
     }
 
     fn ledger_forwarder<D: LocalDispatch>(
@@ -2239,6 +2403,167 @@ mod tests {
         fwd.on_call(peer, call(1, "aft", "read")).await;
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_unknown_module");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn assert_pure_terminal_handoff_refuses_duplicate(
+        tag: &str,
+        effects_v1: bool,
+        outcome: DispatchOutcome,
+        expected_kind: &str,
+        expected_body: &[u8],
+    ) {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(outcome));
+        let (store, dir) = temp_store(tag);
+        let admission: Arc<dyn EffectAdmission> = if effects_v1 {
+            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX))
+        } else {
+            Arc::new(RingAdmission::new())
+        };
+        let (forwarder, mut rx) = pure_forwarder_with_admission(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            effects_v1,
+        );
+        let (terminal_parked, release_terminal) = park_pure_terminal(&store);
+        let inbound = pure_call(1, effects_v1);
+
+        forwarder.on_call(peer, inbound.clone()).await;
+        wait_for_test_signal(terminal_parked, "original terminal must reach the handoff").await;
+
+        forwarder.on_call(peer, inbound).await;
+        let refusal = rx.recv().await.expect("duplicate refusal");
+        assert_eq!(error_code(&refusal), "fed_duplicate_effect");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+
+        release_terminal
+            .send(())
+            .expect("original terminal must still be parked");
+        let original = rx.recv().await.expect("original terminal");
+        assert_eq!(original.kind, expected_kind);
+        assert_eq!(original.body, expected_body);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pure_settling_terminal_handoff_refuses_duplicate() {
+        for effects_v1 in [false, true] {
+            let suffix = if effects_v1 { "effects" } else { "baseline" };
+            assert_pure_terminal_handoff_refuses_duplicate(
+                &format!("pure-handoff-response-{suffix}"),
+                effects_v1,
+                DispatchOutcome::Response(b"ok".to_vec()),
+                "response",
+                b"ok",
+            )
+            .await;
+            assert_pure_terminal_handoff_refuses_duplicate(
+                &format!("pure-handoff-module-error-{suffix}"),
+                effects_v1,
+                DispatchOutcome::ModuleError(
+                    br#"{"code":"module_error","message":"failed"}"#.to_vec(),
+                ),
+                "error",
+                br#"{"code":"module_error","message":"failed"}"#,
+            )
+            .await;
+        }
+    }
+
+    async fn assert_authoritative_pure_recheck_rejects_stale_admit(tag: &str, effects_v1: bool) {
+        let profile = Arc::new(test_peer());
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"ok".to_vec(),
+        )));
+        let (store, dir) = temp_store(tag);
+        let inner: Arc<dyn EffectAdmission> = if effects_v1 {
+            Arc::new(LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX))
+        } else {
+            Arc::new(RingAdmission::new())
+        };
+        let (admission, admit_parked, release_admit) = ParkSecondPureAdmit::new(inner);
+        let (forwarder, mut rx) = pure_forwarder_with_admission(
+            Arc::clone(&dispatch),
+            Arc::new(admission),
+            Arc::clone(&store),
+            effects_v1,
+        );
+        let (terminal_parked, release_terminal) = park_pure_terminal(&store);
+        let inbound = pure_call(1, effects_v1);
+
+        forwarder.on_call(&profile.peers[0], inbound.clone()).await;
+        wait_for_test_signal(terminal_parked, "original terminal must reach the handoff").await;
+
+        let duplicate_forwarder = Arc::clone(&forwarder);
+        let duplicate_profile = Arc::clone(&profile);
+        let duplicate = tokio::spawn(async move {
+            duplicate_forwarder
+                .on_call(&duplicate_profile.peers[0], inbound)
+                .await;
+        });
+        wait_for_test_signal(
+            admit_parked,
+            "duplicate must cache the pre-settlement Admit",
+        )
+        .await;
+
+        release_terminal
+            .send(())
+            .expect("original terminal must still be parked");
+        let original = rx.recv().await.expect("original terminal");
+        assert_eq!(original.kind, "response");
+
+        release_admit
+            .send(())
+            .expect("duplicate admission must still be parked");
+        duplicate.await.expect("duplicate admission task");
+        let refusal = rx.recv().await.expect("duplicate refusal");
+        assert_eq!(error_code(&refusal), "fed_duplicate_effect");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authoritative_pure_recheck_rejects_stale_admit() {
+        assert_authoritative_pure_recheck_rejects_stale_admit("pure-recheck-baseline", false).await;
+        assert_authoritative_pure_recheck_rejects_stale_admit("pure-recheck-effects", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ambiguous_pure_terminal_removes_in_flight_without_settling_ring() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Ambiguous(
+            "outcome unknown".to_string(),
+        )));
+        let admission = Arc::new(RingAdmission::new());
+        let (store, dir) = temp_store("pure-ambiguous-no-settle");
+        let (forwarder, mut rx) = pure_forwarder_with_admission(
+            Arc::clone(&dispatch),
+            admission.clone(),
+            Arc::clone(&store),
+            false,
+        );
+
+        forwarder.on_call(peer, pure_call(1, false)).await;
+        assert_eq!(
+            error_code(&rx.recv().await.unwrap()),
+            FED_DISPATCH_AMBIGUOUS
+        );
+        assert_eq!(forwarder.in_flight().await, 0);
+        assert!(!admission.pure_is_settled(&effect(1)));
+
+        forwarder.on_call(peer, pure_call(1, false)).await;
+        assert_eq!(
+            error_code(&rx.recv().await.unwrap()),
+            FED_DISPATCH_AMBIGUOUS
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 2);
+        assert!(!admission.pure_is_settled(&effect(1)));
         std::fs::remove_dir_all(&dir).ok();
     }
 
