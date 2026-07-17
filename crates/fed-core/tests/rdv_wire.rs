@@ -10,13 +10,13 @@ use fed_core::{
         prove_enroll_context, prove_hello_context, prove_relay_context, verify_payload_signature,
         AccountSigningKeyPair, Candidate, CandidateDisposition, CandidateKind, CandidateProvenance,
         CandidateRejectReason, CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept,
-        ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString, DeviceJoined, DialPlan,
-        EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
-        EnvelopeVerificationError, Hello, HelloChallenge, HelloPopContext, LocalTombstoneRecord,
-        PipeSide, PipeToken, PrivateSubnet, PublicCandidate, Refusal, RegistryChange,
-        RegistryDelta, RegistryRow, RegistrySnapshot, RelayChallenge, RelayGrant, RelayHello,
-        RelayOpen, RelayPopContext, RelayReady, ResyncRequired, ServerMessage, SessionCandidate,
-        SessionWinner, SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
+        ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString, DeviceJoined,
+        DeviceJoinedReceipt, DialPlan, EnrollChallengeRequest, EnrollPopContext, EnrollRequest,
+        EnrollmentResponse, EnvelopeVerificationError, Hello, HelloChallenge, HelloPopContext,
+        LocalTombstoneRecord, PipeSide, PipeToken, PrivateSubnet, PublicCandidate, Refusal,
+        RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, RelayChallenge, RelayGrant,
+        RelayHello, RelayOpen, RelayPopContext, RelayReady, ResyncRequired, ServerMessage,
+        SessionCandidate, SessionWinner, SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
     },
 };
 use serde::Deserialize;
@@ -320,15 +320,19 @@ fn sample_signed_payloads() -> Vec<SignedPayload> {
             device: registry_row(),
             issued_at_ms: DecimalString::from(1_783_419_580_300),
         }),
-        SignedPayload::Tombstone(Tombstone {
+        SignedPayload::DeviceJoinedReceipt(DeviceJoinedReceipt {
             server_seq: DecimalString::from(14),
+            join_event_id: "01J4K9P5M7Q8R2S3T4V6W1X0YZ".into(),
+        }),
+        SignedPayload::Tombstone(Tombstone {
+            server_seq: DecimalString::from(15),
             x25519_pubkey_hex: "66".repeat(32),
             enrollment_id: "01J4K9N2Z7YQ2W4M5K8R1V7P9C".into(),
             generation: DecimalString::from(19),
             issued_at_ms: DecimalString::from(1_783_419_580_400),
         }),
         SignedPayload::ResyncRequired(ResyncRequired {
-            server_seq: DecimalString::from(15),
+            server_seq: DecimalString::from(16),
         }),
     ]
 }

@@ -448,6 +448,8 @@ pub enum SignedPayload {
     ConnectAccepted(ConnectAccepted),
     #[serde(rename = "device_joined")]
     DeviceJoined(DeviceJoined),
+    #[serde(rename = "device_joined_receipt")]
+    DeviceJoinedReceipt(DeviceJoinedReceipt),
     #[serde(rename = "tombstone")]
     Tombstone(Tombstone),
     #[serde(rename = "resync_required")]
@@ -502,6 +504,12 @@ pub struct DeviceJoined {
     pub server_seq: DecimalString,
     pub device: RegistryRow,
     pub issued_at_ms: DecimalString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceJoinedReceipt {
+    pub server_seq: DecimalString,
+    pub join_event_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,7 +588,7 @@ impl SignedPayload {
             Self::ConnectOffer(offer) => validate_candidates(&offer.candidates)?,
             Self::ConnectAccepted(accepted) => validate_candidates(&accepted.candidates)?,
             Self::DeviceJoined(joined) => joined.device.validate()?,
-            Self::Tombstone(_) | Self::ResyncRequired(_) => {}
+            Self::DeviceJoinedReceipt(_) | Self::Tombstone(_) | Self::ResyncRequired(_) => {}
         }
         Ok(())
     }

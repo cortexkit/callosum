@@ -19,9 +19,10 @@ use fed_core::{
     rdv::{
         canonical_json, is_global_unicast, parse_server_message, prove_hello_context,
         verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody,
-        ClientMessage, ConnectAccept, ConnectRequest, DecimalString, EnvelopeVerificationError,
-        Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord, PublicCandidate, Refusal,
-        RegistryRow, RelayOpen, ServerMessage, SignedPayload, TombstoneAck,
+        ClientMessage, ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedReceipt,
+        EnvelopeVerificationError, Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord,
+        PublicCandidate, Refusal, RegistryRow, RelayOpen, ServerMessage, SignedPayload,
+        TombstoneAck,
     },
 };
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -645,26 +646,17 @@ where
                 CursorAction::Drop => return Ok(()),
                 CursorAction::Close => return Err(ControlError::SequenceViolation),
             }
-            if raw
-                .payload
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind == "device_joined_receipt")
-            {
-                handle_join_receipt(context.shared, &raw.payload)?;
-            } else {
-                let payload: SignedPayload = serde_json::from_value(raw.payload.clone())
-                    .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
-                handle_signed_payload(
-                    ws,
-                    context.shared,
-                    context.runtime,
-                    state,
-                    payload,
-                    &raw.payload,
-                )
-                .await?;
-            }
+            let payload: SignedPayload = serde_json::from_value(raw.payload.clone())
+                .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
+            handle_signed_payload(
+                ws,
+                context.shared,
+                context.runtime,
+                state,
+                payload,
+                &raw.payload,
+            )
+            .await?;
             if is_snapshot {
                 drain_ack_outbox(ws, context.shared, state).await?;
             }
@@ -785,16 +777,13 @@ where
     Ok(())
 }
 
-fn handle_join_receipt(shared: &Arc<Shared>, raw_payload: &Value) -> Result<(), ControlError> {
-    let join_event_id = raw_payload
-        .get("join_event_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ControlError::Protocol("device_joined_receipt missing join_event_id".into())
-        })?;
+fn handle_join_receipt(
+    shared: &Arc<Shared>,
+    receipt: &DeviceJoinedReceipt,
+) -> Result<(), ControlError> {
     shared
         .store
-        .rdv_mark_join_receipt(join_event_id, unix_now_ms())
+        .rdv_mark_join_receipt(&receipt.join_event_id, unix_now_ms())
         .map_err(|e| ControlError::Protocol(format!("persist device_joined receipt: {e}")))?;
     Ok(())
 }
@@ -933,6 +922,9 @@ where
                     )
                     .map_err(|e| ControlError::Protocol(format!("persist device_joined: {e}")))?;
             }
+        }
+        SignedPayload::DeviceJoinedReceipt(receipt) => {
+            handle_join_receipt(shared, &receipt)?;
         }
         SignedPayload::Tombstone(tombstone) => {
             let record = LocalTombstoneRecord {
@@ -1373,12 +1365,13 @@ mod tests {
         sink: &mut RecordingSink,
         payload: Value,
     ) -> Result<(), ControlError> {
-        let server = ServerMessage::Signed(RawSignedEnvelope {
+        let wire = ServerMessage::Signed(RawSignedEnvelope {
             key_id: account_key.key_id().to_string(),
             sig_hex: account_key.sign_value(&payload).unwrap(),
             payload,
         });
-        let bytes = canonical_json(&server).unwrap().into_bytes();
+        let bytes = canonical_json(&wire).unwrap().into_bytes();
+        let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
         let credential = RendezvousCredential {
             device_token: "unused-test-token".to_string(),
             account_signing_key: account_key.pin(),
@@ -1838,12 +1831,68 @@ mod tests {
         assert_eq!(shared.store.rdv_ack_outbox().unwrap().len(), 1);
         handle_join_receipt(
             &shared,
-            &serde_json::json!({
-                "type": "device_joined_receipt",
-                "join_event_id": "join-test"
-            }),
+            &DeviceJoinedReceipt {
+                server_seq: DecimalString::from(1),
+                join_event_id: "join-test".to_string(),
+            },
         )
         .unwrap();
+        assert!(shared.store.rdv_ack_outbox().unwrap().is_empty());
+        assert!(shared.store.rdv_join_notices().unwrap()[0]
+            .acked_at_ms
+            .is_some());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn device_joined_receipt_survives_wire_parse_and_acks() {
+        let (root, shared, runtime) = test_runtime("ack-outbox-wire");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [18; 32]);
+        let device = DeviceKeypair::generate().unwrap().public();
+        shared
+            .store
+            .rdv_insert_join_notice("join-wire-test", device, "tablet", "ios", "1000")
+            .unwrap();
+        shared
+            .store
+            .rdv_request_join_acks_for_fingerprint(&device.fingerprint(), 2000)
+            .unwrap();
+
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::json!({
+                "type": "registry_snapshot",
+                "server_seq": "1",
+                "devices": []
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.server_cursor.expected_next, Some(2));
+        assert_eq!(sink.sent.len(), 1, "snapshot must drain the ACK outbox");
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::json!({
+                "type": "device_joined_receipt",
+                "server_seq": "2",
+                "join_event_id": "join-wire-test"
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(state.server_cursor.expected_next, Some(3));
         assert!(shared.store.rdv_ack_outbox().unwrap().is_empty());
         assert!(shared.store.rdv_join_notices().unwrap()[0]
             .acked_at_ms
