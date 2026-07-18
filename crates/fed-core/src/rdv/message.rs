@@ -454,6 +454,86 @@ pub enum SignedPayload {
     Tombstone(Tombstone),
     #[serde(rename = "resync_required")]
     ResyncRequired(ResyncRequired),
+    /// The CKCRED compact JWS is carried verbatim. Fed never re-serializes or
+    /// re-signs it: the worker verifies the account signature before fan-out,
+    /// and the daemon treats its signed rendezvous envelope as courier proof.
+    #[serde(rename = "epoch_push")]
+    EpochPush(EpochPush),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochPush {
+    pub jws: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpochPushReason {
+    Revoked,
+    Compromised,
+    OrgDissolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochPushClaims {
+    pub org: String,
+    pub account: String,
+    pub new_epoch: u64,
+    pub reason: EpochPushReason,
+}
+
+/// Parse the payload of a compact CKCRED JWS without checking its signature.
+/// Signature verification belongs to the worker, which has the live account
+/// JWKS; the daemon only accepts this parser after the outer rendezvous
+/// envelope has authenticated the worker as the courier.
+pub fn parse_epoch_push_jws(jws: &str) -> Result<EpochPushClaims, MessageError> {
+    let mut parts = jws.split('.');
+    let protected = parts
+        .next()
+        .ok_or_else(|| MessageError::Validation("epoch push must be a compact JWS".into()))?;
+    let payload = parts
+        .next()
+        .ok_or_else(|| MessageError::Validation("epoch push must be a compact JWS".into()))?;
+    let signature = parts
+        .next()
+        .ok_or_else(|| MessageError::Validation("epoch push must be a compact JWS".into()))?;
+    if parts.next().is_some() || protected.is_empty() || payload.is_empty() || signature.is_empty()
+    {
+        return Err(MessageError::Validation(
+            "epoch push must have exactly three compact JWS segments".into(),
+        ));
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(payload).map_err(|error| {
+        MessageError::Validation(format!("epoch push JWS payload is not base64url: {error}"))
+    })?;
+    #[derive(Deserialize)]
+    struct RawClaims {
+        typ: String,
+        org: String,
+        account: String,
+        new_epoch: DecimalString,
+        reason: EpochPushReason,
+    }
+    let claims: RawClaims = serde_json::from_slice(&bytes).map_err(|error| {
+        MessageError::Validation(format!("epoch push JWS payload is not JSON: {error}"))
+    })?;
+    if claims.typ != "epoch_push" {
+        return Err(MessageError::Validation(
+            "epoch push JWS typ must be epoch_push".into(),
+        ));
+    }
+    if claims.org.is_empty() || claims.account.is_empty() {
+        return Err(MessageError::Validation(
+            "epoch push org and account must be non-empty".into(),
+        ));
+    }
+    let new_epoch = claims.new_epoch.parse_u64()?;
+    Ok(EpochPushClaims {
+        org: claims.org,
+        account: claims.account,
+        new_epoch,
+        reason: claims.reason,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,6 +669,13 @@ impl SignedPayload {
             Self::ConnectAccepted(accepted) => validate_candidates(&accepted.candidates)?,
             Self::DeviceJoined(joined) => joined.device.validate()?,
             Self::DeviceJoinedReceipt(_) | Self::Tombstone(_) | Self::ResyncRequired(_) => {}
+            Self::EpochPush(push) => {
+                if push.jws.is_empty() {
+                    return Err(MessageError::Validation(
+                        "epoch_push jws must be non-empty".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }

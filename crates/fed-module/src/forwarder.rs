@@ -1599,6 +1599,22 @@ impl<D: LocalDispatch> Forwarder<D> {
         self.shutdown.cancel();
     }
 
+    /// Membership drain deliberately does not cancel admitted work. Existing
+    /// dispatch tasks keep their ledger_dispatch_max bound and emit their
+    /// terminal; this wait only keeps the serving owner alive until they finish.
+    pub async fn drain_until(&self, deadline: Instant) {
+        loop {
+            if self.in_flight().await == 0 {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+        }
+    }
+
     /// In-flight count (health reporting).
     pub async fn in_flight(&self) -> usize {
         let ledgered = self

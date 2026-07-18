@@ -295,6 +295,10 @@ const MIGRATIONS: &[Migration] = &[
             );
         "#,
     },
+    Migration {
+        version: 14,
+        statements: "ALTER TABLE roster ADD COLUMN resync_required INTEGER NOT NULL DEFAULT 0 CHECK (resync_required IN (0, 1));",
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -741,7 +745,7 @@ impl FedStore {
             let mut statement = conn.prepare(
                 "SELECT peer_pubkey_hex, provenance, roster_version, device_epoch,
                         org, account, membership_epoch, grant_ref,
-                        session_assertion_anchor_ms
+                        session_assertion_anchor_ms, resync_required
                  FROM roster ORDER BY peer_pubkey_hex ASC",
             )?;
             let rows = statement
@@ -767,6 +771,7 @@ impl FedStore {
                         membership_epoch,
                         row.get(7)?,
                         session_assertion_anchor_ms,
+                        row.get::<_, i64>(9)? != 0,
                     )
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                     Ok((peer_hex, entry))
@@ -792,7 +797,7 @@ impl FedStore {
         self.store.with_conn(|conn| {
             conn.query_row(
                 "SELECT provenance, roster_version, device_epoch, org, account,
-                        membership_epoch, grant_ref, session_assertion_anchor_ms
+                        membership_epoch, grant_ref, session_assertion_anchor_ms, resync_required
                  FROM roster WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer_hex],
                 |row| {
@@ -813,6 +818,7 @@ impl FedStore {
                         membership_epoch,
                         row.get(6)?,
                         session_assertion_anchor_ms,
+                        row.get::<_, i64>(8)? != 0,
                     )
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
                 },
@@ -877,8 +883,8 @@ impl FedStore {
                 "INSERT INTO roster
                     (peer_pubkey_hex, provenance, roster_version, device_epoch,
                      org, account, membership_epoch, grant_ref,
-                     session_assertion_anchor_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     session_assertion_anchor_ms, resync_required)
+                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
                     provenance = excluded.provenance,
                     roster_version = excluded.roster_version,
@@ -886,8 +892,9 @@ impl FedStore {
                     org = excluded.org,
                     account = excluded.account,
                     membership_epoch = excluded.membership_epoch,
-                    grant_ref = excluded.grant_ref,
-                    session_assertion_anchor_ms = excluded.session_assertion_anchor_ms",
+                     grant_ref = excluded.grant_ref,
+                     session_assertion_anchor_ms = excluded.session_assertion_anchor_ms,
+                     resync_required = excluded.resync_required",
                 rusqlite::params![
                     peer_hex,
                     encoded,
@@ -910,6 +917,7 @@ impl FedStore {
                         .map_err(|_| {
                             counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
                         })?,
+                    i64::from(entry.resync_required),
                 ],
             )?;
             Ok(entry.clone())
@@ -923,6 +931,106 @@ impl FedStore {
         entry: RosterEntry,
     ) -> Result<RosterEntry, StoreError> {
         self.roster_commit(peer, entry)
+    }
+
+    /// Record a successful fed-observed assertion refresh using fed's single
+    /// writer clock. This preserves membership facts and clears a reconnect
+    /// resync mark because the refresh itself is fresh authority.
+    pub fn roster_record_assertion_refresh(
+        &self,
+        peer: PublicKey,
+        anchor_ms: u64,
+    ) -> Result<Option<RosterEntry>, StoreError> {
+        let Some(mut entry) = self.roster_entry(peer)? else {
+            return Ok(None);
+        };
+        if matches!(
+            entry.provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        ) {
+            entry.session_assertion_anchor_ms = Some(anchor_ms);
+            entry.resync_required = false;
+            return self.roster_commit(peer, entry).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Mark every org-grant identity as requiring a freshness confirmation
+    /// after a control-WS reconnect. The durable mark survives process loss.
+    pub fn roster_mark_resync_required(&self) -> Result<usize, StoreError> {
+        let entries = self.roster_entries()?;
+        let mut changed = 0;
+        for (peer, mut entry) in entries {
+            if matches!(entry.provenance, Provenance::OrgGrant(_)) && !entry.resync_required {
+                entry.resync_required = true;
+                self.roster_commit(peer, entry)?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Clear one subject's reconnect mark after an accepted epoch push.
+    pub fn roster_clear_resync_required(&self, peer: PublicKey) -> Result<bool, StoreError> {
+        let Some(mut entry) = self.roster_entry(peer)? else {
+            return Ok(false);
+        };
+        if !entry.resync_required {
+            return Ok(false);
+        }
+        entry.resync_required = false;
+        self.roster_commit(peer, entry)?;
+        Ok(true)
+    }
+
+    /// Clear reconnect resync marks after a bundle-freshness confirmation.
+    pub fn roster_confirm_bundle_freshness(&self) -> Result<usize, StoreError> {
+        let entries = self.roster_entries()?;
+        let mut changed = 0;
+        for (peer, mut entry) in entries {
+            if matches!(entry.provenance, Provenance::OrgGrant(_)) && entry.resync_required {
+                entry.resync_required = false;
+                self.roster_commit(peer, entry)?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Return org-grant rows whose established-session grace has expired.
+    pub fn roster_grace_expired(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+        let entries = self.roster_entries()?;
+        Ok(entries
+            .into_iter()
+            .filter(|(_, entry)| crate::roster::org_session_grace_expired(entry, now_ms))
+            .collect())
+    }
+
+    /// Migrate an accepted fresh membership artifact into a Member projection.
+    /// A retained dissolution row is an anti-resurrection fence: only a
+    /// strictly newer membership epoch may form the org grant again.
+    pub fn roster_accept_org_grant(
+        &self,
+        peer: PublicKey,
+        mut entry: RosterEntry,
+    ) -> Result<Option<RosterEntry>, StoreError> {
+        if let Some(current) = self.roster_entry(peer)? {
+            if let (Some(current_epoch), Some(new_epoch)) =
+                (current.membership_epoch, entry.membership_epoch)
+            {
+                if new_epoch < current_epoch
+                    || (new_epoch == current_epoch
+                        && matches!(current.provenance, Provenance::OrgGrant(_)))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        entry.provenance = Provenance::OrgGrant(OrgMembership::Member);
+        self.roster_commit(peer, entry).map(Some)
     }
 
     /// Migrate the legacy profile boolean exactly once.  Only explicit true
@@ -3108,6 +3216,7 @@ fn decode_roster_entry(
     membership_epoch: Option<u64>,
     grant_ref: Option<String>,
     session_assertion_anchor_ms: Option<u64>,
+    resync_required: bool,
 ) -> Result<RosterEntry, StoreError> {
     let provenance = match provenance {
         "local_pending" => Provenance::Local(LocalTrust::Pending),
@@ -3132,6 +3241,7 @@ fn decode_roster_entry(
         membership_epoch,
         grant_ref,
         session_assertion_anchor_ms,
+        resync_required,
     })
 }
 

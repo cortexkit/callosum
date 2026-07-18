@@ -17,12 +17,12 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
     identity::PublicKey,
     rdv::{
-        canonical_json, is_global_unicast, parse_server_message, prove_hello_context,
-        verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody,
-        ClientMessage, ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedReceipt,
-        EnvelopeVerificationError, Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord,
-        PublicCandidate, Refusal, RegistryRow, RelayOpen, ServerMessage, SignedPayload,
-        TombstoneAck,
+        canonical_json, is_global_unicast, parse_epoch_push_jws, parse_server_message,
+        prove_hello_context, verify_payload_signature, AccountSigningKeyPin, Candidate,
+        CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept, ConnectRequest,
+        DecimalString, DeviceJoinedReceipt, EnvelopeVerificationError, Hello, HelloPopContext,
+        LanCandidate, LocalTombstoneRecord, PublicCandidate, Refusal, RegistryRow, RelayOpen,
+        ServerMessage, SignedPayload, TombstoneAck,
     },
 };
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -537,6 +537,9 @@ async fn run_control_session(
     send_client_message(&mut ws, &hello).await?;
     send_candidate_update(&mut ws, &shared, &mut state).await?;
     shared.health.set_rendezvous(RendezvousHealth::Connected);
+    // A reconnect invalidates every org-grant fast path until a fresh bundle or
+    // accepted epoch push arrives; established sessions keep their grace.
+    runtime.mark_org_resync_required().await;
     log::info!(
         "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
         claims.account_id,
@@ -946,6 +949,21 @@ where
         }
         SignedPayload::ResyncRequired(_) => {
             return Err(ControlError::ResyncRequired);
+        }
+        SignedPayload::EpochPush(push) => {
+            let claims = parse_epoch_push_jws(&push.jws).map_err(|error| {
+                ControlError::Protocol(format!("epoch push payload refused: {error}"))
+            })?;
+            let disposition = runtime
+                .apply_epoch_push(shared.keypair.public(), claims)
+                .await;
+            match disposition {
+                crate::runtime::EpochPushDisposition::Applied
+                | crate::runtime::EpochPushDisposition::Idempotent => {}
+                crate::runtime::EpochPushDisposition::Refused => {
+                    log::error!("epoch push refused; no new authority was admitted");
+                }
+            }
         }
     }
     Ok(())
