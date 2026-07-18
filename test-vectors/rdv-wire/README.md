@@ -22,6 +22,10 @@ rather than shipping.
   expected_public_dial_order}`: a shared registry-row fixture for the
   candidate schema, canonical byte form, mandatory per-candidate
   provenance, and observed-before-self_reported public dial ordering.
+- `device-record.jsonl` — TS-authored A4 fed-cloud assertions covering
+  signature-domain separation, temporal checks, account binding, and the
+  device-epoch rollback/conflict rules. Rust and TypeScript consume every
+  line with field-specific outcomes; `r1-a4-ttl-pin` pins the one-hour TTL.
 
 Signature conformance (added by slices B and C): a fixed Ed25519 test
 keypair signs each canonical-valid payload; each side commits its signed
