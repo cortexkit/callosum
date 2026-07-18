@@ -4,19 +4,21 @@ use std::{fs, path::PathBuf};
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     rdv::{
-        canonical_json, choose_session_winner, classify_candidate, lower_pubkey_initiates,
-        parse_challenge_body, parse_client_message, parse_enroll_challenge_request,
-        parse_enroll_request, parse_enrollment_response, parse_json, parse_server_message,
-        prove_enroll_context, prove_hello_context, prove_relay_context, verify_payload_signature,
-        AccountSigningKeyPair, Candidate, CandidateDisposition, CandidateKind, CandidateProvenance,
-        CandidateRejectReason, CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept,
-        ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString, DeviceJoined,
-        DeviceJoinedReceipt, DialPlan, EnrollChallengeRequest, EnrollPopContext, EnrollRequest,
-        EnrollmentResponse, EnvelopeVerificationError, Hello, HelloChallenge, HelloPopContext,
-        LocalTombstoneRecord, PipeSide, PipeToken, PrivateSubnet, PublicCandidate, Refusal,
-        RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, RelayChallenge, RelayGrant,
-        RelayHello, RelayOpen, RelayPopContext, RelayReady, ResyncRequired, ServerMessage,
-        SessionCandidate, SessionWinner, SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
+        canonical_json, check_device_epoch, choose_session_winner, classify_candidate,
+        lower_pubkey_initiates, parse_challenge_body, parse_client_message,
+        parse_enroll_challenge_request, parse_enroll_request, parse_enrollment_response,
+        parse_json, parse_server_message, prove_enroll_context, prove_hello_context,
+        prove_relay_context, verify_device_record, verify_device_record_for_account,
+        verify_payload_signature, AccountSigningKeyPair, Candidate, CandidateDisposition,
+        CandidateKind, CandidateProvenance, CandidateRejectReason, CandidateUpdate, ChallengeBody,
+        ClientMessage, ConnectAccept, ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString,
+        DeviceEpochCheck, DeviceJoined, DeviceJoinedReceipt, DialPlan, EnrollChallengeRequest,
+        EnrollPopContext, EnrollRequest, EnrollmentResponse, EnvelopeVerificationError, Hello,
+        HelloChallenge, HelloPopContext, LocalTombstoneRecord, PipeSide, PipeToken, PrivateSubnet,
+        PublicCandidate, Refusal, RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot,
+        RelayChallenge, RelayGrant, RelayHello, RelayOpen, RelayPopContext, RelayReady,
+        ResyncRequired, ServerMessage, SessionCandidate, SessionWinner, SignedEnvelope,
+        SignedPayload, Tombstone, TombstoneAck, A4_TTL_MS,
     },
 };
 use serde::Deserialize;
@@ -112,6 +114,22 @@ struct PipeTokenVerifyFixture {
     pipe_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct DeviceRecordVector {
+    vector_id: String,
+    envelope: Value,
+    now_ms: String,
+    expected: String,
+    #[serde(default)]
+    expected_account_ulid: Option<String>,
+    #[serde(default)]
+    recorded_epoch: Option<String>,
+    #[serde(default)]
+    recorded_device_x25519: Option<String>,
+    #[serde(default)]
+    ttl_ms: Option<String>,
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -155,6 +173,14 @@ fn decimal_string_vectors() -> Vec<DecimalStringVector> {
 
 fn pipe_token_vectors() -> Vec<PipeTokenVector> {
     fs::read_to_string(vectors_dir().join("pipe-token.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn device_record_vectors() -> Vec<DeviceRecordVector> {
+    fs::read_to_string(vectors_dir().join("device-record.jsonl"))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -1151,4 +1177,105 @@ fn print_generated_rdv_fixtures() {
         "relay_proof={:?}",
         prove_relay_context(&device, &relay).unwrap()
     );
+}
+
+#[test]
+fn device_record_fixture_vectors_are_all_consumed_with_field_specific_errors() {
+    let key = fed_core::rdv::FedCloudSigningKeyPair::from_seed("fed-cloud-test", [0x42; 32]);
+    let pin = key.pin();
+    let vectors = device_record_vectors();
+    assert_eq!(
+        vectors.len(),
+        8,
+        "the complete r1-a4 fixture set must be present"
+    );
+
+    for vector in vectors {
+        let now_ms: u64 = vector.now_ms.parse().unwrap();
+        match vector.expected.as_str() {
+            "ok" => {
+                let record =
+                    verify_device_record(&vector.envelope, &pin, now_ms).unwrap_or_else(|error| {
+                        panic!("{} unexpectedly failed: {error:?}", vector.vector_id)
+                    });
+                if let Some(expected_account) = vector.expected_account_ulid.as_deref() {
+                    assert_eq!(
+                        record.account_ulid, expected_account,
+                        "{}",
+                        vector.vector_id
+                    );
+                }
+                if let Some(ttl_ms) = vector.ttl_ms {
+                    assert_eq!(
+                        ttl_ms.parse::<u64>().unwrap(),
+                        A4_TTL_MS,
+                        "{}",
+                        vector.vector_id
+                    );
+                    assert_eq!(
+                        record.exp_ms - record.iat_ms,
+                        A4_TTL_MS,
+                        "{}",
+                        vector.vector_id
+                    );
+                }
+            }
+            "expired" => assert!(
+                matches!(
+                    verify_device_record(&vector.envelope, &pin, now_ms),
+                    Err(fed_core::rdv::DeviceRecordError::Expired { .. })
+                ),
+                "{} must fail the temporal expiration check",
+                vector.vector_id
+            ),
+            "wrong_account" => assert!(
+                matches!(
+                    verify_device_record_for_account(
+                        &vector.envelope,
+                        &pin,
+                        vector.expected_account_ulid.as_deref().unwrap(),
+                        now_ms,
+                    ),
+                    Err(fed_core::rdv::DeviceRecordError::WrongAccount { .. })
+                ),
+                "{} must fail account identity binding",
+                vector.vector_id
+            ),
+            "stale" => {
+                let record = verify_device_record(&vector.envelope, &pin, now_ms).unwrap();
+                assert_eq!(
+                    check_device_epoch(
+                        &record,
+                        Some(vector.recorded_epoch.as_deref().unwrap().parse().unwrap()),
+                        vector.recorded_device_x25519.as_deref(),
+                    ),
+                    Ok(DeviceEpochCheck::Stale),
+                    "{} must refuse an older epoch",
+                    vector.vector_id
+                );
+            }
+            "conflict" => {
+                let record = verify_device_record(&vector.envelope, &pin, now_ms).unwrap();
+                assert_eq!(
+                    check_device_epoch(
+                        &record,
+                        Some(vector.recorded_epoch.as_deref().unwrap().parse().unwrap()),
+                        vector.recorded_device_x25519.as_deref(),
+                    ),
+                    Ok(DeviceEpochCheck::ConflictSameEpoch),
+                    "{} must fail closed on equal-epoch payload conflict",
+                    vector.vector_id
+                );
+            }
+            "bad_signature" => assert!(
+                matches!(
+                    verify_device_record(&vector.envelope, &pin, now_ms),
+                    Err(fed_core::rdv::DeviceRecordError::BadSignature)
+                ),
+                "{} must fail signature verification before temporal checks",
+                vector.vector_id
+            ),
+            other => panic!("{} has unknown expected result {other}", vector.vector_id),
+        }
+    }
 }
