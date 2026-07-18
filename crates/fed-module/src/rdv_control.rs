@@ -1584,9 +1584,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            observed_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-            false,
+        assert!(
+            !observed_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             "the control-handler commit hook must observe the latch already published"
         );
         timeout(Duration::from_secs(2), async {
