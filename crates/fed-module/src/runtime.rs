@@ -11901,6 +11901,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn roster_downgrade_latches_before_durable_commit() {
+        let (root, shared) = catalog_test_shared("roster-order", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router));
+        let peer_public = DeviceKeypair::generate().unwrap().public();
+        runtime.add_peer_runtime(
+            peer_for_tombstone_test(peer_public),
+            PeerOrigin::StaticProfile,
+        );
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let runtime_for_hook = Arc::clone(&runtime);
+        shared
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::RosterCommit, move || {
+                observed_tx
+                    .send(runtime_for_hook.effective_verified(peer_public))
+                    .unwrap();
+            });
+
+        assert!(
+            !runtime
+                .apply_roster_change(peer_public, RosterEntry::local(LocalTrust::Revoked, 0))
+                .await
+        );
+        assert_eq!(observed_rx.recv().unwrap(), Some(false));
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn roster_invalidation_withdraws_cached_providers() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
