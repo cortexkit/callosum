@@ -14276,6 +14276,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_install_refuses_org_grant_without_transport_predicate() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness.admission.state.lock().unwrap().session_generation;
+        harness
+            .admission
+            .publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        let installs_before = harness.link_handle.install_count();
+        assert!(
+            !harness.admission.final_install(
+                generation,
+                &harness.link_handle,
+                &budget,
+                DEFAULT_MAX_IN_FLIGHT as usize,
+            ),
+            "an OrgGrant session must not install before the transport predicate result is held"
+        );
+        assert_eq!(harness.link_handle.install_count(), installs_before);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
     async fn dormant_promotion_rechecks_suspended_membership_before_prepare() {
         let (root, shared) = catalog_test_shared("dormant-suspended-boundary", Vec::new());
         let mut manager = registry_test_manager(Arc::clone(&shared));
