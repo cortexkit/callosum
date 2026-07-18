@@ -7,7 +7,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use fed_core::identity::PublicKey;
+use fed_core::{
+    identity::PublicKey,
+    rdv::{ASSERTION_GRACE_MS, ASSERTION_TTL_MS},
+};
 
 /// The source of a roster decision.  Local and organization trust are kept as
 /// disjoint enums so a state from one provenance cannot be mistaken for the
@@ -44,6 +47,10 @@ pub struct RosterEntry {
     pub membership_epoch: Option<u64>,
     pub grant_ref: Option<String>,
     pub session_assertion_anchor_ms: Option<u64>,
+    /// A reconnect has invalidated the fast-path assertion until a fresh bundle
+    /// or epoch push is observed. Established sessions may still drain during
+    /// their grace window, but new org-grant sessions fail closed.
+    pub resync_required: bool,
 }
 
 impl RosterEntry {
@@ -57,6 +64,7 @@ impl RosterEntry {
             membership_epoch: None,
             grant_ref: None,
             session_assertion_anchor_ms: None,
+            resync_required: false,
         }
     }
 
@@ -74,6 +82,37 @@ impl RosterEntry {
 
     pub fn is_downgrade(&self) -> bool {
         !self.effective_verified()
+    }
+}
+
+/// Whether a new org-grant session may use this assertion. Local peers do not
+/// have an assertion clock and are intentionally unaffected by this helper.
+pub fn org_session_admission_fresh(entry: &RosterEntry, now_ms: u64) -> bool {
+    match entry.provenance {
+        Provenance::Local(_) => true,
+        Provenance::OrgGrant(OrgMembership::Member) => {
+            !entry.resync_required
+                && entry
+                    .session_assertion_anchor_ms
+                    .is_some_and(|anchor| now_ms <= anchor.saturating_add(ASSERTION_TTL_MS))
+        }
+        Provenance::OrgGrant(
+            OrgMembership::Suspended | OrgMembership::Dissolved | OrgMembership::Tombstoned,
+        ) => false,
+    }
+}
+
+/// Established org-grant reach expires only after the assertion TTL and its
+/// additional grace period. A missing anchor is fail-closed rather than an
+/// invitation to invent a clock.
+pub fn org_session_grace_expired(entry: &RosterEntry, now_ms: u64) -> bool {
+    match entry.provenance {
+        Provenance::OrgGrant(OrgMembership::Member) => {
+            entry.session_assertion_anchor_ms.is_none_or(|anchor| {
+                now_ms > anchor.saturating_add(ASSERTION_TTL_MS + ASSERTION_GRACE_MS)
+            })
+        }
+        Provenance::Local(_) | Provenance::OrgGrant(_) => false,
     }
 }
 
@@ -154,6 +193,7 @@ mod tests {
                 membership_epoch: None,
                 grant_ref: None,
                 session_assertion_anchor_ms: None,
+                resync_required: false,
             };
             assert_eq!(
                 entry.effective_verified(),
@@ -161,6 +201,43 @@ mod tests {
                 "effective_verified({provenance:?})"
             );
         }
+    }
+
+    #[test]
+    fn org_grant_freshness_and_grace_use_contract_boundaries() {
+        let mut entry = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 1,
+            device_epoch: 0,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(3),
+            grant_ref: Some("grant".into()),
+            session_assertion_anchor_ms: Some(1_000),
+            resync_required: false,
+        };
+        assert!(org_session_admission_fresh(
+            &entry,
+            1_000 + ASSERTION_TTL_MS
+        ));
+        assert!(!org_session_admission_fresh(
+            &entry,
+            1_001 + ASSERTION_TTL_MS
+        ));
+        assert!(!org_session_grace_expired(&entry, 1_001 + ASSERTION_TTL_MS));
+        assert!(org_session_grace_expired(
+            &entry,
+            1_001 + ASSERTION_TTL_MS + ASSERTION_GRACE_MS
+        ));
+        entry.resync_required = true;
+        assert!(!org_session_admission_fresh(&entry, 1_000));
+    }
+
+    #[test]
+    fn local_peers_ignore_assertion_clock() {
+        let entry = RosterEntry::local(LocalTrust::Verified, 1);
+        assert!(org_session_admission_fresh(&entry, u64::MAX));
+        assert!(!org_session_grace_expired(&entry, u64::MAX));
     }
 
     fn visit(path: &Path, violations: &mut Vec<String>) {

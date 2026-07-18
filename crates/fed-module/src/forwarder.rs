@@ -1599,6 +1599,22 @@ impl<D: LocalDispatch> Forwarder<D> {
         self.shutdown.cancel();
     }
 
+    /// Membership drain deliberately does not cancel admitted work. Existing
+    /// dispatch tasks keep their ledger_dispatch_max bound and emit their
+    /// terminal; this wait only keeps the serving owner alive until they finish.
+    pub async fn drain_until(&self, deadline: Instant) {
+        loop {
+            if self.in_flight().await == 0 {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+        }
+    }
+
     /// In-flight count (health reporting).
     pub async fn in_flight(&self) -> usize {
         let ledgered = self
@@ -4067,6 +4083,37 @@ mod tests {
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
         assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn membership_drain_waits_for_ledger_terminal_without_force_cancel() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Response(br"{}".to_vec()),
+            Duration::from_millis(50),
+        ));
+        let (store, dir) = temp_store("membership-drain-terminal");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let effect = effect(1);
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        fwd.drain_until(Instant::now() + Duration::from_secs(1))
+            .await;
+        let terminal = rx.recv().await.expect("drain must emit a terminal");
+        assert_eq!(terminal.kind, "response");
+        assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(fwd.in_flight().await, 0);
+        let row = store.ledger_lookup("fp", &effect).unwrap();
+        assert!(matches!(row, LedgerAnswer::Recorded { .. }), "row: {row:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

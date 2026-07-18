@@ -7,18 +7,19 @@ use fed_core::{
         canonical_json, check_device_epoch, choose_session_winner, classify_candidate,
         lower_pubkey_initiates, parse_challenge_body, parse_client_message,
         parse_enroll_challenge_request, parse_enroll_request, parse_enrollment_response,
-        parse_json, parse_server_message, prove_enroll_context, prove_hello_context,
-        prove_relay_context, verify_device_record, verify_device_record_for_account,
-        verify_payload_signature, AccountSigningKeyPair, Candidate, CandidateDisposition,
-        CandidateKind, CandidateProvenance, CandidateRejectReason, CandidateUpdate, ChallengeBody,
-        ClientMessage, ConnectAccept, ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString,
-        DeviceEpochCheck, DeviceJoined, DeviceJoinedReceipt, DialPlan, EnrollChallengeRequest,
-        EnrollPopContext, EnrollRequest, EnrollmentResponse, EnvelopeVerificationError, Hello,
-        HelloChallenge, HelloPopContext, LocalTombstoneRecord, PipeSide, PipeToken, PrivateSubnet,
-        PublicCandidate, Refusal, RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot,
-        RelayChallenge, RelayGrant, RelayHello, RelayOpen, RelayPopContext, RelayReady,
-        ResyncRequired, ServerMessage, SessionCandidate, SessionWinner, SignedEnvelope,
-        SignedPayload, Tombstone, TombstoneAck, A4_TTL_MS,
+        parse_epoch_push_jws, parse_json, parse_server_message, prove_enroll_context,
+        prove_hello_context, prove_relay_context, verify_device_record,
+        verify_device_record_for_account, verify_payload_signature, AccountSigningKeyPair,
+        Candidate, CandidateDisposition, CandidateKind, CandidateProvenance, CandidateRejectReason,
+        CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept, ConnectAccepted,
+        ConnectOffer, ConnectRequest, DecimalString, DeviceEpochCheck, DeviceJoined,
+        DeviceJoinedReceipt, DialPlan, EnrollChallengeRequest, EnrollPopContext, EnrollRequest,
+        EnrollmentResponse, EnvelopeVerificationError, Hello, HelloChallenge, HelloPopContext,
+        LocalTombstoneRecord, PipeSide, PipeToken, PrivateSubnet, PublicCandidate, Refusal,
+        RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, RelayChallenge, RelayGrant,
+        RelayHello, RelayOpen, RelayPopContext, RelayReady, ResyncRequired, ServerMessage,
+        SessionCandidate, SessionWinner, SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
+        A4_TTL_MS,
     },
 };
 use serde::Deserialize;
@@ -1278,4 +1279,37 @@ fn device_record_fixture_vectors_are_all_consumed_with_field_specific_errors() {
             other => panic!("{} has unknown expected result {other}", vector.vector_id),
         }
     }
+}
+
+#[test]
+fn epoch_push_parser_preserves_claims_and_refuses_unknown_reason() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let payload = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "typ": "epoch_push",
+            "org": "org-1",
+            "account": "acct-1",
+            "new_epoch": "7",
+            "reason": "revoked",
+            "future_claim": "ignored",
+        }))
+        .unwrap(),
+    );
+    let claims = parse_epoch_push_jws(&format!("e30.{payload}.sig")).unwrap();
+    assert_eq!(claims.org, "org-1");
+    assert_eq!(claims.account, "acct-1");
+    assert_eq!(claims.new_epoch, 7);
+
+    let unknown = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "typ": "epoch_push",
+            "org": "org-1",
+            "account": "acct-1",
+            "new_epoch": "8",
+            "reason": "future_reason",
+        }))
+        .unwrap(),
+    );
+    assert!(parse_epoch_push_jws(&format!("e30.{unknown}.sig")).is_err());
 }

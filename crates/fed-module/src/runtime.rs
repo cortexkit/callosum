@@ -1,15 +1,26 @@
 //! The peer runtime: composes fed-core's layers with the subc side.
 //!
+//! Epoch pushes use a two-hop courier chain: the worker verifies the CKCRED
+//! compact JWS against the live account JWKS before fan-out, then the daemon
+//! verifies the rendezvous envelope and parses the opaque inner JWS without
+//! re-verifying it. The worker is therefore the account-signature attestor and
+//! the rendezvous envelope is the fed-cloud courier attestation.
+//!
 //! Per profile peer, one [`PeerRuntime`] owns the connection lifecycle:
-//! dial-with-backoff or accept (per §2.1 role rules), Noise handshake, hello
-//! negotiation, then one composition loop per established session that:
+//! dial-with-backoff or accept using the configured initiator rules, Noise
+//! handshake, hello negotiation, then one composition loop per established
+//! session that:
 //! - sends exposed-catalog snapshots (initial + on local catalog change),
 //! - translates inbound snapshots and reconciles re-export providers
-//!   (`fed:<fp>:<module>`, one loopback connection each, §7.3),
+//!   (`fed:<fp>:<module>`, one loopback connection each),
 //! - routes inbound `call`/`call_cancel` to the per-peer [`Forwarder`],
 //! - forwards local consumers' calls (arriving via re-export providers) as
 //!   outbound `call` frames and settles them on `call_frame`s,
-//! - tears everything down deterministically on session loss (§9).
+//! - tears everything down deterministically on session loss.
+//!
+//! The listener (one per process, when `listen_addr` is set) lives here too:
+//! it accepts, handshakes against all pinned peer keys, and hands the
+//! session to the owning peer's runtime.
 //!
 //! The listener (one per process, when `listen_addr` is set) lives here too:
 //! it accepts, handshakes against ALL pinned peer keys, and hands the
@@ -39,8 +50,8 @@ use fed_core::{
     },
     rdv::{
         choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind,
-        CandidateProvenance, DialPlan, LocalTombstoneRecord, RegistryRow, SessionCandidate,
-        SessionWinner,
+        CandidateProvenance, DialPlan, EpochPushClaims, EpochPushReason, LocalTombstoneRecord,
+        RegistryRow, SessionCandidate, SessionWinner,
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
@@ -74,7 +85,10 @@ use crate::{
         reexport_manifest, reexportable, translated_manifest_bytes, validate_class_a,
         CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
-    roster::{LocalTrust, RosterAuthority, RosterEntry},
+    roster::{
+        org_session_admission_fresh, LocalTrust, OrgMembership, Provenance, RosterAuthority,
+        RosterEntry,
+    },
     store::{FedStore, LedgerAnswer, SettlementTransition},
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
@@ -101,6 +115,7 @@ const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
 const INCOMPATIBLE_DAEMON_BYE: &str = "incompatible_daemon";
+const FED_SUSPENDED_BYE: &str = fed_core::rdv::FED_SUSPENDED_TERMINAL;
 
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
@@ -745,6 +760,15 @@ enum PeerControl {
     Tombstone,
 }
 
+/// Result of handling a couriered epoch push. Equal redelivery is an
+/// acknowledged no-op; lower epochs and malformed/unknown actions are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochPushDisposition {
+    Applied,
+    Idempotent,
+    Refused,
+}
+
 #[derive(Clone)]
 pub struct RendezvousRuntime {
     shared: Arc<Shared>,
@@ -914,7 +938,12 @@ impl AcceptRouter {
             }
         }
         match self.inner.store.roster_entry(peer_static) {
-            Ok(Some(entry)) if !entry.effective_verified() => return,
+            Ok(Some(entry))
+                if !entry.effective_verified()
+                    || !org_session_admission_fresh(&entry, unix_now_ms()) =>
+            {
+                return;
+            }
             Ok(Some(_)) | Ok(None) => {}
             Err(error) => {
                 log::error!(
@@ -1351,6 +1380,208 @@ impl RendezvousRuntime {
                 }
             }
         });
+    }
+
+    /// Apply the verified inner epoch-push payload for the device represented by
+    /// this runtime. The rendezvous envelope has already authenticated the
+    /// worker; this method deliberately does not verify the inner JWS again.
+    pub async fn apply_epoch_push(
+        &self,
+        pubkey: PublicKey,
+        claims: EpochPushClaims,
+    ) -> EpochPushDisposition {
+        let current = self
+            .shared
+            .roster
+            .entry(pubkey)
+            .or_else(|| self.shared.store.roster_entry(pubkey).ok().flatten());
+        if let Some(current) = &current {
+            if let Some(recorded) = current.membership_epoch {
+                if claims.new_epoch < recorded {
+                    log::error!(
+                        "refusing epoch push rollback for {}: {} < {}",
+                        pubkey.fingerprint(),
+                        claims.new_epoch,
+                        recorded
+                    );
+                    return EpochPushDisposition::Refused;
+                }
+                if claims.new_epoch == recorded {
+                    if self
+                        .shared
+                        .store
+                        .roster_clear_resync_required(pubkey)
+                        .unwrap_or(false)
+                    {
+                        self.refresh_roster_from_store().await;
+                    }
+                    return EpochPushDisposition::Idempotent;
+                }
+            }
+        }
+
+        let membership = match claims.reason {
+            EpochPushReason::Revoked => OrgMembership::Suspended,
+            EpochPushReason::Compromised => OrgMembership::Tombstoned,
+            EpochPushReason::OrgDissolved => OrgMembership::Dissolved,
+        };
+        let entry = RosterEntry {
+            provenance: Provenance::OrgGrant(membership),
+            roster_version: current.as_ref().map_or(0, |entry| entry.roster_version),
+            device_epoch: current.as_ref().map_or(0, |entry| entry.device_epoch),
+            org: Some(claims.org.clone()),
+            account: Some(claims.account.clone()),
+            membership_epoch: Some(claims.new_epoch),
+            grant_ref: Some(format!("epoch-push:{}", claims.new_epoch)),
+            session_assertion_anchor_ms: current
+                .as_ref()
+                .and_then(|entry| entry.session_assertion_anchor_ms),
+            resync_required: false,
+        };
+        if !self.apply_roster_change(pubkey, entry).await {
+            return EpochPushDisposition::Refused;
+        }
+
+        if claims.reason == EpochPushReason::Compromised {
+            // Compromise is the sole org reason allowed to mint the real device
+            // tombstone. The roster projection remains useful for provenance,
+            // while the direct device tombstone path kills the hostile transport key.
+            let record = LocalTombstoneRecord {
+                x25519_pubkey_hex: pubkey.to_hex(),
+                enrollment_id: format!("epoch-push:{}", claims.account),
+                generation: claims.new_epoch.into(),
+                issued_at_ms: unix_now_ms().into(),
+            };
+            let _ = self.apply_tombstone(&record).await;
+        }
+        EpochPushDisposition::Applied
+    }
+
+    /// Admit a fresh organization-grant membership projection. Dissolution is retained
+    /// as a fence: an equal or older epoch can never resurrect Member.
+    pub async fn ingest_org_grant(
+        &self,
+        pubkey: PublicKey,
+        org: String,
+        account: String,
+        membership_epoch: u64,
+        grant_ref: String,
+        anchor_ms: u64,
+    ) -> EpochPushDisposition {
+        let current = self
+            .shared
+            .roster
+            .entry(pubkey)
+            .or_else(|| self.shared.store.roster_entry(pubkey).ok().flatten());
+        if let Some(current) = &current {
+            if let Some(recorded) = current.membership_epoch {
+                if membership_epoch < recorded {
+                    return EpochPushDisposition::Refused;
+                }
+                if membership_epoch == recorded {
+                    if matches!(
+                        current.provenance,
+                        Provenance::OrgGrant(OrgMembership::Member)
+                    ) && current.org.as_deref() == Some(org.as_str())
+                        && current.account.as_deref() == Some(account.as_str())
+                        && current.grant_ref.as_deref() == Some(grant_ref.as_str())
+                    {
+                        return EpochPushDisposition::Idempotent;
+                    }
+                    return EpochPushDisposition::Refused;
+                }
+            }
+        }
+        let entry = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: current.as_ref().map_or(0, |entry| entry.roster_version),
+            device_epoch: current.as_ref().map_or(0, |entry| entry.device_epoch),
+            org: Some(org),
+            account: Some(account),
+            membership_epoch: Some(membership_epoch),
+            grant_ref: Some(grant_ref),
+            session_assertion_anchor_ms: Some(anchor_ms),
+            resync_required: false,
+        };
+        if self.apply_roster_change(pubkey, entry).await {
+            EpochPushDisposition::Applied
+        } else {
+            EpochPushDisposition::Refused
+        }
+    }
+
+    /// Store hook used by every fed-observed successful assertion refresh.
+    pub async fn record_assertion_refresh(&self, pubkey: PublicKey, anchor_ms: u64) -> bool {
+        let Ok(Some(entry)) = self
+            .shared
+            .store
+            .roster_record_assertion_refresh(pubkey, anchor_ms)
+        else {
+            return false;
+        };
+        self.shared.roster.publish(pubkey, entry.clone());
+        if let Some(peer) = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&pubkey)
+        {
+            peer.admission.publish_roster_entry(entry);
+            self.router.confirm_roster_grant(pubkey);
+        }
+        true
+    }
+
+    /// Mark all org grants fail-closed until the next push or bundle freshness
+    /// confirmation after a control-WS reconnect.
+    pub async fn mark_org_resync_required(&self) {
+        if let Err(error) = self.shared.store.roster_mark_resync_required() {
+            log::error!("could not persist org roster resync mark: {error}");
+            return;
+        }
+        self.refresh_roster_from_store().await;
+    }
+
+    pub async fn confirm_bundle_freshness(&self) {
+        if let Err(error) = self.shared.store.roster_confirm_bundle_freshness() {
+            log::error!("could not clear org roster resync mark: {error}");
+            return;
+        }
+        self.refresh_roster_from_store().await;
+    }
+
+    /// Sweep manually anchored assertion clocks. Downgrade publication remains
+    /// synchronous inside apply_roster_change; only the periodic trigger is
+    /// asynchronous.
+    pub async fn sweep_assertion_grace(&self, now_ms: u64) {
+        let Ok(expired) = self.shared.store.roster_grace_expired(now_ms) else {
+            log::error!("assertion grace sweep could not read roster");
+            return;
+        };
+        for (pubkey, current) in expired {
+            if !matches!(
+                current.provenance,
+                Provenance::OrgGrant(OrgMembership::Member)
+            ) {
+                continue;
+            }
+            let mut suspended = current;
+            suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
+            let _ = self.apply_roster_change(pubkey, suspended).await;
+        }
+    }
+
+    pub fn spawn_assertion_grace_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tokio::select! {
+                    () = runtime.shared.shutdown.cancelled() => return,
+                    _ = tick.tick() => runtime.sweep_assertion_grace(unix_now_ms()).await,
+                }
+            }
+        })
     }
 
     /// Poll durable roster state for CLI writes. Connect offers call the same
@@ -2299,7 +2530,7 @@ impl PeerAdmission {
         poisoned: bool,
     ) -> Option<(u64, CancellationToken)> {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        if state.tombstoned {
+        if state.tombstoned || !Self::new_session_allowed_locked(&state, unix_now_ms()) {
             return None;
         }
         if let Some(previous) = state.session.take() {
@@ -2349,7 +2580,7 @@ impl PeerAdmission {
     ) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let valid = !state.tombstoned
-            && !state.membership_latched
+            && Self::new_session_allowed_locked(&state, unix_now_ms())
             && state.session.as_ref().is_some_and(|session| {
                 session.generation == generation && !session.fence.is_cancelled()
             })
@@ -2420,14 +2651,24 @@ impl PeerAdmission {
     /// mutation after the downgrade becomes observable.
     fn publish_roster_downgrade(&self, entry: RosterEntry) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let hard_fence = matches!(
+            entry.provenance,
+            Provenance::OrgGrant(OrgMembership::Tombstoned)
+        );
         state.roster_entry = Some(entry);
         state.membership_latched = true;
-        state.membership_token.cancel();
         for provider in state.providers.values_mut() {
+            // DRAIN retires admission but deliberately does not cancel a
+            // provider future: serving-side ledgered work owns its own terminal
+            // deadline and must not be turned into a manufactured ambiguity.
             provider.lifecycle = ProviderLifecycle::Draining;
-            provider.force_cancel.cancel();
         }
-        Self::close_locked(&mut state, "fed_suspended");
+        if hard_fence {
+            state.membership_token.cancel();
+            Self::close_locked(&mut state, "fed_tombstoned");
+        } else {
+            Self::close_gate_locked(&mut state, FED_SUSPENDED_BYE);
+        }
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
@@ -2458,6 +2699,48 @@ impl PeerAdmission {
             .roster_entry
             .as_ref()
             .map_or(0, |entry| entry.roster_version)
+    }
+
+    fn membership_refused(&self) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .membership_latched
+    }
+
+    fn membership_refused_with_store(
+        store: &FedStore,
+        peer: &Peer,
+        admission: &PeerAdmission,
+    ) -> bool {
+        if admission.membership_refused() {
+            return true;
+        }
+        match store.roster_entry(peer.public_key) {
+            Ok(Some(entry)) => !entry.effective_verified(),
+            Ok(None) => false,
+            Err(error) => {
+                log::error!(
+                    "membership lookup for {} failed; refusing reach: {error}",
+                    peer.name
+                );
+                true
+            }
+        }
+    }
+
+    fn new_session_allowed(&self) -> bool {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        Self::new_session_allowed_locked(&state, unix_now_ms())
+    }
+
+    fn new_session_allowed_locked(state: &PeerAdmissionState, now_ms: u64) -> bool {
+        !state.tombstoned
+            && !state.membership_latched
+            && state
+                .roster_entry
+                .as_ref()
+                .is_some_and(|entry| org_session_admission_fresh(entry, now_ms))
     }
 
     fn membership_token(&self) -> CancellationToken {
@@ -2643,6 +2926,11 @@ impl PeerAdmission {
         accepted_clear && guards_clear
     }
 
+    fn provider_has_no_ledgered_work(&self, generation: u64) -> bool {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        Self::provider_quiescent_locked(&state, generation)
+    }
+
     fn provider_fully_quiescent(&self, generation: u64) -> bool {
         let state = self.state.lock().expect("peer admission lock poisoned");
         state
@@ -2737,8 +3025,11 @@ impl PeerAdmission {
         loop {
             let (demand_generation, capacity) = {
                 let state = self.state.lock().expect("peer admission lock poisoned");
-                if state.tombstoned || state.membership_latched {
+                if state.tombstoned {
                     return Err(MutationAdmissionError::Tombstoned);
+                }
+                if state.membership_latched {
+                    return Err(MutationAdmissionError::Suspended);
                 }
                 (state.demand_generation, Arc::clone(&state.demand_capacity))
             };
@@ -2749,8 +3040,11 @@ impl PeerAdmission {
                 let notified = self.changed.notified();
                 let ready = {
                     let state = self.state.lock().expect("peer admission lock poisoned");
-                    if state.tombstoned || state.membership_latched {
+                    if state.tombstoned {
                         return Err(MutationAdmissionError::Tombstoned);
+                    }
+                    if state.membership_latched {
+                        return Err(MutationAdmissionError::Suspended);
                     }
                     if state.demand_generation != demand_generation {
                         None
@@ -2917,7 +3211,58 @@ impl PeerAdmission {
             })
     }
 
-    fn close_locked(state: &mut PeerAdmissionState, reason: &str) {
+    fn drain_quiescent(&self) -> bool {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        let origin_clear = state.generations.values().all(|generation| {
+            generation.committing == 0 && generation.armed == 0 && generation.recovery_owned == 0
+        });
+        // Serving-side admitted-unsettled dispatches are not origin guards. They
+        // run to their recorded terminal under ledger_dispatch_max; this count
+        // only observes their completion and never cancels them.
+        origin_clear && state.inbound_dispatches == 0
+    }
+
+    async fn wait_for_drain(&self, deadline: Instant) -> bool {
+        loop {
+            let notified = self.changed.notified();
+            if self.drain_quiescent() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::select! {
+                () = notified => {}
+                () = sleep(deadline.saturating_duration_since(Instant::now())) => return false,
+            }
+        }
+    }
+
+    fn hard_fenced(&self) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstoned
+    }
+
+    /// Fence the current session only after the bounded drain wait. This is the
+    /// deadline path's final authority action; it never force-cancels a ledger.
+    fn fence_session(&self, reason: &str) {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        if let Some(session) = state.session.as_ref() {
+            session.handle.fence();
+            session.fence.cancel();
+        }
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+        log::debug!("peer admission session fenced: {reason}");
+    }
+
+    /// Close only the mutation gate. The session remains alive so admitted
+    /// serving dispatches can settle to terminals during the bounded drain.
+    fn close_gate_locked(state: &mut PeerAdmissionState, reason: &str) {
         state.gate = MutationGateState::Closed(reason.to_string());
         let armed: Vec<(u64, u64)> = state
             .guards
@@ -2935,6 +3280,10 @@ impl PeerAdmission {
         }
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
+    }
+
+    fn close_locked(state: &mut PeerAdmissionState, reason: &str) {
+        Self::close_gate_locked(state, reason);
         if let Some(session) = state.session.as_ref() {
             session.handle.fence();
             session.fence.cancel();
@@ -3005,6 +3354,7 @@ struct MutationAdmission {
 enum MutationAdmissionError {
     Busy,
     Closed,
+    Suspended,
     Tombstoned,
 }
 
@@ -3025,6 +3375,7 @@ impl InboundAdmissionPermit {
             .lock()
             .expect("peer admission lock poisoned");
         let admitted = !state.tombstoned
+            && !state.membership_latched
             && state.session.as_ref().is_some_and(|session| {
                 session.generation == self.generation && !session.fence.is_cancelled()
             })
@@ -3048,7 +3399,9 @@ impl Drop for InboundDispatchGuard {
             .state
             .lock()
             .expect("peer admission lock poisoned");
-        state.inbound_dispatches -= 1;
+        state.inbound_dispatches = state.inbound_dispatches.saturating_sub(1);
+        drop(state);
+        authority.changed.notify_waiters();
     }
 }
 
@@ -3768,6 +4121,27 @@ impl ConnectionManager {
                 continue;
             }
 
+            if PeerAdmission::membership_refused_with_store(
+                &self.runtime.shared.store,
+                peer,
+                &self.runtime.admission,
+            ) {
+                self.close_active_for_roster(&mut active, &mut dormant)
+                    .await;
+                self.runtime
+                    .shared
+                    .health
+                    .set(&peer_name, FED_SUSPENDED_BYE);
+                tokio::select! {
+                    () = sleep(TOMBSTONED_BACKOFF) => {}
+                    () = self.runtime.shared.shutdown.cancelled() => {
+                        self.close_active_for_shutdown(active, dormant).await;
+                        return;
+                    }
+                }
+                continue;
+            }
+
             if let Some(state) = dormant.take() {
                 match self.run_dormant_turn(state).await {
                     DormantTransition::Remain(state) => dormant = Some(state),
@@ -3923,6 +4297,11 @@ impl ConnectionManager {
     }
 
     async fn run_dormant_turn(&mut self, dormant: DormantPeerState) -> DormantTransition {
+        if !self.runtime.admission.new_session_allowed() {
+            self.partition_dormant("membership or assertion freshness refused promotion")
+                .await;
+            return DormantTransition::Remain(dormant);
+        }
         log::trace!(
             "peer {} has been dormant for {:?} on incarnation {}",
             self.peer().name,
@@ -3952,7 +4331,14 @@ impl ConnectionManager {
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
         let raw = tokio::select! {
-            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name, &dialable, relay_control) => {
+            dialed = Self::dial_candidates_with(
+                keypair,
+                peer_key,
+                peer_name,
+                &dialable,
+                relay_control,
+                Arc::clone(&self.runtime.admission),
+            ) => {
                 match dialed {
                     Some(raw) => raw,
                     None => return self.sleep_dormant_after_failed_dial(dormant).await,
@@ -4081,6 +4467,11 @@ impl ConnectionManager {
         dormant: DormantPeerState,
         raw: RawConnection,
     ) -> DormantTransition {
+        if !self.runtime.admission.new_session_allowed() {
+            self.partition_dormant("membership or assertion freshness refused promotion")
+                .await;
+            return DormantTransition::Remain(dormant);
+        }
         let prepared =
             match tokio::time::timeout_at(dormant.deadline.into(), self.prepare_session(raw)).await
             {
@@ -4248,7 +4639,14 @@ impl ConnectionManager {
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
         tokio::select! {
-            dialed = Self::dial_candidates_with(keypair, peer_key, peer_name.clone(), &candidates, relay_control) => {
+            dialed = Self::dial_candidates_with(
+                keypair,
+                peer_key,
+                peer_name.clone(),
+                &candidates,
+                relay_control,
+                Arc::clone(&self.runtime.admission),
+            ) => {
                 match dialed {
                     Some(raw) => DialAttempt::Connected(Box::new(raw)),
                     None => DialAttempt::Backoff,
@@ -4278,12 +4676,16 @@ impl ConnectionManager {
 
     async fn handle_dial_control(&mut self, command: PeerControl) -> DialAttempt {
         match classify_dial_control(command) {
-            DialControlAction::ConnectRelay(ticket) => self
-                .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
-                .await
-                .map_or(DialAttempt::Backoff, |raw| {
-                    DialAttempt::Connected(Box::new(raw))
-                }),
+            DialControlAction::ConnectRelay(ticket) => {
+                if !self.runtime.admission.new_session_allowed() {
+                    return DialAttempt::Backoff;
+                }
+                self.relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
+                    .await
+                    .map_or(DialAttempt::Backoff, |raw| {
+                        DialAttempt::Connected(Box::new(raw))
+                    })
+            }
             DialControlAction::Retry(command) => {
                 let mut active = None;
                 let mut dormant = None;
@@ -4299,8 +4701,14 @@ impl ConnectionManager {
         peer_name: String,
         candidates: &[DirectCandidate],
         relay_control: Option<RelayControlHandle>,
+        admission: Arc<PeerAdmission>,
     ) -> Option<RawConnection> {
         for candidate in candidates {
+            // Re-read immediately before either relay-grant request or socket
+            // creation; a wake from a parked select must not outrun a drain.
+            if !admission.new_session_allowed() {
+                return None;
+            }
             let attempt_id = mint_connection_attempt_id();
             if matches!(
                 candidate.kind,
@@ -4312,6 +4720,9 @@ impl ConnectionManager {
                     );
                     continue;
                 };
+                if !admission.new_session_allowed() {
+                    return None;
+                }
                 let grant =
                     tokio::time::timeout(RELAY_GRANT_BUDGET, control.request_grant(peer_key)).await;
                 let ticket = match grant {
@@ -4345,6 +4756,9 @@ impl ConnectionManager {
             let Some(addr) = candidate.addr.as_deref() else {
                 continue;
             };
+            if !admission.new_session_allowed() {
+                return None;
+            }
             let connect =
                 tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(addr)).await;
             let Ok(Ok(mut stream)) = connect else {
@@ -4447,6 +4861,9 @@ impl ConnectionManager {
 
     async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let peer = self.peer();
+        if !self.runtime.admission.new_session_allowed() {
+            return None;
+        }
         if Self::is_tombstoned(&self.runtime.shared.store, peer, &self.runtime.admission) {
             return None;
         }
@@ -4474,6 +4891,9 @@ impl ConnectionManager {
             }
         };
 
+        if !self.runtime.admission.new_session_allowed() {
+            return None;
+        }
         let peer_fp = peer.public_key.fingerprint();
         match self
             .runtime
@@ -4561,6 +4981,18 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         mut prepared: PreparedSession,
     ) {
+        // Redemption is a second authority boundary: a relay ticket can have
+        // been minted before suspension, so preparation alone is insufficient.
+        if !self.runtime.admission.new_session_allowed() {
+            send_bye_frame(
+                &mut prepared.stream,
+                &mut prepared.noise,
+                FED_SUSPENDED_BYE,
+                "membership or assertion freshness refused session",
+            )
+            .await;
+            return;
+        }
         let Some(active_session) = active.as_ref() else {
             if let Some(session) = self.activate_prepared(prepared).await {
                 self.install_active_session(active, session);
@@ -4922,12 +5354,23 @@ impl ConnectionManager {
                 }
             }
             PeerControl::RosterChanged(entry) => {
-                self.link.invalidate_roster(entry).await;
-                if !self.link.admission.effective_verified() {
-                    self.close_active_for_roster(active, dormant).await;
+                if !entry.effective_verified() {
+                    if self.link.admission.hard_fenced() {
+                        self.close_active_for_tombstone(active, dormant).await;
+                    } else {
+                        self.close_active_for_roster(active, dormant).await;
+                    }
+                    // Providers are withdrawn only after the session drain has
+                    // completed, so no provider task can cancel a ledgered effect.
+                    self.link.invalidate_roster(entry).await;
+                } else {
+                    self.link.invalidate_roster(entry).await;
                 }
             }
             PeerControl::RelayGrant(ticket) => {
+                if !self.runtime.admission.new_session_allowed() {
+                    return;
+                }
                 if let Some(dormant_state) = dormant.take() {
                     match self
                         .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
@@ -4994,9 +5437,29 @@ impl ConnectionManager {
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
+        // Origin-side armed/handed-off MutationGuards are waited through the
+        // authority obligation count. Serving-side admitted-unsettled dispatches
+        // remain live and settle under ledger_dispatch_max; no provider
+        // force-cancel is permitted on either ownership path.
+        let drain_budget = Duration::from_millis(self.peer().ledger_dispatch_max_ms)
+            + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
+        let settled = self
+            .link
+            .admission
+            .wait_for_drain(Instant::now() + drain_budget)
+            .await;
+        if !settled {
+            log::warn!(
+                "peer {} drain deadline expired; fencing without cancelling ledgered work",
+                self.peer().name
+            );
+        }
         if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
-            let _ = active.handle.bye(ROSTER_SUSPENDED_BYE).await;
+            // Put the terminal bye on the wire before fencing the session task;
+            // the fence is the authority safeguard, not the user-visible code.
+            let _ = active.handle.bye(FED_SUSPENDED_BYE).await;
+            self.link.admission.fence_session(FED_SUSPENDED_BYE);
             let reason = active
                 .task
                 .await
@@ -5004,6 +5467,8 @@ impl ConnectionManager {
                     what: format!("session task failed: {e}"),
                 });
             self.after_session_close(&reason, carrier).await;
+        } else {
+            self.link.admission.fence_session(FED_SUSPENDED_BYE);
         }
     }
 
@@ -5518,10 +5983,24 @@ impl PeerSession {
             }
         }
 
-        // §9 serving-side teardown remains per-session; peer-link origin state
-        // is torn down by ConnectionManager after it classifies the close.
+        // A membership drain keeps admitted serving dispatches alive instead of
+        // cancelling them. Other close causes retain the existing shutdown path.
+        let membership_drain =
+            self.link.admission.membership_refused() && !self.link.admission.hard_fenced();
+        if membership_drain {
+            forwarder
+                .drain_until(
+                    Instant::now()
+                        + Duration::from_millis(peer.ledger_dispatch_max_ms)
+                        + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS),
+                )
+                .await;
+        } else {
+            forwarder.shutdown();
+        }
+        // Reachability and provider teardown remain per-session; peer-link origin
+        // state is torn down by ConnectionManager after it classifies the close.
         retention.close_reachable_time();
-        forwarder.shutdown();
         close_reason
     }
 
@@ -5747,6 +6226,23 @@ impl PeerSession {
         self.handle.send(frame).await.is_ok()
     }
 
+    async fn refuse_inbound_call(&self, effect: &EffectRef, code: &str, message: &str) {
+        let body = serde_json::to_vec(&subc_protocol::ErrorBody {
+            code: code.to_string(),
+            message: message.to_string(),
+        })
+        .expect("federation refusal body is serializable");
+        let header =
+            call_frame_header(&effect.incarnation, effect.seq, "error", false, true, false);
+        let _ = self
+            .handle
+            .send(OutboundFrame {
+                header_json: header,
+                body,
+            })
+            .await;
+    }
+
     async fn on_frame(
         &self,
         frame: FedFrame,
@@ -5775,12 +6271,30 @@ impl PeerSession {
                     .admission
                     .inbound_permit(self.admission_generation)
                 else {
-                    let _ = self.handle.bye("fed_admission_fenced").await;
+                    if self.link.admission.membership_refused() {
+                        self.refuse_inbound_call(
+                            &effect,
+                            FED_SUSPENDED_BYE,
+                            "peer membership is suspended",
+                        )
+                        .await;
+                    } else {
+                        let _ = self.handle.bye("fed_admission_fenced").await;
+                    }
                     return;
                 };
                 // Linearize publication versus watermark use and dispatch under the authority.
                 let Some(_dispatch_guard) = permit.admit_dispatch() else {
-                    let _ = self.handle.bye("fed_admission_fenced").await;
+                    if self.link.admission.membership_refused() {
+                        self.refuse_inbound_call(
+                            &effect,
+                            FED_SUSPENDED_BYE,
+                            "peer membership is suspended",
+                        )
+                        .await;
+                    } else {
+                        let _ = self.handle.bye("fed_admission_fenced").await;
+                    }
                     return;
                 };
                 let ledgered =
@@ -6243,8 +6757,39 @@ impl ProviderSet {
         self.roster = (entry.roster_version, entry.effective_verified());
         self.last_applied_generation = None;
         if !self.roster.1 {
-            self.teardown_all().await;
+            self.withdraw_all_for_roster().await;
         }
+    }
+
+    async fn withdraw_all_for_roster(&mut self) {
+        for (id, entry) in self.providers.drain() {
+            let generation = entry.authority_generation;
+            self.admission.freeze_provider(generation);
+            // Membership DRAIN closes the session after the bounded settlement
+            // wait. Dropping handles here is only provider withdrawal; unlike
+            // catalog replacement, this path never aborts or force-cancels a
+            // task that may own a ledgered effect.
+            drop(entry.handle);
+            if self.admission.provider_has_no_ledgered_work(generation) {
+                // With no admitted ledgered work, aborting only the idle provider
+                // serve task releases its registration promptly. The guarded
+                // path below never aborts a task that owns a ledger effect.
+                entry.task.abort();
+            }
+            drop(entry.task);
+            let admission = Arc::clone(&self.admission);
+            tokio::spawn(async move {
+                admission.wait_provider_fully_quiescent(generation).await;
+                let _ = admission.retire_provider(generation);
+            });
+            log::info!(
+                "re-export fed:{}:{id} withdrawn after membership drain",
+                self.fingerprint
+            );
+        }
+        self.shared
+            .health
+            .release_catalog_modules(&self.fingerprint);
     }
 
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
@@ -6796,6 +7341,12 @@ impl ReexportHandler {
                         message: "peer has no mutation-capable session".to_string(),
                     };
                 }
+                Err(MutationAdmissionError::Suspended) => {
+                    return subc_client_rs::HandlerOutcome::Error {
+                        code: fed_core::rdv::FED_SUSPENDED_TERMINAL.to_string(),
+                        message: "peer membership is suspended".to_string(),
+                    };
+                }
                 Err(MutationAdmissionError::Tombstoned) => {
                     return subc_client_rs::HandlerOutcome::Error {
                         code: "fed_tombstoned".to_string(),
@@ -7192,7 +7743,11 @@ impl ReexportHandler {
         let error = serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body).ok()?;
         matches!(
             error.code.as_str(),
-            "fed_deadline" | "fed_cancelled" | "fed_shutdown" | "fed_dispatch_ambiguous"
+            "fed_deadline"
+                | "fed_cancelled"
+                | "fed_shutdown"
+                | "fed_dispatch_ambiguous"
+                | fed_core::rdv::FED_SUSPENDED_TERMINAL
         )
         .then(|| (error.code, error.message))
     }
@@ -7217,6 +7772,7 @@ impl ReexportHandler {
         };
         match error.code.as_str() {
             "fed_body_too_large" => LedgeredTerminalDisposition::Recorded,
+            fed_core::rdv::FED_SUSPENDED_TERMINAL => LedgeredTerminalDisposition::Ambiguous,
             "fed_not_exposed"
             | "fed_unknown_module"
             | "fed_bad_call"
@@ -9924,6 +10480,10 @@ mod tests {
                 "noise-fallback-peer".to_string(),
                 &candidates,
                 None,
+                PeerAdmission::new_for_peer(
+                    Arc::new(HealthState::default()),
+                    "noise-fallback-peer".to_string(),
+                ),
             ),
         )
         .await
@@ -11932,6 +12492,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn epoch_push_reason_mapping_and_epoch_fence_are_exhaustive() {
+        let (root, shared) = catalog_test_shared("epoch-push-reasons", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let revoked_peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    revoked_peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "acct".into(),
+                        new_epoch: 4,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(revoked_peer)
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        ));
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    revoked_peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "acct".into(),
+                        new_epoch: 4,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Idempotent
+        );
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    revoked_peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "acct".into(),
+                        new_epoch: 3,
+                        reason: EpochPushReason::Compromised,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+
+        let compromised_peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    compromised_peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "acct-compromised".into(),
+                        new_epoch: 5,
+                        reason: EpochPushReason::Compromised,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(shared.store.rdv_is_tombstoned(compromised_peer).unwrap());
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(compromised_peer)
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Tombstoned)
+        ));
+
+        let dissolved_peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    dissolved_peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "acct-2".into(),
+                        new_epoch: 8,
+                        reason: EpochPushReason::OrgDissolved,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert_eq!(
+            runtime
+                .ingest_org_grant(
+                    dissolved_peer,
+                    "org".into(),
+                    "acct-2".into(),
+                    8,
+                    "grant-8".into(),
+                    100,
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+        assert_eq!(
+            runtime
+                .ingest_org_grant(
+                    dissolved_peer,
+                    "org".into(),
+                    "acct-2".into(),
+                    9,
+                    "grant-9".into(),
+                    100,
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(dissolved_peer)
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        ));
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn roster_invalidation_withdraws_cached_providers() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
@@ -13355,5 +14053,229 @@ mod tests {
         assert!(harness.no_call_for(Duration::from_millis(100)).await);
         parked.abort();
         harness.cleanup();
+    }
+
+    fn test_org_member_entry(epoch: u64, anchor_ms: u64) -> RosterEntry {
+        RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 1,
+            device_epoch: 0,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(epoch),
+            grant_ref: Some(format!("grant-{epoch}")),
+            session_assertion_anchor_ms: Some(anchor_ms),
+            resync_required: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_initiation_refuses_suspended_peer_before_socket_open() {
+        let admission = PeerAdmission::new();
+        admission.publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+        admission.publish_roster_downgrade(RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+            ..test_org_member_entry(1, unix_now_ms())
+        });
+        let candidate = DirectCandidate {
+            kind: DirectCandidateKind::StaticProfile,
+            provenance: None,
+            addr: Some("127.0.0.1:1".into()),
+            source: CandidateSource::StaticProfile,
+        };
+        let result = ConnectionManager::dial_candidates_with(
+            Arc::new(DeviceKeypair::generate().unwrap()),
+            DeviceKeypair::generate().unwrap().public(),
+            "suspended".into(),
+            &[candidate],
+            None,
+            admission,
+        )
+        .await;
+        assert!(result.is_none(), "suspended dial must not open a socket");
+    }
+
+    #[tokio::test]
+    async fn stale_org_assertion_refuses_new_session_at_boundary_six() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness.admission.state.lock().unwrap().session_generation;
+        harness
+            .admission
+            .publish_roster_entry(test_org_member_entry(1, 10));
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(!harness.admission.final_install(
+            generation,
+            &harness.link_handle,
+            &budget,
+            DEFAULT_MAX_IN_FLIGHT as usize,
+        ));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn final_install_rechecks_suspended_membership_under_authority_lock() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness.admission.state.lock().unwrap().session_generation;
+        harness.admission.publish_roster_downgrade(RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+            ..test_org_member_entry(1, unix_now_ms())
+        });
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(!harness.admission.final_install(
+            generation,
+            &harness.link_handle,
+            &budget,
+            DEFAULT_MAX_IN_FLIGHT as usize,
+        ));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn dormant_promotion_rechecks_suspended_membership_before_prepare() {
+        let (root, shared) = catalog_test_shared("dormant-suspended-boundary", Vec::new());
+        let mut manager = registry_test_manager(Arc::clone(&shared));
+        manager
+            .runtime
+            .admission
+            .publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+        manager
+            .runtime
+            .admission
+            .publish_roster_downgrade(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                ..test_org_member_entry(1, unix_now_ms())
+            });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let demand_gate = manager.link.enter_dormant(deadline, 1);
+        let dormant = DormantPeerState {
+            since: Instant::now(),
+            deadline,
+            negotiated: NegotiatedSession {
+                version: 1,
+                peer_max_body_bytes: 1024,
+                peer_max_in_flight: 1,
+                peer_keepalive_interval_ms: 1000,
+                peer_incarnation: INC_B.into(),
+                peer_ledger_epoch: "1".into(),
+                peer_features: vec![FEATURE_EFFECTS_V1.into()],
+                peer_connection_attempt_id: None,
+            },
+            demand_gate,
+        };
+        let transition = manager.run_dormant_turn(dormant).await;
+        assert!(matches!(transition, DormantTransition::Remain(_)));
+        assert!(manager.runtime.admission.membership_refused());
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn relay_redemption_gate_refuses_ticket_after_suspension() {
+        let (root, shared) = catalog_test_shared("relay-suspended-boundary", Vec::new());
+        let manager = registry_test_manager(Arc::clone(&shared));
+        manager
+            .runtime
+            .admission
+            .publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+        manager
+            .runtime
+            .admission
+            .publish_roster_downgrade(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                ..test_org_member_entry(1, unix_now_ms())
+            });
+        assert!(!manager.runtime.admission.new_session_allowed());
+        // admit_prepared's redemption check uses this authority predicate;
+        // a pre-suspension ticket therefore cannot reach relay websocket setup.
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn grace_sweep_drains_expired_org_grant_but_keeps_fresh_anchor() {
+        let (root, shared) = catalog_test_shared("grace-sweep", Vec::new());
+        let runtime = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let expired = DeviceKeypair::generate().unwrap().public();
+        let fresh = DeviceKeypair::generate().unwrap().public();
+        shared
+            .store
+            .roster_commit(expired, test_org_member_entry(1, 10))
+            .unwrap();
+        shared
+            .store
+            .roster_commit(fresh, test_org_member_entry(1, unix_now_ms()))
+            .unwrap();
+        runtime
+            .sweep_assertion_grace(
+                10 + fed_core::rdv::ASSERTION_TTL_MS + fed_core::rdv::ASSERTION_GRACE_MS + 1,
+            )
+            .await;
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(expired)
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        ));
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(fresh)
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        ));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn suspended_member_reentry_restores_same_pubkey_and_reach() {
+        let (root, shared) = catalog_test_shared("suspended-reentry", Vec::new());
+        let runtime = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 1,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert_eq!(
+            runtime
+                .ingest_org_grant(
+                    peer,
+                    "org".into(),
+                    "account".into(),
+                    2,
+                    "grant-2".into(),
+                    unix_now_ms(),
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(shared.roster.effective_verified(peer));
+        assert_eq!(
+            shared.store.roster_entry(peer).unwrap().unwrap().provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
     }
 }

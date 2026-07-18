@@ -17,12 +17,12 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
     identity::PublicKey,
     rdv::{
-        canonical_json, is_global_unicast, parse_server_message, prove_hello_context,
-        verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody,
-        ClientMessage, ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedReceipt,
-        EnvelopeVerificationError, Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord,
-        PublicCandidate, Refusal, RegistryRow, RelayOpen, ServerMessage, SignedPayload,
-        TombstoneAck,
+        canonical_json, is_global_unicast, parse_epoch_push_jws, parse_server_message,
+        prove_hello_context, verify_payload_signature, AccountSigningKeyPin, Candidate,
+        CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept, ConnectRequest,
+        DecimalString, DeviceJoinedReceipt, EnvelopeVerificationError, Hello, HelloPopContext,
+        LanCandidate, LocalTombstoneRecord, PublicCandidate, Refusal, RegistryRow, RelayOpen,
+        ServerMessage, SignedPayload, TombstoneAck,
     },
 };
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -537,6 +537,9 @@ async fn run_control_session(
     send_client_message(&mut ws, &hello).await?;
     send_candidate_update(&mut ws, &shared, &mut state).await?;
     shared.health.set_rendezvous(RendezvousHealth::Connected);
+    // A reconnect invalidates every org-grant fast path until a fresh bundle or
+    // accepted epoch push arrives; established sessions keep their grace.
+    runtime.mark_org_resync_required().await;
     log::info!(
         "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
         claims.account_id,
@@ -947,6 +950,21 @@ where
         SignedPayload::ResyncRequired(_) => {
             return Err(ControlError::ResyncRequired);
         }
+        SignedPayload::EpochPush(push) => {
+            let claims = parse_epoch_push_jws(&push.jws).map_err(|error| {
+                ControlError::Protocol(format!("epoch push payload refused: {error}"))
+            })?;
+            let disposition = runtime
+                .apply_epoch_push(shared.keypair.public(), claims)
+                .await;
+            match disposition {
+                crate::runtime::EpochPushDisposition::Applied
+                | crate::runtime::EpochPushDisposition::Idempotent => {}
+                crate::runtime::EpochPushDisposition::Refused => {
+                    log::error!("epoch push refused; no new authority was admitted");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1220,8 +1238,9 @@ mod tests {
         profile::Profile,
         rdv::{
             parse_client_message, AccountSigningKeyPair, CandidateKind, CandidateProvenance,
-            ConnectOffer, DeviceJoined, HelloChallenge, RawSignedEnvelope, RegistryChange,
-            RegistryDelta, RegistryRow, RegistrySnapshot, RelayGrant, SignedEnvelope, Tombstone,
+            ConnectOffer, DeviceJoined, EpochPush, HelloChallenge, RawSignedEnvelope,
+            RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, RelayGrant,
+            SignedEnvelope, Tombstone,
         },
     };
     use futures_util::{Sink, SinkExt};
@@ -1233,6 +1252,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::{
+        roster::{OrgMembership, Provenance, RosterEntry},
         runtime::{build_runtimes_with_control, HealthState},
         store::{rdv_cli_upsert_pairing_window, FaultPoint, FedStore},
         subc::{CatalogClient, ConsumerDispatchShared},
@@ -1513,6 +1533,88 @@ mod tests {
         handle_signed_payload(sink, shared, runtime, state, payload, &raw_payload)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn epoch_push_control_handler_publishes_latch_before_commit() {
+        let (root, shared, runtime) = test_runtime("epoch-push-handler-latch");
+        let peer = shared.keypair.public();
+        let member = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 1,
+            device_epoch: 0,
+            org: Some("org".into()),
+            account: Some("account-test".into()),
+            membership_epoch: Some(1),
+            grant_ref: Some("grant-1".into()),
+            session_assertion_anchor_ms: Some(unix_now_ms()),
+            resync_required: false,
+        };
+        let member = shared.store.roster_commit(peer, member).unwrap();
+        shared.roster.publish(peer, member);
+
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let roster = Arc::clone(&shared.roster);
+        shared
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::RosterCommit, move || {
+                observed_tx.send(roster.effective_verified(peer)).unwrap();
+            });
+
+        let account_key = AccountSigningKeyPair::from_seed("epoch-push-test", [7u8; 32]);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+        let mut payload = serde_json::to_value(SignedPayload::EpochPush(EpochPush {
+            jws: compact_epoch_push_jws("org", "account-test", 2, "revoked"),
+        }))
+        .unwrap();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert("server_seq".into(), serde_json::json!("1"));
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            payload,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !observed_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "the control-handler commit hook must observe the latch already published"
+        );
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    shared.store.roster_entry(peer).unwrap().unwrap().provenance,
+                    Provenance::OrgGrant(OrgMembership::Suspended)
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("durable retry did not preserve the handler latch");
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    fn compact_epoch_push_jws(org: &str, account: &str, epoch: u64, reason: &str) -> String {
+        let payload = serde_json::json!({
+            "typ": "epoch_push",
+            "org": org,
+            "account": account,
+            "new_epoch": epoch.to_string(),
+            "reason": reason,
+        });
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+        format!("e30.{encoded}.sig")
     }
 
     #[tokio::test]

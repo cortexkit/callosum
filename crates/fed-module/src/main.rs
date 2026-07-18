@@ -333,6 +333,7 @@ async fn run_module() -> Result<(), String> {
         relay_requests,
     );
     let roster_poller = rendezvous_runtime.spawn_roster_poller();
+    let assertion_grace_sweeper = rendezvous_runtime.spawn_assertion_grace_sweeper();
 
     // Two ways this process ends: the daemon closes the registration
     // connection (normal supervision), or the catalog poller finds the daemon
@@ -352,6 +353,8 @@ async fn run_module() -> Result<(), String> {
     };
     shutdown.cancel();
     let _ = roster_poller.await;
+    assertion_grace_sweeper.abort();
+    let _ = assertion_grace_sweeper.await;
     let _ = catalog_hub_supervisor.await;
     result
 }
