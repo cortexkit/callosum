@@ -74,6 +74,7 @@ use crate::{
         reexport_manifest, reexportable, translated_manifest_bytes, validate_class_a,
         CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
+    roster::{LocalTrust, RosterAuthority, RosterEntry},
     store::{FedStore, LedgerAnswer, SettlementTransition},
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
@@ -143,6 +144,8 @@ pub struct Shared {
     pub keypair: Arc<DeviceKeypair>,
     pub profile: Profile,
     pub store: Arc<FedStore>,
+    /// Live roster projection shared by every peer runtime and control path.
+    pub roster: Arc<RosterAuthority>,
     pub catalog: CatalogClient,
     /// Retained catalog sender. It lives here so dropping the poller cannot make
     /// receiver closure look like an incompatible daemon.
@@ -737,6 +740,7 @@ enum PeerControl {
     /// An authoritative registry snapshot withdrew rendezvous state for this
     /// peer. Static profile configuration remains, but live sessions must close.
     SnapshotWithdrawn,
+    RosterChanged(RosterEntry),
     RelayGrant(Box<RelayGrantTicket>),
     Tombstone,
 }
@@ -761,7 +765,6 @@ enum PeerOrigin {
 }
 
 struct RendezvousPeerEntry {
-    peer: Arc<Peer>,
     admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
     origin: PeerOrigin,
@@ -776,7 +779,9 @@ pub struct AcceptRouter {
 struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
     transient_tombstones: StdMutex<HashSet<PublicKey>>,
+    transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
     tombstone_retries: StdMutex<HashSet<PublicKey>>,
+    roster_retries: StdMutex<HashSet<PublicKey>>,
     store: Arc<FedStore>,
 }
 
@@ -786,7 +791,9 @@ impl AcceptRouter {
             inner: Arc::new(AcceptRouterInner {
                 senders: StdMutex::new(HashMap::new()),
                 transient_tombstones: StdMutex::new(HashSet::new()),
+                transient_roster_refusals: StdMutex::new(HashSet::new()),
                 tombstone_retries: StdMutex::new(HashSet::new()),
+                roster_retries: StdMutex::new(HashSet::new()),
                 store,
             }),
         }
@@ -798,6 +805,22 @@ impl AcceptRouter {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, tx);
+    }
+
+    fn publish_roster_refusal(&self, pubkey: PublicKey) {
+        self.inner
+            .transient_roster_refusals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pubkey);
+    }
+
+    fn confirm_roster_grant(&self, pubkey: PublicKey) {
+        self.inner
+            .transient_roster_refusals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pubkey);
     }
 
     fn publish_tombstone(&self, pubkey: PublicKey) {
@@ -822,6 +845,22 @@ impl AcceptRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(&pubkey)
+    }
+
+    fn begin_roster_retry(&self, pubkey: PublicKey) -> bool {
+        self.inner
+            .roster_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pubkey)
+    }
+
+    fn finish_roster_retry(&self, pubkey: PublicKey) {
+        self.inner
+            .roster_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pubkey);
     }
 
     fn begin_tombstone_retry(&self, pubkey: PublicKey) -> bool {
@@ -852,7 +891,14 @@ impl AcceptRouter {
 
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
         let peer_static = session.peer_static();
-        if self.transiently_tombstoned(peer_static) {
+        if self.transiently_tombstoned(peer_static)
+            || self
+                .inner
+                .transient_roster_refusals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&peer_static)
+        {
             return;
         }
         match self.inner.store.rdv_is_tombstoned(peer_static) {
@@ -864,6 +910,17 @@ impl AcceptRouter {
                     peer_static.fingerprint()
                 );
                 // Fail closed: a lookup error must never admit a possibly-revoked peer.
+                return;
+            }
+        }
+        match self.inner.store.roster_entry(peer_static) {
+            Ok(Some(entry)) if !entry.effective_verified() => return,
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => {
+                log::error!(
+                    "roster lookup for accepted peer {} failed: {error}",
+                    peer_static.fingerprint()
+                );
                 return;
             }
         }
@@ -943,6 +1000,15 @@ impl RendezvousRuntime {
         let (control_tx, control_rx) = mpsc::channel(16);
         let admission =
             PeerAdmission::new_for_peer(Arc::clone(&self.shared.health), peer.name.clone());
+        if let Some(entry) = self.shared.roster.entry(peer.public_key) {
+            admission.publish_roster_entry(entry);
+        }
+        #[cfg(test)]
+        if origin == PeerOrigin::RendezvousDiscovered
+            && self.shared.roster.entry(peer.public_key).is_none()
+        {
+            admission.publish_roster_downgrade(RosterEntry::local(LocalTrust::Pending, 1));
+        }
         if self.router.transiently_tombstoned(peer.public_key) {
             admission.publish_tombstone();
         }
@@ -952,7 +1018,6 @@ impl RendezvousRuntime {
         self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(
             peer.public_key,
             RendezvousPeerEntry {
-                peer: Arc::clone(&peer),
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
@@ -990,12 +1055,32 @@ impl RendezvousRuntime {
         self.peers.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
-    pub fn peer_verified(&self, pubkey: PublicKey) -> Option<bool> {
+    /// Publish a row during the replay-before-bind barrier. No durable write is
+    /// performed here because the row was loaded from the durable store.
+    pub fn publish_roster_entry_startup(&self, pubkey: PublicKey, entry: RosterEntry) {
+        self.shared.roster.publish(pubkey, entry.clone());
+        if let Some(peer) = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+        {
+            if entry.effective_verified() {
+                peer.admission.publish_roster_entry(entry);
+                self.router.confirm_roster_grant(pubkey);
+            } else {
+                peer.admission.publish_roster_downgrade(entry);
+                self.router.publish_roster_refusal(pubkey);
+            }
+        }
+    }
+
+    pub fn effective_verified(&self, pubkey: PublicKey) -> Option<bool> {
         self.peers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&pubkey)
-            .map(|entry| entry.peer.verified)
+            .map(|entry| entry.admission.effective_verified())
     }
 
     pub async fn apply_registry_row(&self, row: &RegistryRow) {
@@ -1164,6 +1249,161 @@ impl RendezvousRuntime {
         }
     }
 
+    /// Reconcile one durable roster projection. Downgrades publish the
+    /// fail-closed in-memory authority before committing; grants commit first.
+    pub async fn apply_roster_change(&self, pubkey: PublicKey, mut new_entry: RosterEntry) -> bool {
+        if let Some(current) = self.shared.roster.entry(pubkey) {
+            if new_entry.roster_version <= current.roster_version {
+                new_entry.roster_version = current
+                    .roster_version
+                    .checked_add(1)
+                    .expect("roster_version exhausted");
+            }
+        }
+        let target = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
+        let downgrade = !new_entry.effective_verified();
+        if downgrade {
+            self.shared.roster.publish(pubkey, new_entry.clone());
+            self.router.publish_roster_refusal(pubkey);
+            if let Some((admission, control)) = target.as_ref() {
+                admission.publish_roster_downgrade(new_entry.clone());
+                control.try_send(PeerControl::RosterChanged(new_entry.clone()));
+            }
+        }
+
+        let committed = match self.shared.store.roster_commit(pubkey, new_entry.clone()) {
+            Ok(entry) => {
+                self.shared.roster.publish(pubkey, entry.clone());
+                if let Some((admission, control)) = target {
+                    if downgrade {
+                        admission.publish_roster_downgrade(entry.clone());
+                    } else {
+                        admission.publish_roster_entry(entry.clone());
+                        self.router.confirm_roster_grant(pubkey);
+                    }
+                    control.try_send(PeerControl::RosterChanged(entry));
+                } else if !downgrade {
+                    self.router.confirm_roster_grant(pubkey);
+                }
+                true
+            }
+            Err(error) => {
+                log::error!(
+                    "could not persist roster change for {}; refusal remains active: {error}",
+                    pubkey.fingerprint()
+                );
+                self.spawn_roster_retry(pubkey, new_entry);
+                false
+            }
+        };
+        committed
+    }
+
+    fn spawn_roster_retry(&self, pubkey: PublicKey, entry: RosterEntry) {
+        if !self.router.begin_roster_retry(pubkey) {
+            return;
+        }
+        let store = Arc::clone(&self.shared.store);
+        let roster = Arc::clone(&self.shared.roster);
+        let router = self.router.clone();
+        let target = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+        let shutdown = self.shared.shutdown.clone();
+        tokio::spawn(async move {
+            let mut backoff = TOMBSTONE_RETRY_INITIAL;
+            loop {
+                tokio::select! {
+                    () = sleep(backoff) => {}
+                    () = shutdown.cancelled() => {
+                        router.finish_roster_retry(pubkey);
+                        return;
+                    }
+                }
+                match store.roster_commit(pubkey, entry.clone()) {
+                    Ok(committed) => {
+                        roster.publish(pubkey, committed.clone());
+                        if committed.effective_verified() {
+                            router.confirm_roster_grant(pubkey);
+                            if let Some((admission, control)) = target.as_ref() {
+                                admission.publish_roster_entry(committed.clone());
+                                control.try_send(PeerControl::RosterChanged(committed));
+                            }
+                        } else if let Some((admission, control)) = target.as_ref() {
+                            admission.publish_roster_downgrade(committed.clone());
+                            control.try_send(PeerControl::RosterChanged(committed));
+                        }
+                        router.finish_roster_retry(pubkey);
+                        return;
+                    }
+                    Err(error) => {
+                        log::error!("roster retry for {} failed: {error}", pubkey.fingerprint());
+                        backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Poll durable roster state for CLI writes. Connect offers call the same
+    /// refresh path immediately, while this cadence covers a quiet WAN.
+    pub fn spawn_roster_poller(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(DEFAULT_KEEPALIVE_MS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = runtime.shared.shutdown.cancelled() => return,
+                    _ = tick.tick() => runtime.refresh_roster_from_store().await,
+                }
+            }
+        })
+    }
+
+    /// Re-read CLI-written roster rows. This is also used on every connect
+    /// offer, so a daemon observes a pairing without a restart.
+    pub async fn refresh_roster_from_store(&self) {
+        let Ok(entries) = self.shared.store.roster_entries() else {
+            log::warn!("roster refresh failed; retaining current fail-closed authority");
+            return;
+        };
+        for (pubkey, entry) in entries {
+            let current = self.shared.roster.entry(pubkey);
+            if current
+                .as_ref()
+                .is_some_and(|current| current.roster_version >= entry.roster_version)
+            {
+                continue;
+            }
+            self.shared.roster.publish(pubkey, entry.clone());
+            let target = self
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&pubkey)
+                .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+            if let Some((admission, control)) = target {
+                if entry.effective_verified() {
+                    admission.publish_roster_entry(entry.clone());
+                    self.router.confirm_roster_grant(pubkey);
+                } else {
+                    admission.publish_roster_downgrade(entry.clone());
+                    self.router.publish_roster_refusal(pubkey);
+                }
+                control.try_send(PeerControl::RosterChanged(entry));
+            }
+        }
+    }
+
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) -> bool {
         apply_tombstone_inner(
             &self.shared.store,
@@ -1301,7 +1541,6 @@ fn clone_profile_peer(peer: &Peer) -> Peer {
         public_key: peer.public_key,
         address: peer.address.clone(),
         expose: peer.expose.clone(),
-        verified: peer.verified,
         bind_identity: peer.bind_identity.clone(),
         max_body_bytes: peer.max_body_bytes,
         max_in_flight: peer.max_in_flight,
@@ -1331,7 +1570,6 @@ fn synthetic_peer_from_registry(shared: &Shared, pubkey: PublicKey, row: &Regist
         public_key: pubkey,
         address: None,
         expose: Vec::<ExposeEntry>::new(),
-        verified: false,
         bind_identity,
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         max_in_flight: DEFAULT_MAX_IN_FLIGHT,
@@ -1458,7 +1696,7 @@ impl CandidateSet {
                 for (candidate, received_at_ms) in candidates {
                     set.direct.extend(rendezvous_direct_candidates(
                         std::slice::from_ref(&candidate),
-                        peer.verified,
+                        shared.roster.effective_verified(peer.public_key),
                         CandidateSource::PersistedDiscovery,
                         received_at_ms,
                         now_ms,
@@ -1474,7 +1712,7 @@ impl CandidateSet {
         set.direct.extend(live_offers.iter().flat_map(|offer| {
             rendezvous_direct_candidates(
                 std::slice::from_ref(&offer.candidate),
-                peer.verified,
+                shared.roster.effective_verified(peer.public_key),
                 CandidateSource::LiveOffer,
                 offer.received_at_ms,
                 now_ms,
@@ -1980,6 +2218,11 @@ struct ProviderGeneration {
 struct PeerAdmissionState {
     tombstoned: bool,
     tombstone_token: CancellationToken,
+    /// Reversible roster membership fence. This is separate from the permanent
+    /// device tombstone latch and is reset by a later durable grant.
+    membership_latched: bool,
+    membership_token: CancellationToken,
+    roster_entry: Option<RosterEntry>,
     gate: MutationGateState,
     gate_generation: u64,
     session: Option<AdmissionSession>,
@@ -2008,6 +2251,9 @@ impl PeerAdmission {
             state: StdMutex::new(PeerAdmissionState {
                 tombstoned: false,
                 tombstone_token: CancellationToken::new(),
+                membership_latched: true,
+                membership_token: CancellationToken::new(),
+                roster_entry: None,
                 gate: MutationGateState::Closed("no active session".to_string()),
                 gate_generation: 0,
                 session: None,
@@ -2031,6 +2277,8 @@ impl PeerAdmission {
         Arc::get_mut(&mut authority)
             .expect("new authority has one owner")
             .health = Some((health, peer_name));
+        #[cfg(test)]
+        authority.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
         authority
     }
 
@@ -2101,6 +2349,7 @@ impl PeerAdmission {
     ) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let valid = !state.tombstoned
+            && !state.membership_latched
             && state.session.as_ref().is_some_and(|session| {
                 session.generation == generation && !session.fence.is_cancelled()
             })
@@ -2153,6 +2402,70 @@ impl PeerAdmission {
         drop(state);
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
+    }
+
+    fn publish_roster_entry(&self, entry: RosterEntry) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.roster_entry = Some(entry.clone());
+        state.membership_latched = !entry.effective_verified();
+        if !state.membership_latched {
+            state.membership_token = CancellationToken::new();
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    /// Publish a downgrade before its durable write. The lock, gate, provider
+    /// authority, and close signal all move together so no reader can admit a
+    /// mutation after the downgrade becomes observable.
+    fn publish_roster_downgrade(&self, entry: RosterEntry) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.roster_entry = Some(entry);
+        state.membership_latched = true;
+        state.membership_token.cancel();
+        for provider in state.providers.values_mut() {
+            provider.lifecycle = ProviderLifecycle::Draining;
+            provider.force_cancel.cancel();
+        }
+        Self::close_locked(&mut state, "fed_suspended");
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
+    fn effective_verified(&self) -> bool {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        !state.membership_latched
+            && state
+                .roster_entry
+                .as_ref()
+                .is_some_and(RosterEntry::effective_verified)
+    }
+
+    fn roster_entry(&self) -> Option<RosterEntry> {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .roster_entry
+            .clone()
+    }
+
+    fn roster_version(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .roster_entry
+            .as_ref()
+            .map_or(0, |entry| entry.roster_version)
+    }
+
+    fn membership_token(&self) -> CancellationToken {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .membership_token
+            .clone()
     }
 
     fn publish_tombstone(&self) {
@@ -2224,6 +2537,7 @@ impl PeerAdmission {
                     && Self::provider_quiescent_locked(&state, *old_generation))
         });
         let valid = !state.tombstoned
+            && !state.membership_latched
             && old_generations_clear
             && state
                 .session
@@ -2364,7 +2678,7 @@ impl PeerAdmission {
 
     fn handler_permit(self: &Arc<Self>, generation: u64) -> Option<HandlerPermit> {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        if state.tombstoned {
+        if state.tombstoned || state.membership_latched {
             return None;
         }
         let facts = state
@@ -2423,7 +2737,7 @@ impl PeerAdmission {
         loop {
             let (demand_generation, capacity) = {
                 let state = self.state.lock().expect("peer admission lock poisoned");
-                if state.tombstoned {
+                if state.tombstoned || state.membership_latched {
                     return Err(MutationAdmissionError::Tombstoned);
                 }
                 (state.demand_generation, Arc::clone(&state.demand_capacity))
@@ -2435,7 +2749,7 @@ impl PeerAdmission {
                 let notified = self.changed.notified();
                 let ready = {
                     let state = self.state.lock().expect("peer admission lock poisoned");
-                    if state.tombstoned {
+                    if state.tombstoned || state.membership_latched {
                         return Err(MutationAdmissionError::Tombstoned);
                     }
                     if state.demand_generation != demand_generation {
@@ -2460,6 +2774,7 @@ impl PeerAdmission {
                             break;
                         };
                         if state.tombstoned
+                            || state.membership_latched
                             || state.demand_generation != demand_generation
                             || !matches!(state.gate, MutationGateState::Open)
                             || session.fence.is_cancelled()
@@ -2509,6 +2824,7 @@ impl PeerAdmission {
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         (!state.tombstoned
+            && !state.membership_latched
             && session.generation == generation
             && !session.fence.is_cancelled()
             && !state.tombstone_token.is_cancelled())
@@ -2522,6 +2838,7 @@ impl PeerAdmission {
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         (!state.tombstoned
+            && !state.membership_latched
             && matches!(state.gate, MutationGateState::Open)
             && session.generation == generation
             && !session.fence.is_cancelled())
@@ -2534,7 +2851,8 @@ impl PeerAdmission {
     fn pure_facts(&self) -> Option<SessionFacts> {
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
-        (!state.tombstoned && !session.fence.is_cancelled()).then(|| session.facts.clone())
+        (!state.tombstoned && !state.membership_latched && !session.fence.is_cancelled())
+            .then(|| session.facts.clone())
     }
 
     fn owns_recovery(&self, effect: &EffectRef) -> bool {
@@ -3295,6 +3613,12 @@ impl PeerLink {
         providers.commit();
     }
 
+    async fn invalidate_roster(&self, entry: RosterEntry) {
+        let mut providers = ProviderSetSlotGuard::take(&self.providers);
+        providers.providers_mut().invalidate_roster(entry).await;
+        providers.commit();
+    }
+
     async fn teardown_reachable_close(&self) {
         self.admission.down("peer session closed");
         self.session.clear();
@@ -3344,6 +3668,7 @@ const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
 const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
 const SHUTDOWN_BYE: &str = "fed_shutdown";
 const TOMBSTONE_BYE: &str = "fed_tombstoned";
+const ROSTER_SUSPENDED_BYE: &str = "fed_suspended";
 
 impl ConnectionManager {
     fn new(runtime: PeerRuntime) -> Self {
@@ -4389,6 +4714,7 @@ impl ConnectionManager {
             admission_generation,
             session_fence,
             tombstone_token: self.link.admission.tombstone_token(),
+            membership_token: self.link.admission.membership_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
             #[cfg(test)]
             startup_buffered: None,
@@ -4595,6 +4921,12 @@ impl ConnectionManager {
                     self.withdrawn = true;
                 }
             }
+            PeerControl::RosterChanged(entry) => {
+                self.link.invalidate_roster(entry).await;
+                if !self.link.admission.effective_verified() {
+                    self.close_active_for_roster(active, dormant).await;
+                }
+            }
             PeerControl::RelayGrant(ticket) => {
                 if let Some(dormant_state) = dormant.take() {
                     match self
@@ -4644,6 +4976,27 @@ impl ConnectionManager {
         if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
             let _ = active.handle.bye("fed_rdv_snapshot_absent").await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.after_session_close(&reason, carrier).await;
+        }
+    }
+
+    async fn close_active_for_roster(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        if dormant.take().is_some() {
+            self.link.teardown_reachable_close().await;
+        }
+        if let Some(active) = self.take_active_session(active) {
+            let carrier = active.carrier;
+            let _ = active.handle.bye(ROSTER_SUSPENDED_BYE).await;
             let reason = active
                 .task
                 .await
@@ -4819,6 +5172,7 @@ struct PeerSession {
     admission_generation: u64,
     session_fence: CancellationToken,
     tombstone_token: CancellationToken,
+    membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
     #[cfg(test)]
     startup_buffered: Option<Arc<Notify>>,
@@ -5151,6 +5505,12 @@ impl PeerSession {
                     };
                     break;
                 }
+                () = self.membership_token.cancelled() => {
+                    close_reason = CloseReason::LocalBye {
+                        code: ROSTER_SUSPENDED_BYE.to_string()
+                    };
+                    break;
+                }
                 () = self.shared.shutdown.cancelled() => {
                     close_reason = self.shutdown_close_reason(&catalog_rx).await;
                     break;
@@ -5341,6 +5701,7 @@ impl PeerSession {
         let body_value = build_snapshot(
             &local.modules,
             self.peer(),
+            self.link.admission.effective_verified(),
             self.negotiated.peer_supports_mgmt(),
         );
         let body = serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
@@ -5440,6 +5801,7 @@ impl PeerSession {
                             mutating,
                             confirmed_watermark,
                             peer_mgmt_v1: self.negotiated.peer_supports_mgmt(),
+                            effective_verified: self.link.admission.effective_verified(),
                             deadline_ms,
                             body: frame.body,
                         },
@@ -5671,7 +6033,7 @@ struct ProviderSet {
     admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     default_deadline_ms: u64,
-    peer_verified: bool,
+    roster: (u64, bool),
     mutating_lane: Arc<Mutex<()>>,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
@@ -5833,10 +6195,10 @@ impl ProviderSet {
             shared,
             fingerprint,
             session,
-            admission,
+            admission: Arc::clone(&admission),
             outbound,
             default_deadline_ms: peer.default_deadline_ms,
-            peer_verified: peer.verified,
+            roster: (admission.roster_version(), admission.effective_verified()),
             mutating_lane,
             last_applied_generation: None,
             providers: HashMap::new(),
@@ -5877,8 +6239,25 @@ impl ProviderSet {
         }
     }
 
+    async fn invalidate_roster(&mut self, entry: RosterEntry) {
+        self.roster = (entry.roster_version, entry.effective_verified());
+        self.last_applied_generation = None;
+        if !self.roster.1 {
+            self.teardown_all().await;
+        }
+    }
+
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
     async fn reconcile(&mut self, generation: u64, modules: Vec<RemoteModule>) {
+        let roster_version = self.admission.roster_version();
+        if roster_version != self.roster.0 {
+            self.invalidate_roster(
+                self.admission
+                    .roster_entry()
+                    .unwrap_or_else(|| RosterEntry::local(LocalTrust::Pending, roster_version)),
+            )
+            .await;
+        }
         if let Some(last) = self.last_applied_generation {
             if generation <= last {
                 return; // stale snapshot: ignored silently (§7.1)
@@ -5887,7 +6266,7 @@ impl ProviderSet {
         let mut reconciliation_succeeded = true;
         let incoming: HashMap<String, &RemoteModule> = modules
             .iter()
-            .filter(|module| reexportable(self.peer_verified, module))
+            .filter(|module| reexportable(self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
         let manifest_bytes =
@@ -7078,6 +7457,7 @@ mod tests {
                 keypair,
                 profile,
                 store,
+                roster: RosterAuthority::new(),
                 catalog: CatalogClient::scripted(results),
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
@@ -7943,7 +8323,6 @@ mod tests {
                   "peers": [{{
                     "name": "peer",
                     "public_key_hex": "{}",
-                    "verified": true,
                     "expose": [{{"module":"remote","tool":"mutate"}}],
                     "bind_identity": {{
                       "project_root": ".",
@@ -7968,6 +8347,7 @@ mod tests {
                 keypair: own_keypair,
                 profile,
                 store: Arc::clone(&self.store),
+                roster: RosterAuthority::new(),
                 catalog,
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
@@ -8012,6 +8392,7 @@ mod tests {
                 admission_generation: generation,
                 session_fence: fence,
                 tombstone_token: self.admission.tombstone_token(),
+                membership_token: self.admission.membership_token(),
                 effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
                 startup_buffered,
                 snapshot_send_failures: Arc::new(AtomicU64::new(0)),
@@ -8297,6 +8678,7 @@ mod tests {
             mutating: None,
             confirmed_watermark: None,
             peer_mgmt_v1: false,
+            effective_verified: true,
             deadline_ms: 5_000,
             body: br#"{"name":"mutate","arguments":{}}"#.to_vec(),
         }
@@ -8730,7 +9112,6 @@ mod tests {
             public_key,
             address: None,
             expose: Vec::new(),
-            verified: true,
             bind_identity: BindIdentityConfig {
                 project_root: PathBuf::from("."),
                 harness: "fed-test".to_string(),
@@ -8795,7 +9176,6 @@ mod tests {
         let peers = Arc::new(StdMutex::new(HashMap::from([(
             harness.peer_public,
             RendezvousPeerEntry {
-                peer: Arc::new(peer_for_tombstone_test(harness.peer_public)),
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,
@@ -8865,6 +9245,7 @@ mod tests {
             keypair: local_key,
             profile,
             store: Arc::clone(&store),
+            roster: RosterAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -8942,7 +9323,6 @@ mod tests {
         let peers = Arc::new(StdMutex::new(HashMap::from([(
             harness.peer_public,
             RendezvousPeerEntry {
-                peer: Arc::new(peer_for_tombstone_test(harness.peer_public)),
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,
@@ -10238,7 +10618,6 @@ mod tests {
               "peers": [{{
                 "name": "peer",
                 "public_key_hex": "{}",
-                "verified": true,
                 "expose": [{{"module":"remote","tool":"mutate"}}],
                 "bind_identity": {{
                   "project_root": ".",
@@ -10286,6 +10665,7 @@ mod tests {
             keypair: local_key,
             profile,
             store: Arc::clone(&store),
+            roster: RosterAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -10610,7 +10990,6 @@ mod tests {
               "peers": [{{
                 "name": "peer",
                 "public_key_hex": "{}",
-                "verified": true,
                 "expose": [{{"module":"remote","tool":"mutate"}}],
                 "bind_identity": {{
                   "project_root": ".",
@@ -10636,6 +11015,7 @@ mod tests {
             keypair: Arc::clone(&local_key),
             profile,
             store: Arc::clone(&store),
+            roster: RosterAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -10744,7 +11124,6 @@ mod tests {
               "peers": [{{
                 "name": "peer",
                 "public_key_hex": "{}",
-                "verified": true,
                 "expose": [{{"module":"remote","tool":"mutate"}}],
                 "bind_identity": {{
                   "project_root": ".",
@@ -10807,6 +11186,7 @@ mod tests {
             keypair: local_key,
             profile,
             store: Arc::clone(&store),
+            roster: RosterAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -11518,6 +11898,64 @@ mod tests {
         drop(held);
         link.process_catalog(1, &body).await.unwrap();
         assert_eq!(link.provider_registration_attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn roster_downgrade_latches_before_durable_commit() {
+        let (root, shared) = catalog_test_shared("roster-order", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router));
+        let peer_public = DeviceKeypair::generate().unwrap().public();
+        runtime.add_peer_runtime(
+            peer_for_tombstone_test(peer_public),
+            PeerOrigin::StaticProfile,
+        );
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let runtime_for_hook = Arc::clone(&runtime);
+        shared
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::RosterCommit, move || {
+                observed_tx
+                    .send(runtime_for_hook.effective_verified(peer_public))
+                    .unwrap();
+            });
+
+        assert!(
+            !runtime
+                .apply_roster_change(peer_public, RosterEntry::local(LocalTrust::Revoked, 0))
+                .await
+        );
+        assert_eq!(observed_rx.recv().unwrap(), Some(false));
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn roster_invalidation_withdraws_cached_providers() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        link.reconcile_providers(1, vec![provider_reconcile_test_module()])
+            .await;
+        assert_eq!(harness.admission.provider_count(), 1);
+
+        let revoked = RosterEntry::local(LocalTrust::Revoked, 2);
+        harness.admission.publish_roster_downgrade(revoked.clone());
+        link.invalidate_roster(revoked).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("roster invalidation left a provider generation draining");
+        link.with_provider_set(|providers| {
+            assert!(!providers.roster.1);
+            assert_eq!(providers.roster.0, 2);
+            assert!(providers.providers.is_empty());
+        });
+        harness.cleanup();
     }
 
     #[tokio::test]

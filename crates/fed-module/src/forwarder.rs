@@ -2,8 +2,9 @@
 //!
 //! Owns everything between an inbound `call` fed-frame and the single
 //! terminal `call_frame` it produces: surface-specific strict body parse +
-//! re-serialize (§8.1/§8.3), per-call exposure enforcement against the live
-//! profile, duplicate-effect refusal (§8.2), `max_in_flight` admission (§8.7),
+//! re-serialize (§8.1/§8.3), per-call exposure enforcement against immutable
+//! profile policy plus the live roster decision, duplicate-effect refusal
+//! (§8.2), `max_in_flight` admission (§8.7),
 //! deadline/cancel with the terminal-winner rule (§8.4), audit rows, and the
 //! two-layer error taxonomy (§8.5).
 //!
@@ -56,7 +57,7 @@ pub trait SurfaceDispatch: Send + Sync + 'static {
     fn canonicalize(&self, body: &[u8]) -> Result<CanonicalCall, String>;
 
     /// Check whether this peer may call the given module/name pair on this surface.
-    fn exposed(&self, peer: &Peer, module: &str, name: &str) -> bool;
+    fn exposed(&self, peer: &Peer, module: &str, name: &str, verified: bool) -> bool;
 }
 
 /// The v1 tool-call surface.
@@ -67,8 +68,8 @@ impl SurfaceDispatch for ToolSurface {
         canonicalize_call_body(body)
     }
 
-    fn exposed(&self, peer: &Peer, module: &str, name: &str) -> bool {
-        peer.exposes_tool(module, name)
+    fn exposed(&self, peer: &Peer, module: &str, name: &str, verified: bool) -> bool {
+        peer.exposes_tool(module, name, verified)
     }
 }
 
@@ -80,8 +81,8 @@ impl SurfaceDispatch for ManagementSurface {
         canonicalize_management_body(body)
     }
 
-    fn exposed(&self, peer: &Peer, module: &str, name: &str) -> bool {
-        peer.exposes_operation(module, name)
+    fn exposed(&self, peer: &Peer, module: &str, name: &str, verified: bool) -> bool {
+        peer.exposes_operation(module, name, verified)
     }
 }
 
@@ -764,6 +765,7 @@ pub struct InboundCall {
     pub mutating: Option<bool>,
     pub confirmed_watermark: Option<EffectRef>,
     pub peer_mgmt_v1: bool,
+    pub effective_verified: bool,
     pub deadline_ms: u64,
     pub body: Vec<u8>,
 }
@@ -901,7 +903,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             .await;
             return;
         }
-        if !surface.exposed(peer, &call.module, &canonical.name) {
+        if !surface.exposed(peer, &call.module, &canonical.name, call.effective_verified) {
             self.refuse(
                 &effect,
                 &call,
@@ -2466,7 +2468,7 @@ mod tests {
         )
     }
 
-    fn profile_with_verified_expose(entries: &str, verified: bool) -> Profile {
+    fn profile_with_verified_expose(entries: &str, _verified: bool) -> Profile {
         let own = fed_core::identity::DeviceKeypair::generate()
             .unwrap()
             .public();
@@ -2479,7 +2481,6 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
-                   "verified": {verified},
                    "expose": [ {entries} ],
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
@@ -2504,6 +2505,7 @@ mod tests {
             mutating: None,
             confirmed_watermark: None,
             peer_mgmt_v1: false,
+            effective_verified: true,
             deadline_ms: 5_000,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
         }
@@ -2517,6 +2519,7 @@ mod tests {
             mutating: Some(false),
             confirmed_watermark: None,
             peer_mgmt_v1: true,
+            effective_verified: true,
             deadline_ms: 5_000,
             body: format!(r#"{{"method":"{method}","params":{{}}}}"#).into_bytes(),
         }
@@ -2530,6 +2533,7 @@ mod tests {
             mutating: Some(mutating),
             confirmed_watermark: None,
             peer_mgmt_v1: false,
+            effective_verified: true,
             deadline_ms: 5_000,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
         }
@@ -3115,6 +3119,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unverified_management_exposure_is_refused_before_dispatch() {
+        let profile = profile_with_verified_expose(
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            false,
+        );
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("unverified-management-refuse");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        let mut unverified_call = management_call(1, "stub", "usage.get");
+        unverified_call.effective_verified = false;
+        fwd.on_call(peer, unverified_call).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn unverified_peer_with_authored_expose_is_still_refused_before_dispatch() {
         let profile =
             profile_with_verified_expose(r#"{ "module": "stub", "tool": "stub_echo" }"#, false);
@@ -3123,8 +3147,10 @@ mod tests {
         let (store, dir) = temp_store("unverified-refuse");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        assert!(peer.exposed_modules().is_empty());
-        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        assert!(peer.exposed_modules(false).is_empty());
+        let mut unverified_call = call(1, "stub", "stub_echo");
+        unverified_call.effective_verified = false;
+        fwd.on_call(peer, unverified_call).await;
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_not_exposed");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);

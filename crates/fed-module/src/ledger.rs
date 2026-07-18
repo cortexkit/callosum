@@ -470,6 +470,7 @@ mod tests {
             mutating: Some(false),
             confirmed_watermark: None,
             peer_mgmt_v1: false,
+            effective_verified: true,
             deadline_ms: 5_000,
             body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
         }
@@ -531,7 +532,6 @@ mod tests {
                     "peers": [{{
                         "name": "peer",
                         "public_key_hex": "{peer}",
-                        "verified": true,
                         "expose": [{{"module":"stub","tool":"stub_echo"}}],
                         "bind_identity": {{"project_root":"/a","harness":"h","session":"s"}}
                     }}]
