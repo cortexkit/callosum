@@ -3119,6 +3119,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unverified_management_exposure_is_refused_before_dispatch() {
+        let profile = profile_with_verified_expose(
+            r#"{ "module": "stub", "operation": "usage.get" }"#,
+            false,
+        );
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("unverified-management-refuse");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        let mut unverified_call = management_call(1, "stub", "usage.get");
+        unverified_call.effective_verified = false;
+        fwd.on_call(peer, unverified_call).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(error_code(&frame), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn unverified_peer_with_authored_expose_is_still_refused_before_dispatch() {
         let profile =
             profile_with_verified_expose(r#"{ "module": "stub", "tool": "stub_echo" }"#, false);

@@ -11901,6 +11901,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn roster_invalidation_withdraws_cached_providers() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        link.reconcile_providers(1, vec![provider_reconcile_test_module()])
+            .await;
+        assert_eq!(harness.admission.provider_count(), 1);
+
+        let revoked = RosterEntry::local(LocalTrust::Revoked, 2);
+        harness.admission.publish_roster_downgrade(revoked.clone());
+        link.invalidate_roster(revoked).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("roster invalidation left a provider generation draining");
+        link.with_provider_set(|providers| {
+            assert!(!providers.roster.1);
+            assert_eq!(providers.roster.0, 2);
+            assert!(providers.providers.is_empty());
+        });
+        harness.cleanup();
+    }
+
+    #[tokio::test]
     async fn class_a_rejects_the_whole_catalog_before_provider_mutation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
