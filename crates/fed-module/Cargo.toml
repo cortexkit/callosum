@@ -42,6 +42,7 @@ sha2 = { workspace = true }
 uuid = { workspace = true }
 hex = { workspace = true }
 async-trait = "0.1"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
 log = "0.4"
 env_logger = "0.11"
 # Same rusqlite (bundled) cortexkit-store uses, so the Connection types match.

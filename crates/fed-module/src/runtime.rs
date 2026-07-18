@@ -71,6 +71,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    admission::{
+        verify_org_transport_binding, OrgBindingRefusal, OrgTransportAdmission,
+        OrgTransportBindingInputs, OrgTransportGate,
+    },
     forwarder::{
         CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
         OutboundCallFrame, PureDedupTracker, RingAdmission,
@@ -1110,6 +1114,66 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get(&pubkey)
             .map(|entry| entry.admission.effective_verified())
+    }
+
+    /// Arm the final-install gate with the result of the pure transport
+    /// predicate. The caller must invoke this after Noise exposes the live
+    /// static and before the matching session generation is installed.
+    pub fn hold_org_transport_admission(
+        &self,
+        pubkey: PublicKey,
+        generation: u64,
+        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
+    ) -> bool {
+        let admission = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| Arc::clone(&entry.admission));
+        let Some(admission) = admission else {
+            return false;
+        };
+        admission.hold_org_transport_result(generation, result);
+        true
+    }
+
+    /// Hold a predicate result before `bind_session` allocates its generation.
+    /// This is the preferred adapter seam because it lets the final-install
+    /// path reject before creating a session driver or exposing a provider.
+    pub fn hold_pending_org_transport_admission(
+        &self,
+        pubkey: PublicKey,
+        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
+    ) -> bool {
+        let admission = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| Arc::clone(&entry.admission));
+        let Some(admission) = admission else {
+            return false;
+        };
+        admission.hold_pending_org_transport_result(result);
+        true
+    }
+
+    /// Run the pure predicate and arm the pending generation atomically from
+    /// the caller's perspective. A refusal is held just like an admission so
+    /// the final-install boundary cannot accidentally fall back to JWT-only.
+    pub fn verify_and_hold_org_transport_admission(
+        &self,
+        pubkey: PublicKey,
+        inputs: OrgTransportBindingInputs<'_>,
+    ) -> Result<OrgTransportAdmission, OrgBindingRefusal> {
+        let result = verify_org_transport_binding(inputs);
+        if !self.hold_pending_org_transport_admission(pubkey, result.clone()) {
+            return Err(OrgBindingRefusal::BadBinding(
+                "org transport peer runtime is not registered".to_string(),
+            ));
+        }
+        result
     }
 
     pub async fn apply_registry_row(&self, row: &RegistryRow) {
@@ -2454,6 +2518,9 @@ struct PeerAdmissionState {
     membership_latched: bool,
     membership_token: CancellationToken,
     roster_entry: Option<RosterEntry>,
+    /// The result of the atomic org transport predicate, held until this
+    /// generation reaches the final-install authority boundary.
+    org_transport_gate: OrgTransportGate,
     gate: MutationGateState,
     gate_generation: u64,
     session: Option<AdmissionSession>,
@@ -2485,6 +2552,7 @@ impl PeerAdmission {
                 membership_latched: true,
                 membership_token: CancellationToken::new(),
                 roster_entry: None,
+                org_transport_gate: OrgTransportGate::new(),
                 gate: MutationGateState::Closed("no active session".to_string()),
                 gate_generation: 0,
                 session: None,
@@ -2538,6 +2606,8 @@ impl PeerAdmission {
             previous.fence.cancel();
         }
         state.session_generation = state.session_generation.wrapping_add(1);
+        let generation = state.session_generation;
+        state.org_transport_gate.start_generation(generation);
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
         state.demand_capacity = Arc::new(Semaphore::new(
@@ -2545,7 +2615,6 @@ impl PeerAdmission {
                 .unwrap_or(usize::MAX)
                 .max(1),
         ));
-        let generation = state.session_generation;
         state.generations.entry(generation).or_default().minting = !poisoned;
         let fence = CancellationToken::new();
         state.session = Some(AdmissionSession {
@@ -2581,6 +2650,10 @@ impl PeerAdmission {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let valid = !state.tombstoned
             && Self::new_session_allowed_locked(&state, unix_now_ms())
+            // This is the same generation-scoped authority lock as the
+            // mutation gate: no final install can bypass an armed transport
+            // refusal or accidentally consume another generation's result.
+            && state.org_transport_gate.is_admitted(generation)
             && state.session.as_ref().is_some_and(|session| {
                 session.generation == generation && !session.fence.is_cancelled()
             })
@@ -2616,6 +2689,37 @@ impl PeerAdmission {
         true
     }
 
+    /// Hold the pure predicate result until `final_install` performs the
+    /// generation and membership checks under the authority lock.
+    fn hold_org_transport_result(
+        &self,
+        generation: u64,
+        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
+    ) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.org_transport_gate.hold(generation, result);
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn hold_pending_org_transport_result(
+        &self,
+        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
+    ) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.org_transport_gate.hold_pending(result);
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    fn transport_gate_ready(&self) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .org_transport_gate
+            .ready_for_session()
+    }
+
     fn down(&self, reason: &str) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         Self::close_locked(&mut state, reason);
@@ -2638,6 +2742,9 @@ impl PeerAdmission {
     fn publish_roster_entry(&self, entry: RosterEntry) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         state.roster_entry = Some(entry.clone());
+        state
+            .org_transport_gate
+            .set_required(matches!(entry.provenance, Provenance::OrgGrant(_)));
         state.membership_latched = !entry.effective_verified();
         if !state.membership_latched {
             state.membership_token = CancellationToken::new();
@@ -2655,6 +2762,9 @@ impl PeerAdmission {
             entry.provenance,
             Provenance::OrgGrant(OrgMembership::Tombstoned)
         );
+        state
+            .org_transport_gate
+            .set_required(matches!(entry.provenance, Provenance::OrgGrant(_)));
         state.roster_entry = Some(entry);
         state.membership_latched = true;
         for provider in state.providers.values_mut() {
@@ -4894,6 +5004,34 @@ impl ConnectionManager {
         if !self.runtime.admission.new_session_allowed() {
             return None;
         }
+        if matches!(
+            self.runtime
+                .admission
+                .roster_entry()
+                .map(|entry| entry.provenance),
+            Some(Provenance::OrgGrant(OrgMembership::Member))
+        ) {
+            if let Err(error) = self
+                .runtime
+                .shared
+                .catalog
+                .ensure_admission_facts_relay()
+                .await
+            {
+                log::warn!(
+                    "org-member session with {} lacks admission-facts relay capability: {error}",
+                    peer.name
+                );
+                send_bye_frame(
+                    &mut raw.stream,
+                    &mut raw.noise,
+                    INCOMPATIBLE_DAEMON_BYE,
+                    "admission-facts relay capability is required",
+                )
+                .await;
+                return None;
+            }
+        }
         let peer_fp = peer.public_key.fingerprint();
         match self
             .runtime
@@ -5084,6 +5222,13 @@ impl ConnectionManager {
         let carrier = prepared.carrier;
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
+        if !self.link.admission.transport_gate_ready() {
+            log::warn!(
+                "refusing org transport session for {} before session-driver creation",
+                peer.name
+            );
+            return None;
+        }
         let (driver, handle, events) = SessionDriver::new(
             prepared.stream,
             prepared.noise,
@@ -14127,6 +14272,28 @@ mod tests {
             &budget,
             DEFAULT_MAX_IN_FLIGHT as usize,
         ));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn final_install_refuses_org_grant_without_transport_predicate() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness.admission.state.lock().unwrap().session_generation;
+        harness
+            .admission
+            .publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        let installs_before = harness.link_handle.install_count();
+        assert!(
+            !harness.admission.final_install(
+                generation,
+                &harness.link_handle,
+                &budget,
+                DEFAULT_MAX_IN_FLIGHT as usize,
+            ),
+            "an OrgGrant session must not install before the transport predicate result is held"
+        );
+        assert_eq!(harness.link_handle.install_count(), installs_before);
         harness.cleanup();
     }
 
