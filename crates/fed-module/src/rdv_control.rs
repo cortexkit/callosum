@@ -862,7 +862,8 @@ where
             let pubkey = PublicKey::from_hex(&offer.from).map_err(|e| {
                 ControlError::Protocol(format!("connect_offer.from is not a public key: {e}"))
             })?;
-            let verified = runtime.peer_verified(pubkey) == Some(true);
+            runtime.refresh_roster_from_store().await;
+            let verified = runtime.effective_verified(pubkey) == Some(true);
             let window_open = if verified {
                 true
             } else {
@@ -1291,11 +1292,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let keypair = Arc::new(DeviceKeypair::generate().unwrap());
         let peers = peer
-            .map(|(public_key, verified)| {
+            .as_ref()
+            .map(|(public_key, _verified)| {
                 vec![serde_json::json!({
                     "name": "peer",
                     "public_key_hex": public_key.to_hex(),
-                    "verified": verified,
                     "bind_identity": {
                         "project_root": "/tmp",
                         "harness": "fed-test",
@@ -1325,6 +1326,7 @@ mod tests {
             keypair,
             profile,
             store,
+            roster: crate::roster::RosterAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: crate::runtime::new_catalog_watch(),
             active_peers: Default::default(),
@@ -1338,6 +1340,17 @@ mod tests {
             catalog_parse_permits: crate::runtime::new_catalog_parse_permits(),
         });
         let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        if let Some((public_key, verified)) = peer {
+            let entry = crate::roster::RosterEntry::local(
+                if verified {
+                    crate::roster::LocalTrust::Verified
+                } else {
+                    crate::roster::LocalTrust::Pending
+                },
+                1,
+            );
+            runtime.publish_roster_entry_startup(public_key, entry);
+        }
         (root, shared, runtime)
     }
 

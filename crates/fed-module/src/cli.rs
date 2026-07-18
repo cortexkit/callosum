@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::store::{
     rdv_cli_delete_pairing_window, rdv_cli_join_notices, rdv_cli_request_join_acks,
-    rdv_cli_upsert_pairing_window,
+    rdv_cli_upsert_pairing_window, roster_cli_commit_verified, roster_cli_effective_verified,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -260,12 +260,12 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
     let Some(action) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>]",
+            "usage: ck fed expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>] [--store <store-path>]",
         ));
     };
     let Some(profile_path) = args.get(1) else {
         return Err(CliError::usage(
-            "usage: ck fed expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>]",
+            "usage: ck fed expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>] [--store <store-path>]",
         ));
     };
     let action = string_arg(action, "action")?;
@@ -275,6 +275,7 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
     let mut module = None;
     let mut tool = None;
     let mut operation = None;
+    let mut store_path = None;
     let mut i = 2;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
@@ -282,6 +283,7 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
             "--module" => module = Some(parse_string_flag(args, &mut i, "--module")?),
             "--tool" => tool = Some(parse_string_flag(args, &mut i, "--tool")?),
             "--operation" => operation = Some(parse_string_flag(args, &mut i, "--operation")?),
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
             other => {
                 return Err(CliError::usage(format!(
                     "unexpected argument '{other}' (usage: ck fed expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>])"
@@ -297,7 +299,15 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
     let mut loaded = load_profile(profile_path)?;
     normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &peer_name)?;
-    if !peer.verified {
+    let store_path = resolve_store_path(store_path).ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("expose requires --store <store-path> or {FED_STORE_PATH_ENV}"),
+        )
+    })?;
+    let verified = roster_cli_effective_verified(&store_path, &peer.public_key.to_hex())
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("read roster authority failed: {e}")))?;
+    if !verified {
         return Err(CliError::new(
             EXIT_UNVERIFIED,
             format!(
@@ -364,9 +374,14 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let code = verification_code(loaded.own_public_key, peer.public_key);
 
     if confirm {
-        let peer_obj = find_peer_object_mut(&mut loaded.document, &peer.name)?;
-        peer_obj.insert("verified".to_string(), Value::Bool(true));
-        write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)?;
+        let store_path = resolve_store_path(None).ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("confirmation requires --store <store-path> or {FED_STORE_PATH_ENV}"),
+            )
+        })?;
+        roster_cli_commit_verified(&store_path, &peer.public_key.to_hex())
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("roster commit failed: {e}")))?;
     }
 
     println!("{code}");
@@ -705,13 +720,11 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             "verify-code mismatch; pairing window remains unaccepted".to_string(),
         ));
     }
-    let peer_obj = find_peer_object_mut(&mut loaded.document, &peer_name)?;
-    peer_obj.insert("verified".to_string(), Value::Bool(true));
-    write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)?;
+    roster_cli_commit_verified(&store_path, &peer_pubkey_hex)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("roster commit failed: {e}")))?;
     rdv_cli_delete_pairing_window(&store_path, &peer_pubkey_hex)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
     println!("paired {peer_name} for {code}");
-    println!("restart the federation daemon to load verified:true");
     Ok(())
 }
 
@@ -749,7 +762,6 @@ fn new_peer_value(
         "public_key_hex".to_string(),
         Value::String(public_key.to_hex()),
     );
-    peer.insert("verified".to_string(), Value::Bool(false));
     if let Some(address) = address {
         peer.insert("address".to_string(), Value::String(address.to_string()));
     }
@@ -822,22 +834,11 @@ fn load_profile_public_key(path: &Path, document: &Value) -> Result<PublicKey, C
 
 fn normalize_verified_fields(document: &mut Value, profile: &Profile) -> Result<(), CliError> {
     let peers = peers_array_mut(document)?;
-    if peers.len() != profile.peers.len() {
+    if peers.len() != profile.peers.len() || peers.iter().any(|peer| !peer.is_object()) {
         return Err(CliError::new(
             EXIT_FAILURE,
             "profile changed shape during parsing; refusing to rewrite it".to_string(),
         ));
-    }
-    for (raw_peer, parsed_peer) in peers.iter_mut().zip(profile.peers.iter()) {
-        let peer_obj = raw_peer.as_object_mut().ok_or_else(|| {
-            CliError::new(
-                EXIT_FAILURE,
-                "profile peers must stay JSON objects".to_string(),
-            )
-        })?;
-        peer_obj
-            .entry("verified".to_string())
-            .or_insert(Value::Bool(parsed_peer.verified));
     }
     Ok(())
 }
@@ -1359,7 +1360,6 @@ mod tests {
                 "peers": [{
                     "name": "alice",
                     "public_key_hex": peer_key,
-                    "verified": false,
                     "expose": [],
                     "bind_identity": {
                         "project_root": "/srv/fed",

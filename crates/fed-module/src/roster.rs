@@ -1,0 +1,172 @@
+//! Durable roster provenance and the in-memory authority projection.
+//!
+//! The profile describes peer settings and exposure policy.  This module owns
+//! the live trust decision so a pairing or revocation can take effect without
+//! rewriting that profile or restarting the daemon.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use fed_core::identity::PublicKey;
+
+/// The source of a roster decision.  Local and organization trust are kept as
+/// disjoint enums so a state from one provenance cannot be mistaken for the
+/// other provenance's state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    Local(LocalTrust),
+    OrgGrant(OrgMembership),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalTrust {
+    Pending,
+    Verified,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrgMembership {
+    Member,
+    Suspended,
+    Dissolved,
+    Tombstoned,
+}
+
+/// One durable trust projection for a peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterEntry {
+    pub provenance: Provenance,
+    pub roster_version: u64,
+    pub device_epoch: u64,
+    pub org: Option<String>,
+    pub account: Option<String>,
+    pub membership_epoch: Option<u64>,
+    pub grant_ref: Option<String>,
+    pub session_assertion_anchor_ms: Option<u64>,
+}
+
+impl RosterEntry {
+    pub fn local(trust: LocalTrust, roster_version: u64) -> Self {
+        Self {
+            provenance: Provenance::Local(trust),
+            roster_version,
+            device_epoch: 0,
+            org: None,
+            account: None,
+            membership_epoch: None,
+            grant_ref: None,
+            session_assertion_anchor_ms: None,
+        }
+    }
+
+    pub fn effective_verified(&self) -> bool {
+        match self.provenance {
+            Provenance::Local(LocalTrust::Pending) => false,
+            Provenance::Local(LocalTrust::Verified) => true,
+            Provenance::Local(LocalTrust::Revoked) => false,
+            Provenance::OrgGrant(OrgMembership::Member) => true,
+            Provenance::OrgGrant(OrgMembership::Suspended) => false,
+            Provenance::OrgGrant(OrgMembership::Dissolved) => false,
+            Provenance::OrgGrant(OrgMembership::Tombstoned) => false,
+        }
+    }
+
+    pub fn is_downgrade(&self) -> bool {
+        !self.effective_verified()
+    }
+}
+
+/// Process-local projection of the durable roster.  It deliberately stores the
+/// complete entry, not only a bool, so future epoch and membership consumers
+/// can use the same version-fenced authority.
+#[derive(Debug, Default)]
+pub struct RosterAuthority {
+    entries: Mutex<HashMap<PublicKey, RosterEntry>>,
+}
+
+impl RosterAuthority {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn publish(&self, peer: PublicKey, entry: RosterEntry) {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let replace = entries
+            .get(&peer)
+            .is_none_or(|current| entry.roster_version >= current.roster_version);
+        if replace {
+            entries.insert(peer, entry);
+        }
+    }
+
+    pub fn entry(&self, peer: PublicKey) -> Option<RosterEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer)
+            .cloned()
+    }
+
+    pub fn effective_verified(&self, peer: PublicKey) -> bool {
+        self.entry(peer)
+            .is_some_and(|entry| entry.effective_verified())
+    }
+
+    pub fn entries(&self) -> Vec<(PublicKey, RosterEntry)> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(peer, entry)| (*peer, entry.clone()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn visit(path: &Path, violations: &mut Vec<String>) {
+        let metadata = std::fs::metadata(path).expect("source tree metadata");
+        if metadata.is_dir() {
+            for child in std::fs::read_dir(path).expect("source tree readable") {
+                visit(&child.expect("source tree entry").path(), violations);
+            }
+            return;
+        }
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            return;
+        }
+        let source = std::fs::read_to_string(path).expect("Rust source readable");
+        let allowed_load_file =
+            path.ends_with("fed-core/src/profile.rs") || path.ends_with("fed-module/src/cli.rs");
+        if !allowed_load_file {
+            let field = ['.', 'v', 'e', 'r', 'i', 'f', 'i', 'e', 'd']
+                .into_iter()
+                .collect::<String>();
+            let peer_field = ["peer", field.as_str()].concat();
+            for (line_number, line) in source.lines().enumerate() {
+                if line.contains(&field) || line.contains(&peer_field) {
+                    violations.push(format!("{}:{}: {}", path.display(), line_number + 1, line));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn source_tree_has_no_raw_peer_verified_reads() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = manifest
+            .parent()
+            .expect("fed-module has a workspace parent");
+        let mut violations = Vec::new();
+        visit(&workspace.join("fed-core/src"), &mut violations);
+        visit(&manifest.join("src"), &mut violations);
+        assert!(
+            violations.is_empty(),
+            "raw roster trust reads found:\n{}",
+            violations.join("\n")
+        );
+    }
+}

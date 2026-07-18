@@ -22,6 +22,7 @@ use std::{collections::BTreeSet, fmt, path::Path, sync::Mutex};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
 use fed_core::{
     frame::EffectRef,
@@ -271,6 +272,29 @@ const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 13,
+        statements: r#"
+            CREATE TABLE IF NOT EXISTS roster (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                provenance TEXT NOT NULL CHECK (provenance IN (
+                    'local_pending', 'local_verified', 'local_revoked',
+                    'org_member', 'org_suspended', 'org_dissolved', 'org_tombstoned'
+                )),
+                roster_version INTEGER NOT NULL CHECK (roster_version >= 0),
+                device_epoch INTEGER NOT NULL CHECK (device_epoch >= 0),
+                org TEXT NULL,
+                account TEXT NULL,
+                membership_epoch INTEGER NULL,
+                grant_ref TEXT NULL,
+                session_assertion_anchor_ms INTEGER NULL
+            );
+            CREATE TABLE IF NOT EXISTS fed_migration_markers (
+                name TEXT PRIMARY KEY,
+                applied_ms INTEGER NOT NULL
+            );
+        "#,
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -395,6 +419,13 @@ pub fn rdv_cli_upsert_pairing_window(
         .map_err(|_| StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into()))?;
     let conn = rusqlite::Connection::open(path)
         .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
+        )",
+    )
+    .map_err(|error| StoreError::Backend(format!("create pairing-window table: {error}")))?;
     conn.execute(
         "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
          VALUES (?1, ?2)
@@ -409,6 +440,13 @@ pub fn rdv_cli_upsert_pairing_window(
 pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Result<(), StoreError> {
     let conn = rusqlite::Connection::open(path)
         .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
+        )",
+    )
+    .map_err(|error| StoreError::Backend(format!("create pairing-window table: {error}")))?;
     conn.execute(
         "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
         rusqlite::params![peer_pubkey_hex],
@@ -693,6 +731,237 @@ impl FedStore {
     /// caller must treat it as a proof boundary for any miss across restarts.
     pub fn ledger_epoch(&self) -> &str {
         &self.ledger_epoch
+    }
+
+    /// Load every durable roster row in a stable order for the startup replay
+    /// barrier.  The full entry is returned so runtime publication cannot lose
+    /// provenance or version information.
+    pub fn roster_entries(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT peer_pubkey_hex, provenance, roster_version, device_epoch,
+                        org, account, membership_epoch, grant_ref,
+                        session_assertion_anchor_ms
+                 FROM roster ORDER BY peer_pubkey_hex ASC",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    let peer_hex: String = row.get(0)?;
+                    let provenance: String = row.get(1)?;
+                    let roster_version = nonnegative_i64(row.get(2)?, "roster_version")?;
+                    let device_epoch = nonnegative_i64(row.get(3)?, "device_epoch")?;
+                    let membership_epoch = row
+                        .get::<_, Option<i64>>(6)?
+                        .map(|value| nonnegative_i64(value, "membership_epoch"))
+                        .transpose()?;
+                    let session_assertion_anchor_ms = row
+                        .get::<_, Option<i64>>(8)?
+                        .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
+                        .transpose()?;
+                    let entry = decode_roster_entry(
+                        &provenance,
+                        roster_version,
+                        device_epoch,
+                        row.get(4)?,
+                        row.get(5)?,
+                        membership_epoch,
+                        row.get(7)?,
+                        session_assertion_anchor_ms,
+                    )
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                    Ok((peer_hex, entry))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .map(|(peer_hex, entry)| {
+                    PublicKey::from_hex(&peer_hex)
+                        .map(|peer| (peer, entry))
+                        .map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(StoreError::Backend(
+                                format!("roster peer key {peer_hex}: {error}"),
+                            )))
+                        })
+                })
+                .collect()
+        })
+    }
+
+    /// Load one peer's current roster projection.
+    pub fn roster_entry(&self, peer: PublicKey) -> Result<Option<RosterEntry>, StoreError> {
+        let peer_hex = peer.to_hex();
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT provenance, roster_version, device_epoch, org, account,
+                        membership_epoch, grant_ref, session_assertion_anchor_ms
+                 FROM roster WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_hex],
+                |row| {
+                    let membership_epoch = row
+                        .get::<_, Option<i64>>(5)?
+                        .map(|value| nonnegative_i64(value, "membership_epoch"))
+                        .transpose()?;
+                    let session_assertion_anchor_ms = row
+                        .get::<_, Option<i64>>(7)?
+                        .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
+                        .transpose()?;
+                    decode_roster_entry(
+                        &row.get::<_, String>(0)?,
+                        nonnegative_i64(row.get(1)?, "roster_version")?,
+                        nonnegative_i64(row.get(2)?, "device_epoch")?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        membership_epoch,
+                        row.get(6)?,
+                        session_assertion_anchor_ms,
+                    )
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// CRUD aliases keep the store surface explicit for callers that do not
+    /// need to know that every update is a versioned commit.
+    pub fn roster_get(&self, peer: PublicKey) -> Result<Option<RosterEntry>, StoreError> {
+        self.roster_entry(peer)
+    }
+
+    pub fn roster_list(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+        self.roster_entries()
+    }
+
+    pub fn roster_delete(&self, peer: PublicKey) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer.to_hex()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Commit a roster projection and allocate its per-peer monotone version.
+    /// A caller may supply version zero or a stale version; the store always
+    /// advances beyond the durable predecessor rather than accepting rollback.
+    pub fn roster_commit(
+        &self,
+        peer: PublicKey,
+        mut entry: RosterEntry,
+    ) -> Result<RosterEntry, StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RosterCommit) {
+            return Err(StoreError::Backend(
+                "fault hook rejected roster commit".to_string(),
+            ));
+        }
+        let peer_hex = peer.to_hex();
+        let encoded = encode_provenance(entry.provenance);
+        let result = with_write_transaction(self, |tx| {
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer_hex],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current = current
+                .map(|value| nonnegative_i64(value, "roster_version"))
+                .transpose()?;
+            let next = current
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| counter_error("roster_version overflow"))?;
+            entry.roster_version = entry.roster_version.max(next);
+            tx.execute(
+                "INSERT INTO roster
+                    (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                     org, account, membership_epoch, grant_ref,
+                     session_assertion_anchor_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                    provenance = excluded.provenance,
+                    roster_version = excluded.roster_version,
+                    device_epoch = excluded.device_epoch,
+                    org = excluded.org,
+                    account = excluded.account,
+                    membership_epoch = excluded.membership_epoch,
+                    grant_ref = excluded.grant_ref,
+                    session_assertion_anchor_ms = excluded.session_assertion_anchor_ms",
+                rusqlite::params![
+                    peer_hex,
+                    encoded,
+                    i64::try_from(entry.roster_version)
+                        .map_err(|_| counter_error("roster_version exceeds SQLite INTEGER"))?,
+                    i64::try_from(entry.device_epoch)
+                        .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
+                    entry.org,
+                    entry.account,
+                    entry
+                        .membership_epoch
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
+                    entry.grant_ref,
+                    entry
+                        .session_assertion_anchor_ms
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(|_| {
+                            counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
+                        })?,
+                ],
+            )?;
+            Ok(entry.clone())
+        })?;
+        Ok(result)
+    }
+
+    pub fn roster_upsert(
+        &self,
+        peer: PublicKey,
+        entry: RosterEntry,
+    ) -> Result<RosterEntry, StoreError> {
+        self.roster_commit(peer, entry)
+    }
+
+    /// Migrate the legacy profile boolean exactly once.  Only explicit true
+    /// rows mint trust; peers without that legacy bit remain Pending by absence.
+    pub fn migrate_profile_verified(
+        &self,
+        peers: &[(PublicKey, bool)],
+    ) -> Result<bool, StoreError> {
+        const MARKER: &str = "profile_verified_to_roster_v1";
+        with_write_transaction(self, |tx| {
+            let already_applied: Option<String> = tx
+                .query_row(
+                    "SELECT name FROM fed_migration_markers WHERE name = ?1",
+                    rusqlite::params![MARKER],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if already_applied.is_some() {
+                return Ok(false);
+            }
+            for (peer, verified) in peers {
+                if !verified {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO roster
+                        (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                         org, account, membership_epoch, grant_ref,
+                         session_assertion_anchor_ms)
+                     VALUES (?1, 'local_verified', 1, 0, NULL, NULL, NULL, NULL, NULL)",
+                    rusqlite::params![peer.to_hex()],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
+                rusqlite::params![MARKER, now_unix_ms() as i64],
+            )?;
+            Ok(true)
+        })
     }
 
     /// Replace the latest rendezvous-discovered candidate set for a peer.
@@ -2817,6 +3086,137 @@ fn drain_orphan_releases(
     )
 }
 
+fn encode_provenance(provenance: Provenance) -> &'static str {
+    match provenance {
+        Provenance::Local(LocalTrust::Pending) => "local_pending",
+        Provenance::Local(LocalTrust::Verified) => "local_verified",
+        Provenance::Local(LocalTrust::Revoked) => "local_revoked",
+        Provenance::OrgGrant(OrgMembership::Member) => "org_member",
+        Provenance::OrgGrant(OrgMembership::Suspended) => "org_suspended",
+        Provenance::OrgGrant(OrgMembership::Dissolved) => "org_dissolved",
+        Provenance::OrgGrant(OrgMembership::Tombstoned) => "org_tombstoned",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_roster_entry(
+    provenance: &str,
+    roster_version: u64,
+    device_epoch: u64,
+    org: Option<String>,
+    account: Option<String>,
+    membership_epoch: Option<u64>,
+    grant_ref: Option<String>,
+    session_assertion_anchor_ms: Option<u64>,
+) -> Result<RosterEntry, StoreError> {
+    let provenance = match provenance {
+        "local_pending" => Provenance::Local(LocalTrust::Pending),
+        "local_verified" => Provenance::Local(LocalTrust::Verified),
+        "local_revoked" => Provenance::Local(LocalTrust::Revoked),
+        "org_member" => Provenance::OrgGrant(OrgMembership::Member),
+        "org_suspended" => Provenance::OrgGrant(OrgMembership::Suspended),
+        "org_dissolved" => Provenance::OrgGrant(OrgMembership::Dissolved),
+        "org_tombstoned" => Provenance::OrgGrant(OrgMembership::Tombstoned),
+        other => {
+            return Err(StoreError::Backend(format!(
+                "unknown roster provenance '{other}'"
+            )))
+        }
+    };
+    Ok(RosterEntry {
+        provenance,
+        roster_version,
+        device_epoch,
+        org,
+        account,
+        membership_epoch,
+        grant_ref,
+        session_assertion_anchor_ms,
+    })
+}
+
+/// CLI processes do not receive a managed storage descriptor.  They still use
+/// the same table and version namespace, creating only the schema needed for a
+/// durable Local(Verified) pairing row when the daemon has not opened the DB.
+pub fn roster_cli_effective_verified(
+    path: &Path,
+    peer_pubkey_hex: &str,
+) -> Result<bool, StoreError> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let provenance: Option<String> = conn
+        .query_row(
+            "SELECT provenance FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| StoreError::Backend(format!("read roster authority: {error}")))?;
+    let verified = match provenance.as_deref() {
+        None => false,
+        Some("local_verified") | Some("org_member") => true,
+        Some("local_pending")
+        | Some("local_revoked")
+        | Some("org_suspended")
+        | Some("org_dissolved")
+        | Some("org_tombstoned") => false,
+        Some(other) => {
+            return Err(StoreError::Backend(format!(
+                "unknown roster provenance '{other}'"
+            )))
+        }
+    };
+    Ok(verified)
+}
+
+pub fn roster_cli_commit_verified(path: &Path, peer_pubkey_hex: &str) -> Result<(), StoreError> {
+    let mut conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS roster (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            provenance TEXT NOT NULL,
+            roster_version INTEGER NOT NULL,
+            device_epoch INTEGER NOT NULL,
+            org TEXT NULL,
+            account TEXT NULL,
+            membership_epoch INTEGER NULL,
+            grant_ref TEXT NULL,
+            session_assertion_anchor_ms INTEGER NULL
+        )",
+    )
+    .map_err(|error| StoreError::Backend(format!("create roster table: {error}")))?;
+    let transaction = conn
+        .transaction()
+        .map_err(|error| StoreError::Backend(format!("begin roster transaction: {error}")))?;
+    let current: Option<i64> = transaction
+        .query_row(
+            "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| StoreError::Backend(format!("read roster version: {error}")))?;
+    let current = current.unwrap_or(0);
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Backend("roster_version overflow".to_string()))?;
+    transaction
+        .execute(
+            "INSERT INTO roster
+                (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                 org, account, membership_epoch, grant_ref, session_assertion_anchor_ms)
+             VALUES (?1, 'local_verified', ?2, 0, NULL, NULL, NULL, NULL, NULL)
+             ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                 provenance = 'local_verified', roster_version = excluded.roster_version",
+            rusqlite::params![peer_pubkey_hex, next],
+        )
+        .map_err(|error| StoreError::Backend(format!("write roster entry: {error}")))?;
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit roster entry: {error}")))
+}
+
 fn checked_nonnegative(value: i64, name: &str) -> rusqlite::Result<i64> {
     if value < 0 {
         return Err(counter_error(&format!("{name} is negative")));
@@ -3190,6 +3590,7 @@ pub enum FaultPoint {
     AfterLedgerAbandonRowsBeforeCounter,
     BeforeLedgerCommit,
     RdvAppendTombstone,
+    RosterCommit,
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
@@ -3268,6 +3669,7 @@ mod tests {
     use super::*;
     use crate::ledger::{LedgerReachability, LedgerRetention};
     use cortexkit_store::{open_sqlite, StorageBackend};
+    use fed_core::identity::DeviceKeypair;
     use std::sync::{Arc, Barrier};
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
@@ -5725,5 +6127,49 @@ mod tests {
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn roster_entries_round_trip_and_versions_are_monotone() {
+        let dir = temp_dir("roster-round-trip");
+        let descriptor = descriptor(&dir);
+        let store = FedStore::open(&descriptor).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let first = store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        assert_eq!(first.roster_version, 1);
+        assert!(first.effective_verified());
+        let second = store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Revoked, 0))
+            .unwrap();
+        assert_eq!(second.roster_version, 2);
+        assert!(!second.effective_verified());
+        assert_eq!(store.roster_entry(peer).unwrap(), Some(second.clone()));
+        assert_eq!(store.roster_entries().unwrap(), vec![(peer, second)]);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn profile_verified_migration_is_idempotent_and_only_mints_true_rows() {
+        let dir = temp_dir("roster-profile-migration");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let verified = DeviceKeypair::generate().unwrap().public();
+        let pending = DeviceKeypair::generate().unwrap().public();
+        assert!(store
+            .migrate_profile_verified(&[(verified, true), (pending, false)])
+            .unwrap());
+        assert!(!store
+            .migrate_profile_verified(&[(verified, true), (pending, true)])
+            .unwrap());
+        assert!(store
+            .roster_entry(verified)
+            .unwrap()
+            .unwrap()
+            .effective_verified());
+        assert!(store.roster_entry(pending).unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

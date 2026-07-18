@@ -23,10 +23,11 @@ use fed_module::rdv_control::{load_credential, spawn_control_client};
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
-    spawn_catalog_hub, HealthState, RendezvousHealth, Shared,
+    spawn_catalog_hub, HealthState, RendezvousHealth, RendezvousRuntime, Shared,
 };
 use fed_module::store::FedStore;
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
+use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
     Bindings, IdentityBinding, ManagementOperation, ManagementOperationKind, ModuleManifest,
@@ -74,6 +75,69 @@ async fn replay_tombstones_then_bind(
             .map_err(|error| format!("listen on {address}: {error}")),
         None => Ok(None),
     }
+}
+
+async fn replay_roster_then_bind(
+    store: &Arc<FedStore>,
+    runtime: &Arc<RendezvousRuntime>,
+    tombstones: &[LocalTombstoneRecord],
+    listen_addr: Option<&str>,
+) -> Result<Option<tokio::net::TcpListener>, String> {
+    let entries = store
+        .roster_entries()
+        .map_err(|error| format!("startup roster replay failed: {error}"))?;
+    for (pubkey, entry) in entries {
+        runtime.publish_roster_entry_startup(pubkey, entry);
+    }
+    replay_tombstones_then_bind(store, tombstones, listen_addr).await
+}
+
+fn migrate_profile_legacy_verified(
+    store: &FedStore,
+    raw: &str,
+    profile_path: &str,
+) -> Result<String, String> {
+    let mut document: Value = serde_json::from_str(raw)
+        .map_err(|error| format!("profile JSON parse during migration: {error}"))?;
+    let Some(peers) = document.get_mut("peers").and_then(Value::as_array_mut) else {
+        store
+            .migrate_profile_verified(&[])
+            .map_err(|error| format!("profile roster migration: {error}"))?;
+        return Ok(raw.to_string());
+    };
+    let mut legacy = Vec::new();
+    for peer in peers.iter() {
+        let object = peer.as_object().ok_or("profile peers must be objects")?;
+        if let Some(value) = object.get("verified") {
+            let verified = value
+                .as_bool()
+                .ok_or("profile peer `verified` must be a boolean for migration")?;
+            let public_key = object
+                .get("public_key_hex")
+                .and_then(Value::as_str)
+                .ok_or("profile peer public_key_hex is required for migration")?;
+            let public_key = fed_core::identity::PublicKey::from_hex(public_key)
+                .map_err(|error| format!("profile peer public key migration: {error}"))?;
+            legacy.push((public_key, verified));
+        }
+    }
+    let migrated = store
+        .migrate_profile_verified(&legacy)
+        .map_err(|error| format!("profile roster migration: {error}"))?;
+    if !migrated || legacy.is_empty() {
+        return Ok(raw.to_string());
+    }
+    for peer in peers {
+        if let Some(object) = peer.as_object_mut() {
+            object.remove("verified");
+        }
+    }
+    let cleaned = serde_json::to_string_pretty(&document)
+        .map_err(|error| format!("profile migration serialization: {error}"))?
+        + "\n";
+    std::fs::write(profile_path, cleaned.as_bytes())
+        .map_err(|error| format!("profile migration write '{profile_path}': {error}"))?;
+    Ok(cleaned)
 }
 
 fn main() -> ExitCode {
@@ -191,6 +255,7 @@ async fn run_module() -> Result<(), String> {
     let device_key_path = extract_device_key_path(&profile_raw)?;
     let keypair =
         Arc::new(DeviceKeypair::load(&device_key_path).map_err(|e| format!("device key: {e}"))?);
+    let profile_raw = migrate_profile_legacy_verified(&store, &profile_raw, &profile_path)?;
     let profile =
         Profile::parse(&profile_raw, keypair.public()).map_err(|e| format!("profile: {e}"))?;
     health.set_rendezvous(if profile.rendezvous.is_some() {
@@ -202,13 +267,6 @@ async fn run_module() -> Result<(), String> {
         Some(config) => load_credential(&config.device_token_path)?.tombstones,
         None => Vec::new(),
     };
-    // Credential replay is the crash-durability backstop for a tombstone whose
-    // prior append failed. The socket is not bound and peer runtimes do not
-    // exist until every replay row is durably present.
-    let listener =
-        replay_tombstones_then_bind(&store, &startup_tombstones, profile.listen_addr.as_deref())
-            .await?;
-
     let shutdown = CancellationToken::new();
     let (relay_control, relay_requests) = relay_control_channel();
     let relay_control = if profile.rendezvous.is_some() {
@@ -228,6 +286,7 @@ async fn run_module() -> Result<(), String> {
         connection_file: connection_file.clone(),
         own_module_id: module_id,
         store: Arc::clone(&store),
+        roster: fed_module::roster::RosterAuthority::new(),
         profile,
         relay_control,
         health: Arc::clone(&health),
@@ -238,10 +297,16 @@ async fn run_module() -> Result<(), String> {
     seed_catalog_hub(&shared).await?;
     let catalog_hub_supervisor = spawn_catalog_hub(Arc::clone(&shared));
 
-    // The WAN listener: the only non-loopback socket in the whole subc
-    // deployment (fed-wire invariant I1), started only when the profile
-    // provides a listen address.
+    // The roster replay is the authority barrier: every durable row is
+    // published into each in-memory admission before the WAN socket binds.
     let (runtimes, router, rendezvous_runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let listener = replay_roster_then_bind(
+        &store,
+        &rendezvous_runtime,
+        &startup_tombstones,
+        shared.profile.listen_addr.as_deref(),
+    )
+    .await?;
     let router = Arc::new(router);
     if let Some(listener) = listener {
         log::info!(
@@ -267,7 +332,7 @@ async fn run_module() -> Result<(), String> {
         Arc::clone(&rendezvous_runtime),
         relay_requests,
     );
-    let _rendezvous_runtime = rendezvous_runtime;
+    let roster_poller = rendezvous_runtime.spawn_roster_poller();
 
     // Two ways this process ends: the daemon closes the registration
     // connection (normal supervision), or the catalog poller finds the daemon
@@ -286,6 +351,7 @@ async fn run_module() -> Result<(), String> {
         }
     };
     shutdown.cancel();
+    let _ = roster_poller.await;
     let _ = catalog_hub_supervisor.await;
     result
 }

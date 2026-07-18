@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
-use fed_core::identity::DeviceKeypair;
+use fed_core::identity::{DeviceKeypair, PublicKey};
 use fed_core::profile::Profile;
 use fed_core::rdv::{
     parse_enroll_challenge_request, parse_enroll_request, prove_enroll_context,
@@ -56,6 +56,8 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     let b_key = temp.path.join("b.key");
     let a_profile = temp.path.join("a-profile.json");
     let b_profile = temp.path.join("b-profile.json");
+    let a_store = temp.path.join("a-store.db");
+    let b_store = temp.path.join("b-store.db");
 
     let (a_pub, a_fp) = keygen(&a_key);
     let (b_pub, _b_fp) = keygen(&b_key);
@@ -100,6 +102,8 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
         "box-a",
     ]);
     assert_eq!(code_a, code_b);
+    initialize_store(&a_store);
+    initialize_store(&b_store);
 
     let refused = run(&[
         "expose",
@@ -111,26 +115,36 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
         "stub",
         "--tool",
         "stub_echo",
+        "--store",
+        a_store.to_str().unwrap(),
     ]);
     assert_eq!(refused.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("unverified"));
 
-    let confirm_a = stdout(&[
-        "verify-code",
+    run_ok(&[
+        "pair",
         a_profile.to_str().unwrap(),
         "--peer",
         "box-b",
-        "--confirm",
+        "--window",
+        "600",
+        "--confirm-code",
+        &code_a,
+        "--store",
+        a_store.to_str().unwrap(),
     ]);
-    let confirm_b = stdout(&[
-        "verify-code",
+    run_ok(&[
+        "pair",
         b_profile.to_str().unwrap(),
         "--peer",
         "box-a",
-        "--confirm",
+        "--window",
+        "600",
+        "--confirm-code",
+        &code_b,
+        "--store",
+        b_store.to_str().unwrap(),
     ]);
-    assert_eq!(confirm_a, code_a);
-    assert_eq!(confirm_b, code_b);
 
     run_ok(&[
         "expose",
@@ -142,6 +156,8 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
         "stub",
         "--tool",
         "stub_echo",
+        "--store",
+        a_store.to_str().unwrap(),
     ]);
     run_ok(&[
         "expose",
@@ -153,17 +169,17 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
         "stub",
         "--tool",
         "stub_echo",
+        "--store",
+        b_store.to_str().unwrap(),
     ]);
 
     let a_profile = load_profile(&a_profile);
     let a_peer = &a_profile.peers[0];
-    assert!(a_peer.verified);
-    assert!(a_peer.exposes_tool("stub", "stub_echo"));
+    assert!(a_peer.exposes_tool("stub", "stub_echo", true));
 
     let b_profile = load_profile(&b_profile);
     let b_peer = &b_profile.peers[0];
-    assert!(b_peer.verified);
-    assert!(b_peer.exposes_tool("stub", "stub_echo"));
+    assert!(b_peer.exposes_tool("stub", "stub_echo", true));
 }
 
 #[test]
@@ -240,9 +256,14 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
         "--store",
         store_path.to_str().unwrap(),
     ]);
-    assert!(confirmed.contains("restart the federation daemon to load verified:true"));
+    assert!(confirmed.contains("paired peer"));
     assert!(!pairing_window_open(&store_path, &peer_pub));
-    assert!(load_profile(&profile_path).peers[0].verified);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    assert!(store
+        .roster_entry(PublicKey::from_hex(&peer_pub).unwrap())
+        .unwrap()
+        .unwrap()
+        .effective_verified());
 }
 
 #[test]

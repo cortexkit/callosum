@@ -157,8 +157,13 @@ pub struct LocalTool {
 /// Only surfaces in the peer's allowlist appear. Modules with zero exposed
 /// tools AND zero exposed operations are absent entirely. `management` is
 /// omitted when the peer did not advertise `mgmt-v1`.
-pub fn build_snapshot(local: &[LocalModule], peer: &Peer, peer_mgmt_v1: bool) -> Value {
-    let exposed_modules = peer.exposed_modules();
+pub fn build_snapshot(
+    local: &[LocalModule],
+    peer: &Peer,
+    verified: bool,
+    peer_mgmt_v1: bool,
+) -> Value {
+    let exposed_modules = peer.exposed_modules(verified);
     let mut modules = Vec::new();
     for module in local {
         if !exposed_modules.contains(module.module_id.as_str()) {
@@ -168,7 +173,7 @@ pub fn build_snapshot(local: &[LocalModule], peer: &Peer, peer_mgmt_v1: bool) ->
         let tools: Vec<Value> = module
             .tools
             .iter()
-            .filter(|tool| peer.exposes_tool(&module.module_id, &tool.name))
+            .filter(|tool| peer.exposes_tool(&module.module_id, &tool.name, verified))
             .map(|tool| {
                 let mut obj = Map::new();
                 obj.insert("name".into(), Value::String(tool.name.clone()));
@@ -189,7 +194,7 @@ pub fn build_snapshot(local: &[LocalModule], peer: &Peer, peer_mgmt_v1: bool) ->
                 let operations: Vec<Value> = surface
                     .operations
                     .iter()
-                    .filter(|op| peer.exposes_operation(&module.module_id, &op.name))
+                    .filter(|op| peer.exposes_operation(&module.module_id, &op.name, verified))
                     .map(|op| {
                         json!({
                             "name": op.name,
@@ -470,7 +475,6 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
-                   "verified": true,
                    "expose": [ {} ],
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
@@ -546,7 +550,7 @@ mod tests {
     #[test]
     fn snapshot_contains_only_exposed_tools_and_modules() {
         let peer = peer_with_expose(&[r#"{ "module": "stub", "tool": "stub_echo" }"#]);
-        let snapshot = build_snapshot(&local_catalog(), &peer, true);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true, true);
 
         let modules = snapshot["modules"].as_array().unwrap();
         // aft has no exposed tools and no management exposure → absent entirely.
@@ -563,7 +567,7 @@ mod tests {
     #[test]
     fn deny_all_peer_gets_empty_snapshot() {
         let peer = peer_with_expose(&[]);
-        let snapshot = build_snapshot(&local_catalog(), &peer, true);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true, true);
         assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
     }
 
@@ -578,8 +582,7 @@ mod tests {
                 {{
                   "name": "p",
                   "public_key_hex": "{peer_hex}",
-                  "verified": false,
-                  "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                   "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }}
                 }}
               ]
@@ -588,8 +591,8 @@ mod tests {
 
         let mut profile = Profile::parse(&json, own).unwrap();
         let peer = profile.peers.remove(0);
-        let snapshot = build_snapshot(&local_catalog(), &peer, true);
-        assert!(peer.exposed_modules().is_empty());
+        let snapshot = build_snapshot(&local_catalog(), &peer, false, true);
+        assert!(peer.exposed_modules(false).is_empty());
         assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
     }
 
@@ -600,13 +603,13 @@ mod tests {
             r#"{ "module": "quota", "operation": "usage.get" }"#,
         ]);
 
-        let without_mgmt = build_snapshot(&local_catalog(), &peer, false);
+        let without_mgmt = build_snapshot(&local_catalog(), &peer, true, false);
         let without_mgmt_modules = without_mgmt["modules"].as_array().unwrap();
         assert_eq!(without_mgmt_modules.len(), 1);
         assert_eq!(without_mgmt_modules[0]["module_id"], "stub");
         assert!(without_mgmt_modules[0].get("management").is_none());
 
-        let with_mgmt = build_snapshot(&local_catalog(), &peer, true);
+        let with_mgmt = build_snapshot(&local_catalog(), &peer, true, true);
         let modules = with_mgmt["modules"].as_array().unwrap();
         assert_eq!(modules.len(), 2);
         assert_eq!(modules[0]["module_id"], "stub");
@@ -630,7 +633,7 @@ mod tests {
             r#"{ "module": "aft", "tool": "read" }"#,
             r#"{ "module": "quota", "operation": "usage.get" }"#,
         ]);
-        let snapshot = build_snapshot(&local_catalog(), &peer, true);
+        let snapshot = build_snapshot(&local_catalog(), &peer, true, true);
         let body = serde_json::to_vec(&snapshot).unwrap();
 
         let translated = translate_snapshot(&body).expect("own snapshot translates");
