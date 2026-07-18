@@ -4087,6 +4087,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn membership_drain_waits_for_ledger_terminal_without_force_cancel() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::slow(
+            DispatchOutcome::Response(br"{}".to_vec()),
+            Duration::from_millis(50),
+        ));
+        let (store, dir) = temp_store("membership-drain-terminal");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let effect = effect(1);
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        fwd.drain_until(Instant::now() + Duration::from_secs(1))
+            .await;
+        let terminal = rx.recv().await.expect("drain must emit a terminal");
+        assert_eq!(terminal.kind, "response");
+        assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(fwd.in_flight().await, 0);
+        let row = store.ledger_lookup("fp", &effect).unwrap();
+        assert!(matches!(row, LedgerAnswer::Recorded { .. }), "row: {row:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn cancel_aborts_in_flight_dispatch() {
         let profile = test_peer();
         let peer = &profile.peers[0];

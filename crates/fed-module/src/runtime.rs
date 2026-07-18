@@ -14054,4 +14054,228 @@ mod tests {
         parked.abort();
         harness.cleanup();
     }
+
+    fn test_org_member_entry(epoch: u64, anchor_ms: u64) -> RosterEntry {
+        RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 1,
+            device_epoch: 0,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(epoch),
+            grant_ref: Some(format!("grant-{epoch}")),
+            session_assertion_anchor_ms: Some(anchor_ms),
+            resync_required: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_initiation_refuses_suspended_peer_before_socket_open() {
+        let admission = PeerAdmission::new();
+        admission.publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+        admission.publish_roster_downgrade(RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+            ..test_org_member_entry(1, unix_now_ms())
+        });
+        let candidate = DirectCandidate {
+            kind: DirectCandidateKind::StaticProfile,
+            provenance: None,
+            addr: Some("127.0.0.1:1".into()),
+            source: CandidateSource::StaticProfile,
+        };
+        let result = ConnectionManager::dial_candidates_with(
+            Arc::new(DeviceKeypair::generate().unwrap()),
+            DeviceKeypair::generate().unwrap().public(),
+            "suspended".into(),
+            &[candidate],
+            None,
+            admission,
+        )
+        .await;
+        assert!(result.is_none(), "suspended dial must not open a socket");
+    }
+
+    #[tokio::test]
+    async fn stale_org_assertion_refuses_new_session_at_boundary_six() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness.admission.state.lock().unwrap().session_generation;
+        harness
+            .admission
+            .publish_roster_entry(test_org_member_entry(1, 10));
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(!harness.admission.final_install(
+            generation,
+            &harness.link_handle,
+            &budget,
+            DEFAULT_MAX_IN_FLIGHT as usize,
+        ));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn final_install_rechecks_suspended_membership_under_authority_lock() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let generation = harness.admission.state.lock().unwrap().session_generation;
+        harness.admission.publish_roster_downgrade(RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+            ..test_org_member_entry(1, unix_now_ms())
+        });
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(!harness.admission.final_install(
+            generation,
+            &harness.link_handle,
+            &budget,
+            DEFAULT_MAX_IN_FLIGHT as usize,
+        ));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn dormant_promotion_rechecks_suspended_membership_before_prepare() {
+        let (root, shared) = catalog_test_shared("dormant-suspended-boundary", Vec::new());
+        let mut manager = registry_test_manager(Arc::clone(&shared));
+        manager
+            .runtime
+            .admission
+            .publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+        manager
+            .runtime
+            .admission
+            .publish_roster_downgrade(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                ..test_org_member_entry(1, unix_now_ms())
+            });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let demand_gate = manager.link.enter_dormant(deadline, 1);
+        let dormant = DormantPeerState {
+            since: Instant::now(),
+            deadline,
+            negotiated: NegotiatedSession {
+                version: 1,
+                peer_max_body_bytes: 1024,
+                peer_max_in_flight: 1,
+                peer_keepalive_interval_ms: 1000,
+                peer_incarnation: INC_B.into(),
+                peer_ledger_epoch: "1".into(),
+                peer_features: vec![FEATURE_EFFECTS_V1.into()],
+                peer_connection_attempt_id: None,
+            },
+            demand_gate,
+        };
+        let transition = manager.run_dormant_turn(dormant).await;
+        assert!(matches!(transition, DormantTransition::Remain(_)));
+        assert!(manager.runtime.admission.membership_refused());
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn relay_redemption_gate_refuses_ticket_after_suspension() {
+        let (root, shared) = catalog_test_shared("relay-suspended-boundary", Vec::new());
+        let manager = registry_test_manager(Arc::clone(&shared));
+        manager
+            .runtime
+            .admission
+            .publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+        manager
+            .runtime
+            .admission
+            .publish_roster_downgrade(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                ..test_org_member_entry(1, unix_now_ms())
+            });
+        assert!(!manager.runtime.admission.new_session_allowed());
+        // admit_prepared's redemption check uses this authority predicate;
+        // a pre-suspension ticket therefore cannot reach relay websocket setup.
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn grace_sweep_drains_expired_org_grant_but_keeps_fresh_anchor() {
+        let (root, shared) = catalog_test_shared("grace-sweep", Vec::new());
+        let runtime = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let expired = DeviceKeypair::generate().unwrap().public();
+        let fresh = DeviceKeypair::generate().unwrap().public();
+        shared
+            .store
+            .roster_commit(expired, test_org_member_entry(1, 10))
+            .unwrap();
+        shared
+            .store
+            .roster_commit(fresh, test_org_member_entry(1, unix_now_ms()))
+            .unwrap();
+        runtime
+            .sweep_assertion_grace(
+                10 + fed_core::rdv::ASSERTION_TTL_MS + fed_core::rdv::ASSERTION_GRACE_MS + 1,
+            )
+            .await;
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(expired)
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        ));
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(fresh)
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        ));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn suspended_member_reentry_restores_same_pubkey_and_reach() {
+        let (root, shared) = catalog_test_shared("suspended-reentry", Vec::new());
+        let runtime = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 1,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert_eq!(
+            runtime
+                .ingest_org_grant(
+                    peer,
+                    "org".into(),
+                    "account".into(),
+                    2,
+                    "grant-2".into(),
+                    unix_now_ms(),
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(shared.roster.effective_verified(peer));
+        assert_eq!(
+            shared.store.roster_entry(peer).unwrap().unwrap().provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
 }
