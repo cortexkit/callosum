@@ -127,6 +127,42 @@ impl RosterAuthority {
 mod tests {
     use std::path::Path;
 
+    use super::*;
+
+    /// The complete truth table for the one authority every consumer routes
+    /// through. OrgGrant states are unminted until ingestion lands, but the
+    /// table must be pinned now: a wrong arm here silently re-trusts a
+    /// suspended, dissolved, or tombstoned peer at every consumer at once.
+    #[test]
+    fn effective_verified_truth_table_is_exact() {
+        let cases = [
+            (Provenance::Local(LocalTrust::Pending), false),
+            (Provenance::Local(LocalTrust::Verified), true),
+            (Provenance::Local(LocalTrust::Revoked), false),
+            (Provenance::OrgGrant(OrgMembership::Member), true),
+            (Provenance::OrgGrant(OrgMembership::Suspended), false),
+            (Provenance::OrgGrant(OrgMembership::Dissolved), false),
+            (Provenance::OrgGrant(OrgMembership::Tombstoned), false),
+        ];
+        for (provenance, expected) in cases {
+            let entry = RosterEntry {
+                provenance,
+                roster_version: 1,
+                device_epoch: 0,
+                org: None,
+                account: None,
+                membership_epoch: None,
+                grant_ref: None,
+                session_assertion_anchor_ms: None,
+            };
+            assert_eq!(
+                entry.effective_verified(),
+                expected,
+                "effective_verified({provenance:?})"
+            );
+        }
+    }
+
     fn visit(path: &Path, violations: &mut Vec<String>) {
         let metadata = std::fs::metadata(path).expect("source tree metadata");
         if metadata.is_dir() {
