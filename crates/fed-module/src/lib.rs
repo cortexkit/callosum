@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admission;
 pub mod cli;
 pub mod forwarder;
 pub mod ledger;
@@ -15,3 +16,12 @@ pub mod roster;
 pub mod runtime;
 pub mod store;
 pub mod subc;
+
+pub use admission::{
+    admission_facts_depth, admission_facts_size, assert_admission_facts_budget,
+    maximal_member_admission_facts, member_admission_facts, service_admission_facts,
+    verify_org_transport_binding, A4AdmissionInputs, AccountJwksVerifier, EnrolledServicePubkey,
+    JwtVerificationError, OrgBindingRefusal, OrgTransportAdmission, OrgTransportBindingInputs,
+    OrgTransportGate, OrgTransportInputs, ServiceJwtClaims, ServicePubkeyLookup,
+    ServicePubkeyLookupError, ServiceTransportBinding,
+};

@@ -487,6 +487,7 @@ dependencies = [
  "base64",
  "cortexkit-store",
  "cortexkit-store-types",
+ "ed25519-dalek",
  "env_logger",
  "fed-core",
  "futures-util",

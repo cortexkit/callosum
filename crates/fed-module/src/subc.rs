@@ -15,7 +15,7 @@ use fed_core::catalog::{
     LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency, WireExecutionMode,
     WireOpKind,
 };
-use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, RouteHandle, SubcConsumer};
 use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
 use subc_protocol::{
     manifest::{Concurrency, ExecutionMode, ManagementOperationKind, ProviderRole},
@@ -27,6 +27,7 @@ use tokio::{net::TcpStream, sync::Mutex, time::timeout};
 use crate::forwarder::{CallSurfaceKind, DispatchOutcome, LocalDispatch};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+pub const ADMISSION_FACTS_RELAY_CAPABILITY: &str = "admission_facts_relay_v1";
 
 /// Dedicated control connection for `catalog.list`.
 ///
@@ -230,6 +231,70 @@ impl CatalogClient {
             .map_err(|e| CatalogClientError::Connect(e.to_string()))?;
         Ok(stream)
     }
+
+    /// Refuse org-member reach unless this daemon advertises the semantic
+    /// guarantee that it relays admission facts instead of silently stripping
+    /// the additive route.open field.
+    pub async fn ensure_admission_facts_relay(&self) -> Result<(), CatalogClientError> {
+        let mut stream = self.connect().await?;
+        let corr = next_nonzero_corr(&self.next_corr);
+        let body = serde_json::to_vec(&ClientControlRequest::ServerDescribe {})
+            .expect("server.describe serialization cannot fail");
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            corr,
+            body,
+        )
+        .expect("server.describe frame build cannot fail");
+        timeout(CONTROL_TIMEOUT, async {
+            write_frame(&mut stream, &frame).await.map_err(io_err)?;
+            loop {
+                let frame = read_frame(&mut stream)
+                    .await
+                    .map_err(io_err)?
+                    .ok_or(CatalogClientError::ConnectionClosed)?;
+                if frame.header.channel == 0
+                    && frame.header.corr == corr
+                    && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+                {
+                    return Ok(frame);
+                }
+            }
+        })
+        .await
+        .map_err(|_| CatalogClientError::Timeout)?
+        .and_then(|frame| {
+            if frame.header.ty == FrameType::Error {
+                return Err(CatalogClientError::Rejected(
+                    String::from_utf8_lossy(&frame.body).into_owned(),
+                ));
+            }
+            let response: ClientControlResponse =
+                serde_json::from_slice(&frame.body).map_err(|e| {
+                    CatalogClientError::Rejected(format!(
+                        "undecodable server.describe response: {e}"
+                    ))
+                })?;
+            let ClientControlResponse::ServerDescribe { capabilities, .. } = response else {
+                return Err(CatalogClientError::Rejected(
+                    "server.describe answered with a different op".to_string(),
+                ));
+            };
+            if capabilities
+                .iter()
+                .any(|capability| capability == ADMISSION_FACTS_RELAY_CAPABILITY)
+            {
+                Ok(())
+            } else {
+                Err(CatalogClientError::MissingCapability(
+                    ADMISSION_FACTS_RELAY_CAPABILITY.to_string(),
+                ))
+            }
+        })
+    }
 }
 
 /// Mint a channel-0 correlation while skipping its reserved zero value.
@@ -255,6 +320,7 @@ pub enum CatalogClientError {
     Timeout,
     ConnectionClosed,
     Rejected(String),
+    MissingCapability(String),
 }
 
 impl std::fmt::Display for CatalogClientError {
@@ -266,6 +332,9 @@ impl std::fmt::Display for CatalogClientError {
             Self::Timeout => f.write_str("catalog.list timed out"),
             Self::ConnectionClosed => f.write_str("catalog connection closed"),
             Self::Rejected(e) => write!(f, "catalog.list rejected: {e}"),
+            Self::MissingCapability(capability) => {
+                write!(f, "daemon lacks required capability: {capability}")
+            }
         }
     }
 }
@@ -401,6 +470,30 @@ pub struct ConsumerDispatchShared {
 }
 
 impl ConsumerDispatchShared {
+    /// Open an admitted org route through the SDK's unmanaged one-shot API.
+    ///
+    /// This deliberately has no cache or retry wrapper: if the route drops,
+    /// the caller must repeat admission and supply a fresh package.
+    pub async fn open_route_with_admission_facts(
+        &self,
+        target: RouteTarget,
+        identity: BindIdentity,
+        facts: serde_json::Value,
+    ) -> Result<RouteHandle, CallError> {
+        #[cfg(test)]
+        let Some(consumer) = self.consumer.as_ref() else {
+            return Err(CallError::NotSent(Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "test consumer is disconnected",
+            ))));
+        };
+        #[cfg(not(test))]
+        let consumer = &self.consumer;
+        consumer
+            .open_route_with_admission_facts(target, identity, facts)
+            .await
+    }
+
     pub async fn connect(
         connection_file_path: &Path,
     ) -> Result<Arc<Self>, subc_client_rs::ConsumerError> {
@@ -435,6 +528,18 @@ impl ConsumerDispatchShared {
 impl PeerDispatch {
     pub fn new(inner: Arc<ConsumerDispatchShared>, identity: BindIdentity) -> Self {
         Self { inner, identity }
+    }
+
+    /// Bind one admitted route. The returned handle is permanently tied to the
+    /// current subc connection and is never put through the managed cache.
+    pub async fn open_route_with_admission_facts(
+        &self,
+        target: RouteTarget,
+        facts: serde_json::Value,
+    ) -> Result<RouteHandle, CallError> {
+        self.inner
+            .open_route_with_admission_facts(target, self.identity.clone(), facts)
+            .await
     }
 }
 
