@@ -6838,6 +6838,82 @@ mod tests {
     }
 
     #[test]
+    fn compaction_partial_restart_preserves_watermark_and_digest_identity() {
+        let dir = temp_dir("send-log-compaction-restart");
+        let desc = descriptor(&dir);
+        let bodies = [b"first-body".as_slice(), b"second-body", b"third-body"];
+        let effects = {
+            let store = FedStore::open(&desc).unwrap();
+            let effects = [1_u64, 2, 3].map(|seq| intent_effect(&store, seq));
+            for (effect, body) in effects.iter().zip(bodies) {
+                store.send_log_settle(effect, "response", body).unwrap();
+                store
+                    .age_send_log_settlement_for_test(effect, BODY_RETENTION_FLOOR_MS + 1)
+                    .unwrap();
+            }
+            assert_eq!(
+                store
+                    .send_log_compact("peer-digest", "peer-epoch", 1)
+                    .unwrap()
+                    .rows,
+                1,
+                "a bounded first batch simulates a crash during a longer compaction"
+            );
+            effects
+        };
+
+        let reopened = FedStore::open(&desc).unwrap();
+        let first = reopened.send_log_get(&effects[0]).unwrap().unwrap();
+        assert!(first.body_compacted);
+        assert!(first.outcome_body.is_none());
+        assert_eq!(first.body_digest.as_ref().map(Vec::len), Some(32));
+        for effect in &effects[1..] {
+            let row = reopened.send_log_get(effect).unwrap().unwrap();
+            assert!(
+                !row.body_compacted,
+                "only the durable first batch was marked"
+            );
+            assert!(row.outcome_body.is_some());
+        }
+        assert_eq!(
+            reopened.send_log_settled_watermark("peer-digest").unwrap(),
+            Some(effects[2].clone()),
+            "reopen keeps the settled anchor identity even after partial compaction"
+        );
+        assert!(matches!(
+            reopened
+                .send_log_settle(&effects[0], "response", bodies[0])
+                .unwrap(),
+            SettlementTransition::AlreadyTerminal(_)
+        ));
+        assert_eq!(
+            reopened
+                .send_log_compact("peer-digest", "peer-epoch", 8)
+                .unwrap()
+                .rows,
+            2
+        );
+        drop(reopened);
+
+        let reopened_again = FedStore::open(&desc).unwrap();
+        for effect in &effects {
+            let row = reopened_again.send_log_get(effect).unwrap().unwrap();
+            assert_eq!(row.state, "recorded");
+            assert!(row.body_compacted);
+            assert!(row.outcome_body.is_none());
+            assert_eq!(row.body_digest.as_ref().map(Vec::len), Some(32));
+        }
+        assert_eq!(
+            reopened_again
+                .send_log_settled_watermark("peer-digest")
+                .unwrap(),
+            Some(effects[2].clone())
+        );
+        drop(reopened_again);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn v15_migration_adds_body_columns_with_safe_defaults() {
         let dir = temp_dir("send-log-v15-migration");
         let desc = descriptor(&dir);
@@ -6886,6 +6962,58 @@ mod tests {
         assert_eq!(compacted, 0);
         assert!(digest.is_none());
         drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn v15_migration_runner_rolls_back_both_body_columns_on_failure() {
+        let dir = temp_dir("send-log-v15-migration-atomic");
+        let desc = descriptor(&dir);
+        let legacy = open_sqlite(&desc).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..14]).unwrap();
+
+        let broken_v15 = [Migration {
+            version: 15,
+            statements: "
+                ALTER TABLE send_log ADD COLUMN body_compacted INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE send_log ADD COLUMN body_digest BLOB;
+                this is intentionally invalid SQL;
+            ",
+        }];
+        assert!(
+            legacy.migrate("fed", &broken_v15).is_err(),
+            "the test migration must fail after attempting both v15 ALTERs"
+        );
+        let columns = legacy
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("PRAGMA table_info(send_log)")?;
+                let columns = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(columns)
+            })
+            .unwrap();
+        assert!(
+            !columns.iter().any(|column| column == "body_compacted")
+                && !columns.iter().any(|column| column == "body_digest"),
+            "a failed v15 migration must leave neither body column behind"
+        );
+
+        legacy.migrate("fed", &MIGRATIONS[14..]).unwrap();
+        let columns = legacy
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("PRAGMA table_info(send_log)")?;
+                let columns = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(columns)
+            })
+            .unwrap();
+        assert!(
+            columns.iter().any(|column| column == "body_compacted")
+                && columns.iter().any(|column| column == "body_digest"),
+            "a successful v15 migration must install both body columns together"
+        );
+        drop(legacy);
         std::fs::remove_dir_all(dir).ok();
     }
 }

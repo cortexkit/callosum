@@ -984,6 +984,27 @@ mod tests {
             CallFrameKind::Response,
             b"recorded"
         ));
+        harness
+            .store
+            .age_send_log_settlement_for_test(&sentinel, crate::store::BODY_RETENTION_FLOOR_MS + 1)
+            .unwrap();
+        assert_eq!(
+            harness
+                .store
+                .send_log_compact(&harness.peer_fp, "peer-ledger-epoch", 1)
+                .unwrap()
+                .rows,
+            1
+        );
+        assert!(
+            harness
+                .store
+                .send_log_get(&sentinel)
+                .unwrap()
+                .unwrap()
+                .body_compacted,
+            "the highest same-epoch sentinel may lose its body without losing identity"
+        );
         let recovery = harness.spawn_recovery();
         assert_eq!(harness.next_status_query().await, sentinel);
         harness

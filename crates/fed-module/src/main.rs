@@ -25,7 +25,7 @@ use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
     spawn_catalog_hub, HealthState, RendezvousHealth, RendezvousRuntime, Shared,
 };
-use fed_module::store::FedStore;
+use fed_module::store::{FedStore, SendLogRow};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
@@ -431,14 +431,42 @@ fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
     };
 
     let response = match store.send_log_get(&effect) {
-        Ok(None) => serde_json::json!({ "status": "not_sent" }),
-        Ok(Some(row)) => match row.state.as_str() {
+        Ok(row) => local_effect_status_response(row),
+        Err(e) => {
+            log::error!("fed.effect_status send-log lookup failed: {e}");
+            return HandlerOutcome::Error {
+                code: "fed_internal".to_string(),
+                message: "send-log lookup failed".to_string(),
+            };
+        }
+    };
+
+    HandlerOutcome::Response(
+        serde_json::to_vec(&response)
+            .expect("fed.effect_status response serialization cannot fail"),
+    )
+}
+
+/// Map the durable origin send-log state to the local management response.
+///
+/// `body_compacted` is a durable classification, not a property of the body:
+/// recorded terminal bodies may be absent before compaction.
+fn local_effect_status_response(row: Option<SendLogRow>) -> serde_json::Value {
+    match row {
+        None => serde_json::json!({ "status": "not_sent" }),
+        Some(row) => match row.state.as_str() {
             "intent" | "sent" => serde_json::json!({ "status": "unknown" }),
             "recorded" => {
                 let mut obj = serde_json::Map::new();
                 obj.insert(
                     "status".into(),
                     serde_json::Value::String("recorded".into()),
+                );
+                // This must come from the stored column, never from outcome_body
+                // absence: an uncompacted recorded row may legitimately have no body.
+                obj.insert(
+                    "body_compacted".into(),
+                    serde_json::Value::Bool(row.body_compacted),
                 );
                 if let Some(kind) = row.outcome_kind {
                     obj.insert("outcome_kind".into(), serde_json::Value::String(kind));
@@ -458,19 +486,7 @@ fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
             "not_sent" | "ambiguous" => serde_json::json!({ "status": row.state }),
             _ => serde_json::json!({ "status": "unknown" }),
         },
-        Err(e) => {
-            log::error!("fed.effect_status send-log lookup failed: {e}");
-            return HandlerOutcome::Error {
-                code: "fed_internal".to_string(),
-                message: "send-log lookup failed".to_string(),
-            };
-        }
-    };
-
-    HandlerOutcome::Response(
-        serde_json::to_vec(&response)
-            .expect("fed.effect_status response serialization cannot fail"),
-    )
+    }
 }
 
 fn parse_local_effect_status_request(body: &[u8]) -> Result<EffectRef, String> {
@@ -681,6 +697,7 @@ mod tests {
             response_value(handle_local_effect_status(&store, &request(&recorded))),
             json!({
                 "status": "recorded",
+                "body_compacted": false,
                 "outcome_kind": "response",
                 "outcome": { "ok": true },
             })
@@ -732,6 +749,46 @@ mod tests {
     }
 
     #[test]
+    fn local_effect_status_reads_compaction_from_the_durable_marker() {
+        let recorded_without_a_body = |body_compacted| SendLogRow {
+            incarnation: "origin-incarnation".to_string(),
+            seq: 7,
+            peer_fp: "peer".to_string(),
+            peer_incarnation: Some("peer-incarnation".to_string()),
+            peer_ledger_epoch: Some("peer-epoch".to_string()),
+            state: "recorded".to_string(),
+            module: "remote".to_string(),
+            name: "mutate".to_string(),
+            mutating: true,
+            outcome_kind: Some("response".to_string()),
+            outcome_body: None,
+            created_ms: 1,
+            settled_ms: Some(2),
+            body_compacted,
+            body_digest: Some(vec![0; 32]),
+        };
+
+        assert_eq!(
+            local_effect_status_response(Some(recorded_without_a_body(false))),
+            json!({
+                "status": "recorded",
+                "body_compacted": false,
+                "outcome_kind": "response",
+            }),
+            "a NULL body alone must not synthesize not_sent or compaction"
+        );
+        assert_eq!(
+            local_effect_status_response(Some(recorded_without_a_body(true))),
+            json!({
+                "status": "recorded",
+                "body_compacted": true,
+                "outcome_kind": "response",
+            }),
+            "a durable compacted marker keeps the recorded classification"
+        );
+    }
+
+    #[test]
     fn local_effect_status_omits_large_recorded_bodies() {
         let dir = temp_dir("local-effect-status-large");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -756,6 +813,7 @@ mod tests {
             response_value(handle_local_effect_status(&store, &request(&effect))),
             json!({
                 "status": "recorded",
+                "body_compacted": false,
                 "outcome_kind": "response",
             })
         );

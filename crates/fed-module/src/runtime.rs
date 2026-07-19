@@ -9790,6 +9790,32 @@ mod tests {
             }
         }
 
+        /// Wait for the keepalive that publishes one specific settled watermark.
+        ///
+        /// A bodyless keepalive may already be buffered from before the terminal
+        /// was durably settled. It cannot carry the new watermark, so consume it
+        /// and wait for the following publication instead of depending on task
+        /// scheduling to make the first queued keepalive the right one.
+        async fn wait_for_peer_watermark(&mut self, expected: &EffectRef, within: Duration) {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = self.next_peer_frame(remaining).await;
+                match frame.header {
+                    FedHeader::Keepalive {
+                        confirmed_watermark: Some(watermark),
+                    } if watermark == *expected => return,
+                    FedHeader::Keepalive {
+                        confirmed_watermark: None,
+                    } => continue,
+                    other => panic!(
+                        "expected keepalive publishing {}:{}, got {other:?}",
+                        expected.incarnation, expected.seq
+                    ),
+                }
+            }
+        }
+
         async fn no_peer_frame_for(&mut self, duration: Duration) -> bool {
             if !self.peer_pending.is_empty() {
                 return false;
@@ -14268,13 +14294,9 @@ mod tests {
         );
         assert!(origin.admission.obligations_clear());
 
-        let keepalive = origin.next_peer_frame(Duration::from_secs(2)).await;
-        assert_eq!(
-            keepalive.header,
-            FedHeader::Keepalive {
-                confirmed_watermark: Some(effect)
-            }
-        );
+        origin
+            .wait_for_peer_watermark(&effect, Duration::from_secs(2))
+            .await;
         forwarder.shutdown();
         drop(retention);
         drop(forwarder);
@@ -14449,13 +14471,9 @@ mod tests {
         assert_eq!(row.outcome_kind.as_deref(), Some("response"));
         assert_eq!(row.outcome_body.as_deref(), Some(&b"mutated"[..]));
 
-        let keepalive = harness.next_peer_frame(Duration::from_secs(2)).await;
-        assert_eq!(
-            keepalive.header,
-            FedHeader::Keepalive {
-                confirmed_watermark: Some(effect)
-            }
-        );
+        harness
+            .wait_for_peer_watermark(&effect, Duration::from_secs(2))
+            .await;
         harness.cleanup();
     }
 
@@ -15016,6 +15034,135 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    /// Mutation-test coverage for origin send-log compaction:
+    /// - sentinel/watermark row retention: `send_log_compaction_nulls_bounded_old_bodies_and_preserves_row_identity`
+    /// - epoch quiescence: `compaction_fence_requires_epoch_specific_guard_quiescence`
+    /// - centralized mint fence: `compaction_fence_refuses_matching_and_null_epoch_mints`
+    /// - RAII fence clearing: `compaction_fence_raii_clears_on_drop_panic_and_poison`
+    /// - hard-cap admission, committing reservation, and drain recovery:
+    ///   `hard_capacity_pre_admission_refuses_over_cap_and_maps_to_fed_busy`,
+    ///   `hard_capacity_counts_committing_guards_converts_terminals_and_releases_compaction`, and
+    ///   `hard_capacity_drain_latch_has_deterministic_hysteresis_recovery`
+    /// - digest identity, lazy backfill, and corrupt-digest refusal:
+    ///   `send_log_settle_records_blake3_digest_and_is_idempotent_on_same_body`,
+    ///   `send_log_settle_lazy_backfills_null_digest_and_persists`, and
+    ///   `send_log_settle_refuses_compacted_row_with_bad_digest`
+    #[tokio::test]
+    async fn retained_recovery_owner_blocks_compaction_until_delivery() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let epoch = harness.negotiated.peer_ledger_epoch.clone();
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 90_000,
+        };
+        let body = b"retained-owner-body".to_vec();
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                &epoch,
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", &body)
+            .unwrap();
+        harness
+            .store
+            .age_send_log_settlement_for_test(&effect, crate::store::BODY_RETENTION_FLOOR_MS + 1)
+            .unwrap();
+        harness
+            .admission
+            .record_origin_terminal(&effect, body.len() as u64);
+
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let guard_id = {
+            let mut state = harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            PeerAdmission::mint_guard_locked(&mut state, generation, None, Some(epoch.clone()))
+                .expect("mint retained-owner guard")
+        };
+        let mut guard = MutationGuard {
+            authority: Arc::clone(&harness.admission),
+            id: guard_id,
+        };
+        guard.set_effect(effect.clone());
+        assert!(guard.commit_succeeded());
+        guard.handoff("exercise retained recovery ownership");
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        harness.outbound.lock().await.insert(
+            effect.clone(),
+            OutboundEffect {
+                peer_fp: harness.peer_fp.clone(),
+                reply: reply_tx,
+                mutating: true,
+            },
+        );
+        let owner = RecoveryOwner {
+            peer_fp: harness.peer_fp.clone(),
+            admission: Arc::clone(&harness.admission),
+            outbound: Arc::clone(&harness.outbound),
+        };
+        assert_eq!(owner.effects(), vec![effect.clone()]);
+        assert!(
+            !run_origin_compaction_pass(&harness.store, &harness.peer_fp, &harness.admission).await,
+            "a retained owner makes its epoch non-quiescent"
+        );
+        assert!(
+            !harness
+                .store
+                .send_log_get(&effect)
+                .unwrap()
+                .unwrap()
+                .body_compacted
+        );
+
+        owner
+            .deliver(
+                &effect,
+                RecoverySettlement::Recorded {
+                    kind: CallFrameKind::Response,
+                    body: body.clone(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            reply_rx.await,
+            Ok(OutboundReply::Recovery(RecoverySettlement::Recorded {
+                kind: CallFrameKind::Response,
+                body: delivered,
+            })) if delivered == body
+        ));
+        guard.accept_recovery_settlement();
+        assert!(
+            run_origin_compaction_pass(&harness.store, &harness.peer_fp, &harness.admission).await,
+            "delivery resolves the owner and permits compaction"
+        );
+        assert!(
+            harness
+                .store
+                .send_log_get(&effect)
+                .unwrap()
+                .unwrap()
+                .body_compacted
+        );
+        drop(guard);
+        harness.cleanup();
+    }
+
     #[test]
     fn compaction_fence_refuses_matching_and_null_epoch_mints() {
         let admission = PeerAdmission::new();
@@ -15412,39 +15559,54 @@ mod tests {
         guard.commit_failed();
     }
 
-    #[tokio::test]
-    async fn hard_capacity_reconstructs_unsettled_reservations_after_restart() {
-        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let effect = EffectRef {
-            incarnation: harness.store.incarnation().to_string(),
-            seq: 77_001,
+    #[test]
+    fn hard_capacity_reconstructs_unsettled_reservations_after_restart() {
+        let root = temp_dir("origin-capacity-restart");
+        let desc = descriptor(&root);
+        let peer_fp = "peer-restart";
+        let effect = {
+            let store = FedStore::open(&desc).unwrap();
+            let effect = EffectRef {
+                incarnation: store.incarnation().to_string(),
+                seq: 77_001,
+            };
+            store
+                .send_log_intent(
+                    peer_fp,
+                    "peer-incarnation",
+                    "peer-epoch",
+                    &effect,
+                    "mod",
+                    "op",
+                )
+                .unwrap();
+            effect
         };
-        harness
-            .store
-            .send_log_intent(
-                &harness.peer_fp,
-                "peer-incarnation",
-                &harness.negotiated.peer_ledger_epoch,
-                &effect,
-                "mod",
-                "op",
-            )
-            .unwrap();
-        harness
-            .admission
-            .configure_origin_send_log_capacity_for_test(100, 60, 60);
-        harness
-            .admission
-            .reconstruct_origin_send_log_capacity(&harness.store, &harness.peer_fp);
-        let mut state = harness.admission.state.lock().unwrap();
+
+        let reopened = FedStore::open(&desc).unwrap();
+        let admission = PeerAdmission::new();
+        admission.configure_origin_send_log_capacity_for_test(100, 60, 60);
+        assert!(
+            !admission.reconstruct_origin_send_log_capacity(&reopened, peer_fp),
+            "the restart rebuild succeeds without an unnecessary compaction wake"
+        );
+        let mut state = admission.state.lock().unwrap();
         assert_eq!(PeerAdmission::origin_send_log_usage_locked(&state), 60);
         assert_eq!(
-            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())),
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("peer-epoch".into())),
             Err(MutationAdmissionError::Busy),
             "an unsettled row reconstructed after restart remains a reservation"
         );
+        assert!(
+            state
+                .origin_send_log
+                .restarted_reservations
+                .contains_key(&effect),
+            "the durable intent row is the restart reservation source"
+        );
         drop(state);
-        harness.cleanup();
+        drop(reopened);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
