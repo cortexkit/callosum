@@ -2532,9 +2532,15 @@ struct PeerAdmissionState {
     providers: BTreeMap<u64, ProviderGeneration>,
     next_guard_id: u64,
     guards: BTreeMap<u64, GuardEntry>,
+    /// A per-peer set is sufficient because each PeerAdmission owns one peer.
+    /// A `None`-stamped mint matches every member and therefore fails closed.
+    compaction_active: HashSet<String>,
+    /// Epochs observed by live guards or compaction passes. This lets a NULL
+    /// guard's resolution recheck every epoch it could have blocked.
+    compaction_epochs: HashSet<String>,
     inbound_dispatches: usize,
-    /// Test-only: force `mint_guard_locked` to return Busy so the Result →
-    /// `fed_busy` path can be exercised before the compaction fence exists.
+    /// Test-only: force `mint_guard_locked` to return Busy independently of an
+    /// active compaction fence.
     #[cfg(test)]
     test_force_mint_busy: bool,
 }
@@ -2544,6 +2550,8 @@ struct PeerAdmissionState {
 pub(crate) struct PeerAdmission {
     state: StdMutex<PeerAdmissionState>,
     changed: Notify,
+    /// Coalesced wakeups for the per-peer origin body compactor.
+    compaction_quiescent: Notify,
     health: Option<(Arc<HealthState>, String)>,
 }
 
@@ -2568,11 +2576,14 @@ impl PeerAdmission {
                 providers: BTreeMap::new(),
                 next_guard_id: 1,
                 guards: BTreeMap::new(),
+                compaction_active: HashSet::new(),
+                compaction_epochs: HashSet::new(),
                 inbound_dispatches: 0,
                 #[cfg(test)]
                 test_force_mint_busy: false,
             }),
             changed: Notify::new(),
+            compaction_quiescent: Notify::new(),
             health: None,
         })
     }
@@ -3102,21 +3113,27 @@ impl PeerAdmission {
         })
     }
 
-    /// Central mint path for mutation guards. Every issuance path must go here
-    /// so the future compaction fence can refuse mints with `Busy` / `fed_busy`.
+    /// Central mint path for mutation guards. Every issuance path passes the
+    /// compaction fence so body reclamation can safely reject new obligations.
     fn mint_guard_locked(
         state: &mut PeerAdmissionState,
         generation: u64,
         provider_generation: Option<u64>,
         peer_ledger_epoch: Option<String>,
     ) -> Result<u64, MutationAdmissionError> {
-        // TODO: when compaction_active[(peer_fp, epoch)] is set for this
-        // peer_ledger_epoch, return Err(MutationAdmissionError::Busy) so
-        // begin_mutation surfaces retryable fed_busy. The compaction_active map
-        // and RAII fence are not implemented yet; the Result surface is wired now.
+        if state
+            .compaction_active
+            .iter()
+            .any(|active_epoch| guard_matches_epoch(peer_ledger_epoch.as_deref(), active_epoch))
+        {
+            return Err(MutationAdmissionError::Busy);
+        }
         #[cfg(test)]
         if state.test_force_mint_busy {
             return Err(MutationAdmissionError::Busy);
+        }
+        if let Some(epoch) = peer_ledger_epoch.as_deref() {
+            state.compaction_epochs.insert(epoch.to_string());
         }
         let id = state.next_guard_id;
         state.next_guard_id = state.next_guard_id.wrapping_add(1);
@@ -3148,6 +3165,67 @@ impl PeerAdmission {
         MutationGuard {
             authority: Arc::clone(self),
             id,
+        }
+    }
+
+    /// Whether guards matching one remote ledger epoch have no unsafe owner.
+    ///
+    /// This deliberately scans GuardEntry states rather than generation totals:
+    /// a connection generation and a remote ledger epoch are independent axes.
+    fn epoch_fully_quiescent_locked(state: &PeerAdmissionState, epoch: &str) -> bool {
+        !state.guards.values().any(|entry| {
+            guard_matches_epoch(entry.peer_ledger_epoch.as_deref(), epoch)
+                && matches!(
+                    entry.state,
+                    MutationGuardState::Committing
+                        | MutationGuardState::Armed
+                        | MutationGuardState::HandedOff
+                )
+        })
+    }
+
+    /// Record an epoch seen in durable work so NULL-stamped test/recovery guards
+    /// can trigger a recheck of every epoch they might have blocked.
+    fn observe_compaction_epoch(&self, epoch: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.compaction_epochs.insert(epoch.to_string());
+    }
+
+    /// Atomically prove an epoch quiescent and prevent a matching new guard from
+    /// being minted until the returned RAII fence is dropped.
+    fn try_begin_compaction(self: &Arc<Self>, epoch: &str) -> Option<CompactionFence> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.compaction_epochs.insert(epoch.to_string());
+        if state.compaction_active.contains(epoch)
+            || !Self::epoch_fully_quiescent_locked(&state, epoch)
+        {
+            return None;
+        }
+        state.compaction_active.insert(epoch.to_string());
+        Some(CompactionFence {
+            authority: Arc::clone(self),
+            epoch: epoch.to_string(),
+        })
+    }
+
+    /// Recheck only epochs affected by a completed obligation before waking the
+    /// compactor. Notify coalesces repeated transitions while a batch is running.
+    fn notify_compaction_if_quiescent_locked(
+        state: &PeerAdmissionState,
+        guard_epoch: Option<&str>,
+    ) -> bool {
+        match guard_epoch {
+            Some(epoch) => Self::epoch_fully_quiescent_locked(state, epoch),
+            None => state
+                .compaction_epochs
+                .iter()
+                .any(|epoch| Self::epoch_fully_quiescent_locked(state, epoch)),
         }
     }
 
@@ -3326,6 +3404,7 @@ impl PeerAdmission {
             return;
         };
         let generation = state.guards[&id].generation;
+        let guard_epoch = state.guards[&id].peer_ledger_epoch.clone();
         let local_live = {
             let entry = state.guards.get_mut(&id).unwrap();
             entry.state = MutationGuardState::Disarmed;
@@ -3338,8 +3417,13 @@ impl PeerAdmission {
             state.guards.remove(&id);
         }
         Self::retire_generations(&mut state);
+        let notify_compaction =
+            Self::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
         drop(state);
         self.changed.notify_waiters();
+        if notify_compaction {
+            self.compaction_quiescent.notify_one();
+        }
     }
 
     #[allow(dead_code)]
@@ -3450,6 +3534,25 @@ impl PeerAdmission {
     }
 }
 
+/// Clears an epoch's in-memory compaction fence on every completion path.
+struct CompactionFence {
+    authority: Arc<PeerAdmission>,
+    epoch: String,
+}
+
+impl Drop for CompactionFence {
+    fn drop(&mut self) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.compaction_active.remove(&self.epoch);
+        drop(state);
+        self.authority.changed.notify_waiters();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MutationGuardState {
     Committing,
@@ -3466,8 +3569,6 @@ struct GuardEntry {
     local_live: bool,
     /// Immutable peer ledger epoch stamped at mint from SessionFacts.
     /// `None` matches every epoch check (fail closed for quiescence scans).
-    /// Written now; epoch-specific quiescence scans will read it next.
-    #[allow(dead_code)]
     peer_ledger_epoch: Option<String>,
 }
 
@@ -3475,7 +3576,6 @@ struct GuardEntry {
 ///
 /// An unstamped (`None`) guard matches every epoch so quiescence cannot
 /// overlook an obligation whose epoch was never recorded.
-#[allow(dead_code)] // used by tests now; epoch quiescence scans will call it next
 fn guard_matches_epoch(guard_epoch: Option<&str>, target_epoch: &str) -> bool {
     match guard_epoch {
         None => true,
@@ -3748,12 +3848,16 @@ impl MutationGuard {
             .state
             .lock()
             .expect("peer admission lock poisoned");
-        let (generation, guard_state) = {
+        let (generation, guard_state, guard_epoch) = {
             let entry = state
                 .guards
                 .get(&self.id)
                 .expect("guard entry must remain authority-owned");
-            (entry.generation, entry.state)
+            (
+                entry.generation,
+                entry.state,
+                entry.peer_ledger_epoch.clone(),
+            )
         };
         if guard_state != MutationGuardState::Committing {
             return;
@@ -3765,6 +3869,12 @@ impl MutationGuard {
             .committing -= 1;
         state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
         PeerAdmission::retire_generations(&mut state);
+        let notify_compaction =
+            PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
+        drop(state);
+        if notify_compaction {
+            self.authority.compaction_quiescent.notify_one();
+        }
     }
 
     fn handoff(&mut self, reason: &str) {
@@ -3773,12 +3883,17 @@ impl MutationGuard {
             .state
             .lock()
             .expect("peer admission lock poisoned");
-        let (generation, effect, guard_state) = {
+        let (generation, effect, guard_state, guard_epoch) = {
             let entry = state
                 .guards
                 .get(&self.id)
                 .expect("guard entry must remain authority-owned");
-            (entry.generation, entry.effect.clone(), entry.state)
+            (
+                entry.generation,
+                entry.effect.clone(),
+                entry.state,
+                entry.peer_ledger_epoch.clone(),
+            )
         };
         match guard_state {
             MutationGuardState::Committing if effect.is_none() => {
@@ -3789,6 +3904,14 @@ impl MutationGuard {
                     .committing -= 1;
                 state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
                 PeerAdmission::retire_generations(&mut state);
+                let notify_compaction = PeerAdmission::notify_compaction_if_quiescent_locked(
+                    &state,
+                    guard_epoch.as_deref(),
+                );
+                drop(state);
+                if notify_compaction {
+                    self.authority.compaction_quiescent.notify_one();
+                }
                 return;
             }
             MutationGuardState::Committing => {
@@ -3840,12 +3963,16 @@ impl MutationGuard {
             .state
             .lock()
             .expect("peer admission lock poisoned");
-        let (generation, guard_state) = {
+        let (generation, guard_state, guard_epoch) = {
             let entry = state
                 .guards
                 .get(&self.id)
                 .expect("guard entry must remain authority-owned");
-            (entry.generation, entry.state)
+            (
+                entry.generation,
+                entry.state,
+                entry.peer_ledger_epoch.clone(),
+            )
         };
         match guard_state {
             MutationGuardState::Armed => {
@@ -3869,6 +3996,12 @@ impl MutationGuard {
         }
         state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
         PeerAdmission::retire_generations(&mut state);
+        let notify_compaction =
+            PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
+        drop(state);
+        if notify_compaction {
+            self.authority.compaction_quiescent.notify_one();
+        }
     }
 }
 
@@ -5743,10 +5876,91 @@ impl ConnectionManager {
     }
 }
 
+const ORIGIN_COMPACTION_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const ORIGIN_COMPACTION_BATCH_ROWS: usize = 128;
+const ORIGIN_COMPACTION_MAX_CONSECUTIVE_PASSES: usize = 2;
+
+/// Run one round of fenced origin body compaction for every retained epoch.
+///
+/// Store I/O executes after `try_begin_compaction` releases the authority mutex;
+/// the returned fence flag, rather than that mutex, prevents a new matching guard.
+async fn run_origin_compaction_pass(
+    store: &FedStore,
+    peer_fp: &str,
+    admission: &Arc<PeerAdmission>,
+) -> bool {
+    let epochs = match store.send_log_compaction_epochs(peer_fp) {
+        Ok(epochs) => epochs,
+        Err(error) => {
+            log::error!("send-log compaction epoch scan failed for {peer_fp}: {error}");
+            return false;
+        }
+    };
+    let mut made_progress = false;
+    for epoch in epochs {
+        admission.observe_compaction_epoch(&epoch);
+        let Some(fence) = admission.try_begin_compaction(&epoch) else {
+            continue;
+        };
+        let compacted = match store.send_log_compact(peer_fp, &epoch, ORIGIN_COMPACTION_BATCH_ROWS)
+        {
+            Ok(compacted) => compacted,
+            Err(error) => {
+                log::error!("send-log compaction failed for {peer_fp} epoch {epoch}: {error}");
+                0
+            }
+        };
+        drop(fence);
+        if compacted != 0 {
+            made_progress = true;
+            // Let newly unblocked admissions run before taking another epoch's batch.
+            tokio::task::yield_now().await;
+        }
+    }
+    made_progress
+}
+
+/// Per-peer origin retention worker. Quiescence wakes are intentionally
+/// coalesced by Notify; bounded passes and executor yields keep it from
+/// repeatedly reacquiring the fence ahead of mutations.
+async fn run_origin_compaction_task(
+    store: Arc<FedStore>,
+    peer_fp: String,
+    admission: Arc<PeerAdmission>,
+    shutdown: CancellationToken,
+    poll_interval: Duration,
+) {
+    loop {
+        let quiescent = admission.compaction_quiescent.notified();
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = sleep(poll_interval) => {},
+            () = quiescent => {},
+        }
+        // A future storage hard-cap trigger can run beside these periodic and
+        // quiescence-triggered passes.
+        for _ in 0..ORIGIN_COMPACTION_MAX_CONSECUTIVE_PASSES {
+            if !run_origin_compaction_pass(&store, &peer_fp, &admission).await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 impl PeerRuntime {
     /// Run this peer's connection lifecycle until shutdown.
     pub async fn run(self) {
+        let compaction_task = tokio::spawn(run_origin_compaction_task(
+            Arc::clone(&self.shared.store),
+            self.peer.public_key.fingerprint(),
+            Arc::clone(&self.admission),
+            self.shared.shutdown.clone(),
+            ORIGIN_COMPACTION_POLL_INTERVAL,
+        ));
         ConnectionManager::new(self).run().await;
+        compaction_task.abort();
+        let _ = compaction_task.await;
     }
 }
 
@@ -14496,6 +14710,280 @@ mod tests {
         );
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn compaction_fence_refuses_matching_and_null_epoch_mints() {
+        let admission = PeerAdmission::new();
+        let fence = admission
+            .try_begin_compaction("epoch-a")
+            .expect("an empty epoch is quiescent");
+        let mut state = admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+        assert_eq!(
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch-a".to_string())),
+            Err(MutationAdmissionError::Busy)
+        );
+        assert_eq!(
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, None),
+            Err(MutationAdmissionError::Busy),
+            "a NULL epoch must fail closed against every active fence"
+        );
+        assert!(
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch-b".to_string()))
+                .is_ok()
+        );
+        drop(state);
+        drop(fence);
+    }
+
+    #[tokio::test]
+    async fn compaction_fence_surfaces_busy_from_begin_mutation() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let fence = harness
+            .admission
+            .try_begin_compaction(&harness.negotiated.peer_ledger_epoch)
+            .expect("the active epoch starts without an origin guard");
+        assert!(matches!(
+            harness
+                .handler(true, 1_000)
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_busy"
+        ));
+        drop(fence);
+        harness.cleanup();
+    }
+
+    #[test]
+    fn compaction_fence_requires_epoch_specific_guard_quiescence() {
+        for blocking_state in [
+            MutationGuardState::Committing,
+            MutationGuardState::Armed,
+            MutationGuardState::HandedOff,
+        ] {
+            let admission = PeerAdmission::new();
+            {
+                let mut state = admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned");
+                let id = PeerAdmission::mint_guard_locked(
+                    &mut state,
+                    1,
+                    None,
+                    Some("epoch-a".to_string()),
+                )
+                .unwrap();
+                state.guards.get_mut(&id).unwrap().state = blocking_state;
+            }
+            assert!(
+                admission.try_begin_compaction("epoch-a").is_none(),
+                "{blocking_state:?} must block its own epoch"
+            );
+        }
+
+        let admission = PeerAdmission::new();
+        {
+            let mut state = admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch-a".to_string()))
+                .unwrap();
+        }
+        let other_epoch_fence = admission
+            .try_begin_compaction("epoch-b")
+            .expect("an epoch-A guard must not block epoch-B compaction");
+        drop(other_epoch_fence);
+        {
+            let mut state = admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, None).unwrap();
+        }
+        assert!(
+            admission.try_begin_compaction("epoch-b").is_none(),
+            "an unstamped guard blocks every epoch"
+        );
+    }
+
+    #[test]
+    fn compaction_fence_raii_clears_on_drop_panic_and_poison() {
+        let admission = PeerAdmission::new();
+        let fence = admission.try_begin_compaction("epoch-a").unwrap();
+        assert!(admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .compaction_active
+            .contains("epoch-a"));
+        drop(fence);
+        assert!(!admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .compaction_active
+            .contains("epoch-a"));
+
+        let panic_admission = Arc::clone(&admission);
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _fence = panic_admission.try_begin_compaction("epoch-a").unwrap();
+            panic!("exercise compaction fence unwind cleanup");
+        }));
+        assert!(panic_result.is_err());
+        assert!(!admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .compaction_active
+            .contains("epoch-a"));
+
+        let poison_admission = Arc::clone(&admission);
+        let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = poison_admission.state.lock().unwrap();
+            panic!("poison the authority mutex before fence cleanup");
+        }));
+        assert!(poison_result.is_err());
+        let fence = admission
+            .try_begin_compaction("epoch-a")
+            .expect("fence acquisition recovers a poisoned authority mutex");
+        drop(fence);
+        assert!(!admission
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .compaction_active
+            .contains("epoch-a"));
+    }
+
+    #[tokio::test]
+    async fn origin_compaction_task_polls_and_wakes_on_epoch_quiescence() {
+        async fn wait_compacted(store: &FedStore, effect: &EffectRef) {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if store
+                        .send_log_get(effect)
+                        .unwrap()
+                        .is_some_and(|row| row.body_compacted)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("compaction task should make progress");
+        }
+
+        let poll_harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let poll_effect = EffectRef {
+            incarnation: poll_harness.store.incarnation().to_string(),
+            seq: 90_001,
+        };
+        poll_harness
+            .store
+            .send_log_intent(
+                &poll_harness.peer_fp,
+                "peer-incarnation",
+                &poll_harness.negotiated.peer_ledger_epoch,
+                &poll_effect,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        poll_harness
+            .store
+            .send_log_settle(&poll_effect, "response", b"poll-body")
+            .unwrap();
+        poll_harness
+            .store
+            .age_send_log_settlement_for_test(
+                &poll_effect,
+                crate::store::BODY_RETENTION_FLOOR_MS + 1,
+            )
+            .unwrap();
+        let poll_shutdown = CancellationToken::new();
+        let poll_task = tokio::spawn(run_origin_compaction_task(
+            Arc::clone(&poll_harness.store),
+            poll_harness.peer_fp.clone(),
+            Arc::clone(&poll_harness.admission),
+            poll_shutdown.clone(),
+            Duration::from_millis(5),
+        ));
+        wait_compacted(&poll_harness.store, &poll_effect).await;
+        poll_shutdown.cancel();
+        poll_task.await.unwrap();
+        poll_harness.cleanup();
+
+        let event_harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let event_epoch = event_harness.negotiated.peer_ledger_epoch.clone();
+        let event_effect = EffectRef {
+            incarnation: event_harness.store.incarnation().to_string(),
+            seq: 90_002,
+        };
+        event_harness
+            .store
+            .send_log_intent(
+                &event_harness.peer_fp,
+                "peer-incarnation",
+                &event_epoch,
+                &event_effect,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        event_harness
+            .store
+            .send_log_settle(&event_effect, "response", b"event-body")
+            .unwrap();
+        event_harness
+            .store
+            .age_send_log_settlement_for_test(
+                &event_effect,
+                crate::store::BODY_RETENTION_FLOOR_MS + 1,
+            )
+            .unwrap();
+        event_harness
+            .admission
+            .observe_compaction_epoch(&event_epoch);
+        let generation = event_harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let guard_id = {
+            let mut state = event_harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            PeerAdmission::mint_guard_locked(&mut state, generation, None, Some(event_epoch))
+                .unwrap()
+        };
+        let mut guard = MutationGuard {
+            authority: Arc::clone(&event_harness.admission),
+            id: guard_id,
+        };
+        let event_shutdown = CancellationToken::new();
+        let event_task = tokio::spawn(run_origin_compaction_task(
+            Arc::clone(&event_harness.store),
+            event_harness.peer_fp.clone(),
+            Arc::clone(&event_harness.admission),
+            event_shutdown.clone(),
+            Duration::from_secs(30),
+        ));
+        tokio::task::yield_now().await;
+        guard.commit_failed();
+        wait_compacted(&event_harness.store, &event_effect).await;
+        event_shutdown.cancel();
+        event_task.await.unwrap();
+        drop(guard);
+        event_harness.cleanup();
     }
 
     #[test]
