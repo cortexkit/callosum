@@ -17,7 +17,7 @@ use tokio::{
 };
 
 use crate::{
-    runtime::RecoveryOwner,
+    runtime::{PeerAdmission, RecoveryOwner},
     store::{FedStore, SettlementTransition},
 };
 
@@ -112,6 +112,11 @@ pub(crate) struct RecoveryPermit {
     _guard: OwnedMutexGuard<()>,
 }
 
+pub(crate) struct RecoveryContext {
+    pub owner: Option<RecoveryOwner>,
+    pub admission: Arc<PeerAdmission>,
+}
+
 impl RecoveryPermit {
     pub(crate) async fn acquire(lock: Arc<Mutex<()>>) -> Self {
         Self {
@@ -126,10 +131,10 @@ pub(crate) async fn reconcile_peer(
     peer_ledger_epoch: String,
     handle: SessionHandle,
     pending: PendingStatusQueries,
-    owner: Option<RecoveryOwner>,
+    context: RecoveryContext,
     _permit: &RecoveryPermit,
 ) -> ReconcileResult {
-    if let Some(owner) = owner.as_ref() {
+    if let Some(owner) = context.owner.as_ref() {
         if !owner.matches_peer(&peer_fp) {
             log::error!("recovery owner peer does not match reconciliation target {peer_fp}");
             return ReconcileResult::Incomplete;
@@ -207,7 +212,7 @@ pub(crate) async fn reconcile_peer(
                 );
                 if let Err(error) = store.poison_peer_epoch(&peer_fp, &peer_ledger_epoch, &reason) {
                     log::error!("failed to persist epoch poison for peer {peer_fp}: {error}");
-                } else if let Some(owner) = owner.as_ref() {
+                } else if let Some(owner) = context.owner.as_ref() {
                     owner.poison_epoch(&peer_ledger_epoch);
                 }
                 log::error!(
@@ -238,7 +243,7 @@ pub(crate) async fn reconcile_peer(
         let answer_epoch_matches = answer.ledger_epoch() == peer_ledger_epoch;
         let (settled, settlement) = if !answer_epoch_matches {
             (
-                settle_state(&store, &effect, "ambiguous"),
+                settle_state(&store, &context.admission, &effect, "ambiguous"),
                 RecoverySettlement::Ambiguous,
             )
         } else {
@@ -249,14 +254,14 @@ pub(crate) async fn reconcile_peer(
                     body_omitted: false,
                     ..
                 } => (
-                    settle_recorded(&store, &effect, kind, &body),
+                    settle_recorded(&store, &context.admission, &effect, kind, &body),
                     RecoverySettlement::Recorded { kind, body },
                 ),
                 StatusQueryAnswer::Recorded {
                     body_omitted: true, ..
                 } => return ReconcileResult::Incomplete,
                 StatusQueryAnswer::Expired { .. } => (
-                    settle_state(&store, &effect, "ambiguous"),
+                    settle_state(&store, &context.admission, &effect, "ambiguous"),
                     RecoverySettlement::Ambiguous,
                 ),
                 StatusQueryAnswer::NotFound {
@@ -264,19 +269,19 @@ pub(crate) async fn reconcile_peer(
                 } => {
                     if store.is_peer_epoch_poisoned(&peer_fp, &peer_ledger_epoch) {
                         (
-                            settle_state(&store, &effect, "ambiguous"),
+                            settle_state(&store, &context.admission, &effect, "ambiguous"),
                             RecoverySettlement::Ambiguous,
                         )
                     } else if ledger_complete
                         && row.peer_ledger_epoch.as_deref() == Some(peer_ledger_epoch.as_str())
                     {
                         (
-                            settle_state(&store, &effect, "not_sent"),
+                            settle_state(&store, &context.admission, &effect, "not_sent"),
                             RecoverySettlement::NotSent,
                         )
                     } else {
                         (
-                            settle_state(&store, &effect, "ambiguous"),
+                            settle_state(&store, &context.admission, &effect, "ambiguous"),
                             RecoverySettlement::Ambiguous,
                         )
                     }
@@ -287,7 +292,7 @@ pub(crate) async fn reconcile_peer(
         if !settled {
             return ReconcileResult::Incomplete;
         }
-        if let Some(owner) = owner.as_ref() {
+        if let Some(owner) = context.owner.as_ref() {
             owner.deliver(&effect, settlement).await;
         }
         advance_watermark(&store, &peer_fp, &handle).await;
@@ -296,7 +301,8 @@ pub(crate) async fn reconcile_peer(
     match store.send_log_unsettled_for_peer(&peer_fp) {
         Ok(rows)
             if rows.is_empty()
-                && owner
+                && context
+                    .owner
                     .as_ref()
                     .is_none_or(|owner| owner.effects().is_empty()) =>
         {
@@ -367,9 +373,22 @@ async fn query_effect_status(
     }
 }
 
-fn settle_recorded(store: &FedStore, effect: &EffectRef, kind: CallFrameKind, body: &[u8]) -> bool {
+fn settle_recorded(
+    store: &FedStore,
+    admission: &PeerAdmission,
+    effect: &EffectRef,
+    kind: CallFrameKind,
+    body: &[u8],
+) -> bool {
     match store.send_log_settle(effect, kind.as_str(), body) {
-        Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => true,
+        Ok(SettlementTransition::Applied) => {
+            admission.record_origin_terminal(effect, body.len() as u64);
+            true
+        }
+        Ok(SettlementTransition::AlreadyTerminal(_)) => {
+            admission.release_origin_reservation(effect);
+            true
+        }
         Ok(SettlementTransition::Conflict) => {
             log::error!(
                 "send-log recovery recorded settlement conflicted for {}:{}",
@@ -389,9 +408,17 @@ fn settle_recorded(store: &FedStore, effect: &EffectRef, kind: CallFrameKind, bo
     }
 }
 
-fn settle_state(store: &FedStore, effect: &EffectRef, state: &str) -> bool {
+fn settle_state(
+    store: &FedStore,
+    admission: &PeerAdmission,
+    effect: &EffectRef,
+    state: &str,
+) -> bool {
     match store.send_log_settle_state(effect, state) {
-        Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => true,
+        Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => {
+            admission.release_origin_reservation(effect);
+            true
+        }
         Ok(SettlementTransition::Conflict) => {
             log::error!(
                 "send-log recovery {state} settlement conflicted for {}:{}",
@@ -445,6 +472,7 @@ mod tests {
         handle: SessionHandle,
         pending: PendingStatusQueries,
         recovery_lock: Arc<Mutex<()>>,
+        admission: Arc<PeerAdmission>,
         peer_stream: DuplexStream,
         peer_noise: NoiseSession,
         peer_assembler: FrameAssembler,
@@ -483,6 +511,7 @@ mod tests {
             let peer_negotiated = peer_negotiated.unwrap();
             let pending = pending_status_queries();
             let pump_task = spawn_status_pump(events, Arc::clone(&pending));
+            let admission = PeerAdmission::new();
             Self {
                 root,
                 store,
@@ -490,6 +519,7 @@ mod tests {
                 handle,
                 pending,
                 recovery_lock: Arc::new(Mutex::new(())),
+                admission,
                 peer_stream,
                 peer_noise,
                 peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
@@ -530,6 +560,7 @@ mod tests {
             let handle = self.handle.clone();
             let pending = Arc::clone(&self.pending);
             let lock = Arc::clone(&self.recovery_lock);
+            let admission = Arc::clone(&self.admission);
             tokio::spawn(async move {
                 let permit = RecoveryPermit::acquire(lock).await;
                 reconcile_peer(
@@ -538,7 +569,10 @@ mod tests {
                     "peer-ledger-epoch".to_string(),
                     handle,
                     pending,
-                    None,
+                    RecoveryContext {
+                        owner: None,
+                        admission,
+                    },
                     &permit,
                 )
                 .await
@@ -891,6 +925,7 @@ mod tests {
         let sentinel = harness.insert_unsettled(4);
         assert!(settle_recorded(
             &harness.store,
+            &harness.admission,
             &sentinel,
             CallFrameKind::Response,
             b"recorded"
@@ -944,6 +979,7 @@ mod tests {
         let sentinel = harness.insert_unsettled(5);
         assert!(settle_recorded(
             &harness.store,
+            &harness.admission,
             &sentinel,
             CallFrameKind::Response,
             b"recorded"

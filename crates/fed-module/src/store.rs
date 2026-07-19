@@ -494,6 +494,25 @@ pub struct SendLogRow {
     pub body_digest: Option<Vec<u8>>,
 }
 
+/// The durable inputs used to reconstruct one peer's origin capacity accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendLogCapacitySnapshot {
+    /// Sum of the still-present bodies on recorded rows. This intentionally does
+    /// not use SQLite's physical file size because compaction only frees reusable
+    /// pages until a separate VACUUM.
+    pub recorded_body_bytes: u64,
+    /// Each non-terminal row reserves the configured worst-case body bound after
+    /// a process restart.
+    pub unsettled_effects: Vec<EffectRef>,
+}
+
+/// One bounded body-compaction transaction and its logical-byte release.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SendLogCompaction {
+    pub rows: usize,
+    pub released_body_bytes: u64,
+}
+
 /// Durable per-origin metadata for the serving-side dedup ledger.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerMeta {
@@ -1770,6 +1789,45 @@ impl FedStore {
         })
     }
 
+    /// Read the durable state needed to rebuild in-memory origin capacity.
+    ///
+    /// Callers do this before opening admission; pre-admission itself must read
+    /// only its in-memory mirror while holding the authority lock.
+    pub fn send_log_capacity_snapshot(
+        &self,
+        peer_fp: &str,
+    ) -> Result<SendLogCapacitySnapshot, StoreError> {
+        self.store.with_conn(|conn| {
+            let recorded_body_bytes = conn.query_row(
+                "SELECT COALESCE(SUM(LENGTH(outcome_body)), 0)
+                   FROM send_log
+                  WHERE peer_fp = ?1
+                    AND state = 'recorded'
+                    AND outcome_body IS NOT NULL",
+                rusqlite::params![peer_fp],
+                |row| nonnegative_i64(row.get(0)?, "send-log recorded body bytes"),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT incarnation, seq
+                   FROM send_log
+                  WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
+                  ORDER BY seq ASC",
+            )?;
+            let unsettled_effects = stmt
+                .query_map(rusqlite::params![peer_fp], |row| {
+                    Ok(EffectRef {
+                        incarnation: row.get(0)?,
+                        seq: nonnegative_i64(row.get(1)?, "send-log unsettled sequence")?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(SendLogCapacitySnapshot {
+                recorded_body_bytes,
+                unsettled_effects,
+            })
+        })
+    }
+
     pub fn send_log_get(&self, effect: &EffectRef) -> Result<Option<SendLogRow>, StoreError> {
         self.store.with_conn(|conn| send_log_get_conn(conn, effect))
     }
@@ -1820,15 +1878,15 @@ impl FedStore {
         peer_fp: &str,
         peer_ledger_epoch: &str,
         batch_limit: usize,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<SendLogCompaction, StoreError> {
         if batch_limit == 0 {
-            return Ok(0);
+            return Ok(SendLogCompaction::default());
         }
         let cutoff_ms = now_unix_ms().saturating_sub(BODY_RETENTION_FLOOR_MS);
         let batch_limit = i64::try_from(batch_limit).unwrap_or(i64::MAX);
         with_write_transaction(self, |transaction| {
             let Some(watermark) = send_log_settled_watermark_conn(transaction, peer_fp)? else {
-                return Ok(0);
+                return Ok(SendLogCompaction::default());
             };
             let candidates = {
                 let mut stmt = transaction.prepare_cached(
@@ -1885,7 +1943,16 @@ impl FedStore {
                     rusqlite::params![incarnation, seq, digest],
                 )?;
             }
-            Ok(candidates.len())
+            let released_body_bytes =
+                candidates
+                    .iter()
+                    .try_fold(0_u64, |total, (_, _, body, _)| {
+                        checked_u64_add(total, body.len() as u64, "send-log compacted body bytes")
+                    })?;
+            Ok(SendLogCompaction {
+                rows: candidates.len(),
+                released_body_bytes,
+            })
         })
     }
 
@@ -6706,7 +6773,8 @@ mod tests {
         assert_eq!(
             store
                 .send_log_compact("peer-digest", "peer-epoch", 2)
-                .unwrap(),
+                .unwrap()
+                .rows,
             2
         );
         for effect in &old[..2] {
@@ -6726,7 +6794,8 @@ mod tests {
         assert_eq!(
             store
                 .send_log_compact("peer-digest", "peer-epoch", 2)
-                .unwrap(),
+                .unwrap()
+                .rows,
             1
         );
         let sentinel = store
@@ -6751,7 +6820,8 @@ mod tests {
         assert_eq!(
             store
                 .send_log_compact("peer-digest", "peer-epoch", 2)
-                .unwrap(),
+                .unwrap()
+                .rows,
             0
         );
         let recent_row = store.send_log_get(&recent).unwrap().unwrap();
