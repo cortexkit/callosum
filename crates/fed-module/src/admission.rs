@@ -707,6 +707,7 @@ pub fn maximal_member_admission_facts() -> Value {
         membership_epoch: Some(u64::MAX),
         grant_ref: Some("not-emitted".to_string()),
         session_assertion_anchor_ms: None,
+        reenrollment_enrollment_id: None,
         resync_required: false,
     };
     member_admission_facts(
@@ -734,6 +735,7 @@ mod tests {
             membership_epoch: Some(7),
             grant_ref: Some("grant".to_string()),
             session_assertion_anchor_ms: Some(1_000),
+            reenrollment_enrollment_id: None,
             resync_required: false,
         }
     }

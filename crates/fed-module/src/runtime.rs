@@ -36,6 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cortexkit_store::StoreError;
 use fed_core::{
     catalog::{build_snapshot, translate_snapshot, RemoteModule, WireExecutionMode, WireOpKind},
     frame::{
@@ -50,8 +51,8 @@ use fed_core::{
     },
     rdv::{
         choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind,
-        CandidateProvenance, DialPlan, EpochPushClaims, EpochPushReason, LocalTombstoneRecord,
-        RegistryRow, SessionCandidate, SessionWinner,
+        CandidateProvenance, DecimalString, DialPlan, EpochPushClaims, EpochPushReason,
+        LocalTombstoneRecord, RegistryRow, SessionCandidate, SessionWinner,
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
@@ -1179,7 +1180,7 @@ impl RendezvousRuntime {
         result
     }
 
-    pub async fn apply_registry_row(&self, row: &RegistryRow) {
+    pub async fn apply_registry_row(&self, row: &RegistryRow, authoritative_server_seq: u64) {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             log::warn!(
                 "rendezvous registry row with invalid X25519 key ignored: {}",
@@ -1190,13 +1191,26 @@ impl RendezvousRuntime {
         if pubkey == self.shared.keypair.public() {
             return;
         }
-        if let Err(e) = self
-            .shared
-            .store
-            .rdv_upsert_candidates(pubkey, &row.candidates)
-        {
+        let supersession_generation = row
+            .supersession_generation
+            .as_ref()
+            .map(DecimalString::parse_u64)
+            .transpose();
+        let persisted = match supersession_generation {
+            Ok(supersession_generation) => self.shared.store.rdv_apply_authoritative_registry_row(
+                pubkey,
+                &row.candidates,
+                supersession_generation,
+                supersession_generation.map(|_| row.enrollment_id.as_str()),
+                authoritative_server_seq,
+            ),
+            Err(error) => Err(StoreError::Backend(format!(
+                "registry supersession generation is invalid: {error}"
+            ))),
+        };
+        if let Err(e) = persisted {
             log::warn!(
-                "could not persist rendezvous candidates for {}: {e}",
+                "could not persist authoritative rendezvous row for {}: {e}",
                 pubkey.fingerprint()
             );
         }
@@ -1242,7 +1256,11 @@ impl RendezvousRuntime {
     /// Reconcile a verified registry snapshot as authoritative account state.
     /// Candidate rows are session-state overlays, so absence withdraws them even
     /// when the corresponding static profile peer remains configured locally.
-    pub async fn apply_registry_snapshot(&self, rows: &[RegistryRow]) -> bool {
+    pub async fn apply_registry_snapshot(
+        &self,
+        rows: &[RegistryRow],
+        authoritative_server_seq: u64,
+    ) -> bool {
         let parsed = rows
             .iter()
             .filter_map(|row| {
@@ -1255,20 +1273,47 @@ impl RendezvousRuntime {
             .iter()
             .map(|(pubkey, _)| *pubkey)
             .collect::<HashSet<_>>();
-        let present_rows = present.iter().copied().collect::<Vec<_>>();
-        let candidate_rows = parsed
+        let authoritative_rows = parsed
             .iter()
-            .filter(|(pubkey, _)| *pubkey != self.shared.keypair.public())
-            .map(|(pubkey, row)| (*pubkey, row.candidates.as_slice()))
-            .collect::<Vec<_>>();
-        let persisted = match self
-            .shared
-            .store
-            .rdv_apply_registry_snapshot(&candidate_rows, &present_rows)
-        {
-            Ok(()) => true,
+            .map(|(pubkey, row)| {
+                let supersession_generation = row
+                    .supersession_generation
+                    .as_ref()
+                    .map(DecimalString::parse_u64)
+                    .transpose()
+                    .map_err(|error| {
+                        StoreError::Backend(format!(
+                            "registry supersession generation is invalid: {error}"
+                        ))
+                    })?;
+                let candidates = if *pubkey == self.shared.keypair.public() {
+                    &[]
+                } else {
+                    row.candidates.as_slice()
+                };
+                Ok((
+                    *pubkey,
+                    candidates,
+                    supersession_generation,
+                    supersession_generation.map(|_| row.enrollment_id.as_str()),
+                ))
+            })
+            .collect::<Result<Vec<_>, StoreError>>();
+        let persisted = match authoritative_rows {
+            Ok(authoritative_rows) => {
+                match self.shared.store.rdv_apply_authoritative_registry_snapshot(
+                    &authoritative_rows,
+                    authoritative_server_seq,
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        log::warn!("could not persist rendezvous registry snapshot: {error}");
+                        false
+                    }
+                }
+            }
             Err(error) => {
-                log::warn!("could not persist rendezvous registry snapshot: {error}");
+                log::warn!("could not validate rendezvous registry snapshot: {error}");
                 false
             }
         };
@@ -1503,6 +1548,9 @@ impl RendezvousRuntime {
             session_assertion_anchor_ms: current
                 .as_ref()
                 .and_then(|entry| entry.session_assertion_anchor_ms),
+            reenrollment_enrollment_id: current
+                .as_ref()
+                .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
         };
         if !self.apply_roster_change(pubkey, entry).await {
@@ -1517,6 +1565,7 @@ impl RendezvousRuntime {
                 x25519_pubkey_hex: pubkey.to_hex(),
                 enrollment_id: format!("epoch-push:{}", claims.account),
                 generation: claims.new_epoch.into(),
+                supersession_generation: None,
                 issued_at_ms: unix_now_ms().into(),
             };
             let _ = self.apply_tombstone(&record).await;
@@ -1568,6 +1617,9 @@ impl RendezvousRuntime {
             membership_epoch: Some(membership_epoch),
             grant_ref: Some(grant_ref),
             session_assertion_anchor_ms: Some(anchor_ms),
+            reenrollment_enrollment_id: current
+                .as_ref()
+                .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
         };
         if self.apply_roster_change(pubkey, entry).await {
@@ -10458,6 +10510,7 @@ mod tests {
             x25519_pubkey_hex: harness.peer_public.to_hex(),
             enrollment_id: "enrollment".to_string(),
             generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            supersession_generation: None,
             issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
         };
         let store = Arc::clone(&harness.store);
@@ -10538,6 +10591,7 @@ mod tests {
             x25519_pubkey_hex: peer.public_key.to_hex(),
             enrollment_id: "insert-race".to_string(),
             generation: fed_core::rdv::DecimalString::new("3").unwrap(),
+            supersession_generation: None,
             issued_at_ms: fed_core::rdv::DecimalString::new("3").unwrap(),
         };
         if fail_append {
@@ -10605,6 +10659,7 @@ mod tests {
             x25519_pubkey_hex: harness.peer_public.to_hex(),
             enrollment_id: "append-failure".to_string(),
             generation: fed_core::rdv::DecimalString::new("2").unwrap(),
+            supersession_generation: None,
             issued_at_ms: fed_core::rdv::DecimalString::new("2").unwrap(),
         };
         let router = AcceptRouter::new(Arc::clone(&harness.store));
@@ -14798,6 +14853,7 @@ mod tests {
             membership_epoch: Some(epoch),
             grant_ref: Some(format!("grant-{epoch}")),
             session_assertion_anchor_ms: Some(anchor_ms),
+            reenrollment_enrollment_id: None,
             resync_required: false,
         }
     }

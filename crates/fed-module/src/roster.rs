@@ -47,6 +47,9 @@ pub struct RosterEntry {
     pub membership_epoch: Option<u64>,
     pub grant_ref: Option<String>,
     pub session_assertion_anchor_ms: Option<u64>,
+    /// The enrollment lineage whose re-pairing ceremony may grant trust.
+    /// None is normal for peers that have never re-enrolled after a tombstone.
+    pub reenrollment_enrollment_id: Option<String>,
     /// A reconnect has invalidated the fast-path assertion until a fresh bundle
     /// or epoch push is observed. Established sessions may still drain during
     /// their grace window, but new org-grant sessions fail closed.
@@ -64,6 +67,7 @@ impl RosterEntry {
             membership_epoch: None,
             grant_ref: None,
             session_assertion_anchor_ms: None,
+            reenrollment_enrollment_id: None,
             resync_required: false,
         }
     }
@@ -193,6 +197,7 @@ mod tests {
                 membership_epoch: None,
                 grant_ref: None,
                 session_assertion_anchor_ms: None,
+                reenrollment_enrollment_id: None,
                 resync_required: false,
             };
             assert_eq!(
@@ -214,6 +219,7 @@ mod tests {
             membership_epoch: Some(3),
             grant_ref: Some("grant".into()),
             session_assertion_anchor_ms: Some(1_000),
+            reenrollment_enrollment_id: None,
             resync_required: false,
         };
         assert!(org_session_admission_fresh(

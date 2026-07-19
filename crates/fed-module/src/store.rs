@@ -27,7 +27,7 @@ use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, St
 use fed_core::{
     frame::EffectRef,
     identity::PublicKey,
-    rdv::{Candidate, LocalTombstoneRecord},
+    rdv::{Candidate, DecimalString, LocalTombstoneRecord},
     strict_json::MAX_SAFE_INT,
 };
 use rusqlite::OptionalExtension;
@@ -309,6 +309,19 @@ const MIGRATIONS: &[Migration] = &[
             ALTER TABLE send_log ADD COLUMN body_digest BLOB;
         ",
     },
+    Migration {
+        version: 16,
+        statements: "
+            ALTER TABLE rdv_tombstones ADD COLUMN supersession_generation TEXT NULL;
+            ALTER TABLE roster ADD COLUMN reenrollment_enrollment_id TEXT NULL;
+            CREATE TABLE rdv_supersession (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                superseded_through_generation TEXT NOT NULL,
+                reenrollment_enrollment_id TEXT NOT NULL CHECK (length(reenrollment_enrollment_id) > 0),
+                authoritative_server_seq TEXT NOT NULL
+            );
+        ",
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -345,6 +358,20 @@ pub struct JoinAckOutboxRow {
     pub join_event_id: String,
     pub requested_at_ms: u64,
 }
+
+/// The durable, authoritative watermark that a registry row has published for
+/// one peer.  Tombstone history is intentionally kept separate and append-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdvSupersessionState {
+    pub pubkey: PublicKey,
+    pub superseded_through_generation: u64,
+    pub reenrollment_enrollment_id: String,
+    pub authoritative_server_seq: u64,
+}
+
+/// One verified registry row supplied to an atomic snapshot persistence call.
+pub type RdvAuthoritativeRegistryRow<'a> =
+    (PublicKey, &'a [Candidate], Option<u64>, Option<&'a str>);
 
 /// Read join notices from a separate CLI process without taking the daemon's
 /// single-writer lease. The daemon has already applied the `fed` migrations.
@@ -778,7 +805,8 @@ impl FedStore {
             let mut statement = conn.prepare(
                 "SELECT peer_pubkey_hex, provenance, roster_version, device_epoch,
                         org, account, membership_epoch, grant_ref,
-                        session_assertion_anchor_ms, resync_required
+                        session_assertion_anchor_ms, reenrollment_enrollment_id,
+                        resync_required
                  FROM roster ORDER BY peer_pubkey_hex ASC",
             )?;
             let rows = statement
@@ -804,7 +832,8 @@ impl FedStore {
                         membership_epoch,
                         row.get(7)?,
                         session_assertion_anchor_ms,
-                        row.get::<_, i64>(9)? != 0,
+                        row.get(9)?,
+                        row.get::<_, i64>(10)? != 0,
                     )
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                     Ok((peer_hex, entry))
@@ -830,7 +859,8 @@ impl FedStore {
         self.store.with_conn(|conn| {
             conn.query_row(
                 "SELECT provenance, roster_version, device_epoch, org, account,
-                        membership_epoch, grant_ref, session_assertion_anchor_ms, resync_required
+                        membership_epoch, grant_ref, session_assertion_anchor_ms,
+                        reenrollment_enrollment_id, resync_required
                  FROM roster WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer_hex],
                 |row| {
@@ -851,7 +881,8 @@ impl FedStore {
                         membership_epoch,
                         row.get(6)?,
                         session_assertion_anchor_ms,
-                        row.get::<_, i64>(8)? != 0,
+                        row.get(8)?,
+                        row.get::<_, i64>(9)? != 0,
                     )
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
                 },
@@ -916,9 +947,10 @@ impl FedStore {
                 "INSERT INTO roster
                     (peer_pubkey_hex, provenance, roster_version, device_epoch,
                      org, account, membership_epoch, grant_ref,
-                     session_assertion_anchor_ms, resync_required)
-                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                     session_assertion_anchor_ms, reenrollment_enrollment_id,
+                     resync_required)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                  ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
                     provenance = excluded.provenance,
                     roster_version = excluded.roster_version,
                     device_epoch = excluded.device_epoch,
@@ -927,6 +959,7 @@ impl FedStore {
                     membership_epoch = excluded.membership_epoch,
                      grant_ref = excluded.grant_ref,
                      session_assertion_anchor_ms = excluded.session_assertion_anchor_ms,
+                     reenrollment_enrollment_id = excluded.reenrollment_enrollment_id,
                      resync_required = excluded.resync_required",
                 rusqlite::params![
                     peer_hex,
@@ -950,6 +983,7 @@ impl FedStore {
                         .map_err(|_| {
                             counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
                         })?,
+                    entry.reenrollment_enrollment_id,
                     i64::from(entry.resync_required),
                 ],
             )?;
@@ -964,6 +998,84 @@ impl FedStore {
         entry: RosterEntry,
     ) -> Result<RosterEntry, StoreError> {
         self.roster_commit(peer, entry)
+    }
+
+    /// Conditionally grant local trust to the enrollment ceremony that was
+    /// pinned at its start.  The version and enrollment comparison, write, and
+    /// version advance share one immediate transaction, so a later downgrade
+    /// cannot be overtaken by a stale ceremony.
+    pub fn roster_compare_and_grant(
+        &self,
+        peer: PublicKey,
+        expected_enrollment_id: &str,
+        expected_roster_version: u64,
+        mut new_entry: RosterEntry,
+    ) -> Result<bool, StoreError> {
+        let expected_version = decimal_sql_value(expected_roster_version, "roster_version")?;
+        let next_version = expected_roster_version
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Backend("roster_version overflow".into()))?;
+        let next_version_sql = decimal_sql_value(next_version, "roster_version")?;
+        new_entry.provenance = Provenance::Local(LocalTrust::Verified);
+        new_entry.roster_version = next_version;
+        new_entry.reenrollment_enrollment_id = Some(expected_enrollment_id.to_string());
+        let encoded = encode_provenance(new_entry.provenance);
+        with_write_transaction(self, |tx| {
+            let current: Option<(Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT reenrollment_enrollment_id, roster_version
+                     FROM roster WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer.to_hex()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((current_enrollment_id, current_version)) = current else {
+                return Ok(false);
+            };
+            let current_version = checked_nonnegative(current_version, "roster_version")?;
+            if current_enrollment_id.as_deref() != Some(expected_enrollment_id)
+                || current_version != expected_version
+            {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+                "UPDATE roster SET
+                     provenance = ?2, roster_version = ?3, device_epoch = ?4,
+                     org = ?5, account = ?6, membership_epoch = ?7, grant_ref = ?8,
+                     session_assertion_anchor_ms = ?9,
+                     reenrollment_enrollment_id = ?10, resync_required = ?11
+                 WHERE peer_pubkey_hex = ?1
+                   AND reenrollment_enrollment_id = ?12
+                   AND roster_version = ?13",
+                rusqlite::params![
+                    peer.to_hex(),
+                    encoded,
+                    next_version_sql,
+                    i64::try_from(new_entry.device_epoch)
+                        .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
+                    new_entry.org,
+                    new_entry.account,
+                    new_entry
+                        .membership_epoch
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
+                    new_entry.grant_ref,
+                    new_entry
+                        .session_assertion_anchor_ms
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(|_| {
+                            counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
+                        })?,
+                    new_entry.reenrollment_enrollment_id,
+                    i64::from(new_entry.resync_required),
+                    expected_enrollment_id,
+                    expected_version,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
     }
 
     /// Record a successful fed-observed assertion refresh using fed's single
@@ -1137,6 +1249,86 @@ impl FedStore {
             purge_candidates_absent_from(tx, authoritative_present)?;
             for row in &rows {
                 replace_candidate_row(tx, row)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Apply a verified authoritative snapshot's candidate overlays and
+    /// supersession watermarks in one durable transaction.  Notice artifacts do
+    /// not call this method and therefore cannot activate supersession.
+    pub fn rdv_apply_authoritative_registry_snapshot(
+        &self,
+        rows: &[RdvAuthoritativeRegistryRow<'_>],
+        authoritative_server_seq: u64,
+    ) -> Result<(), StoreError> {
+        let prepared = rows
+            .iter()
+            .map(|(pubkey, candidates, generation, enrollment_id)| {
+                let candidate_row = prepare_candidate_row(*pubkey, candidates)?;
+                if generation.is_some() && enrollment_id.is_none_or(str::is_empty) {
+                    return Err(StoreError::Backend(
+                        "authoritative supersession row has no enrollment_id".into(),
+                    ));
+                }
+                Ok((candidate_row, *generation, *enrollment_id))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
+        with_write_transaction(self, |tx| {
+            purge_candidates_absent_from(tx, &present)?;
+            for (candidate_row, generation, enrollment_id) in &prepared {
+                replace_candidate_row(tx, candidate_row)?;
+                if let Some(generation) = generation {
+                    let Some(enrollment_id) = enrollment_id else {
+                        return Err(counter_error(
+                            "authoritative supersession row has no enrollment_id",
+                        ));
+                    };
+                    upsert_supersession_tx(
+                        tx,
+                        &candidate_row.peer_hex,
+                        *generation,
+                        enrollment_id,
+                        authoritative_server_seq,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Apply one verified authoritative delta row without changing the
+    /// candidate overlays of peers absent from that delta.
+    pub fn rdv_apply_authoritative_registry_row(
+        &self,
+        peer: PublicKey,
+        candidates: &[Candidate],
+        supersession_generation: Option<u64>,
+        enrollment_id: Option<&str>,
+        authoritative_server_seq: u64,
+    ) -> Result<(), StoreError> {
+        let candidate_row = prepare_candidate_row(peer, candidates)?;
+        if supersession_generation.is_some() && enrollment_id.is_none_or(str::is_empty) {
+            return Err(StoreError::Backend(
+                "authoritative supersession row has no enrollment_id".into(),
+            ));
+        }
+        with_write_transaction(self, |tx| {
+            replace_candidate_row(tx, &candidate_row)?;
+            if let Some(generation) = supersession_generation {
+                let Some(enrollment_id) = enrollment_id else {
+                    return Err(counter_error(
+                        "authoritative supersession row has no enrollment_id",
+                    ));
+                };
+                upsert_supersession_tx(
+                    tx,
+                    &candidate_row.peer_hex,
+                    generation,
+                    enrollment_id,
+                    authoritative_server_seq,
+                )?;
             }
             Ok(())
         })
@@ -1353,8 +1545,9 @@ impl FedStore {
         })
     }
 
-    /// Append a locally enforced tombstone fact. The table is append-only except
-    /// for idempotent replay of the same pubkey+generation from the cloud.
+    /// Append a locally enforced tombstone fact. The table is append-only:
+    /// replaying the same bytes is a no-op, while a conflicting payload for the
+    /// same public-key and revoke generation fails closed.
     pub fn rdv_append_tombstone(&self, record: &LocalTombstoneRecord) -> Result<(), StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         if self.fault_hooks.fail(FaultPoint::RdvAppendTombstone) {
@@ -1362,14 +1555,51 @@ impl FedStore {
                 "fault hook rejected rendezvous tombstone append".to_string(),
             ));
         }
+        record.generation.parse_u64().map_err(|error| {
+            StoreError::Backend(format!("tombstone generation is invalid: {error}"))
+        })?;
+        if let Some(generation) = &record.supersession_generation {
+            generation.parse_u64().map_err(|error| {
+                StoreError::Backend(format!(
+                    "tombstone supersession generation is invalid: {error}"
+                ))
+            })?;
+            if record.enrollment_id.is_empty() {
+                return Err(StoreError::Backend(
+                    "supersession tombstone enrollment_id is empty".into(),
+                ));
+            }
+        }
         let record_json = serde_json::to_string(record)
             .map_err(|e| StoreError::Backend(format!("tombstone serialization: {e}")))?;
         let created_ms = now_unix_ms();
         self.store.with_conn(|conn| {
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT record_json, COALESCE(supersession_generation, '')
+                     FROM rdv_tombstones
+                     WHERE x25519_pubkey_hex = ?1 AND generation = ?2",
+                    rusqlite::params![record.x25519_pubkey_hex, record.generation.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_json, existing_generation)) = existing {
+                let expected_generation = record
+                    .supersession_generation
+                    .as_ref()
+                    .map_or_else(String::new, |value| value.as_str().to_string());
+                if existing_json != record_json || existing_generation != expected_generation {
+                    return Err(counter_error(
+                        "conflicting tombstone payload for the same public-key generation",
+                    ));
+                }
+                return Ok(());
+            }
             conn.execute(
-                "INSERT OR IGNORE INTO rdv_tombstones
-                 (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms, record_json, created_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO rdv_tombstones
+                 (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+                  record_json, created_ms, supersession_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
                     record.x25519_pubkey_hex,
                     record.enrollment_id,
@@ -1377,6 +1607,10 @@ impl FedStore {
                     record.issued_at_ms.as_str(),
                     record_json,
                     created_ms as i64,
+                    record
+                        .supersession_generation
+                        .as_ref()
+                        .map(DecimalString::as_str),
                 ],
             )?;
             Ok(())
@@ -1388,31 +1622,213 @@ impl FedStore {
         &self,
         pubkey: PublicKey,
     ) -> Result<Option<LocalTombstoneRecord>, StoreError> {
-        let pubkey_hex = pubkey.to_hex();
-        let raw = self.store.with_conn(|conn| {
-            conn.query_row(
-                "SELECT record_json FROM rdv_tombstones
+        let rows = self.rdv_tombstone_rows(pubkey)?;
+        Ok(rows.into_iter().next_back().map(|(record, _)| record))
+    }
+
+    /// Return every append-only tombstone in insertion order.  The predicate
+    /// uses this history rather than registry-row generations.
+    pub fn rdv_tombstones(
+        &self,
+        pubkey: PublicKey,
+    ) -> Result<Vec<LocalTombstoneRecord>, StoreError> {
+        self.rdv_tombstone_rows(pubkey)
+            .map(|rows| rows.into_iter().map(|(record, _)| record).collect())
+    }
+
+    fn rdv_tombstone_rows(
+        &self,
+        pubkey: PublicKey,
+    ) -> Result<Vec<(LocalTombstoneRecord, Option<String>)>, StoreError> {
+        let rows = self.store.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT record_json, supersession_generation
+                 FROM rdv_tombstones
                  WHERE x25519_pubkey_hex = ?1
-                 ORDER BY row_id DESC LIMIT 1",
-                rusqlite::params![pubkey_hex],
-                |row| row.get::<_, String>(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })
+                 ORDER BY row_id ASC",
+            )?;
+            let rows = statement
+                .query_map(rusqlite::params![pubkey.to_hex()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>();
+            rows
         })?;
-        raw.map(|raw| {
-            serde_json::from_str(&raw)
-                .map_err(|e| StoreError::Backend(format!("tombstone deserialization: {e}")))
+        rows.into_iter()
+            .map(|(raw, column_generation)| {
+                let record: LocalTombstoneRecord = serde_json::from_str(&raw).map_err(|error| {
+                    StoreError::Backend(format!("tombstone deserialization: {error}"))
+                })?;
+                let record_generation = record
+                    .supersession_generation
+                    .as_ref()
+                    .map(|value| value.as_str());
+                if record_generation != column_generation.as_deref() {
+                    return Err(StoreError::Backend(
+                        "tombstone supersession metadata disagrees with its durable column".into(),
+                    ));
+                }
+                Ok((record, column_generation))
+            })
+            .collect()
+    }
+
+    /// The single durable supersession predicate.  Legacy tombstones and any
+    /// malformed durable row remain fail-closed; an empty tombstone history is
+    /// the only case in which the absent maximum means "not tombstoned".
+    pub fn rdv_is_tombstoned(&self, pubkey: PublicKey) -> Result<bool, StoreError> {
+        let rows = self.rdv_tombstone_rows(pubkey)?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let Some(state) = self.rdv_supersession_for(pubkey)? else {
+            return Ok(true);
+        };
+        let mut max_tombstone_generation = None;
+        for (record, _) in rows {
+            let Some(generation) = record.supersession_generation else {
+                return Ok(true);
+            };
+            let generation = generation.parse_u64().map_err(|error| {
+                StoreError::Backend(format!(
+                    "tombstone supersession generation is invalid: {error}"
+                ))
+            })?;
+            max_tombstone_generation = Some(
+                max_tombstone_generation.map_or(generation, |current: u64| current.max(generation)),
+            );
+        }
+        Ok(max_tombstone_generation
+            .is_some_and(|generation| generation >= state.superseded_through_generation))
+    }
+
+    /// Persist a supersession watermark from a verified authoritative registry
+    /// row.  Equal-generation updates are replay/idempotency checks; server_seq
+    /// never participates in generation ordering.
+    pub fn rdv_record_supersession(
+        &self,
+        pubkey: PublicKey,
+        superseded_through_generation: u64,
+        reenrollment_enrollment_id: &str,
+        authoritative_server_seq: u64,
+    ) -> Result<bool, StoreError> {
+        if reenrollment_enrollment_id.is_empty() {
+            return Err(StoreError::Backend(
+                "authoritative supersession enrollment_id is empty".into(),
+            ));
+        }
+        with_write_transaction(self, |tx| {
+            upsert_supersession_tx(
+                tx,
+                &pubkey.to_hex(),
+                superseded_through_generation,
+                reenrollment_enrollment_id,
+                authoritative_server_seq,
+            )
+        })
+    }
+
+    /// Read the persisted supersession watermark used by roster pairing.
+    pub fn rdv_supersession_for(
+        &self,
+        pubkey: PublicKey,
+    ) -> Result<Option<RdvSupersessionState>, StoreError> {
+        let row = self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT superseded_through_generation, reenrollment_enrollment_id,
+                        authoritative_server_seq
+                 FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![pubkey.to_hex()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+        })?;
+        row.map(|(generation, enrollment_id, server_seq)| {
+            Ok(RdvSupersessionState {
+                pubkey,
+                superseded_through_generation: parse_sql_u64(
+                    &generation,
+                    "superseded_through_generation",
+                )?,
+                reenrollment_enrollment_id: enrollment_id,
+                authoritative_server_seq: parse_sql_u64(&server_seq, "authoritative_server_seq")?,
+            })
         })
         .transpose()
     }
 
-    pub fn rdv_is_tombstoned(&self, pubkey: PublicKey) -> Result<bool, StoreError> {
-        self.rdv_tombstone_for(pubkey)
-            .map(|record| record.is_some())
+    /// Compare-and-clear the durable supersession watermark.  The write is
+    /// serialized with tombstone publication by the same immediate transaction;
+    /// a tombstone at a newer generation therefore always wins.
+    pub fn clear_tombstone(
+        &self,
+        pubkey: PublicKey,
+        authoritative_supersession_generation: u64,
+        authoritative_server_seq: u64,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            let tombstone_rows = load_tombstone_sql_rows(tx, &pubkey.to_hex())?;
+            let mut latest = None;
+            for (record_json, column_generation) in tombstone_rows {
+                let record: LocalTombstoneRecord =
+                    serde_json::from_str(&record_json).map_err(|error| {
+                        counter_error(&format!("tombstone deserialization: {error}"))
+                    })?;
+                if record_generation_text(&record) != column_generation.as_deref() {
+                    return Err(counter_error(
+                        "tombstone supersession metadata disagrees with its durable column",
+                    ));
+                }
+                let Some(value) = record.supersession_generation else {
+                    return Ok(false);
+                };
+                let value = value.parse_u64().map_err(|error| {
+                    counter_error(&format!(
+                        "tombstone supersession generation is invalid: {error}"
+                    ))
+                })?;
+                latest = Some(latest.map_or(value, |current: u64| current.max(value)));
+            }
+            if latest.is_some_and(|value| value > authoritative_supersession_generation) {
+                return Ok(false);
+            }
+            let current: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT superseded_through_generation, reenrollment_enrollment_id,
+                            authoritative_server_seq
+                     FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![pubkey.to_hex()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((current_generation, _, _)) = current.as_ref() {
+                let current_generation =
+                    parse_sql_u64(current_generation, "supersession generation")
+                        .map_err(|error| counter_error(&error.to_string()))?;
+                if current_generation >= authoritative_supersession_generation {
+                    return Ok(false);
+                }
+            }
+            let enrollment_id = if let Some((_, enrollment_id, _)) = current.as_ref() {
+                enrollment_id.clone()
+            } else {
+                latest_tombstone_enrollment(tx, &pubkey.to_hex())?
+                    .unwrap_or_else(|| "legacy-clear".to_string())
+            };
+            upsert_supersession_tx(
+                tx,
+                &pubkey.to_hex(),
+                authoritative_supersession_generation,
+                &enrollment_id,
+                authoritative_server_seq,
+            )
+        })
     }
 
     #[cfg(any(test, feature = "fault-hooks"))]
@@ -3390,6 +3806,7 @@ fn decode_roster_entry(
     membership_epoch: Option<u64>,
     grant_ref: Option<String>,
     session_assertion_anchor_ms: Option<u64>,
+    reenrollment_enrollment_id: Option<String>,
     resync_required: bool,
 ) -> Result<RosterEntry, StoreError> {
     let provenance = match provenance {
@@ -3415,6 +3832,7 @@ fn decode_roster_entry(
         membership_epoch,
         grant_ref,
         session_assertion_anchor_ms,
+        reenrollment_enrollment_id,
         resync_required,
     })
 }
@@ -3464,10 +3882,10 @@ pub fn roster_cli_commit_verified(path: &Path, peer_pubkey_hex: &str) -> Result<
             device_epoch INTEGER NOT NULL,
             org TEXT NULL,
             account TEXT NULL,
-            membership_epoch INTEGER NULL,
-            grant_ref TEXT NULL,
-            session_assertion_anchor_ms INTEGER NULL
-        )",
+             membership_epoch INTEGER NULL,
+             grant_ref TEXT NULL,
+             session_assertion_anchor_ms INTEGER NULL
+         )",
     )
     .map_err(|error| StoreError::Backend(format!("create roster table: {error}")))?;
     let transaction = conn
@@ -3572,6 +3990,107 @@ where
             .fetch_add(1, Ordering::SeqCst);
         Ok(value)
     })
+}
+
+fn decimal_sql_value(value: u64, name: &str) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::Backend(format!("{name} exceeds SQLite INTEGER")))
+}
+
+fn parse_sql_u64(value: &str, name: &str) -> Result<u64, StoreError> {
+    value
+        .parse::<u64>()
+        .map_err(|error| StoreError::Backend(format!("{name} is invalid: {error}")))
+}
+
+fn record_generation_text(record: &LocalTombstoneRecord) -> Option<&str> {
+    record
+        .supersession_generation
+        .as_ref()
+        .map(DecimalString::as_str)
+}
+
+fn load_tombstone_sql_rows(
+    tx: &rusqlite::Transaction<'_>,
+    pubkey_hex: &str,
+) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+    let mut statement = tx.prepare(
+        "SELECT record_json, supersession_generation
+         FROM rdv_tombstones
+         WHERE x25519_pubkey_hex = ?1
+         ORDER BY row_id ASC",
+    )?;
+    let rows = statement
+        .query_map(rusqlite::params![pubkey_hex], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect();
+    rows
+}
+
+fn latest_tombstone_enrollment(
+    tx: &rusqlite::Transaction<'_>,
+    pubkey_hex: &str,
+) -> rusqlite::Result<Option<String>> {
+    tx.query_row(
+        "SELECT enrollment_id FROM rdv_tombstones
+         WHERE x25519_pubkey_hex = ?1 ORDER BY row_id DESC LIMIT 1",
+        rusqlite::params![pubkey_hex],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn upsert_supersession_tx(
+    tx: &rusqlite::Transaction<'_>,
+    pubkey_hex: &str,
+    generation: u64,
+    enrollment_id: &str,
+    server_seq: u64,
+) -> rusqlite::Result<bool> {
+    let generation_sql = generation.to_string();
+    let server_seq_sql = server_seq.to_string();
+    let current: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT superseded_through_generation, reenrollment_enrollment_id,
+                    authoritative_server_seq
+             FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![pubkey_hex],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((current_generation, current_enrollment, current_seq)) = current {
+        let current_generation = current_generation.parse::<u64>().map_err(|error| {
+            counter_error(&format!("supersession generation is invalid: {error}"))
+        })?;
+        let current_seq = current_seq.parse::<u64>().map_err(|error| {
+            counter_error(&format!("authoritative server_seq is invalid: {error}"))
+        })?;
+        if current_generation > generation {
+            return Ok(false);
+        }
+        if current_generation == generation {
+            if current_enrollment != enrollment_id {
+                return Err(counter_error(
+                    "conflicting authoritative enrollment at the same supersession generation",
+                ));
+            }
+            if current_seq >= server_seq {
+                return Ok(false);
+            }
+        }
+    }
+    let changed = tx.execute(
+        "INSERT INTO rdv_supersession
+             (peer_pubkey_hex, superseded_through_generation,
+              reenrollment_enrollment_id, authoritative_server_seq)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+             superseded_through_generation = excluded.superseded_through_generation,
+             reenrollment_enrollment_id = excluded.reenrollment_enrollment_id,
+             authoritative_server_seq = excluded.authoritative_server_seq",
+        rusqlite::params![pubkey_hex, generation_sql, enrollment_id, server_seq_sql],
+    )?;
+    Ok(changed == 1)
 }
 
 fn advance_confirmed_watermark(meta: &mut LedgerMeta, watermark: &EffectRef) -> bool {
@@ -5404,6 +5923,7 @@ mod tests {
             x25519_pubkey_hex: peer.to_hex(),
             enrollment_id: "enroll-a".to_string(),
             generation: fed_core::rdv::DecimalString::new("7").unwrap(),
+            supersession_generation: None,
             issued_at_ms: fed_core::rdv::DecimalString::new("3000").unwrap(),
         };
 
@@ -5421,6 +5941,201 @@ mod tests {
         assert!(store.rdv_is_tombstoned(peer).unwrap());
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn supersession_tombstone(
+        peer: PublicKey,
+        revoke_generation: u64,
+        supersession_generation: Option<u64>,
+        enrollment_id: &str,
+    ) -> LocalTombstoneRecord {
+        LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: enrollment_id.to_string(),
+            generation: fed_core::rdv::DecimalString::from(revoke_generation),
+            supersession_generation: supersession_generation
+                .map(fed_core::rdv::DecimalString::from),
+            issued_at_ms: fed_core::rdv::DecimalString::from(1_000),
+        }
+    }
+
+    #[test]
+    fn rdv_supersession_predicate_is_numeric_and_fail_closed() {
+        let dir = temp_dir("rdv-supersession-predicate");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+
+        assert!(
+            !store.rdv_is_tombstoned(peer).unwrap(),
+            "empty tombstone history is live"
+        );
+        store
+            .rdv_append_tombstone(&supersession_tombstone(peer, 1, Some(4), "old"))
+            .unwrap();
+        assert!(
+            store.rdv_is_tombstoned(peer).unwrap(),
+            "missing state fails closed"
+        );
+
+        store.rdv_record_supersession(peer, 4, "new", 10).unwrap();
+        assert!(
+            store.rdv_is_tombstoned(peer).unwrap(),
+            "equal generation must remain tombstoned"
+        );
+        store.rdv_record_supersession(peer, 5, "new", 11).unwrap();
+        assert!(
+            !store.rdv_is_tombstoned(peer).unwrap(),
+            "the tombstone maximum, not the registry row generation, controls the predicate"
+        );
+
+        store
+            .rdv_append_tombstone(&supersession_tombstone(peer, 2, None, "legacy"))
+            .unwrap();
+        assert!(
+            store.rdv_is_tombstoned(peer).unwrap(),
+            "a present legacy tombstone is permanently enforced"
+        );
+
+        let missing_state = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(missing_state, 1, Some(2), "old"))
+            .unwrap();
+        assert!(store.rdv_is_tombstoned(missing_state).unwrap());
+
+        let corrupt = DeviceKeypair::generate().unwrap().public();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO rdv_tombstones
+                 (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+                  record_json, created_ms, supersession_generation)
+                 VALUES (?1, 'bad', '1', '1', 'not-json', 0, '2')",
+                    rusqlite::params![corrupt.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.rdv_is_tombstoned(corrupt).is_err());
+
+        let state_corrupt = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(state_corrupt, 1, Some(2), "old"))
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO rdv_supersession
+                 (peer_pubkey_hex, superseded_through_generation,
+                  reenrollment_enrollment_id, authoritative_server_seq)
+                 VALUES (?1, 'not-decimal', 'new', '1')",
+                    rusqlite::params![state_corrupt.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.rdv_is_tombstoned(state_corrupt).is_err());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn clear_tombstone_is_versioned_and_append_only() {
+        let dir = temp_dir("rdv-clear-tombstone");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(peer, 1, Some(3), "old"))
+            .unwrap();
+        assert!(store.clear_tombstone(peer, 4, 10).unwrap());
+        assert!(!store.rdv_is_tombstoned(peer).unwrap());
+        assert!(!store.clear_tombstone(peer, 4, 10).unwrap());
+        assert_eq!(store.rdv_tombstones(peer).unwrap().len(), 1);
+
+        let newer = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(newer, 1, Some(3), "old"))
+            .unwrap();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(newer, 2, Some(5), "old"))
+            .unwrap();
+        assert!(!store.clear_tombstone(newer, 4, 11).unwrap());
+        assert!(store.rdv_is_tombstoned(newer).unwrap());
+        assert!(store.rdv_supersession_for(newer).unwrap().is_none());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn roster_compare_and_grant_refuses_stale_enrollment_or_version() {
+        let dir = temp_dir("roster-compare-grant");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
+        pending.reenrollment_enrollment_id = Some("enrollment-a".into());
+        let pending = store.roster_commit(peer, pending).unwrap();
+        assert_eq!(pending.roster_version, 1);
+
+        assert!(store
+            .roster_compare_and_grant(
+                peer,
+                "enrollment-a",
+                1,
+                RosterEntry::local(LocalTrust::Pending, 1),
+            )
+            .unwrap());
+        let granted = store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(granted.provenance, Provenance::Local(LocalTrust::Verified));
+        assert_eq!(granted.roster_version, 2);
+        assert_eq!(
+            granted.reenrollment_enrollment_id.as_deref(),
+            Some("enrollment-a")
+        );
+
+        assert!(!store
+            .roster_compare_and_grant(
+                peer,
+                "wrong-enrollment",
+                2,
+                RosterEntry::local(LocalTrust::Pending, 2),
+            )
+            .unwrap());
+        assert_eq!(store.roster_entry(peer).unwrap().unwrap().roster_version, 2);
+        assert!(!store
+            .roster_compare_and_grant(
+                peer,
+                "enrollment-a",
+                1,
+                RosterEntry::local(LocalTrust::Pending, 1),
+            )
+            .unwrap());
+        assert_eq!(store.roster_entry(peer).unwrap().unwrap().roster_version, 2);
+
+        let mut second = RosterEntry::local(LocalTrust::Pending, 0);
+        second.reenrollment_enrollment_id = Some("enrollment-b".into());
+        let second = store.roster_commit(peer, second).unwrap();
+        assert_eq!(second.roster_version, 3);
+        assert!(!store
+            .roster_compare_and_grant(
+                peer,
+                "enrollment-a",
+                2,
+                RosterEntry::local(LocalTrust::Pending, 2),
+            )
+            .unwrap());
+        let current = store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(current.roster_version, 3);
+        assert!(!current.effective_verified());
+        assert_eq!(
+            current.reenrollment_enrollment_id.as_deref(),
+            Some("enrollment-b")
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

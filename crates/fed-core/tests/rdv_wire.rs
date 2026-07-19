@@ -245,6 +245,8 @@ fn registry_row() -> RegistryRow {
         last_seen_ms: DecimalString::from(1_783_419_580_000),
         online: true,
         reenrolled_after_tombstone: false,
+        enrollment_id: String::new(),
+        supersession_generation: None,
     }
 }
 
@@ -356,6 +358,7 @@ fn sample_signed_payloads() -> Vec<SignedPayload> {
             x25519_pubkey_hex: "66".repeat(32),
             enrollment_id: "01J4K9N2Z7YQ2W4M5K8R1V7P9C".into(),
             generation: DecimalString::from(19),
+            supersession_generation: Some(DecimalString::from(20)),
             issued_at_ms: DecimalString::from(1_783_419_580_400),
         }),
         SignedPayload::ResyncRequired(ResyncRequired {
@@ -1123,6 +1126,125 @@ fn initiator_rule_and_session_arbitration_follow_precedence_order() {
     );
 }
 
+fn parse_signed_payload_wire(payload: Value) -> Result<ServerMessage, fed_core::rdv::MessageError> {
+    let wire = json!({
+        "type": "signed",
+        "key_id": "test-key",
+        "payload": payload,
+        "sig_hex": "00"
+    });
+    parse_server_message(canonical_json(&wire).unwrap().as_bytes())
+}
+
+#[test]
+fn supersession_wire_fields_are_decimal_strings_and_capability_gated() {
+    let row = json!({
+        "x25519_pubkey_hex": "11".repeat(32),
+        "ed25519_pubkey_hex": "22".repeat(32),
+        "name": "device",
+        "platform": "test",
+        "candidates": [],
+        "last_seen_ms": "1",
+        "online": true,
+        "reenrolled_after_tombstone": true,
+        "enrollment_id": "enrollment-new",
+        "supersession_generation": "18446744073709551615"
+    });
+    let parsed = parse_signed_payload_wire(json!({
+        "type": "registry_snapshot",
+        "server_seq": "7",
+        "devices": [row.clone()]
+    }))
+    .unwrap();
+    let ServerMessage::Signed(envelope) = parsed else {
+        panic!("expected signed registry snapshot");
+    };
+    let payload: SignedPayload = serde_json::from_value(envelope.payload).unwrap();
+    let SignedPayload::RegistrySnapshot(snapshot) = payload else {
+        panic!("expected registry snapshot");
+    };
+    assert_eq!(snapshot.devices[0].enrollment_id, "enrollment-new");
+    assert_eq!(
+        snapshot.devices[0]
+            .supersession_generation
+            .as_ref()
+            .unwrap()
+            .parse_u64()
+            .unwrap(),
+        u64::MAX
+    );
+
+    let old_row = registry_row();
+    let old_json = serde_json::to_value(old_row).unwrap();
+    let parsed_old = parse_signed_payload_wire(json!({
+        "type": "registry_snapshot",
+        "server_seq": "8",
+        "devices": [old_json]
+    }))
+    .unwrap();
+    let ServerMessage::Signed(envelope) = parsed_old else {
+        panic!("expected signed legacy snapshot");
+    };
+    let SignedPayload::RegistrySnapshot(snapshot) =
+        serde_json::from_value(envelope.payload).unwrap()
+    else {
+        panic!("expected legacy registry snapshot");
+    };
+    assert!(snapshot.devices[0].enrollment_id.is_empty());
+    assert!(snapshot.devices[0].supersession_generation.is_none());
+
+    let tombstone = parse_signed_payload_wire(json!({
+        "type": "tombstone",
+        "server_seq": "9",
+        "x25519_pubkey_hex": "33".repeat(32),
+        "enrollment_id": "enrollment-new",
+        "generation": "4",
+        "supersession_generation": "5",
+        "issued_at_ms": "10"
+    }))
+    .unwrap();
+    let ServerMessage::Signed(envelope) = tombstone else {
+        panic!("expected signed tombstone");
+    };
+    let SignedPayload::Tombstone(tombstone) = serde_json::from_value(envelope.payload).unwrap()
+    else {
+        panic!("expected tombstone");
+    };
+    assert_eq!(tombstone.generation.as_str(), "4");
+    assert_eq!(
+        tombstone.supersession_generation.unwrap().as_str(),
+        "5",
+        "revoke and supersession counters must remain distinct"
+    );
+
+    for invalid in ["not-decimal", "18446744073709551616"] {
+        assert!(
+            parse_signed_payload_wire(json!({
+                "type": "tombstone",
+                "server_seq": "9",
+                "x25519_pubkey_hex": "33".repeat(32),
+                "enrollment_id": "enrollment-new",
+                "generation": "4",
+                "supersession_generation": invalid,
+                "issued_at_ms": "10"
+            }))
+            .is_err(),
+            "supersession generation {invalid:?} must fail closed"
+        );
+    }
+    assert!(parse_signed_payload_wire(json!({
+        "type": "tombstone",
+        "server_seq": "9",
+        "x25519_pubkey_hex": "33".repeat(32),
+        "enrollment_id": "enrollment-new",
+        "generation": "4",
+        "supersession_generation": "5",
+        "issued_at_ms": "10",
+        "unexpected": true
+    }))
+    .is_err());
+}
+
 #[test]
 fn tombstone_predicate_is_keyed_on_the_peer_static() {
     let tombstone = Tombstone {
@@ -1130,6 +1252,7 @@ fn tombstone_predicate_is_keyed_on_the_peer_static() {
         x25519_pubkey_hex: "ab".repeat(32),
         enrollment_id: "01J4KA2J1S7H8M9P0Q1R2T3V4W".into(),
         generation: DecimalString::from(17),
+        supersession_generation: None,
         issued_at_ms: DecimalString::from(1_783_419_580_900),
     };
     let local = LocalTombstoneRecord::from(&tombstone);

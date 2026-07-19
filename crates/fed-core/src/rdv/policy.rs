@@ -250,7 +250,13 @@ pub fn choose_session_winner(
 pub struct LocalTombstoneRecord {
     pub x25519_pubkey_hex: String,
     pub enrollment_id: String,
+    /// The revoke-only tombstone counter.  It is not the supersession order.
     pub generation: DecimalString,
+    /// A missing supersession generation marks a legacy tombstone. Treat that
+    /// tombstone as permanently enforced because it has no generation at which
+    /// it can be cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersession_generation: Option<DecimalString>,
     pub issued_at_ms: DecimalString,
 }
 
@@ -266,6 +272,7 @@ impl From<&Tombstone> for LocalTombstoneRecord {
             x25519_pubkey_hex: value.x25519_pubkey_hex.clone(),
             enrollment_id: value.enrollment_id.clone(),
             generation: value.generation.clone(),
+            supersession_generation: value.supersession_generation.clone(),
             issued_at_ms: value.issued_at_ms.clone(),
         }
     }

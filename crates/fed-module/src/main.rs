@@ -583,6 +583,7 @@ mod tests {
             x25519_pubkey_hex: key.to_hex(),
             enrollment_id: "startup-replay".to_string(),
             generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            supersession_generation: None,
             issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
         };
         let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

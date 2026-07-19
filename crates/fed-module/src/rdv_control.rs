@@ -840,17 +840,22 @@ where
 {
     match payload {
         SignedPayload::RegistrySnapshot(snapshot) => {
-            let persisted = runtime.apply_registry_snapshot(&snapshot.devices).await;
+            let server_seq = decimal_u64(snapshot.server_seq.as_str())?;
+            let persisted = runtime
+                .apply_registry_snapshot(&snapshot.devices, server_seq)
+                .await;
             let persistence = if persisted {
                 RegistryRowPersistence::SnapshotCommitted
             } else {
                 RegistryRowPersistence::SnapshotFailed
             };
             for row in snapshot.devices {
-                apply_registry_row(ws, shared, runtime, state, row, persistence).await?;
+                apply_registry_row(ws, shared, runtime, state, row, persistence, server_seq)
+                    .await?;
             }
         }
         SignedPayload::RegistryDelta(delta) => {
+            let server_seq = decimal_u64(delta.server_seq.as_str())?;
             apply_registry_row(
                 ws,
                 shared,
@@ -858,6 +863,7 @@ where
                 state,
                 delta.device,
                 RegistryRowPersistence::PerRow,
+                server_seq,
             )
             .await?;
         }
@@ -935,6 +941,7 @@ where
                 x25519_pubkey_hex: tombstone.x25519_pubkey_hex.clone(),
                 enrollment_id: tombstone.enrollment_id,
                 generation: tombstone.generation.clone(),
+                supersession_generation: tombstone.supersession_generation.clone(),
                 issued_at_ms: tombstone.issued_at_ms,
             };
             if !runtime.apply_tombstone(&record).await {
@@ -983,6 +990,7 @@ async fn apply_registry_row<W>(
     state: &mut SessionState,
     row: RegistryRow,
     persistence: RegistryRowPersistence,
+    authoritative_server_seq: u64,
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Unpin,
@@ -1000,7 +1008,11 @@ where
         row.candidates.len()
     );
     match persistence {
-        RegistryRowPersistence::PerRow => runtime.apply_registry_row(&row).await,
+        RegistryRowPersistence::PerRow => {
+            runtime
+                .apply_registry_row(&row, authoritative_server_seq)
+                .await
+        }
         RegistryRowPersistence::SnapshotCommitted => runtime.notify_registry_row(&row).await,
         RegistryRowPersistence::SnapshotFailed => return Ok(()),
     }
@@ -1380,6 +1392,7 @@ mod tests {
             x25519_pubkey_hex: peer.to_hex(),
             enrollment_id: "enrollment-test".to_string(),
             generation: DecimalString::new("3").unwrap(),
+            supersession_generation: Some(DecimalString::new("3").unwrap()),
             issued_at_ms: DecimalString::new("1700000000000").unwrap(),
         });
         ServerMessage::Signed(
@@ -1465,6 +1478,8 @@ mod tests {
             last_seen_ms: DecimalString::new("4102444700000").unwrap(),
             online: true,
             reenrolled_after_tombstone: false,
+            enrollment_id: "enrollment-test".to_string(),
+            supersession_generation: Some(DecimalString::new("2").unwrap()),
         }
     }
 
@@ -1548,6 +1563,7 @@ mod tests {
             membership_epoch: Some(1),
             grant_ref: Some("grant-1".into()),
             session_assertion_anchor_ms: Some(unix_now_ms()),
+            reenrollment_enrollment_id: None,
             resync_required: false,
         };
         let member = shared.store.roster_commit(peer, member).unwrap();
@@ -1622,7 +1638,7 @@ mod tests {
         let (root, shared, runtime) = test_runtime("offer-window-closed");
         let peer = DeviceKeypair::generate().unwrap().public();
         runtime
-            .apply_registry_row(&registry_row(peer, vec![]))
+            .apply_registry_row(&registry_row(peer, vec![]), 0)
             .await;
         let offered = registry_candidate(CandidateKind::Public, Some("203.0.113.8:7841"), 2);
         let self_candidates = refreshed_self_candidates(7);
@@ -1660,7 +1676,7 @@ mod tests {
         let (root, shared, runtime) = test_runtime("offer-window-open");
         let peer = DeviceKeypair::generate().unwrap().public();
         runtime
-            .apply_registry_row(&registry_row(peer, vec![]))
+            .apply_registry_row(&registry_row(peer, vec![]), 0)
             .await;
         rdv_cli_upsert_pairing_window(
             &root.join("store.db"),
@@ -1740,7 +1756,7 @@ mod tests {
         let (root, shared, runtime) = test_runtime("offer-window-expired");
         let peer = DeviceKeypair::generate().unwrap().public();
         runtime
-            .apply_registry_row(&registry_row(peer, vec![]))
+            .apply_registry_row(&registry_row(peer, vec![]), 0)
             .await;
         shared
             .store
