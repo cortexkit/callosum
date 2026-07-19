@@ -1,12 +1,12 @@
-//! The InterSUBC federation module binary (`ck-fed`).
+//! The InterSUBC federation module binary (`ck-callosum`).
 //!
 //! One binary, two roles by argv:
 //! - Serve mode (`--subc <connection-file>`, how subc supervises it): registers
 //!   as `subc-federation`, opens the managed store from HELLO_ACK, loads the
 //!   profile from `FED_PROFILE`, and runs the WAN endpoint + peer runtimes.
 //! - CLI mode (any invocation without `--subc`): the operator CLI in
-//!   [`fed_module::cli`], reached directly as `ck-fed <cmd>` or transparently
-//!   through the `ck fed <cmd>` umbrella dispatch.
+//!   [`fed_module::cli`], reached directly as `ck-callosum <cmd>` or transparently
+//!   through the `ck callosum <cmd>` umbrella dispatch.
 
 #![forbid(unsafe_code)]
 
@@ -143,7 +143,7 @@ fn migrate_profile_legacy_verified(
 fn main() -> ExitCode {
     // This one binary plays both roles by argv. subc supervises it with
     // `--subc <connection-file>` (serve mode); any other invocation is the
-    // operator CLI (`ck-fed <cmd>` directly, or transparently via the `ck fed`
+    // operator CLI (`ck-callosum <cmd>` directly, or transparently via the `ck callosum`
     // umbrella dispatch). `--subc` is exclusively the supervision flag — no CLI
     // subcommand accepts it and subc always passes it — so its presence is a
     // safe serve-vs-CLI discriminator.
@@ -168,7 +168,7 @@ fn main() -> ExitCode {
     match runtime.block_on(run_module()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("ck-fed: {e}");
+            eprintln!("ck-callosum: {e}");
             ExitCode::FAILURE
         }
     }

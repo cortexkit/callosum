@@ -17,7 +17,7 @@ use fed_core::rdv::{
 use fed_module::rdv_control::load_credential;
 use fed_module::store::FedStore;
 
-// The operator CLI is now the same binary subc supervises: `ck-fed <cmd>` with
+// The operator CLI is now the same binary subc supervises: `ck-callosum <cmd>` with
 // no `--subc` runs in CLI mode. The Cargo bin name stays `fed-module`, so the
 // harness locates it via CARGO_BIN_EXE_fed-module.
 fn fed_cli() -> PathBuf {

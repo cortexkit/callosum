@@ -9,7 +9,7 @@
 //! cutover is profile config — fed-wire I6):
 //!
 //!   SERVING daemon: supervises `stub` (fake-aft-stub, tools stub_echo +
-//!   stub_hidden) and `subc-federation` (listens on a loopback fed port,
+//!   stub_hidden) and `subc-federation` (listens on a loopback network port,
 //!   exposes ONLY stub:stub_echo to the origin peer).
 //!   ORIGIN daemon: supervises `subc-federation` (dials the serving fed
 //!   port; no listener).
@@ -153,13 +153,13 @@ async fn start_daemon(subc_core: &Path, label: &str, subc_jsonc: Value) -> Daemo
     }
 }
 
-/// Run `ck-fed keygen` and return (public_key_hex, fingerprint).
+/// Run `ck-callosum keygen` and return (public_key_hex, fingerprint).
 fn fed_init(key_path: &Path) -> (String, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_fed-module"))
         .args(["keygen"])
         .arg(key_path)
         .output()
-        .expect("run ck-fed keygen");
+        .expect("run ck-callosum keygen");
     assert!(
         out.status.success(),
         "fed init failed: {}",

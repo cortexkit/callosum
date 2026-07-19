@@ -126,7 +126,7 @@ The device key file (fed-wire §4) gains an optional Ed25519 keypair:
   X25519 static exactly as before. The Ed25519 key exists ONLY for
   rdv-wire signatures (enrollment, hello, relay-upgrade PoP).
 - Loaders MUST accept files without the Ed25519 field (phase-2 files).
-  `ck fed key upgrade <path>` generates and appends the Ed25519 key
+  `ck callosum key upgrade <path>` generates and appends the Ed25519 key
   in-place (atomic rewrite), leaving the X25519 identity untouched.
   Enrollment and control-WS auth REQUIRE the companion key and MUST
   fail with a distinct error naming the upgrade command on legacy
@@ -148,7 +148,7 @@ enters `account_key_mismatch` lockout: it drops the message, stops
 acting on ALL cloud-delivered state for that account (existing local
 peers, candidates, and verification state keep working — R1 cuts both
 ways), surfaces the condition loudly, and exits lockout only through a
-fresh interactive login plus an explicit local `ck fed account reset
+fresh interactive login plus an explicit local `ck callosum account reset
 --confirm`. The cloud can therefore force a device OFFLINE from
 discovery (it always could — DoS is in its power) but can never use a
 key swap to steer a device into silently re-pairing against substituted
@@ -268,7 +268,7 @@ written 0600 at the profile's `device_token_path`.
 
 ### 3.4 Revoke / rotate effects
 
-On device removal (`ck fed devices remove`, CK app later) or token
+On device removal (`ck callosum devices remove`, CK app later) or token
 rotation the DO atomically: bumps `token_version`, invalidates the old
 token, persists the signed tombstone (removal only, §5.4), closes that
 device's live control-WS (`4001 revoked`), invalidates unconsumed relay
@@ -458,7 +458,7 @@ Delta: `{device (full row), change: "added"|"removed"|"updated"|
 "online"|"offline"}`. Removal deltas accompany (never replace) the
 tombstone. `device_joined` is emitted on every new enrollment, retained
 in the backlog (§5.5), and MUST be surfaced by clients as an
-un-dismissible notice until acknowledged (`ck fed devices` banner +
+un-dismissible notice until acknowledged (`ck callosum devices` banner +
 `devices ack <fp>` — design [#17]).
 
 **Join acknowledgement (amendment A-C5).** Every `device_joined` carries
@@ -655,7 +655,7 @@ time; devices may display expiry but are never the authority.
 
 **Pairing-window lifecycle (normative).** The window is PER-PEER, keyed
 by the peer's full X25519 pubkey, held durably in the device's local
-store (not the cloud): `ck fed pair --peer <fp> --window <secs>` opens
+store (not the cloud): `ck callosum pair --peer <fp> --window <secs>` opens
 (or replaces) that peer's window at `now + secs`; re-running replaces
 the expiry; a failed verify-code comparison deletes the window; a
 successful confirmation deletes it too (the peer is then `verified:
@@ -985,7 +985,7 @@ upgrade; see §2.2.]
 |---|---|---|
 | Candidate hygiene at dial (ranges, own-subnet, unverified⇒no-LAN) | §5.4 [#9] | slice C (policy) + D (enforcement) |
 | Persisted candidates; rendezvous-down degradation; status surface | §5.5 [#14] | slice D (acceptance gate) |
-| Pairing window; code-compare-locked gesture; join-event banners | §5.6 [C-Q4][#17] | slice D (ck fed) |
+| Pairing window; code-compare-locked gesture; join-event banners | §5.6 [C-Q4][#17] | slice D (ck callosum) |
 | Tombstone local enforcement (persist/close/refuse/override-static) | §4.3 [C#7] | slice D |
 | Dormant state machine (4000 ⇒ dormant, reaper suspension, grace) | §7.2 [C#3] | slice F2 (Oracle-gated design) |
 | Reconnect-triggered reconciliation before new traffic; reachable-time ledger grace | §7.3 [C#4] | slice G2 (shares F2's Oracle pass) |

@@ -10,8 +10,8 @@ name = "fed_module"
 path = "src/lib.rs"
 
 # One binary for both roles: subc supervises it with `--subc` (serve mode);
-# any other invocation is the operator CLI (`ck-fed <cmd>`, or `ck fed <cmd>`
-# via the umbrella dispatch). Installed to the fleet bin dir as `ck-fed`; the
+# any other invocation is the operator CLI (`ck-callosum <cmd>`, or `ck callosum <cmd>`
+# via the umbrella dispatch). Installed to the fleet bin dir as `ck-callosum`; the
 # Cargo bin name stays `fed-module` because CARGO_BIN_EXE_fed-module is
 # load-bearing in the e2e/WAN test harnesses.
 [[bin]]

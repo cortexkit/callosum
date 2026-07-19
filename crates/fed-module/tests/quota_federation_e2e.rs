@@ -277,7 +277,7 @@ fn fed_init(key_path: &Path) -> (String, String) {
         .args(["keygen"])
         .arg(key_path)
         .output()
-        .expect("run ck-fed keygen");
+        .expect("run ck-callosum keygen");
     assert!(
         out.status.success(),
         "fed init failed: {}",

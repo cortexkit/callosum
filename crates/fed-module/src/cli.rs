@@ -35,7 +35,7 @@ pub fn run_from_env() -> ExitCode {
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("ck-fed: {}", err.message);
+            eprintln!("ck-callosum: {}", err.message);
             ExitCode::from(err.exit_code)
         }
     }
@@ -44,7 +44,7 @@ pub fn run_from_env() -> ExitCode {
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     let Some(command) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|enroll|login|devices|pair> ...",
+            "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|enroll|login|devices|pair> ...",
         ));
     };
     match string_arg(command, "command")?.as_str() {
@@ -66,7 +66,9 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
 
 fn cmd_keygen(args: &[OsString]) -> Result<(), CliError> {
     if args.len() != 1 {
-        return Err(CliError::usage("usage: ck fed keygen <device-key-path>"));
+        return Err(CliError::usage(
+            "usage: ck callosum keygen <device-key-path>",
+        ));
     }
     keygen(Path::new(&args[0]))
 }
@@ -74,14 +76,14 @@ fn cmd_keygen(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_key(args: &[OsString]) -> Result<(), CliError> {
     let Some(subcommand) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed key upgrade <device-key-path>",
+            "usage: ck callosum key upgrade <device-key-path>",
         ));
     };
     match string_arg(subcommand, "key subcommand")?.as_str() {
         "upgrade" => {
             if args.len() != 2 {
                 return Err(CliError::usage(
-                    "usage: ck fed key upgrade <device-key-path>",
+                    "usage: ck callosum key upgrade <device-key-path>",
                 ));
             }
             let keypair = DeviceKeypair::upgrade_with_signing_key(Path::new(&args[1]))
@@ -116,7 +118,7 @@ fn print_key_summary(public_key: PublicKey) {
 fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
     if args.len() != 1 {
         return Err(CliError::usage(
-            "usage: ck fed fingerprint <key-or-profile-path>",
+            "usage: ck callosum fingerprint <key-or-profile-path>",
         ));
     }
     let path = Path::new(&args[0]);
@@ -153,7 +155,7 @@ fn fingerprint_for_path(path: &Path) -> Result<String, CliError> {
 fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>]",
+            "usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>]",
         ));
     };
     let mut name = None;
@@ -177,7 +179,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck fed add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>])"
+                    "unexpected argument '{other}' (usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>])"
                 )));
             }
         }
@@ -260,12 +262,12 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
     let Some(action) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>] [--store <store-path>]",
+            "usage: ck callosum expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>] [--store <store-path>]",
         ));
     };
     let Some(profile_path) = args.get(1) else {
         return Err(CliError::usage(
-            "usage: ck fed expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>] [--store <store-path>]",
+            "usage: ck callosum expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>] [--store <store-path>]",
         ));
     };
     let action = string_arg(action, "action")?;
@@ -286,7 +288,7 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
             "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck fed expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>])"
+                    "unexpected argument '{other}' (usage: ck callosum expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>])"
                 )));
             }
         }
@@ -311,7 +313,7 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
         return Err(CliError::new(
             EXIT_UNVERIFIED,
             format!(
-                "peer '{peer_name}' is unverified; compare ck fed verify-code on both machines and rerun with --confirm before changing exposure"
+                "peer '{peer_name}' is unverified; compare ck callosum verify-code on both machines and rerun with --confirm before changing exposure"
             ),
         ));
     }
@@ -346,7 +348,7 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed verify-code <profile> --peer <name> [--confirm]",
+            "usage: ck callosum verify-code <profile> --peer <name> [--confirm]",
         ));
     };
     let profile_path = Path::new(profile_path);
@@ -362,7 +364,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck fed verify-code <profile> --peer <name> [--confirm])"
+                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm])"
                 )));
             }
         }
@@ -391,7 +393,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     let Some(credential_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed enroll <credential-path> --key <device-key-path> --control-url <https-base> --account <account-id-or-jwt> [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]",
+            "usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> --account <account-id-or-jwt> [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]",
         ));
     };
     let credential_path = Path::new(credential_path);
@@ -423,7 +425,7 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck fed enroll <credential-path> --key <device-key-path> --control-url <https-base> --account <account-id-or-jwt> [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
+                    "unexpected argument '{other}' (usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> --account <account-id-or-jwt> [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
                 )));
             }
         }
@@ -531,7 +533,7 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
     let Some(credential_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex> [--dev-operator-secret <path>]",
+            "usage: ck callosum login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex> [--dev-operator-secret <path>]",
         ));
     };
     let credential_path = Path::new(credential_path);
@@ -554,7 +556,7 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck fed login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex> [--dev-operator-secret <path>])"
+                    "unexpected argument '{other}' (usage: ck callosum login <credential-path> --token <device-token> --account-key-id <key-id> --account-key-pubkey <ed25519-hex> [--dev-operator-secret <path>])"
                 )));
             }
         }
@@ -584,7 +586,7 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck fed devices [<credential-path>] [--store <store-path>] | ck fed devices ack [<credential-path>] <fingerprint> [--store <store-path>]";
+    let usage = "usage: ck callosum devices [<credential-path>] [--store <store-path>] | ck callosum devices ack [<credential-path>] <fingerprint> [--store <store-path>]";
     let is_ack = args
         .first()
         .map(|arg| string_arg(arg, "devices subcommand"))
@@ -660,7 +662,7 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck fed pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>] [--store <store-path>]",
+            "usage: ck callosum pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>] [--store <store-path>]",
         ));
     };
     let profile_path = Path::new(profile_path);
@@ -679,7 +681,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck fed pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>] [--store <store-path>])"
+                    "unexpected argument '{other}' (usage: ck callosum pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>] [--store <store-path>])"
                 )));
             }
         }
@@ -888,7 +890,7 @@ fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let temp_path = parent.join(format!(".{file_name}.ck-fed-{stamp}.tmp"));
+    let temp_path = parent.join(format!(".{file_name}.ck-callosum-{stamp}.tmp"));
 
     let mut file = fs::OpenOptions::new()
         .write(true)

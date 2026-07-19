@@ -21,14 +21,14 @@ cargo build --release -p fed-module --bin fed-module   # both machines
 # under the ck-* name, which is where both the `ck` umbrella dispatch discovers
 # it AND subc.jsonc's program path points. The Cargo bin stays "fed-module"
 # (load-bearing via CARGO_BIN_EXE_fed-module in the e2e/WAN harnesses); only the
-# installed filename is ck-fed. In dogfood, symlink to the repo build:
+# installed filename is ck-callosum. In dogfood, symlink to the repo build:
 mkdir -p ~/.local/share/cortexkit/bin
-ln -sf "$PWD/target/release/fed-module" ~/.local/share/cortexkit/bin/ck-fed
+ln -sf "$PWD/target/release/fed-module" ~/.local/share/cortexkit/bin/ck-callosum
 ```
 
-The operator CLI is reached as `ck fed <cmd>` (the umbrella `ck` transparently
-execs `ck-fed <cmd>`) or as `ck-fed <cmd>` directly. This runbook uses the
-`ck fed` form; before the umbrella `ck` ships, run `ck-fed <cmd>` directly.
+The operator CLI is reached as `ck callosum <cmd>` (the umbrella `ck` transparently
+execs `ck-callosum <cmd>`) or as `ck-callosum <cmd>` directly. This runbook uses the
+`ck callosum` form; before the umbrella `ck` ships, run `ck-callosum <cmd>` directly.
 
 The workspaces path-dep each other as siblings (`../subconscious`,
 `../commons`); keep that layout when building on a fresh box.
@@ -38,7 +38,7 @@ The workspaces path-dep each other as siblings (`../subconscious`,
 One keypair per machine, generated where it will live and never copied:
 
 ```sh
-ck fed keygen /etc/fed/device.key
+ck callosum keygen /etc/fed/device.key
 # prints:
 #   public_key_hex: <64 hex>   ← paste into the OTHER machine's profile
 #   fingerprint:    <32 hex>   ← appears in fed:<fp>:<module> ids
@@ -49,7 +49,7 @@ public key, so a new key means re-exchanging profiles.
 
 ## 3. Profiles + manual verification
 
-`ck fed` mutates plain JSON profiles on disk, then validates the result by
+`ck callosum` mutates plain JSON profiles on disk, then validates the result by
 parsing it back through the real profile loader before replacing the file.
 
 1. Create the serving profile on the serving machine. The first `add-peer` on a
@@ -57,7 +57,7 @@ parsing it back through the real profile loader before replacing the file.
    seeds `listen_addr: 0.0.0.0:7841` so this side can accept inbound sessions.
 
 ```sh
-ck fed add-peer /etc/fed/serving-profile.json \
+ck callosum add-peer /etc/fed/serving-profile.json \
   --device-key /etc/fed/device.key \
   --name laptop \
   --pubkey <laptop public_key_hex>
@@ -67,7 +67,7 @@ ck fed add-peer /etc/fed/serving-profile.json \
    makes this profile dial the serving side.
 
 ```sh
-ck fed add-peer ~/.config/fed/origin-profile.json \
+ck callosum add-peer ~/.config/fed/origin-profile.json \
   --device-key ~/.config/fed/device.key \
   --name box \
   --pubkey <box public_key_hex> \
@@ -78,8 +78,8 @@ ck fed add-peer ~/.config/fed/origin-profile.json \
    must print the same 6×5-digit code.
 
 ```sh
-ck fed verify-code /etc/fed/serving-profile.json --peer laptop
-ck fed verify-code ~/.config/fed/origin-profile.json --peer box
+ck callosum verify-code /etc/fed/serving-profile.json --peer laptop
+ck callosum verify-code ~/.config/fed/origin-profile.json --peer box
 ```
 
 A swapped-key simulation is the MITM drill: if either profile pins the wrong
@@ -90,15 +90,15 @@ operators resolve the mismatch.
    machines:
 
 ```sh
-ck fed verify-code /etc/fed/serving-profile.json --peer laptop --confirm
-ck fed verify-code ~/.config/fed/origin-profile.json --peer box --confirm
+ck callosum verify-code /etc/fed/serving-profile.json --peer laptop --confirm
+ck callosum verify-code ~/.config/fed/origin-profile.json --peer box --confirm
 ```
 
 5. Add exposure only after both peers are verified. Before confirmation,
-   `ck fed expose add` exits 2 and refuses the mutation.
+   `ck callosum expose add` exits 2 and refuses the mutation.
 
 ```sh
-ck fed expose add /etc/fed/serving-profile.json \
+ck callosum expose add /etc/fed/serving-profile.json \
   --peer laptop \
   --module stub \
   --tool stub_echo
@@ -121,7 +121,7 @@ routing state takes effect.
 
 ### Appendix — profiles are still plain JSON
 
-Profiles remain plain JSON files. `ck fed` is a convenience + validation layer,
+Profiles remain plain JSON files. `ck callosum` is a convenience + validation layer,
 not a second config format. If you need to inspect or hand-edit `listen_addr`,
 `bind_identity`, or an exposure list directly, do it in JSON and keep the file
 valid under `fed_core::profile::Profile::parse`.
@@ -137,7 +137,7 @@ Both machines run the fed-module supervised, with managed storage and the
   "storage": { "backend": "sqlite" },          // REQUIRED: fed-module refuses to run without managed storage
   "modules": {
     "subc-federation": {                       // module_id — unchanged; storage/lease/audit all key off this
-      "program": "~/.local/share/cortexkit/bin/ck-fed",  // fleet bin dir: same binary `ck fed` discovers
+      "program": "~/.local/share/cortexkit/bin/ck-callosum",  // fleet bin dir: same binary `ck callosum` discovers
       "env": { "FED_PROFILE": "/path/to/profile.json" },
       "reserved": true,
       "reserved_prefixes": ["fed:"]            // P2: nobody else may register fed:* ids
@@ -287,10 +287,10 @@ exactly one `allowed`/`settled` pair and one `replayed`.
 Run against a deployed rendezvous Worker (dev: `subc-rendezvous-dev`, config
 `workers/rendezvous/wrangler.dev.jsonc`) plus the two-daemon rig. The rig here
 is the standing cloud test server and the laptop; both enroll under one dev account
-(`ck fed enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
+(`ck callosum enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
 The box has no IPv6 route the laptop can reach, so give the laptop's
 origin-profile the box peer a static `"address": "192.0.2.67:7841"` for a
-non-degenerate DIRECT baseline (hand-edit the JSON — `ck fed add-peer` refuses
+non-degenerate DIRECT baseline (hand-edit the JSON — `ck callosum add-peer` refuses
 to update an existing peer). Open the box's fed port for the direct baseline:
 `ufw allow 7841/tcp` (it is closed by default as a standing-asset precaution).
 
