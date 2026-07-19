@@ -204,6 +204,7 @@ impl Candidate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegistryRow {
     pub x25519_pubkey_hex: String,
     pub ed25519_pubkey_hex: String,
@@ -213,11 +214,38 @@ pub struct RegistryRow {
     pub last_seen_ms: DecimalString,
     pub online: bool,
     pub reenrolled_after_tombstone: bool,
+    /// The enrollment ID identifies the worker's current live enrollment
+    /// lineage. It may be empty when reading data written by older workers that
+    /// did not store an enrollment ID.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub enrollment_id: String,
+    /// The generation through which this enrollment lineage has been
+    /// superseded. None means the data came from a legacy worker without this
+    /// capability; do not interpret None as generation 0.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_u64_decimal"
+    )]
+    pub supersession_generation: Option<DecimalString>,
 }
 
 impl RegistryRow {
     fn validate(&self) -> Result<(), MessageError> {
-        validate_candidates(&self.candidates)
+        validate_candidates(&self.candidates)?;
+        if let Some(generation) = &self.supersession_generation {
+            generation.parse_u64()?;
+            if self.enrollment_id.is_empty() {
+                return Err(MessageError::Validation(
+                    "registry row with supersession_generation must carry enrollment_id".into(),
+                ));
+            }
+        } else if !self.enrollment_id.is_empty() {
+            return Err(MessageError::Validation(
+                "registry row with enrollment_id must carry supersession_generation".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -593,12 +621,37 @@ pub struct DeviceJoinedReceipt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tombstone {
     pub server_seq: DecimalString,
     pub x25519_pubkey_hex: String,
     pub enrollment_id: String,
+    /// The revoke-only tombstone_generation counter.  This is deliberately
+    /// distinct from supersession_generation below.
     pub generation: DecimalString,
+    /// The sum-derived strict-total lineage watermark.  None preserves the
+    /// permanent-tombstone behavior of an old worker.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_u64_decimal"
+    )]
+    pub supersession_generation: Option<DecimalString>,
     pub issued_at_ms: DecimalString,
+}
+
+impl Tombstone {
+    fn validate(&self) -> Result<(), MessageError> {
+        if let Some(generation) = &self.supersession_generation {
+            generation.parse_u64()?;
+            if self.enrollment_id.is_empty() {
+                return Err(MessageError::Validation(
+                    "tombstone with supersession_generation must carry enrollment_id".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,7 +721,8 @@ impl SignedPayload {
             Self::ConnectOffer(offer) => validate_candidates(&offer.candidates)?,
             Self::ConnectAccepted(accepted) => validate_candidates(&accepted.candidates)?,
             Self::DeviceJoined(joined) => joined.device.validate()?,
-            Self::DeviceJoinedReceipt(_) | Self::Tombstone(_) | Self::ResyncRequired(_) => {}
+            Self::DeviceJoinedReceipt(_) | Self::ResyncRequired(_) => {}
+            Self::Tombstone(tombstone) => tombstone.validate()?,
             Self::EpochPush(push) => {
                 if push.jws.is_empty() {
                     return Err(MessageError::Validation(
@@ -805,6 +859,26 @@ fn parse_signed_payload_value(value: Value) -> Result<SignedPayload, MessageErro
         .map_err(|e| MessageError::Serde(format!("decode signed payload: {e}")))?;
     payload.validate()?;
     Ok(payload)
+}
+
+fn deserialize_optional_u64_decimal<'de, D>(
+    deserializer: D,
+) -> Result<Option<DecimalString>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(raw) => {
+            let value = DecimalString::new(raw).map_err(de::Error::custom)?;
+            value
+                .parse_u64()
+                .map_err(de::Error::custom)
+                .map(|_| Some(value))
+        }
+        other => Err(de::Error::custom(format!(
+            "supersession_generation must be a decimal string, got {other}"
+        ))),
+    }
 }
 
 fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, MessageError> {
@@ -1227,6 +1301,8 @@ mod tests {
             last_seen_ms: DecimalString::from(1),
             online: true,
             reenrolled_after_tombstone: false,
+            enrollment_id: String::new(),
+            supersession_generation: None,
         }
     }
 
