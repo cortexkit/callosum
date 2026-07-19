@@ -83,7 +83,7 @@ use crate::{
     rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
     recovery::{
         pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
-        RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
+        RecoveryContext, RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
     },
     reexport::{
         reexport_manifest, reexportable, translated_manifest_bytes, validate_class_a,
@@ -1031,8 +1031,11 @@ impl RendezvousRuntime {
         let peer = Arc::new(peer);
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
-        let admission =
-            PeerAdmission::new_for_peer(Arc::clone(&self.shared.health), peer.name.clone());
+        let admission = PeerAdmission::new_for_peer(
+            Arc::clone(&self.shared.health),
+            peer.name.clone(),
+            peer.max_body_bytes,
+        );
         if let Some(entry) = self.shared.roster.entry(peer.public_key) {
             admission.publish_roster_entry(entry);
         }
@@ -2481,6 +2484,44 @@ pub(crate) struct SessionFacts {
     pub peer_max_body: u64,
 }
 
+/// Default per-peer logical body budget for retained origin outcomes.
+const ORIGIN_SEND_LOG_HARD_CAP_BYTES: u64 = 1 << 30;
+/// A drained peer resumes only after retained usage falls below this lower bound.
+const ORIGIN_SEND_LOG_RECOVERY_BYTES: u64 = ORIGIN_SEND_LOG_HARD_CAP_BYTES * 3 / 4;
+/// Start body compaction before the admission budget is completely exhausted.
+const ORIGIN_SEND_LOG_COMPACTION_TRIGGER_BYTES: u64 = ORIGIN_SEND_LOG_HARD_CAP_BYTES * 7 / 8;
+
+struct OriginSendLogCapacity {
+    /// Present bytes in recorded bodies, not SQLite file allocation.
+    recorded_body_bytes: u64,
+    /// Rows found during startup have no live guard, but still reserve a body.
+    restarted_reservations: HashMap<EffectRef, u64>,
+    /// Once high usage drains admission, a compaction pass must establish the
+    /// lower recovery bound before new calls can enter again.
+    drained: bool,
+    /// A peer runtime reconstructs the durable snapshot before opening a session.
+    ready: bool,
+    /// The local profile's advertised response-body bound is durable enough to
+    /// use again after restart, unlike a transient negotiated session fact.
+    reservation_bytes: u64,
+    hard_cap_bytes: u64,
+    recovery_bytes: u64,
+}
+
+impl OriginSendLogCapacity {
+    fn new(reservation_bytes: u64, ready: bool) -> Self {
+        Self {
+            recorded_body_bytes: 0,
+            restarted_reservations: HashMap::new(),
+            drained: false,
+            ready,
+            reservation_bytes,
+            hard_cap_bytes: ORIGIN_SEND_LOG_HARD_CAP_BYTES,
+            recovery_bytes: ORIGIN_SEND_LOG_RECOVERY_BYTES,
+        }
+    }
+}
+
 struct AdmissionSession {
     handle: SessionHandle,
     generation: u64,
@@ -2538,6 +2579,9 @@ struct PeerAdmissionState {
     /// Epochs observed by live guards or compaction passes. This lets a NULL
     /// guard's resolution recheck every epoch it could have blocked.
     compaction_epochs: HashSet<String>,
+    /// In-memory mirror used by the pre-admission check; never query SQLite
+    /// while this authority lock is held.
+    origin_send_log: OriginSendLogCapacity,
     inbound_dispatches: usize,
     /// Test-only: force `mint_guard_locked` to return Busy independently of an
     /// active compaction fence.
@@ -2552,11 +2596,13 @@ pub(crate) struct PeerAdmission {
     changed: Notify,
     /// Coalesced wakeups for the per-peer origin body compactor.
     compaction_quiescent: Notify,
+    /// Admission-side capacity wakeups share the compactor's bounded schedule.
+    compaction_capacity: Notify,
     health: Option<(Arc<HealthState>, String)>,
 }
 
 impl PeerAdmission {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: StdMutex::new(PeerAdmissionState {
                 tombstoned: false,
@@ -2578,21 +2624,31 @@ impl PeerAdmission {
                 guards: BTreeMap::new(),
                 compaction_active: HashSet::new(),
                 compaction_epochs: HashSet::new(),
+                origin_send_log: OriginSendLogCapacity::new(DEFAULT_MAX_BODY_BYTES, true),
                 inbound_dispatches: 0,
                 #[cfg(test)]
                 test_force_mint_busy: false,
             }),
             changed: Notify::new(),
             compaction_quiescent: Notify::new(),
+            compaction_capacity: Notify::new(),
             health: None,
         })
     }
 
-    fn new_for_peer(health: Arc<HealthState>, peer_name: String) -> Arc<Self> {
+    fn new_for_peer(
+        health: Arc<HealthState>,
+        peer_name: String,
+        reservation_bytes: u64,
+    ) -> Arc<Self> {
         let mut authority = Self::new();
-        Arc::get_mut(&mut authority)
-            .expect("new authority has one owner")
-            .health = Some((health, peer_name));
+        let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
+        authority_mut.health = Some((health, peer_name));
+        authority_mut
+            .state
+            .get_mut()
+            .expect("new authority lock is not poisoned")
+            .origin_send_log = OriginSendLogCapacity::new(reservation_bytes, true);
         #[cfg(test)]
         authority.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
         authority
@@ -3113,6 +3169,171 @@ impl PeerAdmission {
         })
     }
 
+    fn origin_send_log_usage_locked(state: &PeerAdmissionState) -> u64 {
+        let restarted = state
+            .origin_send_log
+            .restarted_reservations
+            .values()
+            .copied()
+            .try_fold(0_u64, u64::checked_add)
+            .unwrap_or(u64::MAX);
+        let live = state
+            .guards
+            .values()
+            .filter(|guard| guard.state != MutationGuardState::Disarmed)
+            .map(|guard| guard.origin_reservation_bytes)
+            .try_fold(0_u64, u64::checked_add)
+            .unwrap_or(u64::MAX);
+        state
+            .origin_send_log
+            .recorded_body_bytes
+            .checked_add(restarted)
+            .and_then(|total| total.checked_add(live))
+            .unwrap_or(u64::MAX)
+    }
+
+    fn origin_send_log_near_hard_cap_locked(state: &PeerAdmissionState) -> bool {
+        let trigger = if state.origin_send_log.hard_cap_bytes == ORIGIN_SEND_LOG_HARD_CAP_BYTES {
+            ORIGIN_SEND_LOG_COMPACTION_TRIGGER_BYTES
+        } else {
+            state.origin_send_log.hard_cap_bytes.saturating_mul(7) / 8
+        };
+        Self::origin_send_log_usage_locked(state) >= trigger
+    }
+
+    fn release_origin_reservation_locked(state: &mut PeerAdmissionState, effect: &EffectRef) {
+        if let Some(id) = state.guards.iter().find_map(|(id, guard)| {
+            (guard.effect.as_ref() == Some(effect) && guard.origin_reservation_bytes != 0)
+                .then_some(*id)
+        }) {
+            state.guards.get_mut(&id).unwrap().origin_reservation_bytes = 0;
+        } else {
+            state.origin_send_log.restarted_reservations.remove(effect);
+        }
+    }
+
+    /// Rebuild origin capacity before this peer opens mutation admission. The
+    /// store query completes before taking the authority lock.
+    fn reconstruct_origin_send_log_capacity(&self, store: &FedStore, peer_fp: &str) -> bool {
+        let snapshot = match store.send_log_capacity_snapshot(peer_fp) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                log::error!("send-log capacity reconstruction failed for {peer_fp}: {error}");
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.origin_send_log.ready = false;
+                state.origin_send_log.drained = true;
+                return false;
+            }
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.origin_send_log.recorded_body_bytes = snapshot.recorded_body_bytes;
+        state.origin_send_log.restarted_reservations = snapshot
+            .unsettled_effects
+            .into_iter()
+            .map(|effect| (effect, state.origin_send_log.reservation_bytes))
+            .collect();
+        state.origin_send_log.ready = true;
+        let usage = Self::origin_send_log_usage_locked(&state);
+        state.origin_send_log.drained = usage >= state.origin_send_log.hard_cap_bytes;
+        let near_hard_cap = Self::origin_send_log_near_hard_cap_locked(&state);
+        drop(state);
+        near_hard_cap
+    }
+
+    /// Convert a live or reconstructed reservation into the body that a newly
+    /// recorded terminal durably retained.
+    pub(crate) fn record_origin_terminal(&self, effect: &EffectRef, body_bytes: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::release_origin_reservation_locked(&mut state, effect);
+        state.origin_send_log.recorded_body_bytes = state
+            .origin_send_log
+            .recorded_body_bytes
+            .saturating_add(body_bytes);
+        let near_hard_cap = Self::origin_send_log_near_hard_cap_locked(&state);
+        if Self::origin_send_log_usage_locked(&state) >= state.origin_send_log.hard_cap_bytes {
+            state.origin_send_log.drained = true;
+        }
+        drop(state);
+        if near_hard_cap {
+            self.compaction_capacity.notify_one();
+        }
+    }
+
+    /// A terminal already existed, or was recorded without a body; remove only
+    /// the reservation because its durable bytes were already mirrored.
+    pub(crate) fn release_origin_reservation(&self, effect: &EffectRef) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::release_origin_reservation_locked(&mut state, effect);
+    }
+
+    /// Apply the logical release from a successful body-compaction transaction.
+    fn release_compacted_origin_bodies(&self, released_body_bytes: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(remaining) = state
+            .origin_send_log
+            .recorded_body_bytes
+            .checked_sub(released_body_bytes)
+        else {
+            // A stale or incomplete mirror must fail closed rather than make a
+            // later admission underestimate retained bytes.
+            state.origin_send_log.recorded_body_bytes = u64::MAX;
+            state.origin_send_log.drained = true;
+            return;
+        };
+        state.origin_send_log.recorded_body_bytes = remaining;
+    }
+
+    /// A completed capacity pass, including a zero-row pass, may clear the
+    /// hysteresis latch once its in-memory usage is below the lower bound.
+    fn finish_origin_capacity_compaction_pass(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.origin_send_log.drained
+            && Self::origin_send_log_usage_locked(&state) < state.origin_send_log.recovery_bytes
+        {
+            state.origin_send_log.drained = false;
+            drop(state);
+            self.changed.notify_waiters();
+        }
+    }
+
+    #[cfg(test)]
+    fn configure_origin_send_log_capacity_for_test(
+        &self,
+        hard_cap_bytes: u64,
+        recovery_bytes: u64,
+        reservation_bytes: u64,
+    ) {
+        assert!(recovery_bytes < hard_cap_bytes);
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.origin_send_log = OriginSendLogCapacity {
+            recorded_body_bytes: 0,
+            restarted_reservations: HashMap::new(),
+            drained: false,
+            ready: true,
+            reservation_bytes,
+            hard_cap_bytes,
+            recovery_bytes,
+        };
+    }
+
     /// Central mint path for mutation guards. Every issuance path passes the
     /// compaction fence so body reclamation can safely reject new obligations.
     fn mint_guard_locked(
@@ -3121,6 +3342,21 @@ impl PeerAdmission {
         provider_generation: Option<u64>,
         peer_ledger_epoch: Option<String>,
     ) -> Result<u64, MutationAdmissionError> {
+        if !state.origin_send_log.ready {
+            return Err(MutationAdmissionError::Busy);
+        }
+        let usage = Self::origin_send_log_usage_locked(state);
+        if state.origin_send_log.drained || usage >= state.origin_send_log.hard_cap_bytes {
+            state.origin_send_log.drained = true;
+            return Err(MutationAdmissionError::Busy);
+        }
+        let proposed = state.origin_send_log.reservation_bytes;
+        if usage
+            .checked_add(proposed)
+            .is_none_or(|total| total > state.origin_send_log.hard_cap_bytes)
+        {
+            return Err(MutationAdmissionError::Busy);
+        }
         if state
             .compaction_active
             .iter()
@@ -3147,6 +3383,7 @@ impl PeerAdmission {
                 state: MutationGuardState::Committing,
                 local_live: true,
                 peer_ledger_epoch,
+                origin_reservation_bytes: proposed,
             },
         );
         Ok(id)
@@ -3301,14 +3538,19 @@ impl PeerAdmission {
                             Err(error) => {
                                 drop(state);
                                 drop(lane_guard);
+                                self.compaction_capacity.notify_one();
                                 return Err(error);
                             }
                         };
+                        let trigger_capacity = Self::origin_send_log_near_hard_cap_locked(&state);
                         let guard = MutationGuard {
                             authority: Arc::clone(self),
                             id: guard_id,
                         };
                         drop(state);
+                        if trigger_capacity {
+                            self.compaction_capacity.notify_one();
+                        }
                         return Ok(MutationAdmission {
                             facts,
                             guard,
@@ -3408,6 +3650,7 @@ impl PeerAdmission {
         let local_live = {
             let entry = state.guards.get_mut(&id).unwrap();
             entry.state = MutationGuardState::Disarmed;
+            entry.origin_reservation_bytes = 0;
             entry.local_live
         };
         if let Some(obligations) = state.generations.get_mut(&generation) {
@@ -3567,6 +3810,8 @@ struct GuardEntry {
     effect: Option<EffectRef>,
     state: MutationGuardState,
     local_live: bool,
+    /// A minted Committing guard reserves this amount before its intent exists.
+    origin_reservation_bytes: u64,
     /// Immutable peer ledger epoch stamped at mint from SessionFacts.
     /// `None` matches every epoch check (fail closed for quiescence scans).
     peer_ledger_epoch: Option<String>,
@@ -3867,7 +4112,9 @@ impl MutationGuard {
             .get_mut(&generation)
             .expect("guard generation must remain tracked")
             .committing -= 1;
-        state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
+        let entry = state.guards.get_mut(&self.id).unwrap();
+        entry.state = MutationGuardState::Disarmed;
+        entry.origin_reservation_bytes = 0;
         PeerAdmission::retire_generations(&mut state);
         let notify_compaction =
             PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
@@ -3902,7 +4149,9 @@ impl MutationGuard {
                     .get_mut(&generation)
                     .expect("guard generation must remain tracked")
                     .committing -= 1;
-                state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::Disarmed;
+                let entry = state.guards.get_mut(&self.id).unwrap();
+                entry.state = MutationGuardState::Disarmed;
+                entry.origin_reservation_bytes = 0;
                 PeerAdmission::retire_generations(&mut state);
                 let notify_compaction = PeerAdmission::notify_compaction_if_quiescent_locked(
                     &state,
@@ -5599,7 +5848,10 @@ impl ConnectionManager {
                         negotiated.peer_ledger_epoch.clone(),
                         handle,
                         Arc::clone(&self.link.pending_status),
-                        Some(self.link.recovery_owner()),
+                        RecoveryContext {
+                            owner: Some(self.link.recovery_owner()),
+                            admission: Arc::clone(&self.link.admission),
+                        },
                         &permit,
                     )
                     .await
@@ -5907,16 +6159,19 @@ async fn run_origin_compaction_pass(
             Ok(compacted) => compacted,
             Err(error) => {
                 log::error!("send-log compaction failed for {peer_fp} epoch {epoch}: {error}");
-                0
+                drop(fence);
+                return false;
             }
         };
         drop(fence);
-        if compacted != 0 {
+        admission.release_compacted_origin_bodies(compacted.released_body_bytes);
+        if compacted.rows != 0 {
             made_progress = true;
             // Let newly unblocked admissions run before taking another epoch's batch.
             tokio::task::yield_now().await;
         }
     }
+    admission.finish_origin_capacity_compaction_pass();
     made_progress
 }
 
@@ -5932,13 +6187,15 @@ async fn run_origin_compaction_task(
 ) {
     loop {
         let quiescent = admission.compaction_quiescent.notified();
+        let capacity = admission.compaction_capacity.notified();
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = sleep(poll_interval) => {},
             () = quiescent => {},
+            () = capacity => {},
         }
-        // A future storage hard-cap trigger can run beside these periodic and
-        // quiescence-triggered passes.
+        // Capacity wakeups use the same coalescing and bounded batches as
+        // quiescence wakeups, so a drained peer cannot starve its own admission lane.
         for _ in 0..ORIGIN_COMPACTION_MAX_CONSECUTIVE_PASSES {
             if !run_origin_compaction_pass(&store, &peer_fp, &admission).await {
                 break;
@@ -5951,13 +6208,20 @@ async fn run_origin_compaction_task(
 impl PeerRuntime {
     /// Run this peer's connection lifecycle until shutdown.
     pub async fn run(self) {
+        let peer_fp = self.peer.public_key.fingerprint();
+        let trigger_capacity = self
+            .admission
+            .reconstruct_origin_send_log_capacity(&self.shared.store, &peer_fp);
         let compaction_task = tokio::spawn(run_origin_compaction_task(
             Arc::clone(&self.shared.store),
-            self.peer.public_key.fingerprint(),
+            peer_fp,
             Arc::clone(&self.admission),
             self.shared.shutdown.clone(),
             ORIGIN_COMPACTION_POLL_INTERVAL,
         ));
+        if trigger_capacity {
+            self.admission.compaction_capacity.notify_one();
+        }
         ConnectionManager::new(self).run().await;
         compaction_task.abort();
         let _ = compaction_task.await;
@@ -6130,7 +6394,7 @@ struct OutboundTerminal {
     body_omitted: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LedgeredTerminalDisposition {
     Recorded,
     NotSent,
@@ -8223,7 +8487,8 @@ impl ReexportHandler {
         self.store
             .fault_hooks()
             .check(FaultPoint::AfterTerminalBeforeSettle);
-        let transition = match Self::ledgered_terminal_disposition(effect, terminal) {
+        let disposition = Self::ledgered_terminal_disposition(effect, terminal);
+        let transition = match disposition {
             LedgeredTerminalDisposition::Recorded => {
                 self.store
                     .send_log_settle(effect, terminal.kind.as_str(), &terminal.body)
@@ -8236,7 +8501,17 @@ impl ReexportHandler {
             }
         };
         match transition {
-            Ok(SettlementTransition::Applied | SettlementTransition::AlreadyTerminal(_)) => {}
+            Ok(SettlementTransition::Applied) => match disposition {
+                LedgeredTerminalDisposition::Recorded => self
+                    .admission
+                    .record_origin_terminal(effect, terminal.body.len() as u64),
+                LedgeredTerminalDisposition::NotSent | LedgeredTerminalDisposition::Ambiguous => {
+                    self.admission.release_origin_reservation(effect)
+                }
+            },
+            Ok(SettlementTransition::AlreadyTerminal(_)) => {
+                self.admission.release_origin_reservation(effect);
+            }
             Ok(SettlementTransition::Conflict) => {
                 guard.handoff("durable terminal conflicted with an existing settlement");
                 return Err(self.ambiguous_error(
@@ -9223,7 +9498,12 @@ mod tests {
             let link_handle = PeerLinkHandle::with_session(handle.clone());
             let health = Arc::new(HealthState::default());
             health.set_established("peer", CarrierKind::Tcp);
-            let admission = PeerAdmission::new_for_peer(Arc::clone(&health), "peer".to_string());
+            let admission = PeerAdmission::new_for_peer(
+                Arc::clone(&health),
+                "peer".to_string(),
+                DEFAULT_MAX_BODY_BYTES,
+            );
+            admission.reconstruct_origin_send_log_capacity(&store, &peer_fp);
             let (generation, _) = admission
                 .bind_session(handle.clone(), &origin_negotiated, false)
                 .expect("test peer is not tombstoned");
@@ -10894,6 +11174,7 @@ mod tests {
                 PeerAdmission::new_for_peer(
                     Arc::new(HealthState::default()),
                     "noise-fallback-peer".to_string(),
+                    DEFAULT_MAX_BODY_BYTES,
                 ),
             ),
         )
@@ -11229,6 +11510,10 @@ mod tests {
         pending: PendingStatusQueries,
         owner: Option<RecoveryOwner>,
     ) -> tokio::task::JoinHandle<ReconcileResult> {
+        let admission = owner
+            .as_ref()
+            .map(|owner| Arc::clone(&owner.admission))
+            .unwrap_or_else(PeerAdmission::new);
         tokio::spawn(async move {
             let permit = RecoveryPermit::acquire(Arc::new(Mutex::new(()))).await;
             reconcile_peer(
@@ -11237,7 +11522,7 @@ mod tests {
                 peer_ledger_epoch,
                 handle,
                 pending,
-                owner,
+                RecoveryContext { owner, admission },
                 &permit,
             )
             .await
@@ -11324,7 +11609,11 @@ mod tests {
     fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
         let health = Arc::new(HealthState::default());
         health.set_established("peer-a", CarrierKind::Tcp);
-        let authority = PeerAdmission::new_for_peer(Arc::clone(&health), "peer-a".to_string());
+        let authority = PeerAdmission::new_for_peer(
+            Arc::clone(&health),
+            "peer-a".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
 
         // The operator view must change in the same synchronous transition that closes the gate.
         authority.close("recovery incomplete");
@@ -11651,7 +11940,11 @@ mod tests {
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
-        let admission = PeerAdmission::new_for_peer(Arc::clone(&health), peer.name.clone());
+        let admission = PeerAdmission::new_for_peer(
+            Arc::clone(&health),
+            peer.name.clone(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
         let runtime = PeerRuntime {
             shared,
             peer,
@@ -12005,7 +12298,11 @@ mod tests {
             shared,
             peer,
             origin: PeerOrigin::StaticProfile,
-            admission: PeerAdmission::new_for_peer(Arc::clone(&health), "peer".to_string()),
+            admission: PeerAdmission::new_for_peer(
+                Arc::clone(&health),
+                "peer".to_string(),
+                DEFAULT_MAX_BODY_BYTES,
+            ),
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
             control_rx,
@@ -12172,7 +12469,11 @@ mod tests {
         });
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
-        let admission = PeerAdmission::new_for_peer(Arc::clone(&health), peer.name.clone());
+        let admission = PeerAdmission::new_for_peer(
+            Arc::clone(&health),
+            peer.name.clone(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
         let runtime = PeerRuntime {
             shared,
             peer,
@@ -12403,7 +12704,10 @@ mod tests {
                 "peer-ledger-epoch".to_string(),
                 harness.handle.clone(),
                 pending_status_queries(),
-                Some(owner),
+                RecoveryContext {
+                    owner: Some(owner),
+                    admission: Arc::clone(&harness.admission),
+                },
                 &permit,
             )
             .await,
@@ -15034,5 +15338,221 @@ mod tests {
             MutationAdmissionError::Tombstoned => "fed_tombstoned",
         };
         assert_eq!(fed_code, "fed_busy");
+    }
+
+    #[tokio::test]
+    async fn hard_capacity_pre_admission_refuses_over_cap_and_maps_to_fed_busy() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        harness
+            .admission
+            .configure_origin_send_log_capacity_for_test(100, 60, 40);
+        {
+            let mut state = harness.admission.state.lock().unwrap();
+            state.origin_send_log.recorded_body_bytes = 59;
+        }
+        let mut under_cap = harness
+            .admission
+            .begin_mutation(Arc::clone(&harness.lane), None)
+            .await
+            .expect("usage plus reservation below the hard cap admits");
+        under_cap.guard.commit_failed();
+        drop(under_cap);
+
+        {
+            let mut state = harness.admission.state.lock().unwrap();
+            state.origin_send_log.recorded_body_bytes = 61;
+        }
+        assert!(matches!(
+            harness
+                .handler(true, 1_000)
+                .handle_request(CancellationToken::new(), call_body("mutate"))
+                .await,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_busy"
+        ));
+        harness.cleanup();
+    }
+
+    #[test]
+    fn hard_capacity_counts_committing_guards_converts_terminals_and_releases_compaction() {
+        let admission = PeerAdmission::new();
+        admission.configure_origin_send_log_capacity_for_test(100, 60, 60);
+        let effect = EffectRef {
+            incarnation: "origin".to_string(),
+            seq: 1,
+        };
+        let guard_id = {
+            let mut state = admission.state.lock().unwrap();
+            let id = PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into()))
+                .expect("the first committing guard reserves capacity");
+            assert_eq!(PeerAdmission::origin_send_log_usage_locked(&state), 60);
+            assert_eq!(
+                PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())),
+                Err(MutationAdmissionError::Busy),
+                "a guard minted before its intent is written must reserve worst-case bytes"
+            );
+            id
+        };
+        let mut guard = MutationGuard {
+            authority: Arc::clone(&admission),
+            id: guard_id,
+        };
+        guard.set_effect(effect.clone());
+        admission.record_origin_terminal(&effect, 7);
+        assert_eq!(
+            PeerAdmission::origin_send_log_usage_locked(&admission.state.lock().unwrap()),
+            7,
+            "recording converts the worst-case reservation to actual body bytes"
+        );
+        admission.release_compacted_origin_bodies(7);
+        assert_eq!(
+            PeerAdmission::origin_send_log_usage_locked(&admission.state.lock().unwrap()),
+            0,
+            "compacting a body releases its logical bytes immediately"
+        );
+        guard.commit_failed();
+    }
+
+    #[tokio::test]
+    async fn hard_capacity_reconstructs_unsettled_reservations_after_restart() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 77_001,
+        };
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                &harness.negotiated.peer_ledger_epoch,
+                &effect,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        harness
+            .admission
+            .configure_origin_send_log_capacity_for_test(100, 60, 60);
+        harness
+            .admission
+            .reconstruct_origin_send_log_capacity(&harness.store, &harness.peer_fp);
+        let mut state = harness.admission.state.lock().unwrap();
+        assert_eq!(PeerAdmission::origin_send_log_usage_locked(&state), 60);
+        assert_eq!(
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())),
+            Err(MutationAdmissionError::Busy),
+            "an unsettled row reconstructed after restart remains a reservation"
+        );
+        drop(state);
+        harness.cleanup();
+    }
+
+    #[test]
+    fn hard_capacity_drain_latch_has_deterministic_hysteresis_recovery() {
+        let admission = PeerAdmission::new();
+        admission.configure_origin_send_log_capacity_for_test(100, 60, 10);
+        {
+            let mut state = admission.state.lock().unwrap();
+            state.origin_send_log.recorded_body_bytes = 100;
+            assert_eq!(
+                PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())),
+                Err(MutationAdmissionError::Busy)
+            );
+            assert!(state.origin_send_log.drained);
+            state.origin_send_log.recorded_body_bytes = 59;
+            assert_eq!(
+                PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())),
+                Err(MutationAdmissionError::Busy),
+                "the latch holds until a post-drain pass establishes recovery"
+            );
+        }
+        admission.finish_origin_capacity_compaction_pass();
+        let mut state = admission.state.lock().unwrap();
+        assert!(!state.origin_send_log.drained);
+        assert!(
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())).is_ok(),
+            "a zero-row post-drain pass clears the latch below recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn hard_capacity_stays_drained_when_no_body_is_compactable() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        harness
+            .admission
+            .configure_origin_send_log_capacity_for_test(100, 60, 10);
+        {
+            let mut state = harness.admission.state.lock().unwrap();
+            state.origin_send_log.recorded_body_bytes = 100;
+            assert_eq!(
+                PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())),
+                Err(MutationAdmissionError::Busy)
+            );
+        }
+        assert!(
+            !run_origin_compaction_pass(&harness.store, &harness.peer_fp, &harness.admission,)
+                .await
+        );
+        assert!(
+            harness
+                .admission
+                .state
+                .lock()
+                .unwrap()
+                .origin_send_log
+                .drained
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn send_log_capacity_snapshot_uses_logical_body_bytes() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 77_002,
+        };
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                &harness.negotiated.peer_ledger_epoch,
+                &effect,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", b"logical")
+            .unwrap();
+        harness
+            .store
+            .age_send_log_settlement_for_test(&effect, crate::store::BODY_RETENTION_FLOOR_MS + 1)
+            .unwrap();
+        assert_eq!(
+            harness
+                .store
+                .send_log_capacity_snapshot(&harness.peer_fp)
+                .unwrap()
+                .recorded_body_bytes,
+            7
+        );
+        let compacted = harness
+            .store
+            .send_log_compact(&harness.peer_fp, &harness.negotiated.peer_ledger_epoch, 1)
+            .unwrap();
+        assert_eq!(compacted.released_body_bytes, 7);
+        assert_eq!(
+            harness
+                .store
+                .send_log_capacity_snapshot(&harness.peer_fp)
+                .unwrap()
+                .recorded_body_bytes,
+            0,
+            "NULLing a body releases logical capacity without a SQLite VACUUM"
+        );
+        harness.cleanup();
     }
 }
