@@ -299,6 +299,13 @@ const MIGRATIONS: &[Migration] = &[
         version: 14,
         statements: "ALTER TABLE roster ADD COLUMN resync_required INTEGER NOT NULL DEFAULT 0 CHECK (resync_required IN (0, 1));",
     },
+    Migration {
+        version: 15,
+        statements: "
+            ALTER TABLE send_log ADD COLUMN body_compacted INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE send_log ADD COLUMN body_digest BLOB;
+        ",
+    },
 ];
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -478,6 +485,10 @@ pub struct SendLogRow {
     pub outcome_body: Option<Vec<u8>>,
     pub created_ms: u64,
     pub settled_ms: Option<u64>,
+    /// Explicit compaction marker; never infer compaction from a missing body.
+    pub body_compacted: bool,
+    /// 32-byte BLAKE3 of `outcome_body` at record time (or lazy-backfilled).
+    pub body_digest: Option<Vec<u8>>,
 }
 
 /// Durable per-origin metadata for the serving-side dedup ledger.
@@ -1610,6 +1621,12 @@ impl FedStore {
     }
 
     /// Durably settle a recorded outcome without overwriting another winner.
+    ///
+    /// Duplicate settlements compare `outcome_kind` + BLAKE3 `body_digest` (not
+    /// the full body), so a later body-compaction pass cannot turn an identical
+    /// retry into a false conflict. Migrated rows with a present body and a
+    /// NULL digest get the digest computed and persisted in this same
+    /// transaction before comparison.
     pub fn send_log_settle(
         &self,
         effect: &EffectRef,
@@ -1617,10 +1634,12 @@ impl FedStore {
         outcome_body: &[u8],
     ) -> Result<SettlementTransition, StoreError> {
         let settled_ms = now_unix_ms();
+        let incoming_digest = send_log_body_digest(outcome_body);
         let result = self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
-                 SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4, settled_ms = ?5
+                 SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4,
+                     settled_ms = ?5, body_digest = ?6, body_compacted = 0
                  WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
                 rusqlite::params![
                     effect.incarnation,
@@ -1628,18 +1647,31 @@ impl FedStore {
                     outcome_kind,
                     outcome_body,
                     settled_ms as i64,
+                    incoming_digest.as_slice(),
                 ],
             )?;
             if changed == 1 {
                 return Ok(SettlementTransition::Applied);
             }
-            let Some(row) = send_log_get_conn(conn, effect)? else {
+            let Some(mut row) = send_log_get_conn(conn, effect)? else {
                 return Ok(SettlementTransition::Conflict);
             };
-            if row.state == "recorded"
-                && row.outcome_kind.as_deref() == Some(outcome_kind)
-                && row.outcome_body.as_deref() == Some(outcome_body)
-            {
+            if row.state != "recorded" {
+                return Ok(SettlementTransition::Conflict);
+            }
+            if row.outcome_kind.as_deref() != Some(outcome_kind) {
+                return Ok(SettlementTransition::Conflict);
+            }
+
+            let stored_digest = match resolve_stored_body_digest(conn, effect, &row)? {
+                Some(digest) => digest,
+                None => return Ok(SettlementTransition::Conflict),
+            };
+            row.body_digest = Some(stored_digest.to_vec());
+
+            // Digest equality is the settlement identity after record time.
+            // Comparing full bodies here would false-conflict compacted rows.
+            if stored_digest == incoming_digest {
                 Ok(SettlementTransition::AlreadyTerminal(Box::new(row)))
             } else {
                 Ok(SettlementTransition::Conflict)
@@ -1702,7 +1734,7 @@ impl FedStore {
             let mut stmt = conn.prepare(
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
-                         created_ms, settled_ms
+                         created_ms, settled_ms, body_compacted, body_digest
                   FROM send_log
                  WHERE state IN ('intent', 'sent')
                  ORDER BY peer_fp ASC, incarnation ASC, seq ASC",
@@ -1723,7 +1755,7 @@ impl FedStore {
             let mut stmt = conn.prepare(
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
-                         created_ms, settled_ms
+                         created_ms, settled_ms, body_compacted, body_digest
                   FROM send_log
                  WHERE peer_fp = ?1 AND state IN ('intent', 'sent')
                  ORDER BY seq ASC",
@@ -1821,7 +1853,7 @@ impl FedStore {
             conn.query_row(
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                         state, module, name, mutating, outcome_kind, outcome_body,
-                        created_ms, settled_ms
+                        created_ms, settled_ms, body_compacted, body_digest
                  FROM send_log
                  WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2 AND state = 'recorded'
                  ORDER BY seq DESC LIMIT 1",
@@ -3598,7 +3630,7 @@ fn send_log_get_conn(
     conn.query_row(
         "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                 state, module, name, mutating, outcome_kind, outcome_body,
-                created_ms, settled_ms
+                created_ms, settled_ms, body_compacted, body_digest
          FROM send_log
          WHERE incarnation = ?1 AND seq = ?2",
         rusqlite::params![effect.incarnation, effect.seq as i64],
@@ -3626,7 +3658,62 @@ fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
         outcome_body: row.get(10)?,
         created_ms: row.get::<_, i64>(11)? as u64,
         settled_ms: row.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+        body_compacted: row.get::<_, i64>(13)? != 0,
+        body_digest: row.get(14)?,
     })
+}
+
+/// BLAKE3 digest of a send_log outcome body (pinned algorithm for settlement identity).
+fn send_log_body_digest(body: &[u8]) -> [u8; 32] {
+    *blake3::hash(body).as_bytes()
+}
+
+fn send_log_corruption(message: &str) -> rusqlite::Error {
+    log::error!("{message}");
+    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message.to_string(),
+    )))
+}
+
+/// Resolve the durable body digest for a recorded row, lazy-backfilling when needed.
+///
+/// Returns `None` only when the row has no digest and no body to hash (cannot
+/// establish settlement identity). Compacted rows with a missing/invalid digest
+/// are corruption and return an error (fail closed — never silent accept).
+fn resolve_stored_body_digest(
+    conn: &rusqlite::Connection,
+    effect: &EffectRef,
+    row: &SendLogRow,
+) -> rusqlite::Result<Option<[u8; 32]>> {
+    if let Some(digest) = row.body_digest.as_deref() {
+        if let Ok(bytes) = <[u8; 32]>::try_from(digest) {
+            return Ok(Some(bytes));
+        }
+        if row.body_compacted {
+            return Err(send_log_corruption(
+                "send_log corruption: body_compacted=1 with non-32-byte body_digest",
+            ));
+        }
+        // Uncompacted garbage digest: fall through to recompute from body if present.
+    } else if row.body_compacted {
+        return Err(send_log_corruption(
+            "send_log corruption: body_compacted=1 with NULL body_digest",
+        ));
+    }
+
+    // Never compare an incoming digest against NULL: backfill from a present body.
+    let Some(body) = row.outcome_body.as_deref() else {
+        return Ok(None);
+    };
+    let digest = send_log_body_digest(body);
+    // Persist during duplicate settlement so later retries skip re-hashing.
+    conn.execute(
+        "UPDATE send_log SET body_digest = ?3
+         WHERE incarnation = ?1 AND seq = ?2",
+        rusqlite::params![effect.incarnation, effect.seq as i64, digest.as_slice(),],
+    )?;
+    Ok(Some(digest))
 }
 
 fn now_unix_ms() -> u64 {
@@ -6279,6 +6366,238 @@ mod tests {
             .unwrap()
             .effective_verified());
         assert!(store.roster_entry(pending).unwrap().is_none());
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn intent_effect(store: &FedStore, seq: u64) -> EffectRef {
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq,
+        };
+        store
+            .send_log_intent(
+                "peer-digest",
+                "peer-incarnation",
+                "peer-epoch",
+                &effect,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        effect
+    }
+
+    #[test]
+    fn send_log_settle_records_blake3_digest_and_is_idempotent_on_same_body() {
+        let dir = temp_dir("send-log-digest-idempotent");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = intent_effect(&store, 1);
+        let body = br#"{"ok":true}"#;
+        assert_eq!(
+            store.send_log_settle(&effect, "response", body).unwrap(),
+            SettlementTransition::Applied
+        );
+        let row = store.send_log_get(&effect).unwrap().unwrap();
+        assert!(!row.body_compacted);
+        assert_eq!(
+            row.body_digest.as_deref(),
+            Some(send_log_body_digest(body).as_slice())
+        );
+        // Same body → same digest → idempotent accept (not Conflict).
+        assert!(matches!(
+            store.send_log_settle(&effect, "response", body).unwrap(),
+            SettlementTransition::AlreadyTerminal(_)
+        ));
+        // Same kind, different body → different digest → Conflict.
+        assert_eq!(
+            store
+                .send_log_settle(&effect, "response", br#"{"ok":false}"#)
+                .unwrap(),
+            SettlementTransition::Conflict
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn send_log_settle_lazy_backfills_null_digest_and_persists() {
+        let dir = temp_dir("send-log-digest-backfill");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = intent_effect(&store, 1);
+        let body = b"legacy-body";
+        store.send_log_settle(&effect, "response", body).unwrap();
+        // Simulate a pre-digest migrated row: body present, digest NULL.
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE send_log SET body_digest = NULL
+                     WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![effect.incarnation, effect.seq as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store
+            .send_log_get(&effect)
+            .unwrap()
+            .unwrap()
+            .body_digest
+            .is_none());
+
+        assert!(matches!(
+            store.send_log_settle(&effect, "response", body).unwrap(),
+            SettlementTransition::AlreadyTerminal(_)
+        ));
+        let row = store.send_log_get(&effect).unwrap().unwrap();
+        assert_eq!(
+            row.body_digest.as_deref(),
+            Some(send_log_body_digest(body).as_slice()),
+            "lazy backfill must persist the digest in the settle transaction"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn send_log_settle_refuses_compacted_row_with_bad_digest() {
+        let dir = temp_dir("send-log-digest-fail-closed");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = intent_effect(&store, 1);
+        let body = b"compacted-body";
+        store.send_log_settle(&effect, "response", body).unwrap();
+
+        // Compacted + NULL digest is corruption.
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE send_log
+                     SET body_compacted = 1, body_digest = NULL, outcome_body = NULL
+                     WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![effect.incarnation, effect.seq as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store
+            .send_log_settle(&effect, "response", body)
+            .expect_err("compacted NULL digest must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("body_compacted=1") && msg.contains("NULL body_digest"),
+            "unexpected error: {msg}"
+        );
+
+        // Compacted + non-32-byte digest is also corruption.
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE send_log
+                     SET body_compacted = 1, body_digest = x'010203', outcome_body = NULL
+                     WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![effect.incarnation, effect.seq as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store
+            .send_log_settle(&effect, "response", body)
+            .expect_err("compacted short digest must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("body_compacted=1") && msg.contains("non-32-byte"),
+            "unexpected error: {msg}"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn send_log_settle_accepts_compacted_row_with_matching_digest() {
+        let dir = temp_dir("send-log-digest-compacted-ok");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = intent_effect(&store, 1);
+        let body = b"will-compact";
+        store.send_log_settle(&effect, "response", body).unwrap();
+        let digest = send_log_body_digest(body);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE send_log
+                     SET body_compacted = 1, outcome_body = NULL, body_digest = ?3
+                     WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![effect.incarnation, effect.seq as i64, digest.as_slice(),],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Digest identity survives body NULL — full-body compare would false-conflict.
+        assert!(matches!(
+            store.send_log_settle(&effect, "response", body).unwrap(),
+            SettlementTransition::AlreadyTerminal(_)
+        ));
+        assert_eq!(
+            store
+                .send_log_settle(&effect, "response", b"other")
+                .unwrap(),
+            SettlementTransition::Conflict
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn v15_migration_adds_body_columns_with_safe_defaults() {
+        let dir = temp_dir("send-log-v15-migration");
+        let desc = descriptor(&dir);
+        let effect = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
+            seq: 7,
+        };
+        {
+            // Stop at v14 so send_log lacks body_compacted / body_digest.
+            let legacy = open_sqlite(&desc).unwrap();
+            legacy.migrate("fed", &MIGRATIONS[..14]).unwrap();
+            legacy
+                .with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO send_log
+                         (incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
+                          state, module, name, mutating, outcome_kind, outcome_body,
+                          created_ms, settled_ms)
+                         VALUES (?1, ?2, 'peer-v15', 'peer-inc', 'peer-epoch',
+                                 'recorded', 'mod', 'op', 1, 'response', x'6162',
+                                 1, 2)",
+                        rusqlite::params![effect.incarnation, effect.seq as i64],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let store = FedStore::open(&desc).unwrap();
+        let row = store.send_log_get(&effect).unwrap().unwrap();
+        assert!(!row.body_compacted);
+        assert!(row.body_digest.is_none());
+        assert_eq!(row.outcome_body.as_deref(), Some(&b"ab"[..]));
+        // Columns must exist for raw SQL too.
+        let (compacted, digest): (i64, Option<Vec<u8>>) = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT body_compacted, body_digest FROM send_log
+                     WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![effect.incarnation, effect.seq as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(compacted, 0);
+        assert!(digest.is_none());
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }

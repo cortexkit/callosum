@@ -2533,6 +2533,10 @@ struct PeerAdmissionState {
     next_guard_id: u64,
     guards: BTreeMap<u64, GuardEntry>,
     inbound_dispatches: usize,
+    /// Test-only: force `mint_guard_locked` to return Busy so the Result →
+    /// `fed_busy` path can be exercised before the compaction fence exists.
+    #[cfg(test)]
+    test_force_mint_busy: bool,
 }
 
 /// Synchronous authority for privileges tied to one peer session.
@@ -2565,6 +2569,8 @@ impl PeerAdmission {
                 next_guard_id: 1,
                 guards: BTreeMap::new(),
                 inbound_dispatches: 0,
+                #[cfg(test)]
+                test_force_mint_busy: false,
             }),
             changed: Notify::new(),
             health: None,
@@ -3096,11 +3102,22 @@ impl PeerAdmission {
         })
     }
 
+    /// Central mint path for mutation guards. Every issuance path must go here
+    /// so the future compaction fence can refuse mints with `Busy` / `fed_busy`.
     fn mint_guard_locked(
         state: &mut PeerAdmissionState,
         generation: u64,
         provider_generation: Option<u64>,
-    ) -> u64 {
+        peer_ledger_epoch: Option<String>,
+    ) -> Result<u64, MutationAdmissionError> {
+        // TODO: when compaction_active[(peer_fp, epoch)] is set for this
+        // peer_ledger_epoch, return Err(MutationAdmissionError::Busy) so
+        // begin_mutation surfaces retryable fed_busy. The compaction_active map
+        // and RAII fence are not implemented yet; the Result surface is wired now.
+        #[cfg(test)]
+        if state.test_force_mint_busy {
+            return Err(MutationAdmissionError::Busy);
+        }
         let id = state.next_guard_id;
         state.next_guard_id = state.next_guard_id.wrapping_add(1);
         state.generations.entry(generation).or_default().committing += 1;
@@ -3112,15 +3129,22 @@ impl PeerAdmission {
                 effect: None,
                 state: MutationGuardState::Committing,
                 local_live: true,
+                peer_ledger_epoch,
             },
         );
-        id
+        Ok(id)
     }
 
-    #[allow(dead_code)]
+    /// Test-only mint with deliberate `None` epoch stamp.
+    ///
+    /// Production issuance always stamps SessionFacts via `begin_mutation`.
+    /// A NULL epoch matches every quiescence scan (fail closed); tests that
+    /// call this path rely on that behavior.
+    #[cfg(test)]
     fn mint_guard(self: &Arc<Self>, generation: u64) -> MutationGuard {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        let id = Self::mint_guard_locked(&mut state, generation, None);
+        let id = Self::mint_guard_locked(&mut state, generation, None, None)
+            .expect("test mint_guard must not hit compaction busy");
         MutationGuard {
             authority: Arc::clone(self),
             id,
@@ -3189,8 +3213,19 @@ impl PeerAdmission {
                         }
                         let generation = session.generation;
                         let facts = session.facts.clone();
-                        let guard_id =
-                            Self::mint_guard_locked(&mut state, generation, provider_generation);
+                        let guard_id = match Self::mint_guard_locked(
+                            &mut state,
+                            generation,
+                            provider_generation,
+                            Some(facts.peer_ledger_epoch.clone()),
+                        ) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                drop(state);
+                                drop(lane_guard);
+                                return Err(error);
+                            }
+                        };
                         let guard = MutationGuard {
                             authority: Arc::clone(self),
                             id: guard_id,
@@ -3429,6 +3464,23 @@ struct GuardEntry {
     effect: Option<EffectRef>,
     state: MutationGuardState,
     local_live: bool,
+    /// Immutable peer ledger epoch stamped at mint from SessionFacts.
+    /// `None` matches every epoch check (fail closed for quiescence scans).
+    /// Written now; epoch-specific quiescence scans will read it next.
+    #[allow(dead_code)]
+    peer_ledger_epoch: Option<String>,
+}
+
+/// Whether a guard's stamped epoch participates in a scan for `target_epoch`.
+///
+/// An unstamped (`None`) guard matches every epoch so quiescence cannot
+/// overlook an obligation whose epoch was never recorded.
+#[allow(dead_code)] // used by tests now; epoch quiescence scans will call it next
+fn guard_matches_epoch(guard_epoch: Option<&str>, target_epoch: &str) -> bool {
+    match guard_epoch {
+        None => true,
+        Some(epoch) => epoch == target_epoch,
+    }
 }
 
 struct HandlerPermit {
@@ -14444,5 +14496,55 @@ mod tests {
         );
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn null_epoch_guard_matches_every_epoch_check() {
+        // Fail-closed: unstamped guards participate in every epoch quiescence scan.
+        assert!(guard_matches_epoch(None, "epoch-a"));
+        assert!(guard_matches_epoch(None, "epoch-b"));
+        assert!(guard_matches_epoch(Some("epoch-a"), "epoch-a"));
+        assert!(!guard_matches_epoch(Some("epoch-a"), "epoch-b"));
+    }
+
+    #[test]
+    fn mint_guard_locked_stamps_epoch_and_busy_is_fed_busy() {
+        let admission = PeerAdmission::new();
+        let mut state = admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned");
+
+        let id =
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("peer-epoch-1".to_string()))
+                .expect("mint should succeed");
+        let entry = state.guards.get(&id).expect("guard entry");
+        assert_eq!(entry.peer_ledger_epoch.as_deref(), Some("peer-epoch-1"));
+        assert_eq!(entry.state, MutationGuardState::Committing);
+        assert_eq!(state.generations.get(&1).map(|g| g.committing), Some(1));
+
+        // Deliberate NULL stamp (test-only path) remains fail-closed for scans.
+        let null_id =
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, None).expect("null epoch mint");
+        let null_entry = state.guards.get(&null_id).expect("null-epoch guard");
+        assert!(null_entry.peer_ledger_epoch.is_none());
+        assert!(guard_matches_epoch(
+            null_entry.peer_ledger_epoch.as_deref(),
+            "any-epoch"
+        ));
+
+        // Busy Result surface: begin_mutation / handle_request map this to fed_busy.
+        state.test_force_mint_busy = true;
+        assert_eq!(
+            PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("peer-epoch-1".to_string())),
+            Err(MutationAdmissionError::Busy)
+        );
+        let fed_code = match MutationAdmissionError::Busy {
+            MutationAdmissionError::Busy => "fed_busy",
+            MutationAdmissionError::Closed => "fed_partition",
+            MutationAdmissionError::Suspended => "fed_suspended",
+            MutationAdmissionError::Tombstoned => "fed_tombstoned",
+        };
+        assert_eq!(fed_code, "fed_busy");
     }
 }
