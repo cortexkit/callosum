@@ -35,6 +35,9 @@ use rusqlite::OptionalExtension;
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 
+/// Recorded origin bodies remain available for at least this long before compaction.
+pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -1780,53 +1783,125 @@ impl FedStore {
         &self,
         peer_fp: &str,
     ) -> Result<Option<EffectRef>, StoreError> {
+        self.store
+            .with_conn(|conn| send_log_settled_watermark_conn(conn, peer_fp))
+    }
+
+    /// Epochs with retained recorded bodies for one origin peer.
+    ///
+    /// Rows without an epoch are deliberately skipped: no epoch-scoped fence can
+    /// prove their retained bodies are safe to reclaim.
+    pub fn send_log_compaction_epochs(&self, peer_fp: &str) -> Result<Vec<String>, StoreError> {
         self.store.with_conn(|conn| {
-            let first_unsettled = {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT seq FROM send_log
-                     WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
-                     ORDER BY seq ASC LIMIT 1",
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT peer_ledger_epoch FROM send_log
+                 WHERE peer_fp = ?1
+                   AND state = 'recorded'
+                   AND body_compacted = 0
+                   AND outcome_body IS NOT NULL
+                   AND peer_ledger_epoch IS NOT NULL
+                 ORDER BY peer_ledger_epoch ASC",
+            )?;
+            let epochs = stmt
+                .query_map(rusqlite::params![peer_fp], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(epochs)
+        })
+    }
+
+    /// Compact one bounded batch of old recorded bodies for an epoch.
+    ///
+    /// The caller holds the in-memory epoch fence while this transaction runs;
+    /// this method intentionally owns no admission lock. The settled watermark is
+    /// read in the same immediate transaction as candidate selection so a batch
+    /// cannot pass an unsettled gap observed by a concurrent origin write.
+    pub fn send_log_compact(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+        batch_limit: usize,
+    ) -> Result<usize, StoreError> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+        let cutoff_ms = now_unix_ms().saturating_sub(BODY_RETENTION_FLOOR_MS);
+        let batch_limit = i64::try_from(batch_limit).unwrap_or(i64::MAX);
+        with_write_transaction(self, |transaction| {
+            let Some(watermark) = send_log_settled_watermark_conn(transaction, peer_fp)? else {
+                return Ok(0);
+            };
+            let candidates = {
+                let mut stmt = transaction.prepare_cached(
+                    "SELECT incarnation, seq, outcome_body, body_digest
+                     FROM send_log
+                     WHERE peer_fp = ?1
+                       AND peer_ledger_epoch = ?2
+                       AND mutating = 1
+                       AND state = 'recorded'
+                       AND body_compacted = 0
+                       AND outcome_body IS NOT NULL
+                       AND settled_ms IS NOT NULL
+                       AND settled_ms <= ?3
+                       AND seq <= ?4
+                     ORDER BY seq ASC
+                     LIMIT ?5",
                 )?;
-                stmt.query_row(rusqlite::params![peer_fp], |row| row.get::<_, i64>(0))
-                    .map(Some)
-                    .or_else(|error| match error {
-                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                        other => Err(other),
-                    })?
+                let candidates = stmt
+                    .query_map(
+                        rusqlite::params![
+                            peer_fp,
+                            peer_ledger_epoch,
+                            cutoff_ms as i64,
+                            watermark.seq as i64,
+                            batch_limit,
+                        ],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, Vec<u8>>(2)?,
+                                row.get::<_, Option<Vec<u8>>>(3)?,
+                            ))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                candidates
             };
 
-            let row = match first_unsettled {
-                Some(seq) => {
-                    let mut stmt = conn.prepare_cached(
-                        "SELECT incarnation, seq FROM send_log
-                         WHERE peer_fp = ?1 AND mutating = 1 AND seq < ?2
-                         ORDER BY seq DESC LIMIT 1",
-                    )?;
-                    stmt.query_row(rusqlite::params![peer_fp, seq], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                    })
-                }
-                None => {
-                    let mut stmt = conn.prepare_cached(
-                        "SELECT incarnation, seq FROM send_log
-                         WHERE peer_fp = ?1 AND mutating = 1
-                         ORDER BY seq DESC LIMIT 1",
-                    )?;
-                    stmt.query_row(rusqlite::params![peer_fp], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                    })
-                }
+            for (incarnation, seq, body, stored_digest) in &candidates {
+                let digest = match stored_digest {
+                    Some(digest) if digest.len() == 32 => digest.clone(),
+                    Some(_) => {
+                        return Err(send_log_corruption(
+                            "recorded body has a non-32-byte body_digest before compaction",
+                        ));
+                    }
+                    None => send_log_body_digest(body).to_vec(),
+                };
+                transaction.execute(
+                    "UPDATE send_log
+                     SET outcome_body = NULL, body_compacted = 1, body_digest = ?3
+                     WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![incarnation, seq, digest],
+                )?;
             }
-            .map(Some)
-            .or_else(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
+            Ok(candidates.len())
+        })
+    }
 
-            Ok(row.map(|(incarnation, seq)| EffectRef {
-                incarnation,
-                seq: seq as u64,
-            }))
+    #[cfg(test)]
+    pub(crate) fn age_send_log_settlement_for_test(
+        &self,
+        effect: &EffectRef,
+        age_ms: u64,
+    ) -> Result<(), StoreError> {
+        let settled_ms = now_unix_ms().saturating_sub(age_ms) as i64;
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE send_log SET settled_ms = ?3 WHERE incarnation = ?1 AND seq = ?2",
+                rusqlite::params![effect.incarnation, effect.seq as i64, settled_ms],
+            )?;
+            Ok(())
         })
     }
 
@@ -3621,6 +3696,62 @@ fn purge_candidates_absent_from(
         .collect::<Vec<_>>();
     conn.execute(&sql, rusqlite::params_from_iter(values))?;
     Ok(())
+}
+
+/// Find the destination-scoped settled watermark using the current transaction.
+///
+/// This shared form keeps compaction's watermark read and candidate update in one
+/// immediate transaction.
+fn send_log_settled_watermark_conn(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+) -> rusqlite::Result<Option<EffectRef>> {
+    let first_unsettled = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq FROM send_log
+             WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
+             ORDER BY seq ASC LIMIT 1",
+        )?;
+        stmt.query_row(rusqlite::params![peer_fp], |row| row.get::<_, i64>(0))
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?
+    };
+
+    let row = match first_unsettled {
+        Some(seq) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT incarnation, seq FROM send_log
+                 WHERE peer_fp = ?1 AND mutating = 1 AND seq < ?2
+                 ORDER BY seq DESC LIMIT 1",
+            )?;
+            stmt.query_row(rusqlite::params![peer_fp, seq], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+        }
+        None => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT incarnation, seq FROM send_log
+                 WHERE peer_fp = ?1 AND mutating = 1
+                 ORDER BY seq DESC LIMIT 1",
+            )?;
+            stmt.query_row(rusqlite::params![peer_fp], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+        }
+    }
+    .map(Some)
+    .or_else(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other),
+    })?;
+
+    Ok(row.map(|(incarnation, seq)| EffectRef {
+        incarnation,
+        seq: seq as u64,
+    }))
 }
 
 fn send_log_get_conn(
@@ -6545,6 +6676,92 @@ mod tests {
                 .send_log_settle(&effect, "response", b"other")
                 .unwrap(),
             SettlementTransition::Conflict
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn send_log_compaction_nulls_bounded_old_bodies_and_preserves_row_identity() {
+        let dir = temp_dir("send-log-compaction");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let old = [
+            intent_effect(&store, 1),
+            intent_effect(&store, 2),
+            intent_effect(&store, 3),
+        ];
+        for (index, effect) in old.iter().enumerate() {
+            let body = format!("old-body-{index}");
+            store
+                .send_log_settle(effect, "response", body.as_bytes())
+                .unwrap();
+            store
+                .age_send_log_settlement_for_test(effect, BODY_RETENTION_FLOOR_MS + 1)
+                .unwrap();
+        }
+        assert_eq!(
+            store.send_log_compaction_epochs("peer-digest").unwrap(),
+            vec!["peer-epoch".to_string()]
+        );
+        assert_eq!(
+            store
+                .send_log_compact("peer-digest", "peer-epoch", 2)
+                .unwrap(),
+            2
+        );
+        for effect in &old[..2] {
+            let row = store.send_log_get(effect).unwrap().unwrap();
+            assert_eq!(row.state, "recorded");
+            assert!(row.body_compacted);
+            assert!(row.outcome_body.is_none());
+            assert_eq!(row.body_digest.as_ref().map(Vec::len), Some(32));
+        }
+        assert!(store
+            .send_log_get(&old[2])
+            .unwrap()
+            .unwrap()
+            .outcome_body
+            .is_some());
+
+        assert_eq!(
+            store
+                .send_log_compact("peer-digest", "peer-epoch", 2)
+                .unwrap(),
+            1
+        );
+        let sentinel = store
+            .send_log_recorded_sentinel("peer-digest", "peer-epoch")
+            .unwrap()
+            .expect("compaction retains the sentinel row");
+        assert_eq!(sentinel.seq, 3);
+        assert!(sentinel.body_compacted);
+        assert!(sentinel.outcome_body.is_none());
+        assert_eq!(
+            store
+                .send_log_settled_watermark("peer-digest")
+                .unwrap()
+                .expect("watermark anchor remains after compaction"),
+            old[2]
+        );
+
+        let recent = intent_effect(&store, 4);
+        store
+            .send_log_settle(&recent, "response", b"recent-body")
+            .unwrap();
+        assert_eq!(
+            store
+                .send_log_compact("peer-digest", "peer-epoch", 2)
+                .unwrap(),
+            0
+        );
+        let recent_row = store.send_log_get(&recent).unwrap().unwrap();
+        assert!(
+            !recent_row.body_compacted,
+            "the retention floor is enforced"
+        );
+        assert_eq!(
+            recent_row.outcome_body.as_deref(),
+            Some(&b"recent-body"[..])
         );
         drop(store);
         std::fs::remove_dir_all(dir).ok();
