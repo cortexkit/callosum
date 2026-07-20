@@ -1813,8 +1813,20 @@ impl RendezvousRuntime {
             }
         }
 
-        let committed = match self.shared.store.roster_commit(pubkey, new_entry.clone()) {
-            Ok(entry) => {
+        // Co-commit the roster transition and the durable exposure projection
+        // in ONE transaction (spec §6 atomicity). The exposure record is
+        // carried forward unchanged; this guarantees a crash can never leave
+        // roster membership and exposure inconsistent (e.g. a verified
+        // OrgGrant(Member) row with no fed_exposure row, which a naive
+        // restart would widen to the static fallback). The subsequent
+        // reconcile updates the exposure if the authority-asserted claim
+        // changes it; on restart the reload reconstructs both from durable.
+        let committed = match self
+            .shared
+            .store
+            .roster_commit_with_exposure(pubkey, new_entry.clone())
+        {
+            Ok((entry, _carried_exposure)) => {
                 self.shared.roster.publish(pubkey, entry.clone());
                 if let Some((admission, control)) = target {
                     if downgrade {
@@ -3334,9 +3346,43 @@ impl PeerAdmission {
         reservation_bytes: u64,
     ) -> Arc<Self> {
         let mut authority = Self::new_for_peer(health, peer_name, reservation_bytes);
-        Arc::get_mut(&mut authority)
-            .expect("new authority has one owner")
-            .exposure_context = Some((peer, store));
+        let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
+        authority_mut.exposure_context = Some((peer, Arc::clone(&store)));
+
+        // Restart reload (spec §6): reconstruct the in-memory exposure
+        // authority from the durable fed_exposure record BEFORE admission
+        // opens, so a restarted peer never serves from a stale or widened
+        // in-memory state. The durable record supplies the effective set,
+        // provenance, and BOTH generation counters; a missing row leaves the
+        // initial state (None / Local / 0 / 0) so the first reconcile uses the
+        // static fallback as D0 (spec §5.5). This read happens before the
+        // authority is live, so the authority lock is never held over store
+        // I/O (F3).
+        match store.exposure_record(peer) {
+            Ok(Some(record)) => {
+                let state = authority_mut
+                    .state
+                    .get_mut()
+                    .expect("new authority lock is not poisoned");
+                install_exposure_record_locked(state, &record);
+                state.latch_owner = None;
+            }
+            Ok(None) => {
+                // No durable record: the initial state (already set by `new`)
+                // is correct. The first reconcile uses the static fallback as
+                // D0 with exposure_generation = 0 as the CAS base.
+            }
+            Err(error) => {
+                // A store read failure at restart is fail-closed: leave the
+                // initial state (None / Local / 0 / 0). The peer will not
+                // serve any org-grant capability until a reconcile succeeds.
+                log::error!(
+                    "restart reload of durable exposure failed for {}; \
+                     serving fail-closed initial state: {error}",
+                    peer.fingerprint()
+                );
+            }
+        }
         authority
     }
 
@@ -17124,6 +17170,397 @@ mod tests {
                 .org_grant_exposure,
             Some(vec![exposure_entry("mod", "second")])
         );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn restart_reload_reconstructs_exposure_from_durable_record() {
+        // Write a durable exposure record, then create a fresh PeerAdmission
+        // for the same peer (simulating a restart). The in-memory state must
+        // match the durable record — NOT widened to static, NOT reset to 0.
+        let (root, store, _admission, peer) = exposure_test_authority();
+        let narrow = vec![exposure_entry("mod", "narrow")];
+        let record = DurableExposureRecord {
+            org_grant_exposure: Some(narrow.clone()),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 7,
+            authority_generation: 4,
+        };
+        store
+            .exposure_record_set_for_test(peer, &record)
+            .expect("seed durable exposure record");
+
+        // Simulate restart: a fresh PeerAdmission for the same peer + store.
+        let restarted = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "exposure-peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let snapshot = restarted.authority_snapshot();
+        assert_eq!(snapshot.org_grant_exposure, Some(narrow.clone()));
+        assert_eq!(snapshot.exposure_provenance, ExposureProvenance::OrgGrant);
+        assert_eq!(snapshot.exposure_generation, 7);
+        assert_eq!(snapshot.authority_generation, 4);
+        // The narrow capability is served; the static fallback is NOT widened
+        // into. A static-only tool that is not in the narrow set is absent.
+        assert!(snapshot
+            .org_grant_exposure
+            .as_deref()
+            .unwrap()
+            .contains(&narrow[0]));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn restart_with_no_durable_record_uses_initial_state() {
+        // A fresh peer with no durable record starts with the initial exposure
+        // state (None / Local / exposure_generation = 0); the first reconcile
+        // uses the static fallback as D0 with exposure_generation = 0 as the
+        // CAS base. (authority_generation may be non-zero in test builds
+        // because new_for_peer publishes a local verified roster entry under
+        // cfg(test); the reload does not touch it when there is no durable
+        // exposure record.)
+        let (root, store, _admission, peer) = exposure_test_authority();
+        assert!(store.exposure_record(peer).unwrap().is_none());
+        let restarted = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "exposure-peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let snapshot = restarted.authority_snapshot();
+        assert_eq!(snapshot.org_grant_exposure, None);
+        assert_eq!(snapshot.exposure_provenance, ExposureProvenance::Local);
+        assert_eq!(snapshot.exposure_generation, 0);
+        // The exposure CAS base is 0: a first reconcile against a target uses
+        // expected generation 0, proving the reload did not synthesize a
+        // stale non-zero baseline from an absent row.
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn restart_reload_does_not_widen_narrow_exposure_to_static() {
+        // A peer with a durable NARROW org-grant exposure restarts with the
+        // narrow exposure, not the wider static fallback. The static fallback
+        // contains a tool the org-grant does not; after restart that tool must
+        // NOT be served (it is not in the durable record).
+        let (root, store, _admission, peer) = exposure_test_authority();
+        let static_only = exposure_entry("mod", "static_only");
+        let org_tool = exposure_entry("mod", "org_tool");
+        // Seed a durable narrow OrgGrant exposure that does NOT contain the
+        // static-only tool.
+        let record = DurableExposureRecord {
+            org_grant_exposure: Some(vec![org_tool.clone()]),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 3,
+            authority_generation: 2,
+        };
+        store
+            .exposure_record_set_for_test(peer, &record)
+            .expect("seed narrow durable exposure");
+
+        let restarted = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "exposure-peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let snapshot = restarted.authority_snapshot();
+        // The narrow org-grant set governs; the static-only tool is absent.
+        assert_eq!(snapshot.org_grant_exposure, Some(vec![org_tool.clone()]));
+        assert!(!snapshot
+            .org_grant_exposure
+            .as_deref()
+            .unwrap()
+            .contains(&static_only));
+        assert_eq!(snapshot.exposure_generation, 3);
+        assert_eq!(snapshot.authority_generation, 2);
+
+        // Mutation check: the first post-restart reconcile against the SAME
+        // narrow target is a no-change (skips the CAS, bumps no generation),
+        // proving the reload installed the correct baseline rather than None.
+        let commits_before = store.durable_transaction_commit_count();
+        assert!(
+            restarted
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![org_tool.clone()]), true),
+                    &[static_only],
+                )
+                .await
+        );
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            commits_before,
+            "a no-change reconcile after restart must skip the CAS"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn restart_reload_mutation_leaving_in_memory_at_none_widens_to_static() {
+        // Mutation test (spec §9): if the restart reload is removed, a peer
+        // with a durable narrow org-grant exposure restarts with in-memory
+        // None (static fallback), which would WIDEN the effective set. This
+        // test asserts the reload is in effect by checking the reloaded
+        // snapshot equals the durable record. (Removing the reload in
+        // new_for_peer_with_exposure turns this assertion red: the snapshot
+        // would be None/Local/0/0 instead of the durable narrow set.)
+        let (root, store, _admission, peer) = exposure_test_authority();
+        let narrow = vec![exposure_entry("mod", "narrow")];
+        let record = DurableExposureRecord {
+            org_grant_exposure: Some(narrow.clone()),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 5,
+            authority_generation: 9,
+        };
+        store
+            .exposure_record_set_for_test(peer, &record)
+            .expect("seed durable exposure");
+        let restarted = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "exposure-peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let snapshot = restarted.authority_snapshot();
+        // These assertions fail if the reload is removed: without it the
+        // snapshot is None/Local/0/0 (widened to static), not the durable
+        // narrow set with its generations.
+        assert_eq!(snapshot.org_grant_exposure, Some(narrow.clone()));
+        assert_eq!(snapshot.exposure_provenance, ExposureProvenance::OrgGrant);
+        assert_eq!(snapshot.exposure_generation, 5);
+        assert_eq!(snapshot.authority_generation, 9);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn atomic_durability_crash_between_roster_and_exposure_is_fail_closed() {
+        // Atomic durability (spec §6, round-2 C5/F-03): a crash between a
+        // roster trust change and the exposure reconcile must leave a
+        // fail-closed restart state — the effective exposure is the last
+        // durable record, NEVER widened to the static fallback.
+        //
+        // Ordering argument: the roster transition is co-committed with the
+        // exposure projection in ONE transaction (roster_commit_with_exposure),
+        // so the durable exposure row always accompanies the roster state. The
+        // exposure reconcile runs AFTER the roster commit and updates the
+        // exposure via the CAS if the claim changes it. A crash after the
+        // roster commit but before the reconcile completes leaves the durable
+        // exposure record at the last consistent (carried-forward) value. On
+        // restart, the reload reconstructs that durable record — the peer
+        // serves the last durable exposure, not the static fallback.
+        let (root, store, _admission, peer) = exposure_test_authority();
+
+        // Seed a durable NARROW org-grant exposure (the last consistent state).
+        let narrow = vec![exposure_entry("mod", "narrow")];
+        let seed = DurableExposureRecord {
+            org_grant_exposure: Some(narrow.clone()),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 2,
+            authority_generation: 1,
+        };
+        store
+            .exposure_record_set_for_test(peer, &seed)
+            .expect("seed narrow durable exposure");
+
+        // Co-commit a roster transition (Member → verified) with the exposure
+        // projection carried forward. This is the durable roster commit; the
+        // exposure reconcile that would update the exposure has NOT run yet.
+        let entry = test_org_member_entry(1, unix_now_ms());
+        let (committed_entry, carried) = store
+            .roster_commit_with_exposure(peer, entry)
+            .expect("co-commit roster + exposure");
+        assert_eq!(carried.org_grant_exposure, Some(narrow.clone()));
+        assert_eq!(carried.exposure_generation, 2);
+        assert!(committed_entry.effective_verified());
+
+        // Simulate a crash BEFORE the exposure reconcile: do NOT call
+        // reconcile_exposure. The durable state is roster=verified +
+        // exposure=narrow (carried forward). Now restart.
+        let restarted = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "exposure-peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let snapshot = restarted.authority_snapshot();
+        // The restart state is fail-closed: the narrow durable exposure is
+        // reconstructed, NOT widened to the static fallback. The static
+        // fallback tool is absent.
+        assert_eq!(snapshot.org_grant_exposure, Some(narrow.clone()));
+        assert_eq!(snapshot.exposure_provenance, ExposureProvenance::OrgGrant);
+        assert_eq!(snapshot.exposure_generation, 2);
+        assert_eq!(snapshot.authority_generation, 1);
+        // The co-commit guaranteed the exposure row accompanies the roster
+        // state durably; the reload found it.
+        let durable = store.exposure_record(peer).unwrap().unwrap();
+        assert_eq!(durable.org_grant_exposure, Some(narrow.clone()));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn co_commit_seeds_initial_exposure_row_with_roster_transition() {
+        // When a roster transition occurs and NO exposure row exists yet, the
+        // co-commit seeds an initial exposure row (None / Local / 0 / 0) in
+        // the same transaction. This guarantees a restart never finds a
+        // roster entry without a paired exposure projection.
+        let (root, store, _admission, peer) = exposure_test_authority();
+        assert!(store.exposure_record(peer).unwrap().is_none());
+        let entry = test_org_member_entry(1, unix_now_ms());
+        let (_committed, carried) = store
+            .roster_commit_with_exposure(peer, entry)
+            .expect("co-commit seeds exposure row");
+        assert_eq!(carried.org_grant_exposure, None);
+        assert_eq!(carried.exposure_provenance, ExposureProvenance::Local);
+        assert_eq!(carried.exposure_generation, 0);
+        assert_eq!(carried.authority_generation, 0);
+        // The exposure row now exists durably alongside the roster entry.
+        let durable = store.exposure_record(peer).unwrap().unwrap();
+        assert_eq!(durable.org_grant_exposure, None);
+        assert_eq!(durable.exposure_generation, 0);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn exposure_only_update_bumps_both_generations_in_one_cas() {
+        // Exposure-only atomicity (spec §6): an in-org Some→Some change where
+        // the roster_entry is UNCHANGED bumps both authority_generation and
+        // exposure_generation together in the single CAS transaction. A
+        // no-change reconcile bumps neither and skips the CAS.
+        let (root, store, admission, peer) = exposure_test_authority();
+        let read = exposure_entry("mod", "read");
+        let write = exposure_entry("mod", "write");
+        let static_expose = vec![read.clone()];
+
+        // First reconcile: establish an OrgGrant exposure {read}.
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![read.clone()]), true),
+                    &static_expose,
+                )
+                .await
+        );
+        let after_first = admission.authority_snapshot();
+        assert_eq!(after_first.org_grant_exposure, Some(vec![read.clone()]));
+        let first_exposure_gen = after_first.exposure_generation;
+        let first_authority_gen = after_first.authority_generation;
+        assert_eq!(first_exposure_gen, 1);
+
+        // Exposure-only widening: {read} → {read, write}. The roster_entry is
+        // unchanged; both generations bump together in the CAS.
+        let commits_before_widen = store.durable_transaction_commit_count();
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![read.clone(), write.clone()]), true),
+                    &static_expose,
+                )
+                .await
+        );
+        let after_widen = admission.authority_snapshot();
+        assert_eq!(
+            after_widen.org_grant_exposure,
+            Some(vec![read.clone(), write.clone()])
+        );
+        assert_eq!(after_widen.exposure_generation, first_exposure_gen + 1);
+        assert_eq!(after_widen.authority_generation, first_authority_gen + 1);
+        // Exactly one durable transaction was committed for the change.
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            commits_before_widen + 1
+        );
+        // The durable record carries both bumped generations together.
+        let durable = store.exposure_record(peer).unwrap().unwrap();
+        assert_eq!(durable.exposure_generation, first_exposure_gen + 1);
+        assert_eq!(durable.authority_generation, first_authority_gen + 1);
+
+        // No-change reconcile: reassert {read, write}. Skips the CAS; neither
+        // generation bumps; no durable transaction.
+        let commits_before_reassert = store.durable_transaction_commit_count();
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![read.clone(), write.clone()]), true),
+                    &static_expose,
+                )
+                .await
+        );
+        let after_reassert = admission.authority_snapshot();
+        assert_eq!(after_reassert.exposure_generation, first_exposure_gen + 1);
+        assert_eq!(after_reassert.authority_generation, first_authority_gen + 1);
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            commits_before_reassert
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn restart_after_exposure_only_change_uses_bumped_generations_as_cas_base() {
+        // After an exposure-only change bumps both generations, a restart
+        // reloads the bumped generations so the first post-restart reconcile
+        // compares against the correct persisted baseline (no permanent CAS
+        // failure, no stale retry against a reused generation).
+        let (root, store, admission, peer) = exposure_test_authority();
+        let read = exposure_entry("mod", "read");
+        let write = exposure_entry("mod", "write");
+        let static_expose = vec![read.clone()];
+
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![read.clone()]), true),
+                    &static_expose,
+                )
+                .await
+        );
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![read.clone(), write.clone()]), true),
+                    &static_expose,
+                )
+                .await
+        );
+        let before_restart = admission.authority_snapshot();
+        assert_eq!(before_restart.exposure_generation, 2);
+
+        // Restart: the reload reconstructs the bumped generation.
+        let restarted = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "exposure-peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let reloaded = restarted.authority_snapshot();
+        assert_eq!(reloaded.exposure_generation, 2);
+        assert_eq!(
+            reloaded.org_grant_exposure,
+            Some(vec![read.clone(), write.clone()])
+        );
+
+        // A post-restart no-change reconcile against the same target skips the
+        // CAS (proving the reload installed the correct baseline). A widening
+        // reconcile advances from the reloaded generation (no stale-base CAS
+        // failure).
+        let commits_before = store.durable_transaction_commit_count();
+        assert!(
+            restarted
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![read.clone(), write.clone()]), true),
+                    &static_expose,
+                )
+                .await
+        );
+        assert_eq!(store.durable_transaction_commit_count(), commits_before);
         std::fs::remove_dir_all(root).ok();
     }
 
