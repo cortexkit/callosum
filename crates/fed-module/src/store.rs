@@ -47,7 +47,27 @@ pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
 /// Logical body bytes compacted in one transaction under normal operation.
 const SEND_LOG_COMPACTION_BATCH_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
 
-const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v20";
+const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
+
+const RDV_TOMBSTONE_RECONCILIATION_QUERY: &str = "SELECT EXISTS(
+                SELECT 1 FROM rdv_tombstones
+                 WHERE x25519_pubkey_hex = ?1
+             ),
+             summary.peer_pubkey_hex IS NOT NULL,
+             revision.peer_pubkey_hex IS NOT NULL,
+             summary.classification,
+             summary.max_supersession_generation,
+             summary.max_enrollment_id,
+             summary.legacy_enrollment_id,
+             summary.validation_failure,
+             summary.permanently_tombstoned,
+             summary.history_revision,
+             revision.history_revision
+        FROM (SELECT 1) AS singleton
+        LEFT JOIN rdv_tombstone_summary AS summary
+          ON summary.peer_pubkey_hex = ?1
+        LEFT JOIN rdv_tombstone_revision AS revision
+          ON revision.peer_pubkey_hex = ?1";
 
 const RDV_TOMBSTONE_PREDICATE_QUERY: &str = "SELECT EXISTS(
                 SELECT 1 FROM rdv_tombstones
@@ -455,6 +475,15 @@ const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    Migration {
+        version: 21,
+        statements: "
+            ALTER TABLE rdv_tombstone_summary ADD COLUMN classification TEXT NULL;
+            ALTER TABLE rdv_tombstone_summary ADD COLUMN max_enrollment_id TEXT NULL;
+            ALTER TABLE rdv_tombstone_summary ADD COLUMN legacy_enrollment_id TEXT NULL;
+            ALTER TABLE rdv_tombstone_summary ADD COLUMN validation_failure TEXT NULL;
+        ",
+    },
 ];
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
@@ -574,6 +603,36 @@ fn row_to_tombstone_predicate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tombs
         summary_revision: row.get(5)?,
         history_revision: row.get(6)?,
         superseded_through: row.get(7)?,
+    })
+}
+
+struct TombstoneSummarySqlRow {
+    history_exists: bool,
+    summary_exists: bool,
+    revision_exists: bool,
+    classification: rusqlite::types::Value,
+    maximum: rusqlite::types::Value,
+    max_enrollment_id: rusqlite::types::Value,
+    legacy_enrollment_id: rusqlite::types::Value,
+    validation_failure: rusqlite::types::Value,
+    permanent: rusqlite::types::Value,
+    summary_revision: rusqlite::types::Value,
+    history_revision: rusqlite::types::Value,
+}
+
+fn row_to_tombstone_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TombstoneSummarySqlRow> {
+    Ok(TombstoneSummarySqlRow {
+        history_exists: row.get::<_, i64>(0)? != 0,
+        summary_exists: row.get::<_, i64>(1)? != 0,
+        revision_exists: row.get::<_, i64>(2)? != 0,
+        classification: row.get(3)?,
+        maximum: row.get(4)?,
+        max_enrollment_id: row.get(5)?,
+        legacy_enrollment_id: row.get(6)?,
+        validation_failure: row.get(7)?,
+        permanent: row.get(8)?,
+        summary_revision: row.get(9)?,
+        history_revision: row.get(10)?,
     })
 }
 
@@ -2553,7 +2612,7 @@ impl FedStore {
             #[cfg(any(test, feature = "fault-hooks"))]
             self.fault_hooks
                 .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
-            update_tombstone_summary_tx(tx, &record.x25519_pubkey_hex, supersession_generation)?;
+            update_tombstone_summary_tx(tx, record, supersession_generation)?;
             Ok(())
         })
     }
@@ -2588,7 +2647,7 @@ impl FedStore {
     ) -> Result<RdvReenrollmentResetRequirement, StoreError> {
         self.store.with_conn(|conn| {
             let pubkey_hex = pubkey.to_hex();
-            let history = validate_tombstone_history_conn(conn, &pubkey_hex)?;
+            let history = tombstone_summary_conn(conn, &pubkey_hex, false)?;
             let maximum = match history {
                 ValidatedTombstoneHistory::ValidationFailed(reason) => {
                     return Ok(RdvReenrollmentResetRequirement::ValidationFailed { reason });
@@ -5078,26 +5137,13 @@ fn backfill_rdv_tombstone_summaries(store: &SqliteStore) -> Result<(), StoreErro
         tx.execute("DELETE FROM rdv_tombstone_summary", [])?;
         tx.execute("DELETE FROM rdv_tombstone_revision", [])?;
         for peer_key in peer_keys {
-            let (maximum, permanent) = match validate_tombstone_history_conn(&tx, &peer_key)? {
-                ValidatedTombstoneHistory::Generational { max_generation, .. } => {
-                    (Some(max_generation.to_string()), false)
-                }
-                ValidatedTombstoneHistory::Legacy { .. }
-                | ValidatedTombstoneHistory::ValidationFailed(_)
-                | ValidatedTombstoneHistory::Empty => (None, true),
-            };
+            let history = validate_tombstone_history_conn(&tx, &peer_key)?;
             tx.execute(
                 "INSERT INTO rdv_tombstone_revision (peer_pubkey_hex, history_revision)
                  VALUES (?1, 0)",
                 rusqlite::params![peer_key],
             )?;
-            tx.execute(
-                "INSERT INTO rdv_tombstone_summary
-                    (peer_pubkey_hex, max_supersession_generation,
-                     permanently_tombstoned, history_revision)
-                 VALUES (?1, ?2, ?3, 0)",
-                rusqlite::params![peer_key, maximum, i64::from(permanent)],
-            )?;
+            write_tombstone_summary_conn(&tx, &peer_key, 0, &history)?;
         }
         tx.execute(
             "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
@@ -5110,66 +5156,53 @@ fn backfill_rdv_tombstone_summaries(store: &SqliteStore) -> Result<(), StoreErro
 
 fn update_tombstone_summary_tx(
     tx: &rusqlite::Transaction<'_>,
-    peer_pubkey_hex: &str,
+    record: &LocalTombstoneRecord,
     appended_generation: Option<u64>,
 ) -> rusqlite::Result<()> {
+    let peer_pubkey_hex = &record.x25519_pubkey_hex;
+    let current = tombstone_summary_conn(tx, peer_pubkey_hex, true)?;
+    let updated = match current {
+        ValidatedTombstoneHistory::Empty => match appended_generation {
+            Some(max_generation) => ValidatedTombstoneHistory::Generational {
+                max_generation,
+                enrollment_id: record.enrollment_id.clone(),
+            },
+            None => ValidatedTombstoneHistory::Legacy {
+                enrollment_id: record.enrollment_id.clone(),
+            },
+        },
+        ValidatedTombstoneHistory::Generational {
+            max_generation,
+            enrollment_id,
+        } => match appended_generation {
+            Some(generation) if generation > max_generation => {
+                ValidatedTombstoneHistory::Generational {
+                    max_generation: generation,
+                    enrollment_id: record.enrollment_id.clone(),
+                }
+            }
+            Some(_) => ValidatedTombstoneHistory::Generational {
+                max_generation,
+                enrollment_id,
+            },
+            None => ValidatedTombstoneHistory::Legacy {
+                enrollment_id: record.enrollment_id.clone(),
+            },
+        },
+        ValidatedTombstoneHistory::Legacy { enrollment_id } => {
+            ValidatedTombstoneHistory::Legacy { enrollment_id }
+        }
+        ValidatedTombstoneHistory::ValidationFailed(reason) => {
+            ValidatedTombstoneHistory::ValidationFailed(reason)
+        }
+    };
     let history_revision = tx.query_row(
         "SELECT history_revision FROM rdv_tombstone_revision
           WHERE peer_pubkey_hex = ?1",
         rusqlite::params![peer_pubkey_hex],
         |row| row.get::<_, i64>(0),
     )?;
-    let current: Option<(Option<String>, i64, i64)> = tx
-        .query_row(
-            "SELECT max_supersession_generation, permanently_tombstoned,
-                    history_revision
-               FROM rdv_tombstone_summary
-              WHERE peer_pubkey_hex = ?1",
-            rusqlite::params![peer_pubkey_hex],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let (current_maximum, current_permanent, corrupt) = match current {
-        Some((maximum, permanent, summary_revision)) => {
-            let parsed = maximum.as_deref().map(str::parse::<u64>).transpose();
-            let revision_matches = summary_revision
-                .checked_add(1)
-                .is_some_and(|expected| expected == history_revision);
-            match (parsed, permanent) {
-                (Ok(maximum), 0 | 1)
-                    if revision_matches && (permanent == 1 || maximum.is_some()) =>
-                {
-                    (maximum, permanent == 1, false)
-                }
-                _ => (None, true, true),
-            }
-        }
-        None if history_revision == 1 => (None, false, false),
-        None => (None, true, true),
-    };
-    let maximum = current_maximum
-        .into_iter()
-        .chain(appended_generation)
-        .max()
-        .map(|generation| generation.to_string());
-    let permanent = current_permanent || corrupt || appended_generation.is_none();
-    tx.execute(
-        "INSERT INTO rdv_tombstone_summary
-            (peer_pubkey_hex, max_supersession_generation,
-             permanently_tombstoned, history_revision)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
-            max_supersession_generation = excluded.max_supersession_generation,
-            permanently_tombstoned = excluded.permanently_tombstoned,
-            history_revision = excluded.history_revision",
-        rusqlite::params![
-            peer_pubkey_hex,
-            maximum,
-            i64::from(permanent),
-            history_revision
-        ],
-    )?;
-    Ok(())
+    write_tombstone_summary_conn(tx, peer_pubkey_hex, history_revision, &updated)
 }
 
 fn load_tombstone_sql_rows(
@@ -5190,6 +5223,7 @@ fn load_tombstone_sql_rows(
     rows
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ValidatedTombstoneHistory {
     Empty,
     Generational {
@@ -5200,6 +5234,213 @@ enum ValidatedTombstoneHistory {
         enrollment_id: String,
     },
     ValidationFailed(String),
+}
+
+fn tombstone_summary_failure(reason: impl Into<String>) -> ValidatedTombstoneHistory {
+    ValidatedTombstoneHistory::ValidationFailed(reason.into())
+}
+
+fn summary_text(value: &rusqlite::types::Value) -> Result<Option<&str>, ()> {
+    match value {
+        rusqlite::types::Value::Null => Ok(None),
+        rusqlite::types::Value::Text(value) => Ok(Some(value)),
+        _ => Err(()),
+    }
+}
+
+fn summary_integer(value: &rusqlite::types::Value) -> Result<Option<i64>, ()> {
+    match value {
+        rusqlite::types::Value::Null => Ok(None),
+        rusqlite::types::Value::Integer(value) => Ok(Some(*value)),
+        _ => Err(()),
+    }
+}
+
+fn decode_tombstone_summary_shape(row: &TombstoneSummarySqlRow) -> ValidatedTombstoneHistory {
+    let decoded = (|| {
+        let classification = summary_text(&row.classification)
+            .map_err(|_| "tombstone summary classification is not text")?
+            .ok_or("tombstone summary classification is missing")?;
+        let maximum =
+            summary_text(&row.maximum).map_err(|_| "tombstone summary maximum is not text")?;
+        let max_enrollment_id = summary_text(&row.max_enrollment_id)
+            .map_err(|_| "tombstone summary maximum enrollment is not text")?;
+        let legacy_enrollment_id = summary_text(&row.legacy_enrollment_id)
+            .map_err(|_| "tombstone summary legacy enrollment is not text")?;
+        let validation_failure = summary_text(&row.validation_failure)
+            .map_err(|_| "tombstone summary validation diagnostic is not text")?;
+        let permanent = summary_integer(&row.permanent)
+            .map_err(|_| "tombstone summary permanent marker is not an integer")?
+            .ok_or("tombstone summary permanent marker is missing")?;
+
+        match classification {
+            "generational" => {
+                let maximum = maximum.ok_or("generational summary has no maximum")?;
+                let max_generation = maximum
+                    .parse::<u64>()
+                    .map_err(|_| "generational summary maximum is not decimal")?;
+                if max_generation.to_string() != maximum {
+                    return Err("generational summary maximum is not canonical decimal");
+                }
+                let enrollment_id =
+                    max_enrollment_id.ok_or("generational summary has no maximum enrollment")?;
+                if legacy_enrollment_id.is_some() || validation_failure.is_some() || permanent != 0
+                {
+                    return Err("generational summary has impossible class fields");
+                }
+                Ok(ValidatedTombstoneHistory::Generational {
+                    max_generation,
+                    enrollment_id: enrollment_id.to_string(),
+                })
+            }
+            "legacy" => {
+                let enrollment_id =
+                    legacy_enrollment_id.ok_or("legacy summary has no retained enrollment")?;
+                if maximum.is_some()
+                    || max_enrollment_id.is_some()
+                    || validation_failure.is_some()
+                    || permanent != 1
+                {
+                    return Err("legacy summary has impossible class fields");
+                }
+                Ok(ValidatedTombstoneHistory::Legacy {
+                    enrollment_id: enrollment_id.to_string(),
+                })
+            }
+            "validation_failed" => {
+                let reason = validation_failure
+                    .filter(|reason| !reason.is_empty())
+                    .ok_or("validation-failed summary has no diagnostic")?;
+                if maximum.is_some()
+                    || max_enrollment_id.is_some()
+                    || legacy_enrollment_id.is_some()
+                    || permanent != 1
+                {
+                    return Err("validation-failed summary has impossible class fields");
+                }
+                Ok(ValidatedTombstoneHistory::ValidationFailed(
+                    reason.to_string(),
+                ))
+            }
+            _ => Err("tombstone summary classification is unknown"),
+        }
+    })();
+    decoded.unwrap_or_else(tombstone_summary_failure)
+}
+
+fn tombstone_summary_conn(
+    conn: &rusqlite::Connection,
+    pubkey_hex: &str,
+    before_append: bool,
+) -> rusqlite::Result<ValidatedTombstoneHistory> {
+    let row = conn.query_row(
+        RDV_TOMBSTONE_RECONCILIATION_QUERY,
+        rusqlite::params![pubkey_hex],
+        row_to_tombstone_summary,
+    )?;
+    if !row.history_exists && !row.summary_exists && !row.revision_exists {
+        return Ok(ValidatedTombstoneHistory::Empty);
+    }
+    if before_append && row.history_exists && !row.summary_exists && row.revision_exists {
+        return Ok(match summary_integer(&row.history_revision) {
+            Ok(Some(1)) => ValidatedTombstoneHistory::Empty,
+            _ => tombstone_summary_failure(
+                "first tombstone append has an incoherent history revision",
+            ),
+        });
+    }
+    if !row.history_exists || !row.summary_exists || !row.revision_exists {
+        return Ok(tombstone_summary_failure(
+            "tombstone history, summary, and revision presence disagree",
+        ));
+    }
+    let summary_revision = summary_integer(&row.summary_revision);
+    let history_revision = summary_integer(&row.history_revision);
+    let revision_matches = match (summary_revision, history_revision, before_append) {
+        (Ok(Some(summary)), Ok(Some(history)), false) => summary >= 0 && summary == history,
+        (Ok(Some(summary)), Ok(Some(history)), true) => {
+            summary >= 0
+                && summary
+                    .checked_add(1)
+                    .is_some_and(|expected| expected == history)
+        }
+        _ => false,
+    };
+    if !revision_matches {
+        return Ok(tombstone_summary_failure(
+            "tombstone summary history revision is stale or malformed",
+        ));
+    }
+    Ok(decode_tombstone_summary_shape(&row))
+}
+
+fn write_tombstone_summary_conn(
+    conn: &rusqlite::Connection,
+    peer_pubkey_hex: &str,
+    history_revision: i64,
+    history: &ValidatedTombstoneHistory,
+) -> rusqlite::Result<()> {
+    let (classification, maximum, max_enrollment, legacy_enrollment, failure, permanent) =
+        match history {
+            ValidatedTombstoneHistory::Empty => {
+                return Err(counter_error(
+                    "cannot persist an empty tombstone summary for present history",
+                ));
+            }
+            ValidatedTombstoneHistory::Generational {
+                max_generation,
+                enrollment_id,
+            } => (
+                "generational",
+                Some(max_generation.to_string()),
+                Some(enrollment_id.as_str()),
+                None,
+                None,
+                0_i64,
+            ),
+            ValidatedTombstoneHistory::Legacy { enrollment_id } => (
+                "legacy",
+                None,
+                None,
+                Some(enrollment_id.as_str()),
+                None,
+                1_i64,
+            ),
+            ValidatedTombstoneHistory::ValidationFailed(reason) => (
+                "validation_failed",
+                None,
+                None,
+                None,
+                Some(reason.as_str()),
+                1_i64,
+            ),
+        };
+    conn.execute(
+        "INSERT INTO rdv_tombstone_summary
+            (peer_pubkey_hex, max_supersession_generation,
+             permanently_tombstoned, history_revision, classification,
+             max_enrollment_id, legacy_enrollment_id, validation_failure)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+            max_supersession_generation = excluded.max_supersession_generation,
+            permanently_tombstoned = excluded.permanently_tombstoned,
+            history_revision = excluded.history_revision,
+            classification = excluded.classification,
+            max_enrollment_id = excluded.max_enrollment_id,
+            legacy_enrollment_id = excluded.legacy_enrollment_id,
+            validation_failure = excluded.validation_failure",
+        rusqlite::params![
+            peer_pubkey_hex,
+            maximum,
+            permanent,
+            history_revision,
+            classification,
+            max_enrollment,
+            legacy_enrollment,
+            failure,
+        ],
+    )?;
+    Ok(())
 }
 
 fn validate_tombstone_history_conn(
@@ -5327,7 +5568,7 @@ fn reconcile_authoritative_supersession_tx(
     enrollment_id: &str,
     server_seq: u64,
 ) -> rusqlite::Result<RdvSupersessionDisposition> {
-    let history = validate_tombstone_history_conn(tx, pubkey_hex)?;
+    let history = tombstone_summary_conn(tx, pubkey_hex, false)?;
     if let ValidatedTombstoneHistory::Generational { max_generation, .. } = &history {
         if generation > *max_generation {
             let current = supersession_tuple_conn(tx, pubkey_hex)?;
@@ -7320,13 +7561,14 @@ mod tests {
     }
 
     #[test]
-    fn v20_migration_backfills_tombstone_summaries_fail_closed() {
+    fn v21_migration_backfills_validated_tombstone_summaries_with_parity() {
         let dir = temp_dir("rdv-tombstone-summary-migration");
         let desc = descriptor(&dir);
         let empty = DeviceKeypair::generate().unwrap().public();
         let single = DeviceKeypair::generate().unwrap().public();
         let multiple = DeviceKeypair::generate().unwrap().public();
         let legacy_peer = DeviceKeypair::generate().unwrap().public();
+        let tie = DeviceKeypair::generate().unwrap().public();
         let malformed = DeviceKeypair::generate().unwrap().public();
 
         let legacy = open_sqlite(&desc).unwrap();
@@ -7357,12 +7599,48 @@ mod tests {
                 insert(&supersession_tombstone(multiple, 1, Some(4), "multiple"))?;
                 insert(&supersession_tombstone(multiple, 2, Some(9), "multiple"))?;
                 insert(&supersession_tombstone(legacy_peer, 1, None, "legacy"))?;
+                insert(&supersession_tombstone(tie, 1, Some(9), "tie-first"))?;
+                insert(&supersession_tombstone(tie, 2, Some(9), "tie-second"))?;
                 conn.execute(
                     "INSERT INTO rdv_tombstones
                      (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
                       record_json, created_ms, supersession_generation)
                      VALUES (?1, 'bad', '1', '1', 'not-json', 0, '7')",
                     rusqlite::params![malformed.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..20]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                let insert_old_summary = |peer: PublicKey,
+                                          maximum: Option<&str>,
+                                          permanent: i64|
+                 -> rusqlite::Result<()> {
+                    conn.execute(
+                        "INSERT INTO rdv_tombstone_revision
+                            (peer_pubkey_hex, history_revision) VALUES (?1, 0)",
+                        rusqlite::params![peer.to_hex()],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO rdv_tombstone_summary
+                            (peer_pubkey_hex, max_supersession_generation,
+                             permanently_tombstoned, history_revision)
+                         VALUES (?1, ?2, ?3, 0)",
+                        rusqlite::params![peer.to_hex(), maximum, permanent],
+                    )?;
+                    Ok(())
+                };
+                insert_old_summary(single, Some("3"), 0)?;
+                insert_old_summary(multiple, Some("9"), 0)?;
+                insert_old_summary(legacy_peer, None, 1)?;
+                insert_old_summary(tie, Some("9"), 0)?;
+                insert_old_summary(malformed, None, 1)?;
+                conn.execute(
+                    "INSERT INTO fed_migration_markers (name, applied_ms)
+                     VALUES ('rdv_tombstone_summary_v20', 0)",
+                    [],
                 )?;
                 Ok(())
             })
@@ -7375,7 +7653,9 @@ mod tests {
             .with_conn(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT peer_pubkey_hex, max_supersession_generation,
-                            permanently_tombstoned
+                            permanently_tombstoned, classification,
+                            max_enrollment_id, legacy_enrollment_id,
+                            validation_failure
                      FROM rdv_tombstone_summary ORDER BY peer_pubkey_hex",
                 )?;
                 let rows = stmt
@@ -7384,6 +7664,10 @@ mod tests {
                             row.get::<_, String>(0)?,
                             row.get::<_, Option<String>>(1)?,
                             row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -7391,20 +7675,140 @@ mod tests {
             })
             .unwrap()
             .into_iter()
-            .map(|(peer, maximum, permanent)| (peer, (maximum, permanent)))
+            .map(
+                |(peer, maximum, permanent, class, max_id, legacy_id, failure)| {
+                    (
+                        peer,
+                        (maximum, permanent, class, max_id, legacy_id, failure),
+                    )
+                },
+            )
             .collect::<std::collections::HashMap<_, _>>();
 
         assert_eq!(
             summaries.get(&single.to_hex()),
-            Some(&(Some("3".into()), 0))
+            Some(&(
+                Some("3".into()),
+                0,
+                "generational".into(),
+                Some("single".into()),
+                None,
+                None,
+            ))
         );
         assert_eq!(
             summaries.get(&multiple.to_hex()),
-            Some(&(Some("9".into()), 0))
+            Some(&(
+                Some("9".into()),
+                0,
+                "generational".into(),
+                Some("multiple".into()),
+                None,
+                None,
+            ))
         );
-        assert_eq!(summaries.get(&legacy_peer.to_hex()), Some(&(None, 1)));
-        assert_eq!(summaries.get(&malformed.to_hex()), Some(&(None, 1)));
+        assert_eq!(
+            summaries.get(&legacy_peer.to_hex()),
+            Some(&(None, 1, "legacy".into(), None, Some("legacy".into()), None,))
+        );
+        assert_eq!(
+            summaries.get(&tie.to_hex()),
+            Some(&(
+                Some("9".into()),
+                0,
+                "generational".into(),
+                Some("tie-first".into()),
+                None,
+                None,
+            )),
+            "equal maxima retain the first row_id enrollment identity"
+        );
+        let malformed_summary = summaries.get(&malformed.to_hex()).unwrap();
+        assert_eq!(malformed_summary.1, 1);
+        assert_eq!(malformed_summary.2, "validation_failed");
+        assert!(malformed_summary
+            .5
+            .as_deref()
+            .is_some_and(|reason| { reason.starts_with("tombstone deserialization:") }));
         assert!(!summaries.contains_key(&empty.to_hex()));
+        store
+            .store
+            .with_conn(|conn| {
+                for peer in [empty, single, multiple, legacy_peer, tie, malformed] {
+                    assert_eq!(
+                        tombstone_summary_conn(conn, &peer.to_hex(), false)?,
+                        validate_tombstone_history_conn(conn, &peer.to_hex())?,
+                        "summary classification must exactly match the full-history validator for {}",
+                        peer.fingerprint()
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let disposition = |peer, generation, enrollment: &str| {
+            store
+                .rdv_apply_authoritative_registry_row(
+                    peer,
+                    &[],
+                    Some(generation),
+                    Some(enrollment),
+                    1,
+                )
+                .unwrap()
+                .unwrap()
+                .disposition
+        };
+        assert_eq!(
+            disposition(single, 2, "single-new"),
+            RdvSupersessionDisposition::Tombstoned {
+                supersession_generation: Some(3),
+                enrollment_id: "single".into(),
+            }
+        );
+        assert_eq!(
+            disposition(tie, 9, "tie-new"),
+            RdvSupersessionDisposition::Tombstoned {
+                supersession_generation: Some(9),
+                enrollment_id: "tie-first".into(),
+            }
+        );
+        assert_eq!(
+            disposition(legacy_peer, 99, "legacy-new"),
+            RdvSupersessionDisposition::Tombstoned {
+                supersession_generation: None,
+                enrollment_id: "legacy".into(),
+            }
+        );
+        assert!(matches!(
+            disposition(malformed, 8, "malformed-new"),
+            RdvSupersessionDisposition::ValidationFailed { .. }
+        ));
+        assert_eq!(
+            disposition(empty, 7, "empty-new"),
+            RdvSupersessionDisposition::Clearable {
+                superseded_through_generation: 7,
+            }
+        );
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(legacy_peer, 100, "legacy-new")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired
+        );
+        assert!(matches!(
+            store
+                .rdv_reenrollment_reset_requirement(malformed, 9, "malformed-new")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::ValidationFailed { .. }
+        ));
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(empty, 8, "empty-new")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired
+        );
+
         assert!(!store.rdv_is_tombstoned(empty).unwrap());
         store
             .rdv_record_supersession(single, 4, "single-new", 1)
@@ -7457,22 +7861,33 @@ mod tests {
             "the appended generation must be visible through the summary immediately"
         );
         store
-            .rdv_append_tombstone(&supersession_tombstone(peer, 3, None, "legacy"))
+            .rdv_append_tombstone(&supersession_tombstone(peer, 3, Some(5), "tie"))
+            .unwrap();
+        assert_eq!(
+            store
+                .store
+                .with_conn(|conn| tombstone_summary_conn(conn, &peer.to_hex(), false))
+                .unwrap(),
+            ValidatedTombstoneHistory::Generational {
+                max_generation: 5,
+                enrollment_id: "second".into(),
+            },
+            "an equal maximum must preserve the earlier row_id identity"
+        );
+        store
+            .rdv_append_tombstone(&supersession_tombstone(peer, 4, None, "legacy"))
             .unwrap();
         store.rdv_record_supersession(peer, 99, "later", 2).unwrap();
         assert!(store.rdv_is_tombstoned(peer).unwrap());
-        let summary = store
-            .store
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT max_supersession_generation, permanently_tombstoned
-                       FROM rdv_tombstone_summary WHERE peer_pubkey_hex = ?1",
-                    rusqlite::params![peer.to_hex()],
-                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
-                )
-            })
-            .unwrap();
-        assert_eq!(summary, (Some("5".into()), 1));
+        assert_eq!(
+            store
+                .store
+                .with_conn(|conn| tombstone_summary_conn(conn, &peer.to_hex(), false))
+                .unwrap(),
+            ValidatedTombstoneHistory::Legacy {
+                enrollment_id: "legacy".into(),
+            }
+        );
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();
@@ -7506,6 +7921,20 @@ mod tests {
             store.rdv_is_tombstoned(peer).unwrap(),
             "a history mutation must stale the summary and fail closed"
         );
+        assert!(matches!(
+            store
+                .rdv_reenrollment_reset_requirement(peer, 5, "replacement")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::ValidationFailed { .. }
+        ));
+        assert!(matches!(
+            store
+                .rdv_apply_authoritative_registry_row(peer, &[], Some(5), Some("replacement"), 2,)
+                .unwrap()
+                .unwrap()
+                .disposition,
+            RdvSupersessionDisposition::ValidationFailed { .. }
+        ));
 
         store
             .store
@@ -7539,6 +7968,34 @@ mod tests {
             store.rdv_is_tombstoned(peer).unwrap(),
             "an unparseable durable summary must fail closed"
         );
+        assert!(matches!(
+            store
+                .rdv_reenrollment_reset_requirement(peer, 6, "replacement")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::ValidationFailed { .. }
+        ));
+
+        let impossible = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(impossible, 1, Some(3), "old"))
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE rdv_tombstone_summary SET max_enrollment_id = NULL
+                      WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![impossible.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            store
+                .rdv_reenrollment_reset_requirement(impossible, 4, "replacement")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::ValidationFailed { .. }
+        ));
 
         let summary_without_history = DeviceKeypair::generate().unwrap().public();
         store
@@ -7564,11 +8021,11 @@ mod tests {
     }
 
     #[test]
-    fn tombstone_predicate_vm_steps_do_not_scale_with_history_depth() {
+    fn tombstone_predicate_and_reconciliation_vm_steps_do_not_scale_with_history_depth() {
         let dir = temp_dir("rdv-tombstone-summary-scaling");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         let peer = DeviceKeypair::generate().unwrap().public();
-        let (history_rows, vm_steps) = store
+        let (history_rows, predicate_vm_steps, reconciliation_vm_steps) = store
             .store
             .with_conn(|conn| {
                 conn.execute(
@@ -7600,8 +8057,9 @@ mod tests {
                 conn.execute(
                     "INSERT INTO rdv_tombstone_summary
                         (peer_pubkey_hex, max_supersession_generation,
-                         permanently_tombstoned, history_revision)
-                     VALUES (?1, '10000', 0, 10000)",
+                         permanently_tombstoned, history_revision, classification,
+                         max_enrollment_id)
+                     VALUES (?1, '10000', 0, 10000, 'generational', 'history')",
                     rusqlite::params![peer.to_hex()],
                 )?;
                 conn.execute(
@@ -7619,16 +8077,31 @@ mod tests {
                 let mut statement = conn.prepare(RDV_TOMBSTONE_PREDICATE_QUERY)?;
                 let _: TombstonePredicateRow = statement
                     .query_row(rusqlite::params![peer.to_hex()], row_to_tombstone_predicate)?;
-                let vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep);
-                Ok((history_rows, vm_steps))
+                let predicate_vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+                let mut reconciliation = conn.prepare(RDV_TOMBSTONE_RECONCILIATION_QUERY)?;
+                let _: TombstoneSummarySqlRow = reconciliation
+                    .query_row(rusqlite::params![peer.to_hex()], row_to_tombstone_summary)?;
+                let reconciliation_vm_steps =
+                    reconciliation.get_status(rusqlite::StatementStatus::VmStep);
+                Ok((history_rows, predicate_vm_steps, reconciliation_vm_steps))
             })
             .unwrap();
         assert_eq!(history_rows, 10_000, "the scaling fixture must be deep");
         assert!(
-            vm_steps < 200,
-            "the O(1) predicate took {vm_steps} VM steps over {history_rows} rows"
+            predicate_vm_steps < 200,
+            "the O(1) predicate took {predicate_vm_steps} VM steps over {history_rows} rows"
+        );
+        assert!(
+            reconciliation_vm_steps < 200,
+            "the O(1) reconciliation summary took {reconciliation_vm_steps} VM steps over {history_rows} rows"
         );
         assert!(!store.rdv_is_tombstoned(peer).unwrap());
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(peer, 10_002, "replacement")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired
+        );
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();
