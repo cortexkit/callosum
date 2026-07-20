@@ -2432,6 +2432,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authoritative_registry_snapshot_and_delta_each_use_one_transaction() {
+        let first = DeviceKeypair::generate().unwrap().public();
+        let second = DeviceKeypair::generate().unwrap().public();
+        let third = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("t1-single-transaction", Some((first, false)));
+        let rows = vec![
+            registry_row(first, Vec::new()),
+            registry_row(second, Vec::new()),
+            registry_row(third, Vec::new()),
+        ];
+        let commits_before = shared.store.durable_transaction_commit_count();
+
+        assert!(runtime.apply_registry_snapshot(&rows, 10).await);
+
+        assert_eq!(
+            shared.store.durable_transaction_commit_count() - commits_before,
+            1,
+            "a multi-peer authoritative snapshot must not open per-peer clear transactions"
+        );
+        let commits_before = shared.store.durable_transaction_commit_count();
+        runtime.apply_registry_row(&rows[0], 11).await;
+        assert_eq!(
+            shared.store.durable_transaction_commit_count() - commits_before,
+            1,
+            "an authoritative delta must reconcile in its existing transaction"
+        );
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn malformed_tombstone_history_refuses_only_its_peer_in_a_bulk_snapshot() {
+        let malformed = DeviceKeypair::generate().unwrap().public();
+        let valid = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("t1-peer-local-validation", Some((malformed, false)));
+        let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+        conn.execute(
+            "INSERT INTO rdv_tombstones
+             (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+              record_json, created_ms, supersession_generation)
+             VALUES (?1, 'old', '1', '1', 'not-json', 0, '2')",
+            rusqlite::params![malformed.to_hex()],
+        )
+        .unwrap();
+        drop(conn);
+        let valid_candidates = vec![registry_candidate(
+            CandidateKind::Public,
+            Some("203.0.113.90:7841"),
+            1,
+        )];
+        let rows = vec![
+            registry_row(malformed, Vec::new()),
+            registry_row(valid, valid_candidates.clone()),
+        ];
+
+        assert!(runtime.apply_registry_snapshot(&rows, 10).await);
+
+        assert_eq!(runtime.tombstoned_for_test(malformed), Some(true));
+        assert!(shared.store.rdv_is_tombstoned(malformed).is_err());
+        assert_eq!(
+            shared.store.rdv_candidates(valid).unwrap(),
+            valid_candidates
+        );
+        assert_eq!(
+            shared
+                .store
+                .rdv_supersession_for(valid)
+                .unwrap()
+                .unwrap()
+                .superseded_through_generation,
+            2,
+            "the valid peer in the same snapshot must still commit"
+        );
+        assert!(!shared.store.rdv_is_tombstoned(valid).unwrap());
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
     async fn authoritative_reenrollment_resets_trust_before_supersession_and_survives_revoke() {
         let peer = DeviceKeypair::generate().unwrap().public();
         let (root, shared, runtime) =

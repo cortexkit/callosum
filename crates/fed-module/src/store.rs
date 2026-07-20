@@ -447,6 +447,36 @@ pub struct RdvSupersessionState {
     pub authoritative_server_seq: u64,
 }
 
+/// Result of reconciling one authoritative registry row against append-only
+/// tombstone history in the same transaction that persists the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdvSupersessionDisposition {
+    /// The authoritative row's durable generation is newer than every
+    /// tombstone generation, so the peer can be cleared.
+    Clearable { superseded_through_generation: u64 },
+    /// A current or legacy tombstone keeps the peer refused.
+    Tombstoned {
+        supersession_generation: Option<u64>,
+        enrollment_id: String,
+    },
+    /// This peer's tombstone history is corrupt. Other peers in the transaction
+    /// remain independently processable, while this peer stays fail-closed.
+    ValidationFailed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdvSupersessionReconciliation {
+    pub pubkey: PublicKey,
+    pub disposition: RdvSupersessionDisposition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdvReenrollmentResetRequirement {
+    Required,
+    NotRequired,
+    ValidationFailed { reason: String },
+}
+
 /// One verified registry row supplied to an atomic snapshot persistence call.
 pub type RdvAuthoritativeRegistryRow<'a> =
     (PublicKey, &'a [Candidate], Option<u64>, Option<&'a str>);
@@ -2017,14 +2047,13 @@ impl FedStore {
         })
     }
 
-    /// Apply a verified authoritative snapshot's candidate overlays and
-    /// supersession watermarks in one durable transaction.  Notice artifacts do
-    /// not call this method and therefore cannot activate supersession.
+    /// Apply a verified snapshot and classify each generated row against its
+    /// tombstone history in the same durable transaction.
     pub fn rdv_apply_authoritative_registry_snapshot(
         &self,
         rows: &[RdvAuthoritativeRegistryRow<'_>],
         authoritative_server_seq: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
         let prepared = rows
             .iter()
             .map(|(pubkey, candidates, generation, enrollment_id)| {
@@ -2034,13 +2063,14 @@ impl FedStore {
                         "authoritative supersession row has no enrollment_id".into(),
                     ));
                 }
-                Ok((candidate_row, *generation, *enrollment_id))
+                Ok((*pubkey, candidate_row, *generation, *enrollment_id))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_write_transaction(self, |tx| {
             purge_candidates_absent_from(tx, &present)?;
-            for (candidate_row, generation, enrollment_id) in &prepared {
+            let mut reconciliations = Vec::new();
+            for (pubkey, candidate_row, generation, enrollment_id) in &prepared {
                 replace_candidate_row(tx, candidate_row)?;
                 if let Some(generation) = generation {
                     let Some(enrollment_id) = enrollment_id else {
@@ -2048,21 +2078,25 @@ impl FedStore {
                             "authoritative supersession row has no enrollment_id",
                         ));
                     };
-                    upsert_supersession_tx(
+                    let disposition = reconcile_authoritative_supersession_tx(
                         tx,
                         &candidate_row.peer_hex,
                         *generation,
                         enrollment_id,
                         authoritative_server_seq,
                     )?;
+                    reconciliations.push(RdvSupersessionReconciliation {
+                        pubkey: *pubkey,
+                        disposition,
+                    });
                 }
             }
-            Ok(())
+            Ok(reconciliations)
         })
     }
 
-    /// Apply one verified authoritative delta row without changing the
-    /// candidate overlays of peers absent from that delta.
+    /// Apply one verified delta row without changing peers absent from the
+    /// delta, and classify its supersession in the same durable transaction.
     pub fn rdv_apply_authoritative_registry_row(
         &self,
         peer: PublicKey,
@@ -2070,7 +2104,7 @@ impl FedStore {
         supersession_generation: Option<u64>,
         enrollment_id: Option<&str>,
         authoritative_server_seq: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
         let candidate_row = prepare_candidate_row(peer, candidates)?;
         if supersession_generation.is_some() && enrollment_id.is_none_or(str::is_empty) {
             return Err(StoreError::Backend(
@@ -2079,21 +2113,25 @@ impl FedStore {
         }
         with_write_transaction(self, |tx| {
             replace_candidate_row(tx, &candidate_row)?;
-            if let Some(generation) = supersession_generation {
-                let Some(enrollment_id) = enrollment_id else {
-                    return Err(counter_error(
-                        "authoritative supersession row has no enrollment_id",
-                    ));
-                };
-                upsert_supersession_tx(
-                    tx,
-                    &candidate_row.peer_hex,
-                    generation,
-                    enrollment_id,
-                    authoritative_server_seq,
-                )?;
-            }
-            Ok(())
+            let Some(generation) = supersession_generation else {
+                return Ok(None);
+            };
+            let Some(enrollment_id) = enrollment_id else {
+                return Err(counter_error(
+                    "authoritative supersession row has no enrollment_id",
+                ));
+            };
+            let disposition = reconcile_authoritative_supersession_tx(
+                tx,
+                &candidate_row.peer_hex,
+                generation,
+                enrollment_id,
+                authoritative_server_seq,
+            )?;
+            Ok(Some(RdvSupersessionReconciliation {
+                pubkey: peer,
+                disposition,
+            }))
         })
     }
 
@@ -2397,6 +2435,40 @@ impl FedStore {
     ) -> Result<Vec<LocalTombstoneRecord>, StoreError> {
         self.rdv_tombstone_rows(pubkey)
             .map(|rows| rows.into_iter().map(|(record, _)| record).collect())
+    }
+
+    /// Determine whether trust must be durably reset before an authoritative
+    /// row may advance the supersession watermark. Tombstone corruption is a
+    /// peer-local result that the authoritative transaction revalidates.
+    pub fn rdv_reenrollment_reset_requirement(
+        &self,
+        pubkey: PublicKey,
+        supersession_generation: u64,
+    ) -> Result<RdvReenrollmentResetRequirement, StoreError> {
+        self.store.with_conn(|conn| {
+            let pubkey_hex = pubkey.to_hex();
+            let history = validate_tombstone_history_conn(conn, &pubkey_hex)?;
+            let maximum = match history {
+                ValidatedTombstoneHistory::ValidationFailed(reason) => {
+                    return Ok(RdvReenrollmentResetRequirement::ValidationFailed { reason });
+                }
+                ValidatedTombstoneHistory::Generational { max_generation, .. } => max_generation,
+                ValidatedTombstoneHistory::Empty | ValidatedTombstoneHistory::Legacy { .. } => {
+                    return Ok(RdvReenrollmentResetRequirement::NotRequired);
+                }
+            };
+            if supersession_generation <= maximum {
+                return Ok(RdvReenrollmentResetRequirement::NotRequired);
+            }
+            let current = supersession_generation_conn(conn, &pubkey_hex)?;
+            Ok(
+                if current.is_none_or(|current| current < supersession_generation) {
+                    RdvReenrollmentResetRequirement::Required
+                } else {
+                    RdvReenrollmentResetRequirement::NotRequired
+                },
+            )
+        })
     }
 
     fn rdv_tombstone_rows(
@@ -4819,10 +4891,10 @@ fn record_generation_text(record: &LocalTombstoneRecord) -> Option<&str> {
 }
 
 fn load_tombstone_sql_rows(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &rusqlite::Connection,
     pubkey_hex: &str,
 ) -> rusqlite::Result<Vec<(String, Option<String>)>> {
-    let mut statement = tx.prepare(
+    let mut statement = conn.prepare(
         "SELECT record_json, supersession_generation
          FROM rdv_tombstones
          WHERE x25519_pubkey_hex = ?1
@@ -4834,6 +4906,127 @@ fn load_tombstone_sql_rows(
         })?
         .collect();
     rows
+}
+
+enum ValidatedTombstoneHistory {
+    Empty,
+    Generational {
+        max_generation: u64,
+        enrollment_id: String,
+    },
+    Legacy {
+        enrollment_id: String,
+    },
+    ValidationFailed(String),
+}
+
+fn validate_tombstone_history_conn(
+    conn: &rusqlite::Connection,
+    pubkey_hex: &str,
+) -> rusqlite::Result<ValidatedTombstoneHistory> {
+    let rows = load_tombstone_sql_rows(conn, pubkey_hex)?;
+    let mut maximum: Option<(u64, String)> = None;
+    let mut legacy_enrollment = None;
+    for (record_json, column_generation) in rows {
+        let record: LocalTombstoneRecord = match serde_json::from_str(&record_json) {
+            Ok(record) => record,
+            Err(error) => {
+                return Ok(ValidatedTombstoneHistory::ValidationFailed(format!(
+                    "tombstone deserialization: {error}"
+                )));
+            }
+        };
+        if record_generation_text(&record) != column_generation.as_deref() {
+            return Ok(ValidatedTombstoneHistory::ValidationFailed(
+                "tombstone supersession metadata disagrees with its durable column".into(),
+            ));
+        }
+        let Some(generation) = record.supersession_generation else {
+            legacy_enrollment.get_or_insert(record.enrollment_id);
+            continue;
+        };
+        let generation = match generation.parse_u64() {
+            Ok(generation) => generation,
+            Err(error) => {
+                return Ok(ValidatedTombstoneHistory::ValidationFailed(format!(
+                    "tombstone supersession generation is invalid: {error}"
+                )));
+            }
+        };
+        if maximum
+            .as_ref()
+            .is_none_or(|(current, _)| generation > *current)
+        {
+            maximum = Some((generation, record.enrollment_id));
+        }
+    }
+    if let Some(enrollment_id) = legacy_enrollment {
+        return Ok(ValidatedTombstoneHistory::Legacy { enrollment_id });
+    }
+    Ok(match maximum {
+        Some((max_generation, enrollment_id)) => ValidatedTombstoneHistory::Generational {
+            max_generation,
+            enrollment_id,
+        },
+        None => ValidatedTombstoneHistory::Empty,
+    })
+}
+
+fn supersession_generation_conn(
+    conn: &rusqlite::Connection,
+    pubkey_hex: &str,
+) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT superseded_through_generation FROM rdv_supersession
+         WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![pubkey_hex],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|generation| {
+        generation
+            .parse::<u64>()
+            .map_err(|error| counter_error(&format!("supersession generation is invalid: {error}")))
+    })
+    .transpose()
+}
+
+fn reconcile_authoritative_supersession_tx(
+    tx: &rusqlite::Transaction<'_>,
+    pubkey_hex: &str,
+    generation: u64,
+    enrollment_id: &str,
+    server_seq: u64,
+) -> rusqlite::Result<RdvSupersessionDisposition> {
+    let history = validate_tombstone_history_conn(tx, pubkey_hex)?;
+    upsert_supersession_tx(tx, pubkey_hex, generation, enrollment_id, server_seq)?;
+    let actual_generation = supersession_generation_conn(tx, pubkey_hex)?.ok_or_else(|| {
+        counter_error("authoritative supersession upsert did not leave a durable watermark")
+    })?;
+    Ok(match history {
+        ValidatedTombstoneHistory::Empty => RdvSupersessionDisposition::Clearable {
+            superseded_through_generation: actual_generation,
+        },
+        ValidatedTombstoneHistory::Generational {
+            max_generation,
+            enrollment_id,
+        } if max_generation >= actual_generation => RdvSupersessionDisposition::Tombstoned {
+            supersession_generation: Some(max_generation),
+            enrollment_id,
+        },
+        ValidatedTombstoneHistory::Generational { .. } => RdvSupersessionDisposition::Clearable {
+            superseded_through_generation: actual_generation,
+        },
+        ValidatedTombstoneHistory::Legacy { enrollment_id } => {
+            RdvSupersessionDisposition::Tombstoned {
+                supersession_generation: None,
+                enrollment_id,
+            }
+        }
+        ValidatedTombstoneHistory::ValidationFailed(reason) => {
+            RdvSupersessionDisposition::ValidationFailed { reason }
+        }
+    })
 }
 
 fn latest_tombstone_enrollment(
@@ -6879,6 +7072,141 @@ mod tests {
         assert!(!store.clear_tombstone(newer, 4, 11).unwrap());
         assert!(store.rdv_is_tombstoned(newer).unwrap());
         assert!(store.rdv_supersession_for(newer).unwrap().is_none());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authoritative_snapshot_isolates_invalid_tombstone_history_in_one_commit() {
+        let dir = temp_dir("rdv-authoritative-snapshot-isolation");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let invalid = DeviceKeypair::generate().unwrap().public();
+        let valid = DeviceKeypair::generate().unwrap().public();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO rdv_tombstones
+                     (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+                      record_json, created_ms, supersession_generation)
+                     VALUES (?1, 'old', '1', '1', 'not-json', 0, '2')",
+                    rusqlite::params![invalid.to_hex()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let valid_candidates = vec![rdv_candidate("192.0.2.40:7841", 1, 1_000)];
+        let rows = vec![
+            (invalid, &[][..], Some(3), Some("invalid-new")),
+            (
+                valid,
+                valid_candidates.as_slice(),
+                Some(3),
+                Some("valid-new"),
+            ),
+        ];
+        let commits_before = store.durable_transaction_commit_count();
+
+        let reconciliations = store
+            .rdv_apply_authoritative_registry_snapshot(&rows, 10)
+            .unwrap();
+
+        assert_eq!(
+            store.durable_transaction_commit_count() - commits_before,
+            1,
+            "validation and reconciliation must stay inside the bulk transaction"
+        );
+        assert!(matches!(
+            reconciliations
+                .iter()
+                .find(|result| result.pubkey == invalid)
+                .map(|result| &result.disposition),
+            Some(RdvSupersessionDisposition::ValidationFailed { .. })
+        ));
+        assert!(matches!(
+            reconciliations
+                .iter()
+                .find(|result| result.pubkey == valid)
+                .map(|result| &result.disposition),
+            Some(RdvSupersessionDisposition::Clearable {
+                superseded_through_generation: 3
+            })
+        ));
+        assert_eq!(store.rdv_candidates(valid).unwrap(), valid_candidates);
+        assert_eq!(
+            store
+                .rdv_supersession_for(valid)
+                .unwrap()
+                .unwrap()
+                .superseded_through_generation,
+            3
+        );
+        assert!(store.rdv_is_tombstoned(invalid).is_err());
+        assert!(!store.rdv_is_tombstoned(valid).unwrap());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authoritative_disposition_uses_resulting_watermark_and_preserves_permanent_bans() {
+        let dir = temp_dir("rdv-authoritative-dispositions");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let newer = DeviceKeypair::generate().unwrap().public();
+        let legacy = DeviceKeypair::generate().unwrap().public();
+        let retained = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(newer, 1, Some(5), "newer"))
+            .unwrap();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(legacy, 1, None, "legacy"))
+            .unwrap();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(retained, 1, Some(7), "old"))
+            .unwrap();
+        store
+            .rdv_record_supersession(retained, 8, "retained-lineage", 20)
+            .unwrap();
+
+        let newer_result = store
+            .rdv_apply_authoritative_registry_row(newer, &[], Some(4), Some("incoming"), 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            newer_result.disposition,
+            RdvSupersessionDisposition::Tombstoned {
+                supersession_generation: Some(5),
+                enrollment_id: "newer".into(),
+            }
+        );
+        assert!(store.rdv_is_tombstoned(newer).unwrap());
+
+        let legacy_result = store
+            .rdv_apply_authoritative_registry_row(legacy, &[], Some(99), Some("incoming"), 11)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            legacy_result.disposition,
+            RdvSupersessionDisposition::Tombstoned {
+                supersession_generation: None,
+                enrollment_id: "legacy".into(),
+            }
+        );
+        assert!(store.rdv_is_tombstoned(legacy).unwrap());
+
+        let retained_result = store
+            .rdv_apply_authoritative_registry_row(retained, &[], Some(6), Some("stale-lineage"), 21)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            retained_result.disposition,
+            RdvSupersessionDisposition::Clearable {
+                superseded_through_generation: 8,
+            },
+            "clearance must use the retained greater watermark, not the incoming generation"
+        );
+        assert!(!store.rdv_is_tombstoned(retained).unwrap());
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();
