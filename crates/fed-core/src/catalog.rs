@@ -186,7 +186,9 @@ pub fn build_snapshot_with_exposure(
         let tools: Vec<Value> = module
             .tools
             .iter()
-            .filter(|tool| peer.exposes_tool(&module.module_id, &tool.name, verified, None))
+            .filter(|tool| {
+                peer.exposes_tool(&module.module_id, &tool.name, verified, org_grant_exposure)
+            })
             .map(|tool| {
                 let mut obj = Map::new();
                 obj.insert("name".into(), Value::String(tool.name.clone()));
@@ -208,7 +210,12 @@ pub fn build_snapshot_with_exposure(
                     .operations
                     .iter()
                     .filter(|op| {
-                        peer.exposes_operation(&module.module_id, &op.name, verified, None)
+                        peer.exposes_operation(
+                            &module.module_id,
+                            &op.name,
+                            verified,
+                            org_grant_exposure,
+                        )
                     })
                     .map(|op| {
                         json!({
@@ -577,6 +584,51 @@ mod tests {
         assert!(modules[0].get("management").is_none());
         // stub_hidden must not leak in any field.
         assert!(!snapshot.to_string().contains("stub_hidden"));
+    }
+
+    #[test]
+    fn dynamic_exposure_filters_each_capability_and_includes_org_only_modules() {
+        let peer = peer_with_expose(&[
+            r#"{ "module": "stub", "tool": "stub_hidden" }"#,
+            r#"{ "module": "stub", "operation": "usage.reset" }"#,
+        ]);
+        let org_grant_exposure = vec![
+            ExposeEntry::Tool {
+                module: "stub".into(),
+                tool: "stub_echo".into(),
+            },
+            ExposeEntry::Operation {
+                module: "stub".into(),
+                operation: "usage.get".into(),
+            },
+            ExposeEntry::Tool {
+                module: "aft".into(),
+                tool: "read".into(),
+            },
+        ];
+
+        let snapshot = build_snapshot_with_exposure(
+            &local_catalog(),
+            &peer,
+            true,
+            Some(&org_grant_exposure),
+            true,
+        );
+        let modules = snapshot["modules"].as_array().unwrap();
+
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[0]["module_id"], "stub");
+        assert_eq!(modules[0]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(modules[0]["tools"][0]["name"], "stub_echo");
+        let operations = modules[0]["management"]["operations"].as_array().unwrap();
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0]["name"], "usage.get");
+        assert_eq!(modules[1]["module_id"], "aft");
+        assert_eq!(modules[1]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(modules[1]["tools"][0]["name"], "read");
+        let snapshot_json = snapshot.to_string();
+        assert!(!snapshot_json.contains("stub_hidden"));
+        assert!(!snapshot_json.contains("usage.reset"));
     }
 
     #[test]
