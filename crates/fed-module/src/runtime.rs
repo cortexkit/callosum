@@ -100,7 +100,10 @@ use crate::{
         org_session_admission_fresh, LocalTrust, OrgMembership, Provenance, RosterAuthority,
         RosterEntry,
     },
-    store::{DurableExposureRecord, FedStore, LedgerAnswer, SettlementTransition},
+    store::{
+        DurableExposureRecord, FedStore, LedgerAnswer, RdvReenrollmentResetRequirement,
+        RdvSupersessionDisposition, RdvSupersessionReconciliation, SettlementTransition,
+    },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
 
@@ -1309,6 +1312,15 @@ impl RendezvousRuntime {
             .map(|entry| entry.admission.effective_verified())
     }
 
+    #[cfg(test)]
+    pub(crate) fn tombstoned_for_test(&self, pubkey: PublicKey) -> Option<bool> {
+        self.peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&pubkey)
+            .map(|entry| entry.admission.is_tombstoned())
+    }
+
     /// Arm the final-install gate with the result of the pure transport
     /// predicate. The caller must invoke this after Noise exposes the live
     /// static and before the matching session generation is installed.
@@ -1369,40 +1381,73 @@ impl RendezvousRuntime {
         result
     }
 
-    /// Return whether this authoritative row is a new lineage after a durable
-    /// tombstone. A row only triggers trust reset when its validated generation
-    /// is strictly newer than every generation in the tombstone history.
-    fn needs_reenrollment_reset(
-        &self,
-        pubkey: PublicKey,
-        supersession_generation: u64,
-    ) -> Result<bool, StoreError> {
-        let tombstones = self.shared.store.rdv_tombstones(pubkey)?;
-        let mut maximum = None;
-        for tombstone in tombstones {
-            let Some(generation) = tombstone.supersession_generation else {
-                // Legacy tombstones have no total-order lineage and remain
-                // permanently enforced. Never infer a generation for them.
-                return Ok(false);
-            };
-            let generation = generation.parse_u64().map_err(|error| {
-                StoreError::Backend(format!(
-                    "tombstone supersession generation is invalid: {error}"
-                ))
-            })?;
-            maximum = Some(maximum.map_or(generation, |current: u64| current.max(generation)));
+    /// Publish the in-memory half of a supersession decision computed in the
+    /// authoritative registry transaction. The durable Pending trust reset has
+    /// already completed before that transaction can return a clearable result.
+    fn apply_supersession_reconciliation(&self, reconciliation: RdvSupersessionReconciliation) {
+        let pubkey = reconciliation.pubkey;
+        match reconciliation.disposition {
+            RdvSupersessionDisposition::Clearable {
+                superseded_through_generation,
+            } => {
+                let target = self
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&pubkey)
+                    .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+                let Some((admission, control)) = target else {
+                    return;
+                };
+                if self.router.reconcile_tombstone_and_admission(
+                    pubkey,
+                    Some(superseded_through_generation),
+                    &admission,
+                ) {
+                    control.try_send(PeerControl::TombstoneCleared);
+                }
+            }
+            RdvSupersessionDisposition::Tombstoned {
+                supersession_generation,
+                enrollment_id,
+            } => {
+                let admission = self
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&pubkey)
+                    .map(|peer| Arc::clone(&peer.admission));
+                if let Some(admission) = admission {
+                    self.router.publish_tombstone_and_admission(
+                        pubkey,
+                        supersession_generation,
+                        &enrollment_id,
+                        &admission,
+                    );
+                } else {
+                    self.router
+                        .publish_tombstone(pubkey, supersession_generation, &enrollment_id);
+                }
+            }
+            RdvSupersessionDisposition::ValidationFailed { reason } => {
+                log::error!(
+                    "tombstone history validation failed for {}: {reason}; refusal remains active",
+                    pubkey.fingerprint()
+                );
+                let admission = self
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&pubkey)
+                    .map(|peer| Arc::clone(&peer.admission));
+                if let Some(admission) = admission {
+                    self.router
+                        .publish_tombstone_and_admission(pubkey, None, "", &admission);
+                } else {
+                    self.router.publish_tombstone(pubkey, None, "");
+                }
+            }
         }
-        let Some(maximum) = maximum else {
-            return Ok(false);
-        };
-        if supersession_generation <= maximum {
-            return Ok(false);
-        }
-        Ok(self
-            .shared
-            .store
-            .rdv_supersession_for(pubkey)?
-            .is_none_or(|state| state.superseded_through_generation < supersession_generation))
     }
 
     /// Close the roster trust axis before the supersession watermark can open
@@ -1439,15 +1484,30 @@ impl RendezvousRuntime {
         let Some(generation) = supersession_generation else {
             return Ok(true);
         };
-        if !self.needs_reenrollment_reset(pubkey, generation)? {
-            return Ok(true);
+        match self
+            .shared
+            .store
+            .rdv_reenrollment_reset_requirement(pubkey, generation)?
+        {
+            RdvReenrollmentResetRequirement::NotRequired => Ok(true),
+            RdvReenrollmentResetRequirement::ValidationFailed { reason } => {
+                // The authoritative transaction retains this peer's refusal and
+                // returns a peer-local failure, so valid peers can still commit.
+                log::error!(
+                    "tombstone history preflight failed for {}: {reason}; retaining refusal",
+                    pubkey.fingerprint()
+                );
+                Ok(true)
+            }
+            RdvReenrollmentResetRequirement::Required => {
+                if enrollment_id.is_empty() {
+                    return Err(StoreError::Backend(
+                        "authoritative supersession row has no enrollment_id".into(),
+                    ));
+                }
+                Ok(self.reset_reenrolled_peer(pubkey, enrollment_id).await)
+            }
         }
-        if enrollment_id.is_empty() {
-            return Err(StoreError::Backend(
-                "authoritative supersession row has no enrollment_id".into(),
-            ));
-        }
-        Ok(self.reset_reenrolled_peer(pubkey, enrollment_id).await)
     }
 
     pub async fn apply_registry_row(&self, row: &RegistryRow, authoritative_server_seq: u64) {
@@ -1501,30 +1561,10 @@ impl RendezvousRuntime {
             authoritative_server_seq,
         );
         match persisted {
-            Ok(()) => {
-                if let Some(generation) = supersession_generation {
-                    // The data-layer row records the authoritative artifact in
-                    // the same candidate transaction. This compare-and-clear is
-                    // intentionally last: the reset above has already committed
-                    // the Local(Pending) trust downgrade.
-                    if let Err(error) = self.shared.store.clear_tombstone(
-                        pubkey,
-                        generation,
-                        authoritative_server_seq,
-                    ) {
-                        log::warn!(
-                            "could not activate supersession for {}: {error}",
-                            pubkey.fingerprint()
-                        );
-                    }
-                    reconcile_tombstone_inner(
-                        &self.shared.store,
-                        &self.peers,
-                        &self.router,
-                        pubkey,
-                    );
-                }
+            Ok(Some(reconciliation)) => {
+                self.apply_supersession_reconciliation(reconciliation);
             }
+            Ok(None) => {}
             Err(error) => {
                 log::warn!(
                     "could not persist authoritative rendezvous row for {}: {error}",
@@ -1609,7 +1649,6 @@ impl RendezvousRuntime {
             .collect::<Result<Vec<_>, StoreError>>();
 
         let mut reset_ready = true;
-        let mut rows_with_generations = Vec::new();
         let authoritative_rows = match parsed_generations {
             Ok(parsed_generations) => {
                 for (pubkey, row, generation) in &parsed_generations {
@@ -1620,11 +1659,7 @@ impl RendezvousRuntime {
                         .prepare_reenrollment_reset(*pubkey, *generation, &row.enrollment_id)
                         .await
                     {
-                        Ok(true) => {
-                            if let Some(generation) = generation {
-                                rows_with_generations.push((*pubkey, *generation));
-                            }
-                        }
+                        Ok(true) => {}
                         Ok(false) => {
                             reset_ready = false;
                             log::warn!(
@@ -1675,27 +1710,11 @@ impl RendezvousRuntime {
                     &authoritative_rows,
                     authoritative_server_seq,
                 ) {
-                    Ok(()) => {
-                        for (pubkey, generation) in rows_with_generations {
-                            // `rdv_apply_authoritative_registry_snapshot` has
-                            // committed the artifact. This final compare-and-clear
-                            // is deliberately after the durable trust reset.
-                            if let Err(error) = self.shared.store.clear_tombstone(
-                                pubkey,
-                                generation,
-                                authoritative_server_seq,
-                            ) {
-                                log::warn!(
-                                    "could not activate supersession for {}: {error}",
-                                    pubkey.fingerprint()
-                                );
+                    Ok(reconciliations) => {
+                        for reconciliation in reconciliations {
+                            if reconciliation.pubkey != self.shared.keypair.public() {
+                                self.apply_supersession_reconciliation(reconciliation);
                             }
-                            reconcile_tombstone_inner(
-                                &self.shared.store,
-                                &self.peers,
-                                &self.router,
-                                pubkey,
-                            );
                         }
                         true
                     }
