@@ -259,7 +259,7 @@ fn assert_crash(
     let expected_served = entries(&crash.served_requests, "served_requests");
     let observation_snapshot = AuthoritySnapshot {
         effective_verified: true,
-        org_grant_exposure: Some(observation.in_memory_effective.clone()),
+        org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
         session_generation: 0,
         authority_generation: 0,
         exposure_provenance: ExposureProvenance::OrgGrant,
@@ -537,7 +537,7 @@ async fn run_vector(vector: &TransitionVector) {
             );
             let request_snapshot = AuthoritySnapshot {
                 effective_verified: true,
-                org_grant_exposure: Some(observation.in_memory_effective.clone()),
+                org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
                 session_generation: 0,
                 authority_generation: 0,
                 exposure_provenance: ExposureProvenance::OrgGrant,

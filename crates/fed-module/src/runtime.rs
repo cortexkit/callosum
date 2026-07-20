@@ -3232,7 +3232,7 @@ struct ProviderGeneration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthoritySnapshot {
     pub effective_verified: bool,
-    pub org_grant_exposure: Option<Vec<ExposeEntry>>,
+    pub org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     pub session_generation: u64,
     pub authority_generation: u64,
     pub exposure_provenance: ExposureProvenance,
@@ -3256,7 +3256,7 @@ struct PeerAdmissionState {
     session_generation: u64,
     /// Optional compiled org authority. `None` means the static profile is
     /// still authoritative; `Some([])` is an explicit deny-all grant.
-    org_grant_exposure: Option<Vec<ExposeEntry>>,
+    org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     exposure_provenance: ExposureProvenance,
     /// An authority change prevents calls that captured the previous snapshot
     /// from reaching dispatch. The generation value lets the final
@@ -3321,8 +3321,8 @@ fn exposure_intersection(left: &[ExposeEntry], right: &[ExposeEntry]) -> Vec<Exp
         .collect()
 }
 
-fn install_exposure_record_locked(state: &mut PeerAdmissionState, record: &DurableExposureRecord) {
-    state.org_grant_exposure = record.org_grant_exposure.clone();
+fn install_exposure_record_locked(state: &mut PeerAdmissionState, record: DurableExposureRecord) {
+    state.org_grant_exposure = record.org_grant_exposure.map(Arc::from);
     state.exposure_provenance = record.exposure_provenance;
     state.exposure_generation = record.exposure_generation;
     state.authority_generation = record.authority_generation;
@@ -3415,7 +3415,7 @@ impl PeerAdmission {
                     .state
                     .get_mut()
                     .expect("new authority lock is not poisoned");
-                install_exposure_record_locked(state, &record);
+                install_exposure_record_locked(state, record);
                 state.latch_owner = None;
             }
             Ok(None) => {
@@ -3476,6 +3476,7 @@ impl PeerAdmission {
         exposure: Option<Vec<ExposeEntry>>,
         provenance: ExposureProvenance,
     ) -> bool {
+        let exposure = exposure.map(Arc::from);
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let changed =
             state.org_grant_exposure != exposure || state.exposure_provenance != provenance;
@@ -3522,9 +3523,12 @@ impl PeerAdmission {
         let target = match claims.presence {
             ExposureClaimPresence::AbsentMember => return true,
             ExposureClaimPresence::AbsentNoMember => (None, ExposureProvenance::Local),
-            ExposureClaimPresence::PresentEmpty => (Some(Vec::new()), ExposureProvenance::OrgGrant),
+            ExposureClaimPresence::PresentEmpty => (
+                Some(Arc::<[ExposeEntry]>::from(Vec::new())),
+                ExposureProvenance::OrgGrant,
+            ),
             ExposureClaimPresence::PresentNonEmpty => {
-                let Some(exposure) = claims.federation_exposure.clone() else {
+                let Some(exposure) = claims.federation_exposure else {
                     log::error!(
                         "present-nonempty exposure claim was missing its payload for {}",
                         peer.fingerprint()
@@ -3538,7 +3542,7 @@ impl PeerAdmission {
                     );
                     return false;
                 }
-                (Some(exposure), ExposureProvenance::OrgGrant)
+                (Some(exposure.into()), ExposureProvenance::OrgGrant)
             }
         };
         let durable = match store.exposure_record(peer) {
@@ -3558,49 +3562,47 @@ impl PeerAdmission {
         // profile expose set as its initial durable baseline.
         let (durable_effective, cas_base, durable_authority, current_provenance) = {
             let mut state = self.state.lock().expect("peer admission lock poisoned");
-            if let Some(record) = durable.as_ref() {
+            if let Some(record) = durable {
                 // A record may predate this process (or a failed prior retry).
                 // Synchronize the complete snapshot before computing D so the
                 // first CAS never uses a stale in-memory generation.
-                if state.exposure_generation != record.exposure_generation
-                    || state.org_grant_exposure != record.org_grant_exposure
-                    || state.exposure_provenance != record.exposure_provenance
-                    || state.authority_generation != record.authority_generation
+                let exposure_generation = record.exposure_generation;
+                let authority_generation = record.authority_generation;
+                let exposure_provenance = record.exposure_provenance;
+                if state.exposure_generation != exposure_generation
+                    || state.org_grant_exposure.as_deref() != record.org_grant_exposure.as_deref()
+                    || state.exposure_provenance != exposure_provenance
+                    || state.authority_generation != authority_generation
                 {
                     install_exposure_record_locked(&mut state, record);
                     state.latch_owner = None;
                 }
                 (
-                    record
-                        .org_grant_exposure
-                        .clone()
-                        .unwrap_or_else(|| static_expose.clone()),
-                    record.exposure_generation,
-                    record.authority_generation,
-                    record.exposure_provenance,
+                    state.org_grant_exposure.clone(),
+                    exposure_generation,
+                    authority_generation,
+                    exposure_provenance,
                 )
             } else {
                 (
-                    state
-                        .org_grant_exposure
-                        .clone()
-                        .unwrap_or_else(|| static_expose.clone()),
+                    state.org_grant_exposure.clone(),
                     state.exposure_generation,
                     state.authority_generation,
                     state.exposure_provenance,
                 )
             }
         };
-        let target_effective = target.0.clone().unwrap_or_else(|| static_expose.clone());
-        if exposure_entries_equal(&durable_effective, &target_effective)
+        let durable_effective = durable_effective.as_deref().unwrap_or(&static_expose);
+        let target_effective = target.0.as_deref().unwrap_or(&static_expose);
+        if exposure_entries_equal(durable_effective, target_effective)
             && current_provenance == target.1
         {
             // A pure reassertion is intentionally not versioned or persisted.
             return true;
         }
 
-        let intersection = exposure_intersection(&durable_effective, &target_effective);
-        let narrows = !exposure_entries_equal(&intersection, &durable_effective);
+        let intersection = exposure_intersection(durable_effective, target_effective);
+        let narrows = !exposure_entries_equal(&intersection, durable_effective);
         let provenance_changes = current_provenance != target.1;
         let token = self.reconcile_sequence.fetch_add(1, Ordering::Relaxed);
         let provisional = narrows || provenance_changes;
@@ -3627,7 +3629,7 @@ impl PeerAdmission {
             // Publish only the intersection before the durable CAS. Keeping a
             // Some value for a Local target temporarily masks static entries that
             // are being removed; the final publish installs the target form.
-            state.org_grant_exposure = Some(intersection.clone());
+            state.org_grant_exposure = Some(intersection.into());
             state.exposure_provenance = target.1;
             state.exposure_generation = cas_base;
             state.latch_owner = Some(token);
@@ -3661,7 +3663,7 @@ impl PeerAdmission {
             }
         };
         let record = DurableExposureRecord {
-            org_grant_exposure: target.0.clone(),
+            org_grant_exposure: target.0.as_deref().map(<[ExposeEntry]>::to_vec),
             exposure_provenance: target.1,
             exposure_generation: next_exposure_generation,
             authority_generation: persisted_authority,
@@ -3711,7 +3713,7 @@ impl PeerAdmission {
             };
             {
                 let mut state = self.state.lock().expect("peer admission lock poisoned");
-                install_exposure_record_locked(&mut state, &winning);
+                install_exposure_record_locked(&mut state, winning);
                 state.latch_owner = None;
             }
             self.changed.notify_waiters();
@@ -3746,7 +3748,10 @@ impl PeerAdmission {
                 && committed.exposure_provenance == record.exposure_provenance
                 && committed.authority_generation == record.authority_generation;
             if owner_matches && authority_unchanged && committed_generation && committed_target {
-                install_exposure_record_locked(&mut state, &committed);
+                state.org_grant_exposure = target.0.clone();
+                state.exposure_provenance = committed.exposure_provenance;
+                state.exposure_generation = committed.exposure_generation;
+                state.authority_generation = committed.authority_generation;
                 state.latch_owner = None;
                 true
             } else {
@@ -17048,11 +17053,62 @@ mod tests {
         );
         let changed = admission.authority_snapshot();
         assert_eq!(changed.authority_generation, 1);
-        assert_eq!(changed.org_grant_exposure, Some(exposure.clone()));
+        assert_eq!(
+            changed.org_grant_exposure.as_deref(),
+            Some(exposure.as_slice())
+        );
         assert!(admission.set_org_grant_exposure(Some(exposure), ExposureProvenance::OrgGrant,));
         assert_eq!(admission.authority_snapshot().authority_generation, 1);
         assert!(admission.set_org_grant_exposure(None, ExposureProvenance::Local));
         assert_eq!(admission.authority_snapshot().authority_generation, 2);
+    }
+
+    #[tokio::test]
+    async fn inbound_exposure_snapshots_share_one_arc_allocation() {
+        let harness = Harness::new(&[]).await;
+        let exposure = vec![exposure_entry("remote", "mutate")];
+        assert!(harness
+            .admission
+            .set_org_grant_exposure(Some(exposure), ExposureProvenance::OrgGrant,));
+
+        let state_exposure = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .org_grant_exposure
+            .clone()
+            .expect("dynamic exposure is installed");
+        let authority_snapshot = harness.admission.authority_snapshot();
+        let authority_exposure = authority_snapshot
+            .org_grant_exposure
+            .as_ref()
+            .expect("authority snapshot carries dynamic exposure");
+        assert!(Arc::ptr_eq(&state_exposure, authority_exposure));
+
+        let permit = harness
+            .admission
+            .inbound_permit(
+                authority_snapshot.session_generation,
+                authority_snapshot.authority_generation,
+            )
+            .expect("current authority grants an inbound permit");
+        let permit_exposure = permit
+            .snapshot
+            .org_grant_exposure
+            .as_ref()
+            .expect("inbound permit carries dynamic exposure");
+        assert!(Arc::ptr_eq(&state_exposure, permit_exposure));
+
+        let call_snapshot = permit.snapshot.clone();
+        assert!(Arc::ptr_eq(
+            &state_exposure,
+            call_snapshot
+                .org_grant_exposure
+                .as_ref()
+                .expect("call snapshot carries dynamic exposure")
+        ));
+        harness.cleanup();
     }
 
     fn exposure_entry(module: &str, tool: &str) -> ExposeEntry {
@@ -17152,7 +17208,7 @@ mod tests {
             populated_snapshot.org_grant_exposure.as_deref(),
             &static_set,
         );
-        assert_eq!(effective, populated_set.as_slice());
+        assert_eq!(effective, populated_set.as_ref());
         assert!(!effective.contains(&static_set[0]));
         let peer_definition = &peer_runtimes[0].peer;
         assert!(peer_definition.exposes_tool(
@@ -17181,7 +17237,7 @@ mod tests {
                 .await
         );
         let empty_snapshot = admission.authority_snapshot();
-        assert_eq!(empty_snapshot.org_grant_exposure, Some(Vec::new()));
+        assert_eq!(empty_snapshot.org_grant_exposure.as_deref(), Some(&[][..]));
         assert!(fed_core::profile::effective_expose(
             empty_snapshot.org_grant_exposure.as_deref(),
             &static_set,
@@ -17210,8 +17266,8 @@ mod tests {
         );
         let absent_member_snapshot = admission.authority_snapshot();
         assert_eq!(
-            absent_member_snapshot.org_grant_exposure,
-            Some(Vec::new()),
+            absent_member_snapshot.org_grant_exposure.as_deref(),
+            Some(&[][..]),
             "absent member claim must not widen to static exposure"
         );
         assert_eq!(
@@ -17228,7 +17284,10 @@ mod tests {
                 .await
         );
         let malformed_snapshot = admission.authority_snapshot();
-        assert_eq!(malformed_snapshot.org_grant_exposure, Some(Vec::new()));
+        assert_eq!(
+            malformed_snapshot.org_grant_exposure.as_deref(),
+            Some(&[][..])
+        );
         assert_eq!(
             malformed_snapshot.exposure_generation,
             generation_after_empty
@@ -17266,8 +17325,8 @@ mod tests {
                 .await
         );
         assert_eq!(
-            admission.authority_snapshot().org_grant_exposure,
-            Some(vec![write.clone()])
+            admission.authority_snapshot().org_grant_exposure.as_deref(),
+            Some(&[write.clone()][..])
         );
         let provisional = provisional
             .lock()
@@ -17275,7 +17334,7 @@ mod tests {
             .clone()
             .expect("phase-2 observation");
         assert_eq!(provisional.authority_generation, 2);
-        assert_eq!(provisional.org_grant_exposure, Some(Vec::new()));
+        assert_eq!(provisional.org_grant_exposure.as_deref(), Some(&[][..]));
         assert_eq!(
             store
                 .exposure_record(peer)
@@ -17296,7 +17355,7 @@ mod tests {
                 .await
         );
         let denied = admission.authority_snapshot();
-        assert_eq!(denied.org_grant_exposure, Some(Vec::new()));
+        assert_eq!(denied.org_grant_exposure.as_deref(), Some(&[][..]));
         let generation = denied.exposure_generation;
         assert!(
             admission
@@ -17328,8 +17387,8 @@ mod tests {
         );
         let widened = admission.authority_snapshot();
         assert_eq!(
-            widened.org_grant_exposure,
-            Some(vec![read.clone(), write.clone()])
+            widened.org_grant_exposure.as_deref(),
+            Some(&[read.clone(), write.clone()][..])
         );
         assert!(
             admission
@@ -17343,8 +17402,8 @@ mod tests {
                 .await
         );
         assert_eq!(
-            admission.authority_snapshot().org_grant_exposure,
-            Some(vec![read.clone(), delete.clone()])
+            admission.authority_snapshot().org_grant_exposure.as_deref(),
+            Some(&[read.clone(), delete.clone()][..])
         );
         let commits = store.durable_transaction_commit_count();
         assert!(
@@ -17414,7 +17473,10 @@ mod tests {
                 .await
         );
         let snapshot = admission.authority_snapshot();
-        assert_eq!(snapshot.org_grant_exposure, winning.org_grant_exposure);
+        assert_eq!(
+            snapshot.org_grant_exposure.as_deref(),
+            winning.org_grant_exposure.as_deref()
+        );
         assert_eq!(snapshot.exposure_provenance, winning.exposure_provenance);
         assert_eq!(snapshot.exposure_generation, winning.exposure_generation);
         assert_eq!(snapshot.authority_generation, winning.authority_generation);
@@ -17511,7 +17573,10 @@ mod tests {
             DEFAULT_MAX_BODY_BYTES,
         );
         let snapshot = restarted.authority_snapshot();
-        assert_eq!(snapshot.org_grant_exposure, Some(narrow.clone()));
+        assert_eq!(
+            snapshot.org_grant_exposure.as_deref(),
+            Some(narrow.as_slice())
+        );
         assert_eq!(snapshot.exposure_provenance, ExposureProvenance::OrgGrant);
         assert_eq!(snapshot.exposure_generation, 7);
         assert_eq!(snapshot.authority_generation, 4);
@@ -17583,7 +17648,10 @@ mod tests {
         );
         let snapshot = restarted.authority_snapshot();
         // The narrow org-grant set governs; the static-only tool is absent.
-        assert_eq!(snapshot.org_grant_exposure, Some(vec![org_tool.clone()]));
+        assert_eq!(
+            snapshot.org_grant_exposure.as_deref(),
+            Some(&[org_tool.clone()][..])
+        );
         assert!(!snapshot
             .org_grant_exposure
             .as_deref()
@@ -17643,7 +17711,10 @@ mod tests {
         // These assertions fail if the reload is removed: without it the
         // snapshot is None/Local/0/0 (widened to static), not the durable
         // narrow set with its generations.
-        assert_eq!(snapshot.org_grant_exposure, Some(narrow.clone()));
+        assert_eq!(
+            snapshot.org_grant_exposure.as_deref(),
+            Some(narrow.as_slice())
+        );
         assert_eq!(snapshot.exposure_provenance, ExposureProvenance::OrgGrant);
         assert_eq!(snapshot.exposure_generation, 5);
         assert_eq!(snapshot.authority_generation, 9);
@@ -17705,7 +17776,10 @@ mod tests {
         // The restart state is fail-closed: the narrow durable exposure is
         // reconstructed, NOT widened to the static fallback. The static
         // fallback tool is absent.
-        assert_eq!(snapshot.org_grant_exposure, Some(narrow.clone()));
+        assert_eq!(
+            snapshot.org_grant_exposure.as_deref(),
+            Some(narrow.as_slice())
+        );
         assert_eq!(snapshot.exposure_provenance, ExposureProvenance::OrgGrant);
         assert_eq!(snapshot.exposure_generation, 2);
         assert_eq!(snapshot.authority_generation, 1);
@@ -17760,7 +17834,10 @@ mod tests {
                 .await
         );
         let after_first = admission.authority_snapshot();
-        assert_eq!(after_first.org_grant_exposure, Some(vec![read.clone()]));
+        assert_eq!(
+            after_first.org_grant_exposure.as_deref(),
+            Some(&[read.clone()][..])
+        );
         let first_exposure_gen = after_first.exposure_generation;
         let first_authority_gen = after_first.authority_generation;
         assert_eq!(first_exposure_gen, 1);
@@ -17778,8 +17855,8 @@ mod tests {
         );
         let after_widen = admission.authority_snapshot();
         assert_eq!(
-            after_widen.org_grant_exposure,
-            Some(vec![read.clone(), write.clone()])
+            after_widen.org_grant_exposure.as_deref(),
+            Some(&[read.clone(), write.clone()][..])
         );
         assert_eq!(after_widen.exposure_generation, first_exposure_gen + 1);
         assert_eq!(after_widen.authority_generation, first_authority_gen + 1);
@@ -17855,8 +17932,8 @@ mod tests {
         let reloaded = restarted.authority_snapshot();
         assert_eq!(reloaded.exposure_generation, 2);
         assert_eq!(
-            reloaded.org_grant_exposure,
-            Some(vec![read.clone(), write.clone()])
+            reloaded.org_grant_exposure.as_deref(),
+            Some(&[read.clone(), write.clone()][..])
         );
 
         // A post-restart no-change reconcile against the same target skips the
@@ -17986,7 +18063,7 @@ mod tests {
             // This models the fail-closed in-memory narrowing window. The
             // capability changes before its generation is published, so the
             // membership check must not be the only final-start predicate.
-            state.org_grant_exposure = Some(Vec::new());
+            state.org_grant_exposure = Some(Vec::new().into());
             assert_eq!(state.authority_generation, snapshot.authority_generation);
         }
         assert!(
