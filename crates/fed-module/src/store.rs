@@ -32,6 +32,7 @@ use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, St
 use fed_core::{
     frame::EffectRef,
     identity::PublicKey,
+    profile::{parse_federation_exposure, ExposeEntry},
     rdv::{Candidate, DecimalString, LocalTombstoneRecord},
     strict_json::MAX_SAFE_INT,
 };
@@ -327,7 +328,36 @@ const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 17,
+        statements: "
+            CREATE TABLE fed_exposure (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                org_grant_exposure TEXT NULL,
+                exposure_provenance TEXT NOT NULL CHECK (exposure_provenance IN ('local', 'org_grant')),
+                exposure_generation INTEGER NOT NULL CHECK (exposure_generation >= 0),
+                authority_generation INTEGER NOT NULL CHECK (authority_generation >= 0)
+            );
+        ",
+    },
 ];
+
+/// Provenance of the durable exposure projection. `OrgGrant` supersedes the
+/// static profile, while `Local` represents the static fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExposureProvenance {
+    Local,
+    OrgGrant,
+}
+
+/// The durable authority snapshot used by the exposure generation CAS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurableExposureRecord {
+    pub org_grant_exposure: Option<Vec<ExposeEntry>>,
+    pub exposure_provenance: ExposureProvenance,
+    pub exposure_generation: u64,
+    pub authority_generation: u64,
+}
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
 /// initial `allowed` append and set by [`FedStore::settle_audit`] when the
@@ -1164,6 +1194,137 @@ impl FedStore {
                 rusqlite::params![peer.to_hex()],
             )?;
             Ok(())
+        })
+    }
+
+    /// Load the durable exposure projection for one peer. The absence of a row
+    /// is the initial D0 state; a row with NULL exposure is an explicit Local
+    /// fallback record and is still returned with its generation counters.
+    pub fn exposure_record(
+        &self,
+        peer: PublicKey,
+    ) -> Result<Option<DurableExposureRecord>, StoreError> {
+        let peer_hex = peer.to_hex();
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT org_grant_exposure, exposure_provenance,
+                        exposure_generation, authority_generation
+                   FROM fed_exposure WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_hex],
+                |row| {
+                    let exposure_json = row.get::<_, Option<String>>(0)?;
+                    let exposure = exposure_json
+                        .as_deref()
+                        .map(|json| {
+                            parse_federation_exposure(json.as_bytes()).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    0,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })
+                        })
+                        .transpose()?;
+                    let provenance = match row.get::<_, String>(1)?.as_str() {
+                        "local" => ExposureProvenance::Local,
+                        "org_grant" => ExposureProvenance::OrgGrant,
+                        value => {
+                            return Err(rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                rusqlite::types::Type::Text,
+                                Box::new(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("unknown exposure provenance {value}"),
+                                )),
+                            ));
+                        }
+                    };
+                    Ok(DurableExposureRecord {
+                        org_grant_exposure: exposure,
+                        exposure_provenance: provenance,
+                        exposure_generation: nonnegative_i64(row.get(2)?, "exposure_generation")?,
+                        authority_generation: nonnegative_i64(row.get(3)?, "authority_generation")?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Compare and swap the durable exposure authority. A missing row has
+    /// generation zero, so the first accepted reconcile uses expected zero.
+    /// The exposure, provenance, CAS generation, and authority generation are
+    /// written together in one transaction. `false` means another writer owns
+    /// the persisted generation and no row was changed.
+    pub fn exposure_compare_and_swap(
+        &self,
+        peer: PublicKey,
+        expected_generation: u64,
+        record: &DurableExposureRecord,
+    ) -> Result<bool, StoreError> {
+        let next_generation = expected_generation
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Backend("exposure_generation exhausted".to_string()))?;
+        if record.exposure_generation != next_generation {
+            return Err(StoreError::Backend(
+                "exposure CAS record must advance exactly one generation".to_string(),
+            ));
+        }
+        let exposure_json = record
+            .org_grant_exposure
+            .as_deref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StoreError::Backend(format!("serialize exposure record: {error}")))?;
+        let provenance = match record.exposure_provenance {
+            ExposureProvenance::Local => "local",
+            ExposureProvenance::OrgGrant => "org_grant",
+        };
+        let exposure_generation =
+            decimal_sql_value(record.exposure_generation, "exposure_generation")?;
+        let authority_generation =
+            decimal_sql_value(record.authority_generation, "authority_generation")?;
+        let peer_hex = peer.to_hex();
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::ExposureCas) {
+            return Err(StoreError::Backend(
+                "fault hook rejected exposure CAS".to_string(),
+            ));
+        }
+        with_write_transaction(self, |tx| {
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT exposure_generation FROM fed_exposure WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer_hex],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current = current
+                .map(|value| nonnegative_i64(value, "exposure_generation"))
+                .transpose()?
+                .unwrap_or(0);
+            if current != expected_generation {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO fed_exposure
+                    (peer_pubkey_hex, org_grant_exposure, exposure_provenance,
+                     exposure_generation, authority_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                    org_grant_exposure = excluded.org_grant_exposure,
+                    exposure_provenance = excluded.exposure_provenance,
+                    exposure_generation = excluded.exposure_generation,
+                    authority_generation = excluded.authority_generation",
+                rusqlite::params![
+                    peer_hex,
+                    exposure_json,
+                    provenance,
+                    exposure_generation,
+                    authority_generation,
+                ],
+            )?;
+            Ok(true)
         })
     }
 
@@ -4764,6 +4925,7 @@ pub enum FaultPoint {
     BeforeLedgerCommit,
     RdvAppendTombstone,
     RosterCommit,
+    ExposureCas,
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
@@ -4801,12 +4963,15 @@ impl FaultHooks {
     }
 
     pub fn fail(&self, point: FaultPoint) -> bool {
-        if let Some(callback) = self
+        // Remove the callback before invoking it so a callback can safely
+        // perform another fault-aware store operation without recursively
+        // holding the callback registry mutex.
+        let callback = self
             .callbacks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&point)
-        {
+            .remove(&point);
+        if let Some(callback) = callback {
             callback();
             return true;
         }

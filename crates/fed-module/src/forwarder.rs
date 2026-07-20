@@ -2659,6 +2659,8 @@ mod tests {
             org_grant_exposure: None,
             session_generation: 1,
             authority_generation: 0,
+            exposure_provenance: crate::store::ExposureProvenance::Local,
+            exposure_generation: 0,
         }
     }
 

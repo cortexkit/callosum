@@ -477,6 +477,8 @@ mod tests {
                 org_grant_exposure: None,
                 session_generation: 1,
                 authority_generation: 0,
+                exposure_provenance: crate::store::ExposureProvenance::Local,
+                exposure_generation: 0,
             },
             deadline_ms: 5_000,
             body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
