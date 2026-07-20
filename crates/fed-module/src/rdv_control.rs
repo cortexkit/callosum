@@ -364,6 +364,7 @@ enum ControlError {
     Message(fed_core::rdv::MessageError),
     AccountKeyMismatch,
     TombstoneNotDurable,
+    RegistrySnapshotNotDurable,
     SequenceViolation,
     ResyncRequired,
 }
@@ -381,6 +382,10 @@ impl fmt::Display for ControlError {
                     "tombstone append was not durable; reconnecting for redelivery"
                 )
             }
+            Self::RegistrySnapshotNotDurable => write!(
+                f,
+                "authoritative registry snapshot application failed; reconnecting for replay"
+            ),
             Self::SequenceViolation => {
                 write!(f, "rendezvous server sequence requires a fresh barrier")
             }
@@ -841,17 +846,23 @@ where
     match payload {
         SignedPayload::RegistrySnapshot(snapshot) => {
             let server_seq = decimal_u64(snapshot.server_seq.as_str())?;
-            let persisted = runtime
+            if !runtime
                 .apply_registry_snapshot(&snapshot.devices, server_seq)
-                .await;
-            let persistence = if persisted {
-                RegistryRowPersistence::SnapshotCommitted
-            } else {
-                RegistryRowPersistence::SnapshotFailed
-            };
+                .await
+            {
+                return Err(ControlError::RegistrySnapshotNotDurable);
+            }
             for row in snapshot.devices {
-                apply_registry_row(ws, shared, runtime, state, row, persistence, server_seq)
-                    .await?;
+                apply_registry_row(
+                    ws,
+                    shared,
+                    runtime,
+                    state,
+                    row,
+                    RegistryRowPersistence::SnapshotCommitted,
+                    server_seq,
+                )
+                .await?;
             }
         }
         SignedPayload::RegistryDelta(delta) => {
@@ -980,7 +991,6 @@ where
 enum RegistryRowPersistence {
     PerRow,
     SnapshotCommitted,
-    SnapshotFailed,
 }
 
 async fn apply_registry_row<W>(
@@ -1014,7 +1024,6 @@ where
                 .await
         }
         RegistryRowPersistence::SnapshotCommitted => runtime.notify_registry_row(&row).await,
-        RegistryRowPersistence::SnapshotFailed => return Ok(()),
     }
     state.prune_requested();
     if lower_pubkey_initiates(shared.keypair.public(), pubkey)
@@ -2161,6 +2170,62 @@ mod tests {
             before,
             "historical join evidence must not replace candidates or refresh receipt times"
         );
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_authoritative_snapshot_forces_reconnect_and_fresh_barrier_replay() {
+        let (root, shared, runtime) = test_runtime("failed-snapshot-replay");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [13; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let payload = serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices: vec![registry_row(peer, Vec::new())],
+        }))
+        .unwrap();
+        shared
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::RdvApplyAuthoritativeSnapshot);
+
+        let mut failed_state = SessionState::new();
+        let error = deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut failed_state,
+            &mut RecordingSink::default(),
+            payload.clone(),
+        )
+        .await
+        .expect_err("a failed authoritative snapshot must terminate the control session");
+        assert!(matches!(error, ControlError::RegistrySnapshotNotDurable));
+        assert_eq!(
+            failed_state.server_cursor.expected_next,
+            Some(2),
+            "the old session consumed the barrier before persistence failed"
+        );
+        assert_eq!(runtime.peer_count(), 0, "failed rows must not be published");
+
+        // Each control reconnect constructs a fresh SessionState, so the replayed
+        // snapshot is a new barrier rather than a duplicate of the failed one.
+        let mut replay_state = SessionState::new();
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut replay_state,
+            &mut RecordingSink::default(),
+            payload,
+        )
+        .await
+        .expect("the fresh control session must apply the replayed snapshot");
+        assert_eq!(replay_state.server_cursor.expected_next, Some(2));
+        assert_eq!(runtime.peer_count(), 1, "replayed rows must be published");
 
         shared.shutdown.cancel();
         drop(runtime);
