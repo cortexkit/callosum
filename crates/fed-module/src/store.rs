@@ -47,6 +47,23 @@ pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
 /// Logical body bytes compacted in one transaction under normal operation.
 const SEND_LOG_COMPACTION_BATCH_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
 
+// Force the ordered partial index: SQLite otherwise favors the recorded-history
+// index for `ORDER BY seq` and filters every already-compacted row.
+const SEND_LOG_COMPACTION_CANDIDATES_QUERY: &str =
+    "SELECT incarnation, seq, LENGTH(outcome_body), body_digest
+       FROM send_log INDEXED BY send_log_compaction_candidates
+      WHERE peer_fp = ?1
+        AND peer_ledger_epoch = ?2
+        AND mutating = 1
+        AND state = 'recorded'
+        AND body_compacted = 0
+        AND outcome_body IS NOT NULL
+        AND settled_ms IS NOT NULL
+        AND settled_ms <= ?3
+        AND seq <= ?4
+      ORDER BY seq ASC
+      LIMIT ?5";
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -352,6 +369,18 @@ const MIGRATIONS: &[Migration] = &[
                   AND body_compacted = 0
                   AND outcome_body IS NOT NULL
                   AND peer_ledger_epoch IS NOT NULL;
+        ",
+    },
+    Migration {
+        version: 19,
+        statements: "
+            CREATE INDEX send_log_compaction_candidates
+                ON send_log (peer_fp, peer_ledger_epoch, seq)
+                WHERE mutating = 1
+                  AND state = 'recorded'
+                  AND body_compacted = 0
+                  AND outcome_body IS NOT NULL
+                  AND settled_ms IS NOT NULL;
         ",
     },
 ];
@@ -3058,21 +3087,7 @@ impl FedStore {
                 return Ok(SendLogCompaction::default());
             };
             let available = {
-                let mut stmt = transaction.prepare_cached(
-                    "SELECT incarnation, seq, LENGTH(outcome_body), body_digest
-                     FROM send_log
-                     WHERE peer_fp = ?1
-                       AND peer_ledger_epoch = ?2
-                       AND mutating = 1
-                       AND state = 'recorded'
-                       AND body_compacted = 0
-                       AND outcome_body IS NOT NULL
-                       AND settled_ms IS NOT NULL
-                       AND settled_ms <= ?3
-                       AND seq <= ?4
-                     ORDER BY seq ASC
-                     LIMIT ?5",
-                )?;
+                let mut stmt = transaction.prepare_cached(SEND_LOG_COMPACTION_CANDIDATES_QUERY)?;
                 let available = stmt
                     .query_map(
                         rusqlite::params![
@@ -8288,6 +8303,114 @@ mod tests {
                 .iter()
                 .any(|plan| plan.contains("send_log_compaction_eligible")),
             "compaction epoch discovery must not scan compacted send-log history: {plans:?}"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn compaction_candidate_selection_uses_ordered_eligibility_index() {
+        let dir = temp_dir("send-log-compaction-candidate-plan");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let plans = store
+            .store
+            .with_conn(|conn| {
+                let explain = format!("EXPLAIN QUERY PLAN {SEND_LOG_COMPACTION_CANDIDATES_QUERY}");
+                let mut statement = conn.prepare(&explain)?;
+                let plans = statement
+                    .query_map(
+                        rusqlite::params!["peer-plan", "peer-epoch", 0_i64, i64::MAX, 128_i64],
+                        |row| row.get::<_, String>(3),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(plans)
+            })
+            .unwrap();
+        assert!(
+            plans
+                .iter()
+                .any(|plan| plan.contains("send_log_compaction_candidates")),
+            "candidate selection must use the ordered partial index: {plans:?}"
+        );
+        assert!(
+            plans.iter().all(|plan| !plan.contains("TEMP B-TREE")),
+            "the candidate index must also provide sequence ordering: {plans:?}"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn compaction_candidate_steps_do_not_scale_with_compacted_history() {
+        let dir = temp_dir("send-log-compaction-candidate-scaling");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let (eligible_rows, selected, vm_steps) = store
+            .store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "WITH digits(d) AS (
+                         VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)
+                     )
+                     INSERT INTO send_log (
+                         incarnation, seq, peer_fp, state, module, name, mutating,
+                         outcome_kind, outcome_body, created_ms, settled_ms,
+                         peer_incarnation, peer_ledger_epoch, body_compacted, body_digest
+                     )
+                     SELECT 'compacted-history',
+                            ones.d + 10 * tens.d + 100 * hundreds.d + 1000 * thousands.d + 1,
+                            'peer-plan', 'recorded', 'module', 'name', 1,
+                            'response', NULL, 0, 0,
+                            'peer-incarnation', 'peer-epoch', 1, zeroblob(32)
+                       FROM digits AS ones
+                       CROSS JOIN digits AS tens
+                       CROSS JOIN digits AS hundreds
+                       CROSS JOIN digits AS thousands;
+                     INSERT INTO send_log (
+                         incarnation, seq, peer_fp, state, module, name, mutating,
+                         outcome_kind, outcome_body, created_ms, settled_ms,
+                         peer_incarnation, peer_ledger_epoch, body_compacted, body_digest
+                     ) VALUES (
+                         'recent-candidate', 10001, 'peer-plan', 'recorded', 'module', 'name', 1,
+                         'response', x'01', 0, 1,
+                         'peer-incarnation', 'peer-epoch', 0, zeroblob(32)
+                     );",
+                )?;
+                let eligible_rows = conn.query_row(
+                    "SELECT COUNT(*) FROM send_log
+                      WHERE peer_fp = 'peer-plan'
+                        AND peer_ledger_epoch = 'peer-epoch'
+                        AND mutating = 1
+                        AND state = 'recorded'
+                        AND body_compacted = 0
+                        AND outcome_body IS NOT NULL
+                        AND settled_ms IS NOT NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let mut statement = conn.prepare(SEND_LOG_COMPACTION_CANDIDATES_QUERY)?;
+                let selected = statement
+                    .query_map(
+                        rusqlite::params!["peer-plan", "peer-epoch", 0_i64, 10001_i64, 128_i64],
+                        |row| row.get::<_, i64>(1),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+                Ok((eligible_rows, selected, vm_steps))
+            })
+            .unwrap();
+        assert_eq!(
+            eligible_rows, 1,
+            "only the recent body belongs to the partial index"
+        );
+        assert!(
+            selected.is_empty(),
+            "the recent body is below the retention floor"
+        );
+        assert!(
+            vm_steps < 500,
+            "candidate selection took {vm_steps} VM steps for one eligible row behind 10,000 compacted rows"
         );
 
         drop(store);
