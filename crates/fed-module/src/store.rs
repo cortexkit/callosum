@@ -88,6 +88,16 @@ const RDV_TOMBSTONE_PREDICATE_QUERY: &str = "SELECT EXISTS(
         LEFT JOIN rdv_supersession AS supersession
           ON supersession.peer_pubkey_hex = ?1";
 
+const SEND_LOG_COMPACTION_EPOCHS_QUERY: &str = "SELECT DISTINCT peer_ledger_epoch FROM send_log
+      WHERE peer_fp = ?1
+        AND state = 'recorded'
+        AND body_compacted = 0
+        AND outcome_body IS NOT NULL
+        AND peer_ledger_epoch IS NOT NULL
+        AND settled_ms IS NOT NULL
+        AND settled_ms <= ?2
+      ORDER BY peer_ledger_epoch ASC";
+
 // Force the ordered partial index: SQLite otherwise favors the recorded-history
 // index for `ORDER BY seq` and filters every already-compacted row.
 const SEND_LOG_COMPACTION_CANDIDATES_QUERY: &str =
@@ -482,6 +492,19 @@ const MIGRATIONS: &[Migration] = &[
             ALTER TABLE rdv_tombstone_summary ADD COLUMN max_enrollment_id TEXT NULL;
             ALTER TABLE rdv_tombstone_summary ADD COLUMN legacy_enrollment_id TEXT NULL;
             ALTER TABLE rdv_tombstone_summary ADD COLUMN validation_failure TEXT NULL;
+        ",
+    },
+    Migration {
+        version: 22,
+        statements: "
+            DROP INDEX send_log_compaction_eligible;
+            CREATE INDEX send_log_compaction_eligible_by_age
+                ON send_log (peer_fp, settled_ms, peer_ledger_epoch)
+                WHERE state = 'recorded'
+                  AND body_compacted = 0
+                  AND outcome_body IS NOT NULL
+                  AND settled_ms IS NOT NULL
+                  AND peer_ledger_epoch IS NOT NULL;
         ",
     },
 ];
@@ -3316,17 +3339,7 @@ impl FedStore {
     pub fn send_log_compaction_epochs(&self, peer_fp: &str) -> Result<Vec<String>, StoreError> {
         let cutoff_ms = now_unix_ms().saturating_sub(BODY_RETENTION_FLOOR_MS);
         self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT DISTINCT peer_ledger_epoch FROM send_log
-                 WHERE peer_fp = ?1
-                   AND state = 'recorded'
-                   AND body_compacted = 0
-                   AND outcome_body IS NOT NULL
-                   AND peer_ledger_epoch IS NOT NULL
-                   AND settled_ms IS NOT NULL
-                   AND settled_ms <= ?2
-                 ORDER BY peer_ledger_epoch ASC",
-            )?;
+            let mut stmt = conn.prepare_cached(SEND_LOG_COMPACTION_EPOCHS_QUERY)?;
             let epochs = stmt
                 .query_map(rusqlite::params![peer_fp, cutoff_ms as i64], |row| {
                     row.get(0)
@@ -9924,24 +9937,14 @@ mod tests {
     }
 
     #[test]
-    fn compaction_epoch_discovery_uses_only_uncompacted_rows_index() {
+    fn compaction_epoch_discovery_uses_age_ordered_eligibility_index() {
         let dir = temp_dir("send-log-compaction-epoch-plan");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         let plans = store
             .store
             .with_conn(|conn| {
-                let mut statement = conn.prepare(
-                    "EXPLAIN QUERY PLAN
-                     SELECT DISTINCT peer_ledger_epoch FROM send_log
-                       WHERE peer_fp = ?1
-                         AND state = 'recorded'
-                         AND body_compacted = 0
-                         AND outcome_body IS NOT NULL
-                         AND peer_ledger_epoch IS NOT NULL
-                         AND settled_ms IS NOT NULL
-                         AND settled_ms <= ?2
-                       ORDER BY peer_ledger_epoch ASC",
-                )?;
+                let explain = format!("EXPLAIN QUERY PLAN {SEND_LOG_COMPACTION_EPOCHS_QUERY}");
+                let mut statement = conn.prepare(&explain)?;
                 let plans = statement
                     .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
                         row.get::<_, String>(3)
@@ -9951,10 +9954,79 @@ mod tests {
             })
             .unwrap();
         assert!(
-            plans
-                .iter()
-                .any(|plan| plan.contains("send_log_compaction_eligible")),
-            "compaction epoch discovery must not scan compacted send-log history: {plans:?}"
+            plans.iter().any(|plan| {
+                plan.contains("send_log_compaction_eligible_by_age")
+                    && plan.contains("settled_ms")
+            }),
+            "compaction epoch discovery must seek the retention cutoff in the age-ordered partial index: {plans:?}"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn compaction_epoch_discovery_steps_do_not_scale_with_fresh_bodies() {
+        let dir = temp_dir("send-log-compaction-epoch-scaling");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let fresh_ms = now_unix_ms();
+        let (fresh_rows, epochs, vm_steps) = store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "WITH digits(d) AS (
+                         VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)
+                     )
+                     INSERT INTO send_log (
+                         incarnation, seq, peer_fp, state, module, name, mutating,
+                         outcome_kind, outcome_body, created_ms, settled_ms,
+                         peer_incarnation, peer_ledger_epoch, body_compacted, body_digest
+                     )
+                     SELECT 'fresh-history',
+                            ones.d + 10 * tens.d + 100 * hundreds.d + 1000 * thousands.d + 1,
+                            'peer-fresh', 'recorded', 'module', 'name', 1,
+                            'response', x'01', 0, ?1,
+                            'peer-incarnation', 'peer-epoch', 0, zeroblob(32)
+                       FROM digits AS ones
+                       CROSS JOIN digits AS tens
+                       CROSS JOIN digits AS hundreds
+                       CROSS JOIN digits AS thousands",
+                    rusqlite::params![fresh_ms as i64],
+                )?;
+                let fresh_rows = conn.query_row(
+                    "SELECT COUNT(*) FROM send_log
+                      WHERE peer_fp = 'peer-fresh'
+                        AND body_compacted = 0
+                        AND outcome_body IS NOT NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let cutoff_ms = fresh_ms.saturating_sub(BODY_RETENTION_FLOOR_MS);
+                let mut statement = conn.prepare(SEND_LOG_COMPACTION_EPOCHS_QUERY)?;
+                let epochs = statement
+                    .query_map(rusqlite::params!["peer-fresh", cutoff_ms as i64], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+                Ok((fresh_rows, epochs, vm_steps))
+            })
+            .unwrap();
+        assert_eq!(fresh_rows, 10_000, "the scaling corpus must be non-vacuous");
+        assert!(
+            epochs.is_empty(),
+            "fresh bodies must remain below the one-hour retention floor"
+        );
+        assert!(
+            vm_steps < 500,
+            "epoch discovery took {vm_steps} VM steps across {fresh_rows} fresh retained bodies"
+        );
+        assert!(
+            store
+                .send_log_compaction_epochs("peer-fresh")
+                .unwrap()
+                .is_empty(),
+            "the production discovery path must also reject every fresh body"
         );
 
         drop(store);
