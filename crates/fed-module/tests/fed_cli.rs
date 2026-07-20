@@ -176,11 +176,11 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
 
     let a_profile = load_profile(&a_profile);
     let a_peer = &a_profile.peers[0];
-    assert!(a_peer.exposes_tool("stub", "stub_echo", true));
+    assert!(a_peer.exposes_tool("stub", "stub_echo", true, None));
 
     let b_profile = load_profile(&b_profile);
     let b_peer = &b_profile.peers[0];
-    assert!(b_peer.exposes_tool("stub", "stub_echo", true));
+    assert!(b_peer.exposes_tool("stub", "stub_echo", true, None));
 }
 
 #[test]

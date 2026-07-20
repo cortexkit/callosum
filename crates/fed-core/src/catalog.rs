@@ -163,7 +163,7 @@ pub fn build_snapshot(
     verified: bool,
     peer_mgmt_v1: bool,
 ) -> Value {
-    let exposed_modules = peer.exposed_modules(verified);
+    let exposed_modules = peer.exposed_modules(verified, None);
     let mut modules = Vec::new();
     for module in local {
         if !exposed_modules.contains(module.module_id.as_str()) {
@@ -173,7 +173,7 @@ pub fn build_snapshot(
         let tools: Vec<Value> = module
             .tools
             .iter()
-            .filter(|tool| peer.exposes_tool(&module.module_id, &tool.name, verified))
+            .filter(|tool| peer.exposes_tool(&module.module_id, &tool.name, verified, None))
             .map(|tool| {
                 let mut obj = Map::new();
                 obj.insert("name".into(), Value::String(tool.name.clone()));
@@ -194,7 +194,9 @@ pub fn build_snapshot(
                 let operations: Vec<Value> = surface
                     .operations
                     .iter()
-                    .filter(|op| peer.exposes_operation(&module.module_id, &op.name, verified))
+                    .filter(|op| {
+                        peer.exposes_operation(&module.module_id, &op.name, verified, None)
+                    })
                     .map(|op| {
                         json!({
                             "name": op.name,
@@ -592,7 +594,7 @@ mod tests {
         let mut profile = Profile::parse(&json, own).unwrap();
         let peer = profile.peers.remove(0);
         let snapshot = build_snapshot(&local_catalog(), &peer, false, true);
-        assert!(peer.exposed_modules(false).is_empty());
+        assert!(peer.exposed_modules(false, None).is_empty());
         assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
     }
 

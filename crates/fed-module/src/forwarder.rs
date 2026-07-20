@@ -69,7 +69,7 @@ impl SurfaceDispatch for ToolSurface {
     }
 
     fn exposed(&self, peer: &Peer, module: &str, name: &str, verified: bool) -> bool {
-        peer.exposes_tool(module, name, verified)
+        peer.exposes_tool(module, name, verified, None)
     }
 }
 
@@ -82,7 +82,7 @@ impl SurfaceDispatch for ManagementSurface {
     }
 
     fn exposed(&self, peer: &Peer, module: &str, name: &str, verified: bool) -> bool {
-        peer.exposes_operation(module, name, verified)
+        peer.exposes_operation(module, name, verified, None)
     }
 }
 
@@ -893,7 +893,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 return;
             }
         };
-        if !peer.configured_module(&call.module) {
+        if !peer.configured_module(&call.module, None) {
             self.refuse(
                 &effect,
                 &call,
@@ -3163,7 +3163,7 @@ mod tests {
         let (store, dir) = temp_store("unverified-refuse");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        assert!(peer.exposed_modules(false).is_empty());
+        assert!(peer.exposed_modules(false, None).is_empty());
         let mut unverified_call = call(1, "stub", "stub_echo");
         unverified_call.effective_verified = false;
         fwd.on_call(peer, unverified_call).await;

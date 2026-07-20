@@ -94,39 +94,78 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// True iff the (module, tool) pair is exposed to this peer.
-    pub fn exposes_tool(&self, module: &str, tool: &str, verified: bool) -> bool {
-        verified && self.expose.iter().any(|entry| {
+    /// True iff the (module, tool) pair is exposed to this peer. The capability
+    /// axis is the effective exposure set: the reconciled org-grant
+    /// `federation_exposure` when present, else the static profile `expose`
+    /// (spec §3; provenance Local < OrgGrant). `org_grant_exposure = None`
+    /// preserves the pre-org static behavior; `Some([])` denies all; `Some([...])`
+    /// governs. The trust axis (`verified`) composes as a conjunction.
+    pub fn exposes_tool(
+        &self,
+        module: &str,
+        tool: &str,
+        verified: bool,
+        org_grant_exposure: Option<&[ExposeEntry]>,
+    ) -> bool {
+        verified
+            && effective_expose(org_grant_exposure, &self.expose).iter().any(|entry| {
                 matches!(entry, ExposeEntry::Tool { module: m, tool: t } if m == module && t == tool)
             })
     }
 
-    /// True iff the (module, operation) pair is exposed to this peer.
-    pub fn exposes_operation(&self, module: &str, operation: &str, verified: bool) -> bool {
+    /// True iff the (module, operation) pair is exposed to this peer. See
+    /// [`Peer::exposes_tool`] for the effective-exposure authority.
+    pub fn exposes_operation(
+        &self,
+        module: &str,
+        operation: &str,
+        verified: bool,
+        org_grant_exposure: Option<&[ExposeEntry]>,
+    ) -> bool {
         verified
-            && self.expose.iter().any(|entry| {
-                matches!(
-                    entry,
-                    ExposeEntry::Operation {
-                        module: m,
-                        operation: o,
-                    } if m == module && o == operation
-                )
-            })
+            && effective_expose(org_grant_exposure, &self.expose)
+                .iter()
+                .any(|entry| {
+                    matches!(
+                        entry,
+                        ExposeEntry::Operation {
+                            module: m,
+                            operation: o,
+                        } if m == module && o == operation
+                    )
+                })
     }
 
-    /// True when the profile names this module on either exposure axis, even if
-    /// the live roster decision currently makes the peer non-routable.
-    pub fn configured_module(&self, module: &str) -> bool {
-        self.expose.iter().any(|entry| entry.module() == module)
+    /// True when the effective exposure names this module on either axis, even
+    /// if the live roster decision currently makes the peer non-routable. Routed
+    /// through [`effective_expose`] so an OrgGrant-only module (absent from the
+    /// static profile) is not refused as `fed_unknown_module` before the dynamic
+    /// gate is reached (spec §3, gate finding F-06/B1).
+    pub fn configured_module(
+        &self,
+        module: &str,
+        org_grant_exposure: Option<&[ExposeEntry]>,
+    ) -> bool {
+        effective_expose(org_grant_exposure, &self.expose)
+            .iter()
+            .any(|entry| entry.module() == module)
     }
 
-    /// Modules with at least one active exposed entry on either axis.
-    pub fn exposed_modules(&self, verified: bool) -> HashSet<&str> {
+    /// Modules with at least one active exposed entry on either axis, derived
+    /// from the effective exposure so OrgGrant-only modules appear in the
+    /// re-export catalog snapshot (spec §3).
+    pub fn exposed_modules<'a>(
+        &'a self,
+        verified: bool,
+        org_grant_exposure: Option<&'a [ExposeEntry]>,
+    ) -> HashSet<&'a str> {
         if !verified {
             return HashSet::new();
         }
-        self.expose.iter().map(ExposeEntry::module).collect()
+        effective_expose(org_grant_exposure, &self.expose)
+            .iter()
+            .map(ExposeEntry::module)
+            .collect()
     }
 }
 
@@ -143,6 +182,286 @@ impl ExposeEntry {
         }
     }
 }
+
+/// The federation_exposure claim shape (spec §2): a closed, deny-unknown-fields
+/// list mirroring fed's `ExposeEntry` verbatim. FED owns this shape; the org-side
+/// compiler (CKCRED's signer) produces sets conforming to it.
+pub type FederationExposure = Vec<ExposeEntry>;
+
+/// The effective exposure authority (spec §3). Provenance Local < OrgGrant:
+/// the reconciled org-grant `federation_exposure` governs when present, else
+/// the static profile `expose` is the pre-org fallback.
+///
+/// - `None` → static fallback (no org-grant yet; pre-org / non-org context).
+/// - `Some([])` → deny-all (the org-grant explicitly exposes nothing for the
+///   role; the static set is NOT consulted).
+/// - `Some([...])` → the compiled set governs.
+///
+/// Every authorization consumer that today reads static `Peer.expose` must read
+/// this accessor instead (spec §3 consumer table). The forwarder exposure gate
+/// is a security boundary; this routing is fail-closed.
+pub fn effective_expose<'a>(
+    org_grant_exposure: Option<&'a [ExposeEntry]>,
+    static_expose: &'a [ExposeEntry],
+) -> &'a [ExposeEntry] {
+    org_grant_exposure.unwrap_or(static_expose)
+}
+
+/// Claim-presence discriminant for the per-member `federation_exposure` A2
+/// claim (spec §5.2). Carried explicitly on [`MemberExposureClaims`] so
+/// identical field omission cannot be classified two ways: absence for an org
+/// member is a schema violation (no-change), never withdrawal (empty `[]`) and
+/// never static fallback (`None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposureClaimPresence {
+    /// Claim absent AND no org membership → `org_grant_exposure = None` →
+    /// static profile fallback (pre-org / non-org context).
+    AbsentNoMember,
+    /// Claim absent BUT org membership present → SCHEMA VIOLATION. The producer
+    /// always emits the claim for members, so absence here means a
+    /// dropped/truncated/unsupported-version/failed claim. The caller treats
+    /// this as no-change (the last durable `org_grant_exposure` governs); it is
+    /// NEVER classified as withdrawal or static fallback.
+    AbsentMember,
+    /// Claim present + empty `[]` → `org_grant_exposure = Some([])` → deny-all
+    /// on the federation axis. THIS is the withdrawal signal: a role whose
+    /// `exposure_json` is empty authorizes no federated reach. Withdrawal is
+    /// ALWAYS empty `[]`, NEVER absence.
+    PresentEmpty,
+    /// Claim present + non-empty → `org_grant_exposure = Some([...])` → the
+    /// compiled set governs.
+    PresentNonEmpty,
+}
+
+/// The A2-consumer type FED authorization code uses to read the per-member
+/// `federation_exposure` claim (spec §8). This is the ONLY shape authorization
+/// code receives; it carries the precompiled exposure set + the claim-presence
+/// discriminant and OMITS `role_acls[]` (the bundle-body field). Re-derivation
+/// of exposure from `role_acls` is unrepresentable, not merely prohibited: the
+/// consumer type has no `role_acls` field at all.
+///
+/// Mapping to §5.2 semantics:
+/// - present + non-empty → `Some([...])` (the set governs);
+/// - present + empty `[]` → `Some([])` (deny-all; the withdrawal signal);
+/// - absent + org membership present → schema violation → caller treats as
+///   no-change (`federation_exposure = None`, `presence = AbsentMember`);
+/// - absent + no membership → `None` (static fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberExposureClaims {
+    /// The compiled `federation_exposure` set. `None` = claim absent (static
+    /// fallback, or schema-violation no-change when `presence == AbsentMember`).
+    /// `Some([])` = deny-all (withdrawal). `Some([...])` = the set governs.
+    pub federation_exposure: Option<FederationExposure>,
+    /// Explicit claim-presence discriminant (spec §5.2) distinguishing
+    /// present-empty / present-nonempty / absent-no-member / absent-member.
+    pub presence: ExposureClaimPresence,
+}
+
+impl MemberExposureClaims {
+    /// Build the consumer view from the parsed claim and the org-membership
+    /// fact. `claim` is `None` when the A2 carries no `federation_exposure`
+    /// field, `Some(vec![])` when the field is present and empty, and
+    /// `Some([...])` when it is present and non-empty. `has_org_membership`
+    /// is whether the A2 carries org membership (subject/role/membership_epoch).
+    ///
+    /// The reconcile state machine (slice 3) consumes this view to decide
+    /// no-change vs. the four §5.2 transitions; this constructor performs NO
+    /// state mutation itself.
+    pub fn from_claim(claim: Option<FederationExposure>, has_org_membership: bool) -> Self {
+        match claim {
+            Some(set) if !set.is_empty() => Self {
+                federation_exposure: Some(set),
+                presence: ExposureClaimPresence::PresentNonEmpty,
+            },
+            Some(set) => Self {
+                federation_exposure: Some(set),
+                presence: ExposureClaimPresence::PresentEmpty,
+            },
+            None if has_org_membership => Self {
+                federation_exposure: None,
+                presence: ExposureClaimPresence::AbsentMember,
+            },
+            None => Self {
+                federation_exposure: None,
+                presence: ExposureClaimPresence::AbsentNoMember,
+            },
+        }
+    }
+}
+
+/// Parse a `federation_exposure` claim list (spec §2). The shape mirrors fed's
+/// `ExposeEntry` verbatim with the same validation as the profile `expose`
+/// parse, plus deny-unknown-fields: each entry is exactly-one-of
+/// `{module, tool}` | `{module, operation}` (reject both, reject neither),
+/// extra fields on an entry are rejected, and duplicate `(module, tool)` /
+/// `(module, operation)` entries are rejected.
+pub fn parse_federation_exposure(
+    json: &[u8],
+) -> Result<FederationExposure, FederationExposureError> {
+    let raw: Vec<RawFederationEntry> =
+        serde_json::from_slice(json).map_err(|e| FederationExposureError::Parse(e.to_string()))?;
+    parse_federation_exposure_entries(raw)
+}
+
+fn parse_federation_exposure_entries(
+    raw: Vec<RawFederationEntry>,
+) -> Result<FederationExposure, FederationExposureError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        match (entry.tool, entry.operation) {
+            (Some(tool), Some(operation)) => {
+                return Err(FederationExposureError::EntryHasBothFields {
+                    module: entry.module,
+                    tool,
+                    operation,
+                });
+            }
+            (None, None) => {
+                return Err(FederationExposureError::EntryMissingTarget {
+                    module: entry.module,
+                });
+            }
+            (Some(tool), None) => {
+                if !valid_identifier(&entry.module) || !valid_identifier(&tool) {
+                    return Err(FederationExposureError::BadEntry {
+                        module: entry.module,
+                        axis: "tool",
+                        name: tool,
+                    });
+                }
+                let built = ExposeEntry::Tool {
+                    module: entry.module,
+                    tool,
+                };
+                if out.contains(&built) {
+                    let ExposeEntry::Tool { module, tool } = &built else {
+                        unreachable!();
+                    };
+                    return Err(FederationExposureError::DuplicateEntry {
+                        module: module.clone(),
+                        axis: "tool",
+                        name: tool.clone(),
+                    });
+                }
+                out.push(built);
+            }
+            (None, Some(operation)) => {
+                if !valid_identifier(&entry.module) || !valid_operation_name(&operation) {
+                    return Err(FederationExposureError::BadEntry {
+                        module: entry.module,
+                        axis: "operation",
+                        name: operation,
+                    });
+                }
+                let built = ExposeEntry::Operation {
+                    module: entry.module,
+                    operation,
+                };
+                if out.contains(&built) {
+                    let ExposeEntry::Operation { module, operation } = &built else {
+                        unreachable!();
+                    };
+                    return Err(FederationExposureError::DuplicateEntry {
+                        module: module.clone(),
+                        axis: "operation",
+                        name: operation.clone(),
+                    });
+                }
+                out.push(built);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Raw deserialization shape for one `federation_exposure` entry. The manual
+/// `Deserialize` impl below enforces `deny_unknown_fields` (spec §2 closed
+/// shape): an entry carrying any field other than `module` + exactly one of
+/// `tool`/`operation` is rejected.
+struct RawFederationEntry {
+    module: String,
+    tool: Option<String>,
+    operation: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for RawFederationEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Wrap the derived Deserialize in a deny_unknown_fields guard so extra
+        // fields on an entry are rejected (spec §2 closed shape).
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Guarded {
+            module: String,
+            #[serde(default, deserialize_with = "deserialize_non_null_option")]
+            tool: Option<String>,
+            #[serde(default, deserialize_with = "deserialize_non_null_option")]
+            operation: Option<String>,
+        }
+        let g = Guarded::deserialize(deserializer)?;
+        Ok(RawFederationEntry {
+            module: g.module,
+            tool: g.tool,
+            operation: g.operation,
+        })
+    }
+}
+
+/// Parse/validation error for a `federation_exposure` claim list (spec §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FederationExposureError {
+    Parse(String),
+    EntryHasBothFields {
+        module: String,
+        tool: String,
+        operation: String,
+    },
+    EntryMissingTarget {
+        module: String,
+    },
+    BadEntry {
+        module: String,
+        axis: &'static str,
+        name: String,
+    },
+    DuplicateEntry {
+        module: String,
+        axis: &'static str,
+        name: String,
+    },
+}
+
+impl fmt::Display for FederationExposureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(e) => write!(f, "federation_exposure parse: {e}"),
+            Self::EntryHasBothFields {
+                module,
+                tool,
+                operation,
+            } => write!(
+                f,
+                "federation_exposure entry for module '{module}' sets both tool '{tool}' and operation '{operation}'"
+            ),
+            Self::EntryMissingTarget { module } => write!(
+                f,
+                "federation_exposure entry for module '{module}' sets neither tool nor operation"
+            ),
+            Self::BadEntry { module, axis, name } => write!(
+                f,
+                "federation_exposure {axis} entry ('{module}', '{name}') violates identifier rules"
+            ),
+            Self::DuplicateEntry { module, axis, name } => write!(
+                f,
+                "federation_exposure {axis} entry ('{module}', '{name}') is listed twice"
+            ),
+        }
+    }
+}
+
+impl Error for FederationExposureError {}
 
 /// The local execution identity stamped on every call a peer makes here
 /// (fed-wire §8.4; design §5.4 — profile-authored, never remote-derived).
@@ -522,6 +841,15 @@ pub enum PeerErrorKind {
     ExposeEntryMissingTarget {
         module: String,
     },
+    /// Redefined (spec §3, gate finding F-11): the legacy profile `verified`
+    /// field is already rejected by the roster spine (see [`PeerErrorKind::LegacyVerified`]),
+    /// and trust is roster-only — there is no profile `verified` bit. Static
+    /// `expose` may be EMPTY when an OrgGrant supplies capability, so an
+    /// OrgGrant-only peer (empty static `expose` + reconciled OrgGrant
+    /// exposure) is legal. This variant is retained for error-message
+    /// stability but is never constructed by the profile parser; the
+    /// `expose`-without-`verified` condition it once named is no longer a
+    /// profile-layer concern.
     ExposeWithoutVerified,
     LegacyVerified,
     DuplicateExposeEntry {
@@ -574,7 +902,13 @@ impl fmt::Display for PeerErrorKind {
                 write!(f, "expose entry for module '{module}' sets neither tool nor operation")
             }
             Self::ExposeWithoutVerified => {
-                write!(f, "peer has exposure entries but no live roster decision")
+                // Redefined (spec §3): trust is roster-only; static expose may
+                // be empty under an OrgGrant. This variant is never constructed
+                // by the parser; the message is retained for stability.
+                write!(
+                    f,
+                    "peer has exposure entries but no live roster decision (redefined: trust is roster-only; static expose may be empty under an OrgGrant)"
+                )
             }
             Self::LegacyVerified => write!(
                 f,
@@ -661,10 +995,10 @@ mod tests {
             DEFAULT_DEADLINE_MS.saturating_mul(2)
         );
         assert_eq!(peer.reconnect_grace_ms, DEFAULT_RECONNECT_GRACE_MS);
-        assert!(peer.exposes_tool("stub", "stub_echo", true));
-        assert!(!peer.exposes_tool("stub", "stub_hidden", true));
-        assert!(!peer.exposes_tool("aft", "stub_echo", true));
-        assert!(!peer.exposes_operation("stub", "stub_echo", true));
+        assert!(peer.exposes_tool("stub", "stub_echo", true, None));
+        assert!(!peer.exposes_tool("stub", "stub_hidden", true, None));
+        assert!(!peer.exposes_tool("aft", "stub_echo", true, None));
+        assert!(!peer.exposes_operation("stub", "stub_echo", true, None));
         assert_eq!(profile.peer_by_key(&peer.public_key).unwrap().name, "vps");
         assert!(profile.rendezvous.is_none());
     }
@@ -713,9 +1047,9 @@ mod tests {
         let profile = Profile::parse(&json, own_key()).unwrap();
         let peer = &profile.peers[0];
         assert!(peer.expose.is_empty());
-        assert!(!peer.exposes_tool("anything", "at_all", false));
-        assert!(!peer.exposes_operation("anything", "at_all", false));
-        assert!(peer.exposed_modules(true).is_empty());
+        assert!(!peer.exposes_tool("anything", "at_all", false, None));
+        assert!(!peer.exposes_operation("anything", "at_all", false, None));
+        assert!(peer.exposed_modules(true, None).is_empty());
         assert!(profile.listen_addr.is_none());
         assert!(peer.address.is_none());
     }
@@ -740,7 +1074,7 @@ mod tests {
         );
 
         let profile = Profile::parse(&json, own_key()).unwrap();
-        assert!(profile.peers[0].configured_module("stub"));
+        assert!(profile.peers[0].configured_module("stub", None));
     }
 
     #[test]
@@ -762,7 +1096,7 @@ mod tests {
         );
 
         let profile = Profile::parse(&json, own_key()).unwrap();
-        assert!(!profile.peers[0].exposes_tool("anything", "at_all", false));
+        assert!(!profile.peers[0].exposes_tool("anything", "at_all", false, None));
     }
 
     #[test]
@@ -918,10 +1252,10 @@ mod tests {
         );
         let profile = Profile::parse(&json, own_key()).unwrap();
         let peer = &profile.peers[0];
-        assert!(peer.exposes_operation("quota", "usage.get", true));
-        assert!(!peer.exposes_tool("quota", "usage.get", true));
-        assert!(peer.exposes_tool("quota", "usage_get", true));
-        assert!(peer.exposed_modules(true).contains("quota"));
+        assert!(peer.exposes_operation("quota", "usage.get", true, None));
+        assert!(!peer.exposes_tool("quota", "usage.get", true, None));
+        assert!(peer.exposes_tool("quota", "usage_get", true, None));
+        assert!(peer.exposed_modules(true, None).contains("quota"));
     }
 
     #[test]
@@ -1059,8 +1393,8 @@ mod tests {
         );
         let profile = Profile::parse(&cross_axis_same_name, own_key()).unwrap();
         let peer = &profile.peers[0];
-        assert!(peer.exposes_tool("m", "x", true));
-        assert!(peer.exposes_operation("m", "x", true));
+        assert!(peer.exposes_tool("m", "x", true, None));
+        assert!(peer.exposes_operation("m", "x", true, None));
     }
 
     #[test]
@@ -1131,5 +1465,263 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    // --- federation_exposure shape + MemberExposureClaims + effective_expose
+    // (spec §2, §3, §5.2, §8). Slice 1 foundation tests.
+
+    fn empty_static_peer() -> Peer {
+        // A peer with an empty static `expose` (the OrgGrant-only case, spec §3).
+        let own = DeviceKeypair::generate().unwrap().public();
+        let peer_hex = DeviceKeypair::generate().unwrap().public().to_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{peer_hex}",
+                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        let mut profile = Profile::parse(&json, own).unwrap();
+        profile.peers.remove(0)
+    }
+
+    #[test]
+    fn federation_exposure_parses_valid_tool_and_operation_entries() {
+        let json = br#"[
+            { "module": "stub", "tool": "stub_echo" },
+            { "module": "quota", "operation": "usage.get" }
+        ]"#;
+        let set = parse_federation_exposure(json).unwrap();
+        assert_eq!(set.len(), 2);
+        assert!(
+            matches!(&set[0], ExposeEntry::Tool { module, tool } if module == "stub" && tool == "stub_echo")
+        );
+        assert!(
+            matches!(&set[1], ExposeEntry::Operation { module, operation } if module == "quota" && operation == "usage.get")
+        );
+    }
+
+    #[test]
+    fn federation_exposure_rejects_entry_with_both_tool_and_operation() {
+        let json = br#"[ { "module": "m", "tool": "x", "operation": "x.y" } ]"#;
+        let err = parse_federation_exposure(json).unwrap_err();
+        assert!(matches!(
+            err,
+            FederationExposureError::EntryHasBothFields { module, tool, operation }
+                if module == "m" && tool == "x" && operation == "x.y"
+        ));
+    }
+
+    #[test]
+    fn federation_exposure_rejects_entry_with_neither_tool_nor_operation() {
+        let json = br#"[ { "module": "m" } ]"#;
+        let err = parse_federation_exposure(json).unwrap_err();
+        assert!(matches!(
+            err,
+            FederationExposureError::EntryMissingTarget { module } if module == "m"
+        ));
+    }
+
+    #[test]
+    fn federation_exposure_rejects_unknown_fields_deny_unknown_fields() {
+        let json = br#"[ { "module": "m", "tool": "x", "extra": true } ]"#;
+        let err = parse_federation_exposure(json).unwrap_err();
+        assert!(
+            matches!(err, FederationExposureError::Parse(ref m) if m.contains("unknown field"))
+                || matches!(err, FederationExposureError::Parse(ref m) if m.contains("extra")),
+            "expected deny-unknown-fields rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn federation_exposure_rejects_duplicate_tool_entry() {
+        let json = br#"[
+            { "module": "m", "tool": "x" },
+            { "module": "m", "tool": "x" }
+        ]"#;
+        let err = parse_federation_exposure(json).unwrap_err();
+        assert!(matches!(
+            err,
+            FederationExposureError::DuplicateEntry { module, axis: "tool", name }
+                if module == "m" && name == "x"
+        ));
+    }
+
+    #[test]
+    fn federation_exposure_rejects_duplicate_operation_entry() {
+        let json = br#"[
+            { "module": "m", "operation": "x.y" },
+            { "module": "m", "operation": "x.y" }
+        ]"#;
+        let err = parse_federation_exposure(json).unwrap_err();
+        assert!(matches!(
+            err,
+            FederationExposureError::DuplicateEntry { module, axis: "operation", name }
+                if module == "m" && name == "x.y"
+        ));
+    }
+
+    #[test]
+    fn federation_exposure_rejects_bad_identifiers() {
+        let bad_tool = br#"[ { "module": "m", "tool": "bad.name" } ]"#;
+        let err = parse_federation_exposure(bad_tool).unwrap_err();
+        assert!(matches!(
+            err,
+            FederationExposureError::BadEntry { axis: "tool", .. }
+        ));
+
+        let bad_module = br#"[ { "module": "has:colon", "tool": "x" } ]"#;
+        let err = parse_federation_exposure(bad_module).unwrap_err();
+        assert!(matches!(
+            err,
+            FederationExposureError::BadEntry { axis: "tool", .. }
+        ));
+    }
+
+    #[test]
+    fn federation_exposure_accepts_empty_list() {
+        // present + empty [] is the withdrawal signal (deny-all), a valid shape.
+        let set = parse_federation_exposure(b"[]").unwrap();
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn member_exposure_claim_presence_discriminant_maps_spec_5_2() {
+        // present + non-empty → Some([...]) / PresentNonEmpty
+        let set = parse_federation_exposure(br#"[ { "module": "m", "tool": "x" } ]"#).unwrap();
+        let claims = MemberExposureClaims::from_claim(Some(set), true);
+        assert_eq!(claims.presence, ExposureClaimPresence::PresentNonEmpty);
+        assert!(claims.federation_exposure.is_some());
+
+        // present + empty [] → Some([]) / PresentEmpty (withdrawal = deny-all)
+        let empty_set = parse_federation_exposure(b"[]").unwrap();
+        let claims = MemberExposureClaims::from_claim(Some(empty_set), true);
+        assert_eq!(claims.presence, ExposureClaimPresence::PresentEmpty);
+        assert!(claims
+            .federation_exposure
+            .map(|s| s.is_empty())
+            .unwrap_or(false));
+
+        // absent + org membership → AbsentMember (schema violation → no-change)
+        let claims = MemberExposureClaims::from_claim(None, true);
+        assert_eq!(claims.presence, ExposureClaimPresence::AbsentMember);
+        assert!(claims.federation_exposure.is_none());
+
+        // absent + no membership → AbsentNoMember (static fallback)
+        let claims = MemberExposureClaims::from_claim(None, false);
+        assert_eq!(claims.presence, ExposureClaimPresence::AbsentNoMember);
+        assert!(claims.federation_exposure.is_none());
+    }
+
+    #[test]
+    fn effective_expose_none_falls_back_to_static() {
+        // org_grant_exposure = None → static fallback (pre-org behavior unchanged).
+        let peer = empty_static_peer();
+        assert!(peer.expose.is_empty());
+        let static_expose = vec![ExposeEntry::Tool {
+            module: "stub".into(),
+            tool: "stub_echo".into(),
+        }];
+        let eff = effective_expose(None, &static_expose);
+        assert_eq!(eff.len(), 1);
+    }
+
+    #[test]
+    fn effective_expose_some_empty_denies_all() {
+        // Some([]) → deny-all (the withdrawal signal); static is NOT consulted.
+        let static_expose = vec![ExposeEntry::Tool {
+            module: "stub".into(),
+            tool: "stub_echo".into(),
+        }];
+        let empty_org: Vec<ExposeEntry> = vec![];
+        let eff = effective_expose(Some(&empty_org), &static_expose);
+        assert!(eff.is_empty());
+    }
+
+    #[test]
+    fn effective_expose_some_set_governs() {
+        // Some([...]) → the compiled set governs; static is NOT consulted.
+        let static_expose = vec![ExposeEntry::Tool {
+            module: "stub".into(),
+            tool: "stub_echo".into(),
+        }];
+        let org_set = vec![ExposeEntry::Tool {
+            module: "aft".into(),
+            tool: "read".into(),
+        }];
+        let eff = effective_expose(Some(&org_set), &static_expose);
+        assert_eq!(eff.len(), 1);
+        assert!(
+            matches!(&eff[0], ExposeEntry::Tool { module, tool } if module == "aft" && tool == "read")
+        );
+    }
+
+    #[test]
+    fn org_grant_only_module_is_configured_via_effective_expose() {
+        // Spec §3 / gate finding F-06/B1: an OrgGrant-only module (absent from
+        // static) must NOT be refused as fed_unknown_module. With empty static
+        // expose + org_grant_exposure = Some([the module]), configured_module
+        // returns true via effective_expose.
+        let peer = empty_static_peer();
+        assert!(peer.expose.is_empty());
+        let org_set = vec![ExposeEntry::Tool {
+            module: "orgonly".into(),
+            tool: "do_thing".into(),
+        }];
+        // Static-only (None): the module is unknown → refused (baseline).
+        assert!(!peer.configured_module("orgonly", None));
+        // OrgGrant supplies the module → configured via effective_expose.
+        assert!(peer.configured_module("orgonly", Some(&org_set)));
+        // And the tool is exposed under the OrgGrant set.
+        assert!(peer.exposes_tool("orgonly", "do_thing", true, Some(&org_set)));
+        // A static-only tool is NOT exposed when the OrgGrant governs (Some([...])).
+        assert!(!peer.exposes_tool("stub", "stub_echo", true, Some(&org_set)));
+    }
+
+    #[test]
+    fn org_grant_only_module_appears_in_exposed_modules() {
+        // Spec §3: exposed_modules derives from effective_expose so OrgGrant-only
+        // modules appear in the re-export catalog snapshot.
+        let peer = empty_static_peer();
+        let org_set = vec![
+            ExposeEntry::Tool {
+                module: "orgonly".into(),
+                tool: "do_thing".into(),
+            },
+            ExposeEntry::Operation {
+                module: "quota".into(),
+                operation: "usage.get".into(),
+            },
+        ];
+        let modules = peer.exposed_modules(true, Some(&org_set));
+        assert!(modules.contains("orgonly"));
+        assert!(modules.contains("quota"));
+        // Static fallback (None) yields nothing for this empty-static peer.
+        let static_modules = peer.exposed_modules(true, None);
+        assert!(static_modules.is_empty());
+    }
+
+    #[test]
+    fn org_grant_empty_set_denies_all_on_exposed_modules() {
+        // Some([]) → deny-all: no modules exposed even if static had some.
+        let peer = empty_static_peer();
+        let empty_org: Vec<ExposeEntry> = vec![];
+        let modules = peer.exposed_modules(true, Some(&empty_org));
+        assert!(modules.is_empty());
+    }
+
+    #[test]
+    fn unverified_peer_exposes_nothing_even_with_org_grant() {
+        // The trust axis (verified) composes as a conjunction: an unverified
+        // peer exposes nothing regardless of the capability axis.
+        let peer = empty_static_peer();
+        let org_set = vec![ExposeEntry::Tool {
+            module: "orgonly".into(),
+            tool: "do_thing".into(),
+        }];
+        assert!(!peer.exposes_tool("orgonly", "do_thing", false, Some(&org_set)));
+        assert!(peer.exposed_modules(false, Some(&org_set)).is_empty());
     }
 }
