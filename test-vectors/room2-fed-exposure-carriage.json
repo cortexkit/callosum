@@ -1,0 +1,23 @@
+{
+  "comment": "Consumer-side vendored copy of CKCRED's a2_ceiling federation_exposure family. The operation entry is copied from cortexkit-account/workers/account/test/fixtures/room2-contract-samples.json (the signed a2_ceiling family). That source currently puts a dotted name in its tool example, which FED's frozen ExposeEntry parser correctly rejects; credential_get is the schema-conformant representative tool case until the cross-seat carriage check resolves the producer drift. The empty and absent cases pin FED's claim-presence semantics. Slice 7 will validate this fixture against CKCRED's live production A2 stamps.",
+  "source_family": "a2_ceiling",
+  "claim_names": ["federation_exposure"],
+  "cases": {
+    "present_non_empty": {
+      "federation_exposure": [
+        {
+          "module": "cortexkit-credentials",
+          "tool": "credential_get"
+        },
+        {
+          "module": "ck-quota",
+          "operation": "usage.read"
+        }
+      ]
+    },
+    "present_empty_withdrawal": {
+      "federation_exposure": []
+    },
+    "absent_for_non_member": {}
+  }
+}
