@@ -47,10 +47,10 @@ use fed_core::{
     },
     identity::{DeviceKeypair, PublicKey},
     profile::{
-        BindIdentityConfig, ExposeEntry, Peer, Profile, DEFAULT_DEADLINE_MS, DEFAULT_KEEPALIVE_MS,
-        DEFAULT_LEDGER_RETENTION_GRACE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT,
-        DEFAULT_MAX_LEDGER_BYTES_PER_PEER, DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
-        DEFAULT_RECONNECT_GRACE_MS,
+        BindIdentityConfig, ExposeEntry, ExposureClaimPresence, MemberExposureClaims, Peer,
+        Profile, DEFAULT_DEADLINE_MS, DEFAULT_KEEPALIVE_MS, DEFAULT_LEDGER_RETENTION_GRACE_MS,
+        DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+        DEFAULT_MAX_LEDGER_ROWS_PER_PEER, DEFAULT_RECONNECT_GRACE_MS,
     },
     rdv::{
         choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind,
@@ -73,6 +73,8 @@ use tokio::{
     time::sleep,
 };
 use tokio_util::sync::CancellationToken;
+
+pub(crate) use crate::store::ExposureProvenance;
 
 use crate::{
     admission::{
@@ -97,7 +99,7 @@ use crate::{
         org_session_admission_fresh, LocalTrust, OrgMembership, Provenance, RosterAuthority,
         RosterEntry,
     },
-    store::{FedStore, LedgerAnswer, SettlementTransition},
+    store::{DurableExposureRecord, FedStore, LedgerAnswer, SettlementTransition},
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
 
@@ -1191,7 +1193,9 @@ impl RendezvousRuntime {
         let peer = Arc::new(peer);
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
-        let admission = PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&self.shared.store),
+            peer.public_key,
             Arc::clone(&self.shared.health),
             peer.name.clone(),
             peer.max_body_bytes,
@@ -1830,14 +1834,57 @@ impl RendezvousRuntime {
                     "could not persist roster change for {}; refusal remains active: {error}",
                     pubkey.fingerprint()
                 );
-                self.spawn_roster_retry(pubkey, new_entry);
+                self.spawn_roster_retry(pubkey, new_entry.clone());
                 false
             }
         };
         if committed {
+            self.reconcile_exposure_for_roster(pubkey, &new_entry).await;
             reconcile_tombstone_inner(&self.shared.store, &self.peers, &self.router, pubkey);
         }
         committed
+    }
+
+    /// Deliver the authority-asserted exposure claim from the peer-join
+    /// handshake to the peer authority. The claim source is not present in the
+    /// current epoch-push wire path, so that path uses the explicit
+    /// AbsentMember schema-violation view rather than guessing a withdrawal or
+    /// static fallback.
+    pub async fn reconcile_exposure(
+        &self,
+        pubkey: PublicKey,
+        claims: MemberExposureClaims,
+    ) -> bool {
+        let admission = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|peer| Arc::clone(&peer.admission));
+        let Some(admission) = admission else {
+            return false;
+        };
+        let static_expose = self
+            .shared
+            .profile
+            .peers
+            .iter()
+            .find(|peer| peer.public_key == pubkey)
+            .map_or_else(Vec::new, |peer| peer.expose.clone());
+        admission.reconcile_exposure(claims, &static_expose).await
+    }
+
+    async fn reconcile_exposure_for_roster(&self, pubkey: PublicKey, entry: &RosterEntry) {
+        let has_membership = matches!(
+            entry.provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        );
+        // The live authority-asserted exposure claim is not yet carried by this
+        // repository's control message. AbsentMember is the fail-closed
+        // representation until the inter-peer join flow supplies the actual
+        // precompiled claim.
+        let claims = MemberExposureClaims::from_claim(None, has_membership);
+        let _ = self.reconcile_exposure(pubkey, claims).await;
     }
 
     fn spawn_roster_retry(&self, pubkey: PublicKey, entry: RosterEntry) {
@@ -2146,8 +2193,9 @@ impl RendezvousRuntime {
                     admission.publish_roster_downgrade(entry.clone());
                     self.router.publish_roster_refusal(pubkey);
                 }
-                control.try_send(PeerControl::RosterChanged(entry));
+                control.try_send(PeerControl::RosterChanged(entry.clone()));
             }
+            self.reconcile_exposure_for_roster(pubkey, &entry).await;
         }
     }
 
@@ -3124,13 +3172,8 @@ pub(crate) struct AuthoritySnapshot {
     pub org_grant_exposure: Option<Vec<ExposeEntry>>,
     pub session_generation: u64,
     pub authority_generation: u64,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ExposureProvenance {
-    Local,
-    OrgGrant,
+    pub exposure_provenance: ExposureProvenance,
+    pub exposure_generation: u64,
 }
 
 struct PeerAdmissionState {
@@ -3151,7 +3194,6 @@ struct PeerAdmissionState {
     /// Optional compiled org authority. `None` means the static profile is
     /// still authoritative; `Some([])` is an explicit deny-all grant.
     org_grant_exposure: Option<Vec<ExposeEntry>>,
-    #[allow(dead_code)]
     exposure_provenance: ExposureProvenance,
     /// An authority change prevents calls that captured the previous snapshot
     /// from reaching dispatch. The generation value lets the final
@@ -3160,8 +3202,11 @@ struct PeerAdmissionState {
     /// Reserved for a future compare-and-swap operation that will safely update
     /// in-memory exposure while reconciling it with the current org-grant
     /// authority; it is currently unused.
-    #[allow(dead_code)]
     exposure_generation: u64,
+    /// Identifies the reconcile that owns the provisional phase-2 latch.
+    /// Reconciles are serialized by `reconcile_lock`, but the token makes the
+    /// phase-4 publish and CAS rollback checks explicit and fail closed.
+    latch_owner: Option<u64>,
     demand_generation: u64,
     demand_capacity: Arc<Semaphore>,
     generations: BTreeMap<u64, GenerationObligations>,
@@ -3189,12 +3234,35 @@ struct PeerAdmissionState {
 /// The lock protects only in-memory state and is never held across I/O or await.
 pub(crate) struct PeerAdmission {
     state: StdMutex<PeerAdmissionState>,
+    /// Distinct from the synchronous authority lock: this async lock spans
+    /// durable exposure I/O without blocking admission or authority readers.
+    reconcile_lock: Arc<Mutex<()>>,
+    reconcile_sequence: AtomicU64,
+    exposure_context: Option<(PublicKey, Arc<FedStore>)>,
     changed: Notify,
     /// Coalesced wakeups for the per-peer origin body compactor.
     compaction_quiescent: Notify,
     /// Admission-side capacity wakeups share the compactor's bounded schedule.
     compaction_capacity: Notify,
     health: Option<(Arc<HealthState>, String)>,
+}
+
+fn exposure_entries_equal(left: &[ExposeEntry], right: &[ExposeEntry]) -> bool {
+    left.len() == right.len() && left.iter().all(|entry| right.contains(entry))
+}
+
+fn exposure_intersection(left: &[ExposeEntry], right: &[ExposeEntry]) -> Vec<ExposeEntry> {
+    left.iter()
+        .filter(|entry| right.contains(entry))
+        .cloned()
+        .collect()
+}
+
+fn install_exposure_record_locked(state: &mut PeerAdmissionState, record: &DurableExposureRecord) {
+    state.org_grant_exposure = record.org_grant_exposure.clone();
+    state.exposure_provenance = record.exposure_provenance;
+    state.exposure_generation = record.exposure_generation;
+    state.authority_generation = record.authority_generation;
 }
 
 impl PeerAdmission {
@@ -3215,6 +3283,7 @@ impl PeerAdmission {
                 exposure_provenance: ExposureProvenance::Local,
                 authority_generation: 0,
                 exposure_generation: 0,
+                latch_owner: None,
                 demand_generation: 0,
                 demand_capacity: Arc::new(Semaphore::new(1)),
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
@@ -3229,6 +3298,9 @@ impl PeerAdmission {
                 #[cfg(test)]
                 test_force_mint_busy: false,
             }),
+            reconcile_lock: Arc::new(Mutex::new(())),
+            reconcile_sequence: AtomicU64::new(1),
+            exposure_context: None,
             changed: Notify::new(),
             compaction_quiescent: Notify::new(),
             compaction_capacity: Notify::new(),
@@ -3251,6 +3323,20 @@ impl PeerAdmission {
             .origin_send_log = OriginSendLogCapacity::new(reservation_bytes, true);
         #[cfg(test)]
         authority.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
+        authority
+    }
+
+    fn new_for_peer_with_exposure(
+        store: Arc<FedStore>,
+        peer: PublicKey,
+        health: Arc<HealthState>,
+        peer_name: String,
+        reservation_bytes: u64,
+    ) -> Arc<Self> {
+        let mut authority = Self::new_for_peer(health, peer_name, reservation_bytes);
+        Arc::get_mut(&mut authority)
+            .expect("new authority has one owner")
+            .exposure_context = Some((peer, store));
         authority
     }
 
@@ -3279,6 +3365,8 @@ impl PeerAdmission {
                 .as_ref()
                 .map_or(state.session_generation, |session| session.generation),
             authority_generation: state.authority_generation,
+            exposure_provenance: state.exposure_provenance,
+            exposure_generation: state.exposure_generation,
         }
     }
 
@@ -3313,6 +3401,259 @@ impl PeerAdmission {
         drop(state);
         self.changed.notify_waiters();
         true
+    }
+
+    /// Reconcile the precompiled per-member exposure claim in four short-lock
+    /// sections: read the durable row, publish the intersection, CAS the durable
+    /// record, and publish the committed result. The async `reconcile_lock` is
+    /// distinct from `state` and spans the durable CAS without holding the
+    /// authority lock over store I/O.
+    pub(crate) async fn reconcile_exposure(
+        self: &Arc<Self>,
+        claims: MemberExposureClaims,
+        static_expose: &[ExposeEntry],
+    ) -> bool {
+        let Some((peer, store)) = self.exposure_context.as_ref().cloned() else {
+            // Unit-only authorities have no durable peer identity and therefore
+            // cannot accept an exposure authority transition.
+            return false;
+        };
+        let _reconcile_guard = self.reconcile_lock.lock().await;
+        // Classify the authoritative-absent discriminant before any durable
+        // lookup. An absent claim for an active member is a schema violation,
+        // not a withdrawal and not a static fallback.
+        let target = match claims.presence {
+            ExposureClaimPresence::AbsentMember => return true,
+            ExposureClaimPresence::AbsentNoMember => (None, ExposureProvenance::Local),
+            ExposureClaimPresence::PresentEmpty => (Some(Vec::new()), ExposureProvenance::OrgGrant),
+            ExposureClaimPresence::PresentNonEmpty => {
+                let Some(exposure) = claims.federation_exposure.clone() else {
+                    log::error!(
+                        "present-nonempty exposure claim was missing its payload for {}",
+                        peer.fingerprint()
+                    );
+                    return false;
+                };
+                if exposure.is_empty() {
+                    log::error!(
+                        "present-nonempty exposure claim was empty for {}; refusing transition",
+                        peer.fingerprint()
+                    );
+                    return false;
+                }
+                (Some(exposure), ExposureProvenance::OrgGrant)
+            }
+        };
+        let durable = match store.exposure_record(peer) {
+            Ok(record) => record,
+            Err(error) => {
+                log::error!(
+                    "exposure reconcile read failed for {}; retaining fail-closed state: {error}",
+                    peer.fingerprint()
+                );
+                return false;
+            }
+        };
+        let static_expose = static_expose.to_vec();
+
+        // Read the durable row while the reconcile lock is held, but never while
+        // the synchronous authority lock is held. A missing row uses the static
+        // profile expose set as its initial durable baseline.
+        let (durable_effective, cas_base, durable_authority, current_provenance) = {
+            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            if let Some(record) = durable.as_ref() {
+                // A record may predate this process (or a failed prior retry).
+                // Synchronize the complete snapshot before computing D so the
+                // first CAS never uses a stale in-memory generation.
+                if state.exposure_generation != record.exposure_generation
+                    || state.org_grant_exposure != record.org_grant_exposure
+                    || state.exposure_provenance != record.exposure_provenance
+                    || state.authority_generation != record.authority_generation
+                {
+                    install_exposure_record_locked(&mut state, record);
+                    state.latch_owner = None;
+                }
+                (
+                    record
+                        .org_grant_exposure
+                        .clone()
+                        .unwrap_or_else(|| static_expose.clone()),
+                    record.exposure_generation,
+                    record.authority_generation,
+                    record.exposure_provenance,
+                )
+            } else {
+                (
+                    state
+                        .org_grant_exposure
+                        .clone()
+                        .unwrap_or_else(|| static_expose.clone()),
+                    state.exposure_generation,
+                    state.authority_generation,
+                    state.exposure_provenance,
+                )
+            }
+        };
+        let target_effective = target.0.clone().unwrap_or_else(|| static_expose.clone());
+        if exposure_entries_equal(&durable_effective, &target_effective)
+            && current_provenance == target.1
+        {
+            // A pure reassertion is intentionally not versioned or persisted.
+            return true;
+        }
+
+        let intersection = exposure_intersection(&durable_effective, &target_effective);
+        let narrows = !exposure_entries_equal(&intersection, &durable_effective);
+        let provenance_changes = current_provenance != target.1;
+        let token = self.reconcile_sequence.fetch_add(1, Ordering::Relaxed);
+        let provisional = narrows || provenance_changes;
+        let phase2_authority = {
+            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let next_authority = if provisional {
+                let Some(next) =
+                    Self::checked_generation_increment(durable_authority, "authority_generation")
+                else {
+                    Self::close_locked(&mut state, "authority generation exhausted");
+                    let gate = state.gate.clone();
+                    drop(state);
+                    self.mirror_gate(&gate);
+                    self.changed.notify_waiters();
+                    return false;
+                };
+                state.authority_generation = next;
+                next
+            } else {
+                // A pure widening remains at D until the durable record wins.
+                state.authority_generation = durable_authority;
+                durable_authority
+            };
+            // Publish only the intersection before the durable CAS. Keeping a
+            // Some value for a Local target temporarily masks static entries that
+            // are being removed; the final publish installs the target form.
+            state.org_grant_exposure = Some(intersection.clone());
+            state.exposure_provenance = target.1;
+            state.exposure_generation = cas_base;
+            state.latch_owner = Some(token);
+            next_authority
+        };
+        self.changed.notify_waiters();
+
+        let next_exposure_generation = match cas_base.checked_add(1) {
+            Some(next) => next,
+            None => {
+                log::error!(
+                    "exposure generation exhausted for {}; fencing the peer",
+                    peer.fingerprint()
+                );
+                self.close("exposure generation exhausted");
+                return false;
+            }
+        };
+        let persisted_authority = if provisional {
+            phase2_authority
+        } else {
+            match Self::checked_generation_increment(phase2_authority, "authority_generation") {
+                Some(next) => next,
+                None => {
+                    self.close("authority generation exhausted");
+                    return false;
+                }
+            }
+        };
+        let record = DurableExposureRecord {
+            org_grant_exposure: target.0.clone(),
+            exposure_provenance: target.1,
+            exposure_generation: next_exposure_generation,
+            authority_generation: persisted_authority,
+        };
+
+        // Retry transient durable errors without releasing per-peer
+        // serialization. A failed accepted narrowing remains latched, so it
+        // cannot re-enable a withdrawn capability.
+        let mut cas_won = false;
+        for attempt in 0..3 {
+            match store.exposure_compare_and_swap(peer, cas_base, &record) {
+                Ok(won) => {
+                    cas_won = won;
+                    break;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "exposure CAS attempt {} failed for {}: {error}",
+                        attempt + 1,
+                        peer.fingerprint()
+                    );
+                    if attempt < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        }
+        if !cas_won {
+            // A lost CAS must restore the entire durable snapshot, not just the
+            // effective set. This read is intentionally outside the authority
+            // lock, as is the subsequent short installation section.
+            let winning = match store.exposure_record(peer) {
+                Ok(Some(record)) => record,
+                Ok(None) => DurableExposureRecord {
+                    org_grant_exposure: None,
+                    exposure_provenance: ExposureProvenance::Local,
+                    exposure_generation: 0,
+                    authority_generation: 0,
+                },
+                Err(error) => {
+                    log::error!(
+                        "exposure CAS rollback read failed for {}; retaining fail-closed latch: {error}",
+                        peer.fingerprint()
+                    );
+                    return false;
+                }
+            };
+            {
+                let mut state = self.state.lock().expect("peer admission lock poisoned");
+                install_exposure_record_locked(&mut state, &winning);
+                state.latch_owner = None;
+            }
+            self.changed.notify_waiters();
+            return false;
+        }
+
+        // Fetch the committed row off-lock and publish only if this reconcile
+        // still owns the latch and the winning generation belongs to it.
+        let committed = match store.exposure_record(peer) {
+            Ok(Some(record)) => record,
+            Ok(None) => return false,
+            Err(error) => {
+                log::error!(
+                    "exposure publish read failed for {}; retaining fail-closed latch: {error}",
+                    peer.fingerprint()
+                );
+                return false;
+            }
+        };
+        let published = {
+            let mut state = self.state.lock().expect("peer admission lock poisoned");
+            let owner_matches = state.latch_owner == Some(token);
+            let authority_unchanged = state.authority_generation == phase2_authority;
+            let committed_generation = committed.exposure_generation == next_exposure_generation;
+            let committed_target = committed.org_grant_exposure == record.org_grant_exposure
+                && committed.exposure_provenance == record.exposure_provenance
+                && committed.authority_generation == record.authority_generation;
+            if owner_matches && authority_unchanged && committed_generation && committed_target {
+                install_exposure_record_locked(&mut state, &committed);
+                state.latch_owner = None;
+                true
+            } else {
+                // Do not publish a target after another authority transition
+                // changed the snapshot while the durable CAS was in flight.
+                state.latch_owner = None;
+                false
+            }
+        };
+        if published {
+            self.changed.notify_waiters();
+        }
+        published
     }
 
     fn mirror_gate(&self, gate: &MutationGateState) {
@@ -4346,6 +4687,8 @@ impl PeerAdmission {
             org_grant_exposure: state.org_grant_exposure.clone(),
             session_generation: session.generation,
             authority_generation: state.authority_generation,
+            exposure_provenance: state.exposure_provenance,
+            exposure_generation: state.exposure_generation,
         };
         (state.authority_generation == authority_generation
             && !state.tombstoned
@@ -10772,6 +11115,8 @@ mod tests {
                 org_grant_exposure: None,
                 session_generation: 1,
                 authority_generation: 0,
+                exposure_provenance: ExposureProvenance::Local,
+                exposure_generation: 0,
             },
             deadline_ms: 5_000,
             body: br#"{"name":"mutate","arguments":{}}"#.to_vec(),
@@ -16510,6 +16855,276 @@ mod tests {
         assert_eq!(admission.authority_snapshot().authority_generation, 1);
         assert!(admission.set_org_grant_exposure(None, ExposureProvenance::Local));
         assert_eq!(admission.authority_snapshot().authority_generation, 2);
+    }
+
+    fn exposure_entry(module: &str, tool: &str) -> ExposeEntry {
+        ExposeEntry::Tool {
+            module: module.to_string(),
+            tool: tool.to_string(),
+        }
+    }
+
+    fn exposure_test_authority() -> (PathBuf, Arc<FedStore>, Arc<PeerAdmission>, PublicKey) {
+        let root = temp_dir("exposure-reconcile");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).expect("open exposure store"));
+        let peer = DeviceKeypair::generate()
+            .expect("generate exposure peer")
+            .public();
+        let admission = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "exposure-peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        (root, store, admission, peer)
+    }
+
+    #[tokio::test]
+    async fn exposure_reconcile_covers_discriminants_transitions_and_d0() {
+        let (root, store, admission, peer) = exposure_test_authority();
+        let read = exposure_entry("mod", "read");
+        let write = exposure_entry("mod", "write");
+        let delete = exposure_entry("mod", "delete");
+        let static_expose = vec![read.clone()];
+        let provisional = Arc::new(StdMutex::new(None));
+        let admission_for_hook = Arc::clone(&admission);
+        let provisional_for_hook = Arc::clone(&provisional);
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::ExposureCas, move || {
+                *provisional_for_hook.lock().unwrap() =
+                    Some(admission_for_hook.authority_snapshot());
+            });
+
+        // D0 is static Local; the first OrgGrant target intersects it before
+        // publishing the target, even when the target is disjoint.
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![write.clone()]), true),
+                    &static_expose,
+                )
+                .await
+        );
+        assert_eq!(
+            admission.authority_snapshot().org_grant_exposure,
+            Some(vec![write.clone()])
+        );
+        let provisional = provisional
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("phase-2 observation");
+        assert_eq!(provisional.authority_generation, 2);
+        assert_eq!(provisional.org_grant_exposure, Some(Vec::new()));
+        assert_eq!(
+            store
+                .exposure_record(peer)
+                .unwrap()
+                .unwrap()
+                .exposure_generation,
+            1
+        );
+
+        // PresentEmpty is deny-all, while a member claim that is absent is a
+        // schema violation and leaves the last durable target untouched.
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(Vec::new()), true),
+                    &static_expose,
+                )
+                .await
+        );
+        let denied = admission.authority_snapshot();
+        assert_eq!(denied.org_grant_exposure, Some(Vec::new()));
+        let generation = denied.exposure_generation;
+        assert!(
+            admission
+                .reconcile_exposure(MemberExposureClaims::from_claim(None, true), &static_expose,)
+                .await
+        );
+        assert_eq!(
+            admission.authority_snapshot().exposure_generation,
+            generation
+        );
+        assert_eq!(
+            store
+                .exposure_record(peer)
+                .unwrap()
+                .unwrap()
+                .org_grant_exposure,
+            Some(Vec::new())
+        );
+
+        // A pure widening is published only after its CAS and a reassertion
+        // skips the CAS and both generation counters.
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![read.clone(), write.clone()]), true),
+                    &static_expose,
+                )
+                .await
+        );
+        let widened = admission.authority_snapshot();
+        assert_eq!(
+            widened.org_grant_exposure,
+            Some(vec![read.clone(), write.clone()])
+        );
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(
+                        Some(vec![read.clone(), delete.clone()]),
+                        true
+                    ),
+                    &static_expose,
+                )
+                .await
+        );
+        assert_eq!(
+            admission.authority_snapshot().org_grant_exposure,
+            Some(vec![read.clone(), delete.clone()])
+        );
+        let commits = store.durable_transaction_commit_count();
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(
+                        Some(vec![read.clone(), delete.clone()]),
+                        true
+                    ),
+                    &static_expose,
+                )
+                .await
+        );
+        assert_eq!(store.durable_transaction_commit_count(), commits);
+
+        // Membership ending is None/static fallback, distinct from an absent
+        // claim for an active member.
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(None, false),
+                    &static_expose,
+                )
+                .await
+        );
+        let fallback = admission.authority_snapshot();
+        assert_eq!(fallback.org_grant_exposure, None);
+        assert_eq!(
+            store
+                .exposure_record(peer)
+                .unwrap()
+                .unwrap()
+                .org_grant_exposure,
+            None
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn exposure_reconcile_cas_failure_restores_full_winning_snapshot() {
+        let (root, store, admission, peer) = exposure_test_authority();
+        let static_expose = vec![exposure_entry("mod", "read")];
+        let winning = DurableExposureRecord {
+            org_grant_exposure: Some(vec![exposure_entry("mod", "winner")]),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 1,
+            authority_generation: 7,
+        };
+        let store_for_hook = Arc::clone(&store);
+        let winning_for_hook = winning.clone();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::ExposureCas, move || {
+                assert!(store_for_hook
+                    .exposure_compare_and_swap(peer, 0, &winning_for_hook)
+                    .expect("winning CAS"));
+            });
+        assert!(
+            !admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(
+                        Some(vec![exposure_entry("mod", "stale")]),
+                        true,
+                    ),
+                    &static_expose,
+                )
+                .await
+        );
+        let snapshot = admission.authority_snapshot();
+        assert_eq!(snapshot.org_grant_exposure, winning.org_grant_exposure);
+        assert_eq!(snapshot.exposure_provenance, winning.exposure_provenance);
+        assert_eq!(snapshot.exposure_generation, winning.exposure_generation);
+        assert_eq!(snapshot.authority_generation, winning.authority_generation);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exposure_reconcile_lock_prevents_overlapping_latches() {
+        let (root, store, admission, peer) = exposure_test_authority();
+        let static_expose = vec![exposure_entry("mod", "read")];
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::ExposureCas, move || {
+                entered_tx.send(()).expect("first reconcile entered CAS");
+                release_rx.recv().expect("first reconcile released");
+            });
+        let first = {
+            let admission = Arc::clone(&admission);
+            let static_expose = static_expose.clone();
+            tokio::spawn(async move {
+                admission
+                    .reconcile_exposure(
+                        MemberExposureClaims::from_claim(
+                            Some(vec![exposure_entry("mod", "first")]),
+                            true,
+                        ),
+                        &static_expose,
+                    )
+                    .await
+            })
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("first reconcile must reach its durable phase");
+        let mut second = {
+            let admission = Arc::clone(&admission);
+            let static_expose = static_expose.clone();
+            tokio::spawn(async move {
+                admission
+                    .reconcile_exposure(
+                        MemberExposureClaims::from_claim(
+                            Some(vec![exposure_entry("mod", "second")]),
+                            true,
+                        ),
+                        &static_expose,
+                    )
+                    .await
+            })
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut second,)
+                .await
+                .is_err()
+        );
+        release_tx.send(()).expect("release first reconcile");
+        assert!(first.await.expect("first reconcile task"));
+        assert!(second.await.expect("second reconcile task"));
+        assert_eq!(
+            store
+                .exposure_record(peer)
+                .unwrap()
+                .unwrap()
+                .org_grant_exposure,
+            Some(vec![exposure_entry("mod", "second")])
+        );
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

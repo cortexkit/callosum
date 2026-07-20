@@ -175,6 +175,27 @@ pub enum ExposeEntry {
     Operation { module: String, operation: String },
 }
 
+impl serde::Serialize for ExposeEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        match self {
+            Self::Tool { module, tool } => {
+                map.serialize_entry("module", module)?;
+                map.serialize_entry("tool", tool)?;
+            }
+            Self::Operation { module, operation } => {
+                map.serialize_entry("module", module)?;
+                map.serialize_entry("operation", operation)?;
+            }
+        }
+        map.end()
+    }
+}
+
 impl ExposeEntry {
     fn module(&self) -> &str {
         match self {
