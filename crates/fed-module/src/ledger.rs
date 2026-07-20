@@ -3,6 +3,8 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
+use crate::runtime::AuthoritySnapshot;
 use crate::{
     forwarder::{
         AdmissionDecision, CallMeta, EffectAdmission, PureDedupTracker, RingAdmission,
@@ -470,7 +472,12 @@ mod tests {
             mutating: Some(false),
             confirmed_watermark: None,
             peer_mgmt_v1: false,
-            effective_verified: true,
+            authority_snapshot: AuthoritySnapshot {
+                effective_verified: true,
+                org_grant_exposure: None,
+                session_generation: 1,
+                authority_generation: 0,
+            },
             deadline_ms: 5_000,
             body: br#"{"name":"stub_echo","arguments":{}}"#.to_vec(),
         }

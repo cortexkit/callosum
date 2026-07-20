@@ -2,8 +2,8 @@
 //!
 //! Owns everything between an inbound `call` fed-frame and the single
 //! terminal `call_frame` it produces: surface-specific strict body parse +
-//! re-serialize (§8.1/§8.3), per-call exposure enforcement against immutable
-//! profile policy plus the live roster decision, duplicate-effect refusal
+//! re-serialize (§8.1/§8.3), per-call exposure enforcement against the
+//! profile policy plus the live authority snapshot, duplicate-effect refusal
 //! (§8.2), `max_in_flight` admission (§8.7),
 //! deadline/cancel with the terminal-winner rule (§8.4), audit rows, and the
 //! two-layer error taxonomy (§8.5).
@@ -20,12 +20,15 @@ use std::{
 
 use fed_core::{
     frame::{CallSurface, EffectRef},
-    profile::{valid_operation_name, Peer},
+    profile::{valid_operation_name, ExposeEntry, Peer},
 };
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{AuditEvent, FedStore};
+use crate::{
+    runtime::{AuthoritySnapshot, InboundDispatchGuard, PeerAdmission},
+    store::{AuditEvent, FedStore},
+};
 
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
@@ -57,7 +60,14 @@ pub trait SurfaceDispatch: Send + Sync + 'static {
     fn canonicalize(&self, body: &[u8]) -> Result<CanonicalCall, String>;
 
     /// Check whether this peer may call the given module/name pair on this surface.
-    fn exposed(&self, peer: &Peer, module: &str, name: &str, verified: bool) -> bool;
+    fn exposed(
+        &self,
+        peer: &Peer,
+        module: &str,
+        name: &str,
+        verified: bool,
+        org_grant_exposure: Option<&[ExposeEntry]>,
+    ) -> bool;
 }
 
 /// The v1 tool-call surface.
@@ -68,8 +78,15 @@ impl SurfaceDispatch for ToolSurface {
         canonicalize_call_body(body)
     }
 
-    fn exposed(&self, peer: &Peer, module: &str, name: &str, verified: bool) -> bool {
-        peer.exposes_tool(module, name, verified, None)
+    fn exposed(
+        &self,
+        peer: &Peer,
+        module: &str,
+        name: &str,
+        verified: bool,
+        org_grant_exposure: Option<&[ExposeEntry]>,
+    ) -> bool {
+        peer.exposes_tool(module, name, verified, org_grant_exposure)
     }
 }
 
@@ -81,8 +98,15 @@ impl SurfaceDispatch for ManagementSurface {
         canonicalize_management_body(body)
     }
 
-    fn exposed(&self, peer: &Peer, module: &str, name: &str, verified: bool) -> bool {
-        peer.exposes_operation(module, name, verified, None)
+    fn exposed(
+        &self,
+        peer: &Peer,
+        module: &str,
+        name: &str,
+        verified: bool,
+        org_grant_exposure: Option<&[ExposeEntry]>,
+    ) -> bool {
+        peer.exposes_operation(module, name, verified, org_grant_exposure)
     }
 }
 
@@ -718,6 +742,9 @@ pub struct Forwarder<D> {
     state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
     shutdown: CancellationToken,
+    /// Present for production sessions. Unit-only constructors intentionally
+    /// omit the runtime authority and use the supplied static snapshot.
+    authority: Option<Arc<PeerAdmission>>,
 }
 
 struct ForwarderState {
@@ -765,7 +792,7 @@ pub struct InboundCall {
     pub mutating: Option<bool>,
     pub confirmed_watermark: Option<EffectRef>,
     pub peer_mgmt_v1: bool,
-    pub effective_verified: bool,
+    pub(crate) authority_snapshot: AuthoritySnapshot,
     pub deadline_ms: u64,
     pub body: Vec<u8>,
 }
@@ -810,6 +837,33 @@ impl<D: LocalDispatch> Forwarder<D> {
         peer_max_body_bytes: u64,
         out: mpsc::Sender<OutboundCallFrame>,
     ) -> Self {
+        Self::with_execution_budget_and_authority(
+            dispatch,
+            admission,
+            store,
+            peer_fingerprint,
+            execution_budget,
+            ledger_dispatch_max,
+            effects_v1,
+            peer_max_body_bytes,
+            None,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_execution_budget_and_authority(
+        dispatch: Arc<D>,
+        admission: Arc<dyn EffectAdmission>,
+        store: Arc<FedStore>,
+        peer_fingerprint: String,
+        execution_budget: Arc<ExecutionBudget>,
+        ledger_dispatch_max: Duration,
+        effects_v1: bool,
+        peer_max_body_bytes: u64,
+        authority: Option<Arc<PeerAdmission>>,
+        out: mpsc::Sender<OutboundCallFrame>,
+    ) -> Self {
         let pure_dedup = admission.pure_dedup();
         let pure_owner = pure_dedup.new_owner();
         Self {
@@ -830,6 +884,27 @@ impl<D: LocalDispatch> Forwarder<D> {
             })),
             out,
             shutdown: CancellationToken::new(),
+            authority,
+        }
+    }
+
+    fn final_start(
+        &self,
+        peer: &Peer,
+        surface: CallSurfaceKind,
+        module: &str,
+        name: &str,
+        snapshot: &AuthoritySnapshot,
+    ) -> Result<Option<InboundDispatchGuard>, ()> {
+        match &self.authority {
+            Some(authority) => authority
+                .final_start(peer, surface, module, name, snapshot)
+                .map(Some)
+                .ok_or(()),
+            // The legacy constructor remains available for profile-only unit
+            // tests. Runtime-created forwarders always install an authority and
+            // therefore cannot take this compatibility path.
+            None => Ok(None),
         }
     }
 
@@ -838,7 +913,13 @@ impl<D: LocalDispatch> Forwarder<D> {
     ///
     /// `peer` is the live profile entry for the session's authenticated key —
     /// looked up per call, never cached across profile reloads (§8.3).
-    pub async fn on_call(&self, peer: &Peer, call: InboundCall) {
+    pub async fn on_call(&self, peer: &Peer, mut call: InboundCall) {
+        // One authority lock acquisition produces the complete handoff used by
+        // every early authorization consumer. The final-start fence below
+        // deliberately reads the authority again after all await points.
+        if let Some(authority) = &self.authority {
+            call.authority_snapshot = authority.authority_snapshot();
+        }
         let received_at = Instant::now();
         let effect = call.effect.clone();
 
@@ -893,7 +974,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                 return;
             }
         };
-        if !peer.configured_module(&call.module, None) {
+        if !peer.configured_module(
+            &call.module,
+            call.authority_snapshot.org_grant_exposure.as_deref(),
+        ) {
             self.refuse(
                 &effect,
                 &call,
@@ -903,7 +987,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             .await;
             return;
         }
-        if !surface.exposed(peer, &call.module, &canonical.name, call.effective_verified) {
+        if !surface.exposed(
+            peer,
+            &call.module,
+            &canonical.name,
+            call.authority_snapshot.effective_verified,
+            call.authority_snapshot.org_grant_exposure.as_deref(),
+        ) {
             self.refuse(
                 &effect,
                 &call,
@@ -922,6 +1012,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let call_meta = CallMeta::from(&call);
         let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
 
+        let mut final_start_guard = None;
         let (cancel, mut execution_permit, admitted_at, pure_reservation) = if ledgered {
             let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             if elapsed_ms >= call.deadline_ms {
@@ -979,6 +1070,26 @@ impl<D: LocalDispatch> Forwarder<D> {
                 transferred: false,
             };
 
+            let ledger_final_start_guard = match self.final_start(
+                peer,
+                surface_kind,
+                &call.module,
+                &canonical.name,
+                &call.authority_snapshot,
+            ) {
+                Ok(guard) => guard,
+                Err(()) => {
+                    self.refuse(
+                        &effect,
+                        &call,
+                        "fed_admission_fenced",
+                        "authority changed before ledger admission",
+                    )
+                    .await;
+                    return;
+                }
+            };
+            final_start_guard = ledger_final_start_guard;
             let admission = Arc::clone(&self.admission);
             let peer_fingerprint = self.peer_fingerprint.clone();
             let admission_call = call_meta.clone();
@@ -1253,6 +1364,31 @@ impl<D: LocalDispatch> Forwarder<D> {
                 self.refuse(&effect, &call, code, message).await;
                 return;
             }
+            final_start_guard = match self.final_start(
+                peer,
+                surface_kind,
+                &call.module,
+                &canonical.name,
+                &call.authority_snapshot,
+            ) {
+                Ok(guard) => guard,
+                Err(()) => {
+                    self.pure_dedup.release_ambiguous(
+                        pure_reservation
+                            .as_ref()
+                            .expect("admitted pure call must own a reservation"),
+                    );
+                    drop(execution_permit.take());
+                    self.refuse(
+                        &effect,
+                        &call,
+                        "fed_admission_fenced",
+                        "authority changed before dispatch",
+                    )
+                    .await;
+                    return;
+                }
+            };
         }
 
         let dispatch = Arc::clone(&self.dispatch);
@@ -1277,7 +1413,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             let execution_permit = execution_permit
                 .take()
                 .expect("admitted pure dispatch must own its execution permit");
+            let final_start_guard = final_start_guard.take();
             tokio::spawn(async move {
+                let _final_start_guard = final_start_guard;
                 let mut execution_permit = Some(execution_permit);
                 let outcome = tokio::select! {
                     outcome = dispatch.call(&module, surface_kind, canonical.bytes) => TerminalChoice::Dispatched(outcome),
@@ -1375,7 +1513,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             .take()
             .expect("committed ledger dispatch must own its execution permit");
         let admitted_at = admitted_at.expect("ledgered dispatch must have a commit anchor");
+        let final_start_guard = final_start_guard.take();
         tokio::spawn(async move {
+            let _final_start_guard = final_start_guard;
             let mut execution_permit = Some(execution_permit);
             let dispatch_body = canonical.bytes;
             let mut dispatch_task = tokio::spawn({
@@ -2513,6 +2653,15 @@ mod tests {
         profile_with_expose(r#"{ "module": "stub", "tool": "stub_echo" }"#)
     }
 
+    fn test_authority_snapshot() -> AuthoritySnapshot {
+        AuthoritySnapshot {
+            effective_verified: true,
+            org_grant_exposure: None,
+            session_generation: 1,
+            authority_generation: 0,
+        }
+    }
+
     fn call(seq: u64, module: &str, tool: &str) -> InboundCall {
         InboundCall {
             effect: effect(seq),
@@ -2521,7 +2670,7 @@ mod tests {
             mutating: None,
             confirmed_watermark: None,
             peer_mgmt_v1: false,
-            effective_verified: true,
+            authority_snapshot: test_authority_snapshot(),
             deadline_ms: 5_000,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
         }
@@ -2535,7 +2684,7 @@ mod tests {
             mutating: Some(false),
             confirmed_watermark: None,
             peer_mgmt_v1: true,
-            effective_verified: true,
+            authority_snapshot: test_authority_snapshot(),
             deadline_ms: 5_000,
             body: format!(r#"{{"method":"{method}","params":{{}}}}"#).into_bytes(),
         }
@@ -2549,7 +2698,7 @@ mod tests {
             mutating: Some(mutating),
             confirmed_watermark: None,
             peer_mgmt_v1: false,
-            effective_verified: true,
+            authority_snapshot: test_authority_snapshot(),
             deadline_ms: 5_000,
             body: format!(r#"{{"name":"{tool}","arguments":{{}}}}"#).into_bytes(),
         }
@@ -3146,7 +3295,7 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         let mut unverified_call = management_call(1, "stub", "usage.get");
-        unverified_call.effective_verified = false;
+        unverified_call.authority_snapshot.effective_verified = false;
         fwd.on_call(peer, unverified_call).await;
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_not_exposed");
@@ -3165,7 +3314,7 @@ mod tests {
 
         assert!(peer.exposed_modules(false, None).is_empty());
         let mut unverified_call = call(1, "stub", "stub_echo");
-        unverified_call.effective_verified = false;
+        unverified_call.authority_snapshot.effective_verified = false;
         fwd.on_call(peer, unverified_call).await;
         let frame = rx.recv().await.unwrap();
         assert_eq!(error_code(&frame), "fed_not_exposed");

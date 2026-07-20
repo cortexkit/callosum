@@ -19,7 +19,7 @@ use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
-use crate::profile::{valid_identifier, valid_operation_name, Peer};
+use crate::profile::{valid_identifier, valid_operation_name, ExposeEntry, Peer};
 use crate::strict_json::{self, StrictJsonError};
 
 /// Wire vocabulary for `execution_mode` (fed-wire §7.1). Closed set; an
@@ -163,7 +163,20 @@ pub fn build_snapshot(
     verified: bool,
     peer_mgmt_v1: bool,
 ) -> Value {
-    let exposed_modules = peer.exposed_modules(verified, None);
+    build_snapshot_with_exposure(local, peer, verified, None, peer_mgmt_v1)
+}
+
+/// Build a peer-filtered catalog using the same optional org-grant exposure
+/// authority as inbound authorization. Keeping the legacy wrapper above
+/// preserves callers that intentionally use only static profile policy.
+pub fn build_snapshot_with_exposure(
+    local: &[LocalModule],
+    peer: &Peer,
+    verified: bool,
+    org_grant_exposure: Option<&[ExposeEntry]>,
+    peer_mgmt_v1: bool,
+) -> Value {
+    let exposed_modules = peer.exposed_modules(verified, org_grant_exposure);
     let mut modules = Vec::new();
     for module in local {
         if !exposed_modules.contains(module.module_id.as_str()) {
