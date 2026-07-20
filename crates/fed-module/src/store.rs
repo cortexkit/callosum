@@ -2569,6 +2569,7 @@ impl FedStore {
         &self,
         pubkey: PublicKey,
         supersession_generation: u64,
+        reenrollment_enrollment_id: &str,
     ) -> Result<RdvReenrollmentResetRequirement, StoreError> {
         self.store.with_conn(|conn| {
             let pubkey_hex = pubkey.to_hex();
@@ -2585,9 +2586,14 @@ impl FedStore {
             if supersession_generation <= maximum {
                 return Ok(RdvReenrollmentResetRequirement::NotRequired);
             }
-            let current = supersession_generation_conn(conn, &pubkey_hex)?;
+            let current = supersession_tuple_conn(conn, &pubkey_hex)?;
             Ok(
-                if current.is_none_or(|current| current < supersession_generation) {
+                if reenrollment_reset_required(
+                    maximum,
+                    current.as_ref(),
+                    supersession_generation,
+                    reenrollment_enrollment_id,
+                ) {
                     RdvReenrollmentResetRequirement::Required
                 } else {
                     RdvReenrollmentResetRequirement::NotRequired
@@ -5233,23 +5239,70 @@ fn validate_tombstone_history_conn(
     })
 }
 
+fn supersession_tuple_conn(
+    conn: &rusqlite::Connection,
+    pubkey_hex: &str,
+) -> rusqlite::Result<Option<(u64, Option<String>)>> {
+    conn.query_row(
+        "SELECT superseded_through_generation, reenrollment_enrollment_id
+         FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![pubkey_hex],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    )
+    .optional()?
+    .map(|(generation, enrollment_id)| {
+        let generation = generation.parse::<u64>().map_err(|error| {
+            counter_error(&format!("supersession generation is invalid: {error}"))
+        })?;
+        Ok((generation, enrollment_id))
+    })
+    .transpose()
+}
+
 fn supersession_generation_conn(
     conn: &rusqlite::Connection,
     pubkey_hex: &str,
 ) -> rusqlite::Result<Option<u64>> {
-    conn.query_row(
-        "SELECT superseded_through_generation FROM rdv_supersession
-         WHERE peer_pubkey_hex = ?1",
-        rusqlite::params![pubkey_hex],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()?
-    .map(|generation| {
-        generation
-            .parse::<u64>()
-            .map_err(|error| counter_error(&format!("supersession generation is invalid: {error}")))
-    })
-    .transpose()
+    Ok(supersession_tuple_conn(conn, pubkey_hex)?.map(|(generation, _)| generation))
+}
+
+fn reenrollment_reset_required(
+    max_tombstone_generation: u64,
+    current: Option<&(u64, Option<String>)>,
+    incoming_generation: u64,
+    incoming_enrollment_id: &str,
+) -> bool {
+    let Some((stored_generation, Some(stored_enrollment_id))) = current else {
+        return true;
+    };
+    if stored_enrollment_id.is_empty() {
+        return true;
+    }
+    if incoming_generation <= *stored_generation {
+        return false;
+    }
+    if *stored_generation <= max_tombstone_generation {
+        return true;
+    }
+    stored_enrollment_id != incoming_enrollment_id
+}
+
+fn durable_reenrollment_reset_matches(
+    conn: &rusqlite::Connection,
+    pubkey_hex: &str,
+    incoming_enrollment_id: &str,
+) -> rusqlite::Result<bool> {
+    let roster = conn
+        .query_row(
+            "SELECT provenance, reenrollment_enrollment_id
+             FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![pubkey_hex],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    Ok(roster.is_some_and(|(provenance, enrollment_id)| {
+        provenance == "local_pending" && enrollment_id.as_deref() == Some(incoming_enrollment_id)
+    }))
 }
 
 fn reconcile_authoritative_supersession_tx(
@@ -5260,6 +5313,26 @@ fn reconcile_authoritative_supersession_tx(
     server_seq: u64,
 ) -> rusqlite::Result<RdvSupersessionDisposition> {
     let history = validate_tombstone_history_conn(tx, pubkey_hex)?;
+    if let ValidatedTombstoneHistory::Generational { max_generation, .. } = &history {
+        if generation > *max_generation {
+            let current = supersession_tuple_conn(tx, pubkey_hex)?;
+            if reenrollment_reset_required(
+                *max_generation,
+                current.as_ref(),
+                generation,
+                enrollment_id,
+            ) && !durable_reenrollment_reset_matches(tx, pubkey_hex, enrollment_id)?
+            {
+                // The preflight and this IMMEDIATE transaction are separate. A
+                // concurrent lineage advance can change the tuple between them,
+                // so commit revalidates that every reset-requiring advance still
+                // has its matching durable Pending downgrade.
+                return Err(counter_error(
+                    "authoritative supersession lineage changed after trust-reset preflight",
+                ));
+            }
+        }
+    }
     upsert_supersession_tx(tx, pubkey_hex, generation, enrollment_id, server_seq)?;
     let actual_generation = supersession_generation_conn(tx, pubkey_hex)?.ok_or_else(|| {
         counter_error("authoritative supersession upsert did not leave a durable watermark")
@@ -7624,6 +7697,180 @@ mod tests {
             })
             .unwrap();
         assert!(store.rdv_is_tombstoned(state_corrupt).is_err());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reenrollment_reset_requirement_preserves_only_safe_same_lineage_advances() {
+        let dir = temp_dir("rdv-lineage-reset-requirement");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+
+        let same_lineage = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(same_lineage, 1, Some(3), "old"))
+            .unwrap();
+        store
+            .rdv_record_supersession(same_lineage, 5, "enrollment-a", 10)
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(same_lineage, 6, "enrollment-a")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired,
+            "a candidate-generation advance in the durable lineage preserves trust"
+        );
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(same_lineage, 6, "enrollment-b")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::Required,
+            "a genuinely new enrollment lineage requires a trust reset"
+        );
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(same_lineage, 4, "older-lineage")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired,
+            "a stale row must not downgrade current trust"
+        );
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(same_lineage, 5, "conflict")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired,
+            "the authoritative upsert rejects equal-generation enrollment conflicts"
+        );
+        let conflict = store
+            .rdv_apply_authoritative_registry_row(same_lineage, &[], Some(5), Some("conflict"), 11)
+            .unwrap_err();
+        assert!(conflict
+            .to_string()
+            .contains("conflicting authoritative enrollment at the same supersession generation"));
+        assert_eq!(
+            store
+                .rdv_supersession_for(same_lineage)
+                .unwrap()
+                .unwrap()
+                .reenrollment_enrollment_id,
+            "enrollment-a"
+        );
+
+        let missing = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(missing, 1, Some(3), "old"))
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(missing, 5, "enrollment-a")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::Required,
+            "an absent durable lineage fails closed"
+        );
+
+        let corrupt = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(corrupt, 1, Some(3), "old"))
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                conn.execute(
+                    "INSERT INTO rdv_supersession
+                     (peer_pubkey_hex, superseded_through_generation,
+                      reenrollment_enrollment_id, authoritative_server_seq)
+                     VALUES (?1, '5', '', '10')",
+                    rusqlite::params![corrupt.to_hex()],
+                )?;
+                conn.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(corrupt, 6, "enrollment-a")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::Required,
+            "an empty durable lineage fails closed"
+        );
+
+        let guarded = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(guarded, 1, Some(5), "newer"))
+            .unwrap();
+        store
+            .rdv_record_supersession(guarded, 4, "enrollment-a", 10)
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(guarded, 6, "enrollment-a")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::Required,
+            "same-lineage trust is preserved only after the stored watermark clears the tombstone"
+        );
+
+        let legacy = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(legacy, 1, None, "legacy"))
+            .unwrap();
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(legacy, 99, "enrollment-a")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired,
+            "legacy tombstones remain permanent bans rather than resettable lineages"
+        );
+        assert!(store.rdv_is_tombstoned(legacy).unwrap());
+        let empty = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(empty, 99, "enrollment-a")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired,
+            "an empty tombstone history preserves the ordinary live path"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authoritative_commit_revalidates_lineage_after_preflight() {
+        let dir = temp_dir("rdv-lineage-commit-revalidation");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_append_tombstone(&supersession_tombstone(peer, 1, Some(3), "old"))
+            .unwrap();
+        store
+            .rdv_record_supersession(peer, 5, "enrollment-a", 10)
+            .unwrap();
+        let mut verified = RosterEntry::local(LocalTrust::Verified, 1);
+        verified.reenrollment_enrollment_id = Some("enrollment-a".into());
+        store.roster_commit(peer, verified).unwrap();
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(peer, 6, "enrollment-a")
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired
+        );
+
+        // Simulate another authoritative row winning after preflight but before
+        // this row's IMMEDIATE transaction begins.
+        store
+            .rdv_record_supersession(peer, 7, "enrollment-b", 11)
+            .unwrap();
+        let error = store
+            .rdv_apply_authoritative_registry_row(peer, &[], Some(8), Some("enrollment-a"), 12)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("lineage changed after trust-reset preflight"));
+        let retained = store.rdv_supersession_for(peer).unwrap().unwrap();
+        assert_eq!(retained.superseded_through_generation, 7);
+        assert_eq!(retained.reenrollment_enrollment_id, "enrollment-b");
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();
