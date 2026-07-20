@@ -129,6 +129,26 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
         "box-b",
         "--window",
         "600",
+        "--store",
+        a_store.to_str().unwrap(),
+    ]);
+    run_ok(&[
+        "pair",
+        b_profile.to_str().unwrap(),
+        "--peer",
+        "box-a",
+        "--window",
+        "600",
+        "--store",
+        b_store.to_str().unwrap(),
+    ]);
+    run_ok(&[
+        "pair",
+        a_profile.to_str().unwrap(),
+        "--peer",
+        "box-b",
+        "--window",
+        "600",
         "--confirm-code",
         &code_a,
         "--store",
@@ -204,6 +224,10 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
         &peer_pub,
     ]);
     initialize_store(&store_path);
+    let peer = PublicKey::from_hex(&peer_pub).unwrap();
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    assert!(store.roster_entry(peer).unwrap().is_none());
+    drop(store);
 
     let initial = stdout(&[
         "pair",
@@ -258,6 +282,149 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
         store_path.to_str().unwrap(),
     ]);
     assert!(confirmed.contains("paired peer"));
+    assert!(!pairing_window_open(&store_path, &peer_pub));
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let first_pairing = store.roster_entry(peer).unwrap().unwrap();
+    assert!(first_pairing.effective_verified());
+    assert_eq!(first_pairing.roster_version, 1);
+    assert!(first_pairing.reenrollment_enrollment_id.is_none());
+}
+
+#[test]
+fn fed_cli_stale_null_ceremony_cannot_verify_a_reenrollment() {
+    let temp = TempDir::new("stale-null-ceremony");
+    let local_key = temp.path.join("local.key");
+    let profile_path = temp.path.join("profile.json");
+    let store_path = temp.path.join("store.db");
+    let (_local_pub, _) = keygen(&local_key);
+    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer_pub,
+    ]);
+    initialize_store(&store_path);
+    let peer = PublicKey::from_hex(&peer_pub).unwrap();
+    let code = stdout(&[
+        "verify-code",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+    ]);
+
+    run_ok(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    assert!(store.roster_entry(peer).unwrap().is_none());
+    store
+        .rdv_append_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: peer_pub.clone(),
+            enrollment_id: "enrollment-old".into(),
+            generation: DecimalString::from(1),
+            supersession_generation: Some(DecimalString::from(3)),
+            issued_at_ms: DecimalString::from(1),
+        })
+        .unwrap();
+    let mut replacement = RosterEntry::local(LocalTrust::Pending, 0);
+    replacement.reenrollment_enrollment_id = Some("enrollment-replacement".into());
+    let replacement = store.roster_commit(peer, replacement).unwrap();
+    assert_eq!(replacement.roster_version, 1);
+    store
+        .rdv_record_supersession(peer, 5, "enrollment-replacement", 10)
+        .unwrap();
+    drop(store);
+
+    let stale = run(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        &code,
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    assert_eq!(stale.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let current = store.roster_entry(peer).unwrap().unwrap();
+    assert!(!current.effective_verified());
+    assert_eq!(current.roster_version, 1);
+    assert_eq!(
+        current.reenrollment_enrollment_id.as_deref(),
+        Some("enrollment-replacement")
+    );
+}
+
+#[test]
+fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
+    let temp = TempDir::new("verify-code-ceremony");
+    let local_key = temp.path.join("local.key");
+    let profile_path = temp.path.join("profile.json");
+    let store_path = temp.path.join("store.db");
+    let (_local_pub, _) = keygen(&local_key);
+    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer_pub,
+    ]);
+    initialize_store(&store_path);
+
+    let missing = run_with_store(
+        &[
+            "verify-code",
+            profile_path.to_str().unwrap(),
+            "--peer",
+            "peer",
+            "--confirm",
+        ],
+        &store_path,
+    );
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("ceremony"));
+
+    run_ok(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    let confirmed = run_with_store(
+        &[
+            "verify-code",
+            profile_path.to_str().unwrap(),
+            "--peer",
+            "peer",
+            "--confirm",
+        ],
+        &store_path,
+    );
+    assert!(confirmed.status.success());
     assert!(!pairing_window_open(&store_path, &peer_pub));
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     assert!(store
@@ -684,6 +851,14 @@ fn run_ok(args: &[&str]) -> std::process::Output {
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(fed_cli()).args(args).output().unwrap()
+}
+
+fn run_with_store(args: &[&str], store_path: &Path) -> std::process::Output {
+    Command::new(fed_cli())
+        .env("FED_STORE_PATH", store_path)
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 #[derive(Debug)]

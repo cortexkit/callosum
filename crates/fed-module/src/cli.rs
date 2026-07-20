@@ -21,8 +21,8 @@ use serde_json::{Map, Value};
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::store::{
     rdv_cli_begin_pairing_ceremony, rdv_cli_delete_pairing_window, rdv_cli_join_notices,
-    rdv_cli_pairing_ceremony, rdv_cli_request_join_acks, roster_cli_commit_verified,
-    roster_cli_compare_and_grant, roster_cli_effective_verified, roster_cli_reenrolled_pending,
+    rdv_cli_pairing_ceremony, rdv_cli_request_join_acks, roster_cli_compare_and_grant,
+    roster_cli_effective_verified, roster_cli_reenrolled_pending,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -314,7 +314,7 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
         return Err(CliError::new(
             EXIT_UNVERIFIED,
             format!(
-                "peer '{peer_name}' is unverified; compare ck callosum verify-code on both machines and rerun with --confirm before changing exposure"
+                "peer '{peer_name}' is unverified; compare ck callosum verify-code on both machines, open a pairing window, then confirm before changing exposure"
             ),
         ));
     }
@@ -383,8 +383,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
                 format!("confirmation requires --store <store-path> or {FED_STORE_PATH_ENV}"),
             )
         })?;
-        roster_cli_commit_verified(&store_path, &peer.public_key.to_hex())
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("roster commit failed: {e}")))?;
+        confirm_pairing_ceremony(&store_path, &peer.public_key.to_hex())?;
     }
 
     println!("{code}");
@@ -731,37 +730,37 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             "verify-code mismatch; pairing window remains unaccepted".to_string(),
         ));
     }
-    let ceremony = rdv_cli_pairing_ceremony(&store_path, &peer_pubkey_hex)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair ceremony read failed: {e}")))?;
-    if let Some(ceremony) = ceremony.filter(|ceremony| ceremony.expected_enrollment_id.is_some()) {
-        let expected_enrollment_id = ceremony
-            .expected_enrollment_id
-            .as_deref()
-            .expect("filtered ceremony has an enrollment ID");
-        let granted = roster_cli_compare_and_grant(
-            &store_path,
-            &peer_pubkey_hex,
-            expected_enrollment_id,
-            ceremony.expected_roster_version,
-        )
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("roster grant failed: {e}")))?;
-        if !granted {
-            rdv_cli_delete_pairing_window(&store_path, &peer_pubkey_hex).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}"))
-            })?;
-            return Err(CliError::new(
-                EXIT_UNVERIFIED,
-                "pairing ceremony is stale; second re-enrollment observed, re-pair required",
-            ));
-        }
-    } else {
-        roster_cli_commit_verified(&store_path, &peer_pubkey_hex)
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("roster commit failed: {e}")))?;
-    }
-    rdv_cli_delete_pairing_window(&store_path, &peer_pubkey_hex)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
+    confirm_pairing_ceremony(&store_path, &peer_pubkey_hex)?;
     println!("paired {peer_name} for {code}");
     Ok(())
+}
+
+fn confirm_pairing_ceremony(store_path: &Path, peer_pubkey_hex: &str) -> Result<(), CliError> {
+    let ceremony = rdv_cli_pairing_ceremony(store_path, peer_pubkey_hex)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair ceremony read failed: {e}")))?
+        .ok_or_else(|| {
+            CliError::new(
+                EXIT_UNVERIFIED,
+                "pairing ceremony is missing; open a new pairing window before confirming",
+            )
+        })?;
+    let granted = roster_cli_compare_and_grant(
+        store_path,
+        peer_pubkey_hex,
+        ceremony.expected_enrollment_id.as_deref(),
+        ceremony.expected_roster_version,
+    )
+    .map_err(|e| CliError::new(EXIT_FAILURE, format!("roster grant failed: {e}")))?;
+    if !granted {
+        rdv_cli_delete_pairing_window(store_path, peer_pubkey_hex)
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
+        return Err(CliError::new(
+            EXIT_UNVERIFIED,
+            "pairing ceremony is stale; re-pair required",
+        ));
+    }
+    rdv_cli_delete_pairing_window(store_path, peer_pubkey_hex)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))
 }
 
 fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
