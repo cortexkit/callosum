@@ -340,6 +340,17 @@ const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 18,
+        statements: "
+            CREATE INDEX send_log_compaction_eligible
+                ON send_log (peer_fp, peer_ledger_epoch)
+                WHERE state = 'recorded'
+                  AND body_compacted = 0
+                  AND outcome_body IS NOT NULL
+                  AND peer_ledger_epoch IS NOT NULL;
+        ",
+    },
 ];
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
@@ -8144,6 +8155,42 @@ mod tests {
                 .unwrap(),
             SettlementTransition::Conflict
         );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn compaction_epoch_discovery_uses_only_uncompacted_rows_index() {
+        let dir = temp_dir("send-log-compaction-epoch-plan");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let plans = store
+            .store
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT DISTINCT peer_ledger_epoch FROM send_log
+                      WHERE peer_fp = ?1
+                        AND state = 'recorded'
+                        AND body_compacted = 0
+                        AND outcome_body IS NOT NULL
+                        AND peer_ledger_epoch IS NOT NULL
+                      ORDER BY peer_ledger_epoch ASC",
+                )?;
+                let plans = statement
+                    .query_map(rusqlite::params!["peer-plan"], |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(plans)
+            })
+            .unwrap();
+        assert!(
+            plans
+                .iter()
+                .any(|plan| plan.contains("send_log_compaction_eligible")),
+            "compaction epoch discovery must not scan compacted send-log history: {plans:?}"
+        );
+
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
