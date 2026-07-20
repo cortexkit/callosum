@@ -1484,11 +1484,11 @@ impl RendezvousRuntime {
         let Some(generation) = supersession_generation else {
             return Ok(true);
         };
-        match self
-            .shared
-            .store
-            .rdv_reenrollment_reset_requirement(pubkey, generation)?
-        {
+        match self.shared.store.rdv_reenrollment_reset_requirement(
+            pubkey,
+            generation,
+            enrollment_id,
+        )? {
             RdvReenrollmentResetRequirement::NotRequired => Ok(true),
             RdvReenrollmentResetRequirement::ValidationFailed { reason } => {
                 // The authoritative transaction retains this peer's refusal and

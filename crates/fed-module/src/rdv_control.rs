@@ -2554,6 +2554,31 @@ mod tests {
         assert!(!shared.store.rdv_is_tombstoned(peer).unwrap());
         assert_eq!(runtime.effective_verified(peer), Some(false));
 
+        let mut verified = pending;
+        verified.provenance = Provenance::Local(crate::roster::LocalTrust::Verified);
+        shared.store.roster_commit(peer, verified).unwrap();
+        runtime.refresh_roster_from_store().await;
+        assert_eq!(runtime.effective_verified(peer), Some(true));
+
+        let mut candidate_advance = row.clone();
+        candidate_advance.supersession_generation = Some(DecimalString::from(6));
+        runtime.apply_registry_row(&candidate_advance, 11).await;
+        let same_lineage = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert!(
+            same_lineage.effective_verified(),
+            "a same-enrollment candidate generation must not reset re-paired trust"
+        );
+        assert_eq!(
+            shared
+                .store
+                .rdv_supersession_for(peer)
+                .unwrap()
+                .unwrap()
+                .superseded_through_generation,
+            6,
+            "the same-lineage row must still advance the durable watermark"
+        );
+
         let mut second = row;
         second.enrollment_id = "second-enrollment".into();
         second.supersession_generation = Some(DecimalString::from(7));
