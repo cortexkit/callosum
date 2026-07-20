@@ -186,9 +186,21 @@
       "static_expose": [{"module": "aft", "tool": "read"}],
       "event": "org_grant_arrives_complete",
       "arriving_org_grant": [{"module": "aft", "tool": "write"}],
-      "effective_before_durable": [{"module": "aft", "tool": "read"}],
+      "D0": [{"module": "aft", "tool": "read"}],
+      "target": [{"module": "aft", "tool": "write"}],
+      "latch_intersection_D0_cap_T": [],
+      "effective_before_durable": [],
       "effective_after_durable": [{"module": "aft", "tool": "write"}],
-      "rationale": "a COMPLETE authoritative reconcile sets org_grant_exposure; it supersedes static (provenance Local < OrgGrant). The arrival is a capability change reconciled under 0.3 ordering"
+      "denied_from_latch": [{"module": "aft", "tool": "read"}],
+      "denied_until_after_publish": [{"module": "aft", "tool": "write"}],
+      "crash_after_latch_before_commit": {
+        "in_memory_effective": [],
+        "last_durable_effective": [{"module": "aft", "tool": "read"}],
+        "invariant": "in_memory {} is a subset of durable {read}; read (D0 minus T) is denied from the latch point, NOT served; the old fail-open (serving read after the org authorized only write) is impossible",
+        "served_requests": []
+      },
+      "invariant": "effective_in_memory is a subset of last_durable_effective at every fault point; effective == target {write} after commit+publish",
+      "rationale": "r3 section 5.5: D0 = static {read} (the durable effective set before any org_grant row); arriving OrgGrant T = {write}; phase 2 latches D0 intersection T = {} (EMPTY - read removed immediately, write not yet added); phase 3 commits {write}; phase 4 publishes {write}. The latch removes the static read capability the instant the authoritative target is accepted, so a build can NOT keep serving static read after accepting an OrgGrant that only grants write. Corrected per Athena round-2 C10 (the r1/r2 vector kept {read} before durable, encoding the old fail-open as conformance)."
     }
   ]
 }
