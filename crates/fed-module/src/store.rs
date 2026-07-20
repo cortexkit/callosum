@@ -2151,6 +2151,15 @@ impl FedStore {
         rows: &[RdvAuthoritativeRegistryRow<'_>],
         authoritative_server_seq: u64,
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self
+            .fault_hooks
+            .fail(FaultPoint::RdvApplyAuthoritativeSnapshot)
+        {
+            return Err(StoreError::Backend(
+                "fault hook rejected authoritative registry snapshot".into(),
+            ));
+        }
         let prepared = rows
             .iter()
             .map(|(pubkey, candidates, generation, enrollment_id)| {
@@ -5841,6 +5850,7 @@ pub enum FaultPoint {
     BeforeLedgerCommit,
     RdvAppendTombstone,
     AfterRdvTombstoneBeforeSummary,
+    RdvApplyAuthoritativeSnapshot,
     RosterCommit,
     ExposureCas,
     ExposureAfterLatch,
