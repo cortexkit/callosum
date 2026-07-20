@@ -5185,6 +5185,8 @@ pub enum FaultPoint {
     RdvAppendTombstone,
     RosterCommit,
     ExposureCas,
+    ExposureAfterLatch,
+    ExposureAfterCommitBeforePublish,
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
