@@ -36,7 +36,7 @@ use fed_core::{
     rdv::{Candidate, DecimalString, LocalTombstoneRecord},
     strict_json::MAX_SAFE_INT,
 };
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
@@ -600,7 +600,13 @@ pub fn rdv_cli_begin_pairing_ceremony(
         )",
     )
     .map_err(|error| StoreError::Backend(format!("create pairing ceremony tables: {error}")))?;
-    let roster_version: Option<i64> = conn
+    // Pin both ceremony coordinates from one SQLite snapshot. An immediate
+    // transaction also prevents a concurrent re-enrollment writer from changing
+    // the roster between this read and the durable ceremony insert.
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(format!("begin pairing ceremony: {error}")))?;
+    let roster_version: Option<i64> = transaction
         .query_row(
             "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
             rusqlite::params![peer_pubkey_hex],
@@ -613,7 +619,7 @@ pub fn rdv_cli_begin_pairing_ceremony(
         .transpose()
         .map_err(|error| StoreError::Backend(format!("read ceremony roster version: {error}")))?
         .unwrap_or(0);
-    let expected_enrollment_id: Option<String> = conn
+    let expected_enrollment_id: Option<String> = transaction
         .query_row(
             "SELECT reenrollment_enrollment_id FROM rdv_supersession
              WHERE peer_pubkey_hex = ?1",
@@ -622,9 +628,6 @@ pub fn rdv_cli_begin_pairing_ceremony(
         )
         .optional()
         .map_err(|error| StoreError::Backend(format!("read ceremony enrollment: {error}")))?;
-    let transaction = conn
-        .transaction()
-        .map_err(|error| StoreError::Backend(format!("begin pairing ceremony: {error}")))?;
     transaction
         .execute(
             "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
@@ -684,15 +687,20 @@ pub fn rdv_cli_pairing_ceremony(
     .map_err(|error| StoreError::Backend(format!("read pairing ceremony: {error}")))
 }
 
-/// Commit a re-enrollment pairing grant only if both ceremony coordinates still
-/// identify the same durable roster row. A zero-row update is a stale ceremony.
+/// Commit a pairing grant only if the durable roster still matches both
+/// coordinates pinned when the ceremony opened. `None` is a real enrollment
+/// coordinate and compares equal only to SQL NULL.
+///
+/// Genuine first pairing is the sole absent-row case: a ceremony that pinned
+/// `(None, 0)` may insert the initial verified row. Once a roster row exists,
+/// every grant is an exact-version, null-safe conditional update.
 pub fn roster_cli_compare_and_grant(
     path: &Path,
     peer_pubkey_hex: &str,
-    expected_enrollment_id: &str,
+    expected_enrollment_id: Option<&str>,
     expected_roster_version: u64,
 ) -> Result<bool, StoreError> {
-    let conn = rusqlite::Connection::open(path)
+    let mut conn = rusqlite::Connection::open(path)
         .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS roster (
@@ -715,20 +723,52 @@ pub fn roster_cli_compare_and_grant(
         .checked_add(1)
         .ok_or_else(|| StoreError::Backend("roster_version overflow".into()))?;
     let next_version = decimal_sql_value(next_version, "roster_version")?;
-    let changed = conn
-        .execute(
-            "UPDATE roster SET provenance = 'local_verified', roster_version = ?1
-             WHERE peer_pubkey_hex = ?2
-               AND reenrollment_enrollment_id = ?3
-               AND roster_version = ?4",
-            rusqlite::params![
-                next_version,
-                peer_pubkey_hex,
-                expected_enrollment_id,
-                expected_version
-            ],
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(format!("begin conditional roster grant: {error}")))?;
+    let row_present = transaction
+        .query_row(
+            "SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+            |_| Ok(()),
         )
-        .map_err(|error| StoreError::Backend(format!("conditional roster grant: {error}")))?;
+        .optional()
+        .map_err(|error| StoreError::Backend(format!("read conditional roster grant: {error}")))?
+        .is_some();
+    let changed = if row_present {
+        transaction
+            .execute(
+                "UPDATE roster SET provenance = 'local_verified', roster_version = ?1
+                 WHERE peer_pubkey_hex = ?2
+                   AND reenrollment_enrollment_id IS ?3
+                   AND roster_version = ?4",
+                rusqlite::params![
+                    next_version,
+                    peer_pubkey_hex,
+                    expected_enrollment_id,
+                    expected_version
+                ],
+            )
+            .map_err(|error| StoreError::Backend(format!("conditional roster grant: {error}")))?
+    } else if expected_enrollment_id.is_none() && expected_roster_version == 0 {
+        transaction
+            .execute(
+                "INSERT INTO roster
+                    (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                     org, account, membership_epoch, grant_ref,
+                     session_assertion_anchor_ms, reenrollment_enrollment_id,
+                     resync_required)
+                 VALUES (?1, 'local_verified', ?2, 0,
+                         NULL, NULL, NULL, NULL, NULL, NULL, 0)",
+                rusqlite::params![peer_pubkey_hex, next_version],
+            )
+            .map_err(|error| StoreError::Backend(format!("initial roster grant: {error}")))?
+    } else {
+        0
+    };
+    transaction.commit().map_err(|error| {
+        StoreError::Backend(format!("commit conditional roster grant: {error}"))
+    })?;
     Ok(changed == 1)
 }
 

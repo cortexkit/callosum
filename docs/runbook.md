@@ -86,13 +86,22 @@ A swapped-key simulation is the MITM drill: if either profile pins the wrong
 public key, the codes differ. Do not confirm or expose anything until the
 operators resolve the mismatch.
 
-4. After the humans compare matching codes, mark the peer verified on both
-   machines:
+4. After the humans compare matching codes, open a pairing ceremony on each
+   machine before confirming. Every confirmation is bound to the enrollment ID
+   and roster version captured by that ceremony; a raced re-enrollment makes the
+   confirmation stale instead of restoring trust to the replacement lineage.
+   Set `FED_STORE_PATH` to that machine's fed SQLite store before running these
+   commands.
 
 ```sh
+ck callosum pair /etc/fed/serving-profile.json --peer laptop --window 600 --store "$FED_STORE_PATH"
+ck callosum pair ~/.config/fed/origin-profile.json --peer box --window 600 --store "$FED_STORE_PATH"
 ck callosum verify-code /etc/fed/serving-profile.json --peer laptop --confirm
 ck callosum verify-code ~/.config/fed/origin-profile.json --peer box --confirm
 ```
+
+Alternatively, rerun each `ck callosum pair` command with the displayed code in
+`--confirm-code`; it consumes the same pinned ceremony.
 
 5. Add exposure only after both peers are verified. Before confirmation,
    `ck callosum expose add` exits 2 and refuses the mutation.
