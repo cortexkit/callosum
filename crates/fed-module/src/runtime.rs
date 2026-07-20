@@ -47,10 +47,11 @@ use fed_core::{
     },
     identity::{DeviceKeypair, PublicKey},
     profile::{
-        BindIdentityConfig, ExposeEntry, ExposureClaimPresence, MemberExposureClaims, Peer,
-        Profile, DEFAULT_DEADLINE_MS, DEFAULT_KEEPALIVE_MS, DEFAULT_LEDGER_RETENTION_GRACE_MS,
-        DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
-        DEFAULT_MAX_LEDGER_ROWS_PER_PEER, DEFAULT_RECONNECT_GRACE_MS,
+        parse_a2_member_exposure_claims, BindIdentityConfig, ExposeEntry, ExposureClaimPresence,
+        MemberExposureClaims, Peer, Profile, DEFAULT_DEADLINE_MS, DEFAULT_KEEPALIVE_MS,
+        DEFAULT_LEDGER_RETENTION_GRACE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT,
+        DEFAULT_MAX_LEDGER_BYTES_PER_PEER, DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+        DEFAULT_RECONNECT_GRACE_MS,
     },
     rdv::{
         choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind,
@@ -1886,15 +1887,46 @@ impl RendezvousRuntime {
         admission.reconcile_exposure(claims, &static_expose).await
     }
 
+    /// Reconcile the precompiled claim from a decoded org-grant A2.
+    ///
+    /// Bundle and single-subject refresh consumers should call this method after
+    /// authenticating the A2 and computing `has_org_membership`. A malformed or
+    /// structurally unsupported exposure field is an indeterminate delivery, so
+    /// it is converted to `AbsentMember` and the durable reconcile remains a
+    /// no-change. It must never become `AbsentNoMember`, which would widen to a
+    /// static profile while authority delivery is failing.
+    pub async fn reconcile_exposure_from_a2_claim(
+        &self,
+        pubkey: PublicKey,
+        a2: &serde_json::Value,
+        has_org_membership: bool,
+    ) -> bool {
+        let claims = match parse_a2_member_exposure_claims(a2, has_org_membership) {
+            Ok(claims) => claims,
+            Err(error) => {
+                log::error!(
+                    "malformed federation_exposure claim for {}; retaining durable authority: {error}",
+                    pubkey.fingerprint()
+                );
+                // Parse failure is no-change regardless of the membership fact:
+                // failed authority delivery must not synthesize static fallback.
+                MemberExposureClaims::from_claim(None, true)
+            }
+        };
+        self.reconcile_exposure(pubkey, claims).await
+    }
+
     async fn reconcile_exposure_for_roster(&self, pubkey: PublicKey, entry: &RosterEntry) {
         let has_membership = matches!(
             entry.provenance,
             Provenance::OrgGrant(OrgMembership::Member)
         );
-        // The live authority-asserted exposure claim is not yet carried by this
-        // repository's control message. AbsentMember is the fail-closed
-        // representation until the inter-peer join flow supplies the actual
-        // precompiled claim.
+        // This roster-only path has no A2 claim source in the current repository:
+        // the rendezvous epoch-push and assertion-refresh messages carry
+        // membership lifecycle data, not the signed federation_exposure claim.
+        // Keep AbsentMember here until a bundle/refresh caller supplies the
+        // decoded A2 through reconcile_exposure_from_a2_claim; treating omission
+        // as AbsentNoMember would widen an active member to static exposure.
         let claims = MemberExposureClaims::from_claim(None, has_membership);
         let _ = self.reconcile_exposure(pubkey, claims).await;
     }
@@ -9870,7 +9902,7 @@ mod tests {
     }
     use std::{
         collections::VecDeque,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
     use tokio::{
@@ -16937,6 +16969,166 @@ mod tests {
             DEFAULT_MAX_BODY_BYTES,
         );
         (root, store, admission, peer)
+    }
+
+    #[tokio::test]
+    async fn live_a2_claim_wiring_reconciles_carriage_tri_state_and_fails_closed() {
+        let (root, mut shared) = catalog_test_shared("a2-exposure-carriage", Vec::new());
+        let peer = DeviceKeypair::generate()
+            .expect("generate A2 carriage peer")
+            .public();
+        let profile = Profile::parse(
+            &format!(
+                r#"{{
+                  "device_key_path": "/tmp/fed-a2-carriage.key",
+                  "peers": [{{
+                    "name": "a2-carriage-peer",
+                    "public_key_hex": "{}",
+                    "expose": [{{ "module": "legacy", "tool": "static" }}],
+                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }}
+                  }}]
+                }}"#,
+                peer.to_hex()
+            ),
+            shared.keypair.public(),
+        )
+        .expect("A2 carriage profile parses");
+        Arc::get_mut(&mut shared)
+            .expect("test shared has one owner")
+            .profile = profile;
+        let (peer_runtimes, _router, runtime) = build_runtimes_with_control(shared);
+
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/room2-fed-exposure-carriage.json");
+        let fixture: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&fixture_path).expect("vendored A2 carriage fixture readable"),
+        )
+        .expect("vendored A2 carriage fixture is valid JSON");
+        let populated = fixture["cases"]["present_non_empty"].clone();
+        let empty = fixture["cases"]["present_empty_withdrawal"].clone();
+        let absent = fixture["cases"]["absent_for_non_member"].clone();
+
+        assert!(
+            runtime
+                .reconcile_exposure_from_a2_claim(peer, &populated, true)
+                .await
+        );
+        let admission = runtime
+            .peers
+            .lock()
+            .expect("peer map lock")
+            .get(&peer)
+            .expect("A2 carriage peer runtime")
+            .admission
+            .clone();
+        let populated_snapshot = admission.authority_snapshot();
+        // The live A2 parse must remain here: this verifies that a populated
+        // claim is stored in org_grant_exposure; treating it as absent leaves
+        // the field unset and fails the assertions below.
+        let populated_set = populated_snapshot
+            .org_grant_exposure
+            .clone()
+            .expect("present populated A2 claim is authoritative");
+        assert!(populated_set.contains(&ExposeEntry::Tool {
+            module: "cortexkit-credentials".into(),
+            tool: "credential_get".into(),
+        }));
+        assert!(populated_set.contains(&ExposeEntry::Operation {
+            module: "ck-quota".into(),
+            operation: "usage.read".into(),
+        }));
+        let static_set = vec![ExposeEntry::Tool {
+            module: "legacy".into(),
+            tool: "static".into(),
+        }];
+        let effective = fed_core::profile::effective_expose(
+            populated_snapshot.org_grant_exposure.as_deref(),
+            &static_set,
+        );
+        assert_eq!(effective, populated_set.as_slice());
+        assert!(!effective.contains(&static_set[0]));
+        let peer_definition = &peer_runtimes[0].peer;
+        assert!(peer_definition.exposes_tool(
+            "cortexkit-credentials",
+            "credential_get",
+            true,
+            populated_snapshot.org_grant_exposure.as_deref(),
+        ));
+        assert!(peer_definition.exposes_operation(
+            "ck-quota",
+            "usage.read",
+            true,
+            populated_snapshot.org_grant_exposure.as_deref(),
+        ));
+        assert!(!peer_definition.exposes_tool(
+            "legacy",
+            "static",
+            true,
+            populated_snapshot.org_grant_exposure.as_deref(),
+        ));
+
+        // Present-empty is the explicit deny-all claim, not static fallback.
+        assert!(
+            runtime
+                .reconcile_exposure_from_a2_claim(peer, &empty, true)
+                .await
+        );
+        let empty_snapshot = admission.authority_snapshot();
+        assert_eq!(empty_snapshot.org_grant_exposure, Some(Vec::new()));
+        assert!(fed_core::profile::effective_expose(
+            empty_snapshot.org_grant_exposure.as_deref(),
+            &static_set,
+        )
+        .is_empty());
+        assert!(!peer_definition.exposes_tool(
+            "cortexkit-credentials",
+            "credential_get",
+            true,
+            empty_snapshot.org_grant_exposure.as_deref(),
+        ));
+        assert!(!peer_definition.exposes_tool(
+            "legacy",
+            "static",
+            true,
+            empty_snapshot.org_grant_exposure.as_deref(),
+        ));
+
+        // Omission for an active member is a schema violation and leaves the
+        // last durable deny-all authority unchanged.
+        let generation_after_empty = empty_snapshot.exposure_generation;
+        assert!(
+            runtime
+                .reconcile_exposure_from_a2_claim(peer, &absent, true)
+                .await
+        );
+        let absent_member_snapshot = admission.authority_snapshot();
+        assert_eq!(
+            absent_member_snapshot.org_grant_exposure,
+            Some(Vec::new()),
+            "absent member claim must not widen to static exposure"
+        );
+        assert_eq!(
+            absent_member_snapshot.exposure_generation,
+            generation_after_empty
+        );
+
+        // A malformed claim follows the same no-change path, even when the
+        // caller cannot establish a membership fact.
+        let malformed = serde_json::json!({ "federation_exposure": null });
+        assert!(
+            runtime
+                .reconcile_exposure_from_a2_claim(peer, &malformed, false)
+                .await
+        );
+        let malformed_snapshot = admission.authority_snapshot();
+        assert_eq!(malformed_snapshot.org_grant_exposure, Some(Vec::new()));
+        assert_eq!(
+            malformed_snapshot.exposure_generation,
+            generation_after_empty
+        );
+
+        runtime.shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
