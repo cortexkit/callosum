@@ -32,7 +32,7 @@ use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, St
 use fed_core::{
     frame::EffectRef,
     identity::PublicKey,
-    profile::{parse_federation_exposure, ExposeEntry},
+    profile::{parse_federation_exposure, ExposeEntry, DEFAULT_MAX_BODY_BYTES},
     rdv::{Candidate, DecimalString, LocalTombstoneRecord},
     strict_json::MAX_SAFE_INT,
 };
@@ -43,6 +43,9 @@ const BLOCK: u64 = 1024;
 
 /// Recorded origin bodies remain available for at least this long before compaction.
 pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
+
+/// Logical body bytes compacted in one transaction under normal operation.
+const SEND_LOG_COMPACTION_BATCH_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -978,6 +981,8 @@ pub struct FedStore {
     fault_hooks: FaultHooks,
     #[cfg(test)]
     durable_transaction_commits: AtomicUsize,
+    #[cfg(test)]
+    compaction_body_reads: AtomicUsize,
 }
 
 /// In-memory face of a block-reserved counter.
@@ -1080,6 +1085,8 @@ impl FedStore {
             fault_hooks: FaultHooks::default(),
             #[cfg(test)]
             durable_transaction_commits: AtomicUsize::new(0),
+            #[cfg(test)]
+            compaction_body_reads: AtomicUsize::new(0),
         })
     }
 
@@ -2982,18 +2989,37 @@ impl FedStore {
         peer_ledger_epoch: &str,
         batch_limit: usize,
     ) -> Result<SendLogCompaction, StoreError> {
+        self.send_log_compact_with_byte_budget(
+            peer_fp,
+            peer_ledger_epoch,
+            batch_limit,
+            SEND_LOG_COMPACTION_BATCH_BYTES,
+        )
+    }
+
+    fn send_log_compact_with_byte_budget(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+        batch_limit: usize,
+        byte_budget: u64,
+    ) -> Result<SendLogCompaction, StoreError> {
         if batch_limit == 0 {
             return Ok(SendLogCompaction::default());
         }
         let cutoff_ms = now_unix_ms().saturating_sub(BODY_RETENTION_FLOOR_MS);
         let batch_limit = i64::try_from(batch_limit).unwrap_or(i64::MAX);
+        // Keep normal transactions no smaller than one default-size body. The
+        // first eligible row is always selected even when it exceeds this soft
+        // cap, so a configured oversized body cannot be stranded forever.
+        let byte_budget = byte_budget.max(DEFAULT_MAX_BODY_BYTES);
         with_write_transaction(self, |transaction| {
             let Some(watermark) = send_log_settled_watermark_conn(transaction, peer_fp)? else {
                 return Ok(SendLogCompaction::default());
             };
-            let candidates = {
+            let available = {
                 let mut stmt = transaction.prepare_cached(
-                    "SELECT incarnation, seq, outcome_body, body_digest
+                    "SELECT incarnation, seq, LENGTH(outcome_body), body_digest
                      FROM send_log
                      WHERE peer_fp = ?1
                        AND peer_ledger_epoch = ?2
@@ -3007,7 +3033,7 @@ impl FedStore {
                      ORDER BY seq ASC
                      LIMIT ?5",
                 )?;
-                let candidates = stmt
+                let available = stmt
                     .query_map(
                         rusqlite::params![
                             peer_fp,
@@ -3020,16 +3046,28 @@ impl FedStore {
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, i64>(1)?,
-                                row.get::<_, Vec<u8>>(2)?,
+                                nonnegative_i64(row.get(2)?, "send-log outcome body length")?,
                                 row.get::<_, Option<Vec<u8>>>(3)?,
                             ))
                         },
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                candidates
+                available
             };
 
-            for (incarnation, seq, body, stored_digest) in &candidates {
+            let mut candidates = Vec::with_capacity(available.len());
+            let mut prefix_bytes = 0_u64;
+            for candidate in available {
+                let next_bytes =
+                    checked_u64_add(prefix_bytes, candidate.2, "send-log compaction batch bytes")?;
+                if !candidates.is_empty() && next_bytes > byte_budget {
+                    break;
+                }
+                prefix_bytes = next_bytes;
+                candidates.push(candidate);
+            }
+
+            for (incarnation, seq, body_len, stored_digest) in &candidates {
                 let digest = match stored_digest {
                     Some(digest) if digest.len() == 32 => digest.clone(),
                     Some(_) => {
@@ -3037,7 +3075,28 @@ impl FedStore {
                             "recorded body has a non-32-byte body_digest before compaction",
                         ));
                     }
-                    None => send_log_body_digest(body).to_vec(),
+                    None => {
+                        // Only migrated rows can lack the digest recorded by
+                        // send_log_settle. Materialize one such body at a time.
+                        #[cfg(test)]
+                        self.compaction_body_reads.fetch_add(1, Ordering::SeqCst);
+                        let body = transaction.query_row(
+                            "SELECT outcome_body FROM send_log
+                             WHERE incarnation = ?1 AND seq = ?2
+                               AND outcome_body IS NOT NULL",
+                            rusqlite::params![incarnation, seq],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )?;
+                        let materialized_len = u64::try_from(body.len()).map_err(|_| {
+                            counter_error("send-log materialized body length does not fit u64")
+                        })?;
+                        if materialized_len != *body_len {
+                            return Err(send_log_corruption(
+                                "send-log outcome body length changed during compaction",
+                            ));
+                        }
+                        send_log_body_digest(&body).to_vec()
+                    }
                 };
                 transaction.execute(
                     "UPDATE send_log
@@ -3049,8 +3108,8 @@ impl FedStore {
             let released_body_bytes =
                 candidates
                     .iter()
-                    .try_fold(0_u64, |total, (_, _, body, _)| {
-                        checked_u64_add(total, body.len() as u64, "send-log compacted body bytes")
+                    .try_fold(0_u64, |total, (_, _, body_len, _)| {
+                        checked_u64_add(total, *body_len, "send-log compacted body bytes")
                     })?;
             Ok(SendLogCompaction {
                 rows: candidates.len(),
@@ -8280,6 +8339,155 @@ mod tests {
             recent_row.outcome_body.as_deref(),
             Some(&b"recent-body"[..])
         );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn send_log_compaction_reads_only_legacy_bodies_and_accounts_metadata_lengths() {
+        let dir = temp_dir("send-log-compaction-metadata-only");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effects = [1_u64, 2, 3].map(|seq| intent_effect(&store, seq));
+        let bodies = [
+            vec![0x11; 4 * 1024 * 1024],
+            vec![0x22; 4 * 1024 * 1024],
+            b"legacy-body".to_vec(),
+        ];
+        let expected_bytes = bodies.iter().map(Vec::len).sum::<usize>() as u64;
+        let legacy_digest = send_log_body_digest(&bodies[2]);
+        for (effect, body) in effects.iter().zip(&bodies) {
+            store.send_log_settle(effect, "response", body).unwrap();
+            store
+                .age_send_log_settlement_for_test(effect, BODY_RETENTION_FLOOR_MS + 1)
+                .unwrap();
+        }
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE send_log SET body_digest = NULL
+                     WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![effects[2].incarnation, effects[2].seq as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(bodies);
+
+        let compacted = store
+            .send_log_compact_with_byte_budget(
+                "peer-digest",
+                "peer-epoch",
+                effects.len(),
+                expected_bytes,
+            )
+            .unwrap();
+        assert_eq!(compacted.rows, effects.len());
+        assert_eq!(compacted.released_body_bytes, expected_bytes);
+        assert_eq!(
+            store.compaction_body_reads.load(Ordering::SeqCst),
+            1,
+            "valid stored digests must avoid BLOB reads; only the legacy NULL digest is fetched"
+        );
+        for effect in &effects {
+            let row = store.send_log_get(effect).unwrap().unwrap();
+            assert!(row.body_compacted);
+            assert!(row.outcome_body.is_none());
+            assert_eq!(row.body_digest.as_ref().map(Vec::len), Some(32));
+        }
+        assert_eq!(
+            store
+                .send_log_get(&effects[2])
+                .unwrap()
+                .unwrap()
+                .body_digest,
+            Some(legacy_digest.to_vec())
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn send_log_compaction_oversized_first_row_makes_forward_progress() {
+        let dir = temp_dir("send-log-compaction-forward-progress");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let oversized = intent_effect(&store, 1);
+        let tail = intent_effect(&store, 2);
+        let oversized_len = DEFAULT_MAX_BODY_BYTES as usize + 1;
+        let oversized_body = vec![0x33; oversized_len];
+        store
+            .send_log_settle(&oversized, "response", &oversized_body)
+            .unwrap();
+        store.send_log_settle(&tail, "response", b"tail").unwrap();
+        for effect in [&oversized, &tail] {
+            store
+                .age_send_log_settlement_for_test(effect, BODY_RETENTION_FLOOR_MS + 1)
+                .unwrap();
+        }
+        drop(oversized_body);
+
+        let first = store
+            .send_log_compact_with_byte_budget("peer-digest", "peer-epoch", 8, 1)
+            .unwrap();
+        assert_eq!(first.rows, 1);
+        assert_eq!(first.released_body_bytes, oversized_len as u64);
+        assert!(
+            store
+                .send_log_get(&oversized)
+                .unwrap()
+                .unwrap()
+                .body_compacted
+        );
+        assert!(store
+            .send_log_get(&tail)
+            .unwrap()
+            .unwrap()
+            .outcome_body
+            .is_some());
+
+        let second = store
+            .send_log_compact_with_byte_budget("peer-digest", "peer-epoch", 8, 1)
+            .unwrap();
+        assert_eq!(second.rows, 1);
+        assert_eq!(second.released_body_bytes, 4);
+        assert_eq!(store.compaction_body_reads.load(Ordering::SeqCst), 0);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn send_log_compaction_rejects_non_32_byte_digest_without_nulling_body() {
+        let dir = temp_dir("send-log-compaction-invalid-digest");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = intent_effect(&store, 1);
+        store
+            .send_log_settle(&effect, "response", b"still-needed")
+            .unwrap();
+        store
+            .age_send_log_settlement_for_test(&effect, BODY_RETENTION_FLOOR_MS + 1)
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE send_log SET body_digest = x'010203'
+                     WHERE incarnation = ?1 AND seq = ?2",
+                    rusqlite::params![effect.incarnation, effect.seq as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let error = store
+            .send_log_compact("peer-digest", "peer-epoch", 8)
+            .expect_err("invalid non-NULL digest must abort compaction");
+        assert!(error
+            .to_string()
+            .contains("recorded body has a non-32-byte body_digest before compaction"));
+        let row = store.send_log_get(&effect).unwrap().unwrap();
+        assert!(!row.body_compacted);
+        assert_eq!(row.outcome_body.as_deref(), Some(&b"still-needed"[..]));
+        assert_eq!(store.compaction_body_reads.load(Ordering::SeqCst), 0);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
