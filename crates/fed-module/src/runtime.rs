@@ -16727,6 +16727,94 @@ mod tests {
         event_harness.cleanup();
     }
 
+    #[tokio::test]
+    async fn quiescence_pass_skips_fresh_body_write_but_compacts_when_age_eligible() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let epoch = harness.negotiated.peer_ledger_epoch.clone();
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 90_003,
+        };
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                &epoch,
+                &effect,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", b"fresh-body")
+            .unwrap();
+
+        let generation = harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session_generation;
+        let guard_id = {
+            let mut state = harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            PeerAdmission::mint_guard_locked(&mut state, generation, None, Some(epoch)).unwrap()
+        };
+        let mut guard = MutationGuard {
+            authority: Arc::clone(&harness.admission),
+            id: guard_id,
+        };
+        guard.commit_failed();
+
+        let fresh_commits = harness.store.durable_transaction_commit_count();
+        assert!(
+            !run_origin_compaction_pass(&harness.store, &harness.peer_fp, &harness.admission).await
+        );
+        assert_eq!(
+            harness.store.durable_transaction_commit_count(),
+            fresh_commits,
+            "a quiescence wake must not open a write transaction for a fresh body"
+        );
+        assert!(
+            !harness
+                .store
+                .send_log_get(&effect)
+                .unwrap()
+                .unwrap()
+                .body_compacted
+        );
+
+        harness
+            .store
+            .age_send_log_settlement_for_test(&effect, crate::store::BODY_RETENTION_FLOOR_MS + 1)
+            .unwrap();
+        let eligible_commits = harness.store.durable_transaction_commit_count();
+        assert!(
+            run_origin_compaction_pass(&harness.store, &harness.peer_fp, &harness.admission).await
+        );
+        assert_eq!(
+            harness.store.durable_transaction_commit_count(),
+            eligible_commits + 1,
+            "an age-eligible body must still be compacted in one write transaction"
+        );
+        assert!(
+            harness
+                .store
+                .send_log_get(&effect)
+                .unwrap()
+                .unwrap()
+                .body_compacted
+        );
+
+        drop(guard);
+        harness.cleanup();
+    }
+
     #[test]
     fn null_epoch_guard_matches_every_epoch_check() {
         // Fail-closed: unstamped guards participate in every epoch quiescence scan.

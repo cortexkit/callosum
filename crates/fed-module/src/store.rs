@@ -3024,11 +3024,12 @@ impl FedStore {
             .with_conn(|conn| send_log_settled_watermark_conn(conn, peer_fp))
     }
 
-    /// Epochs with retained recorded bodies for one origin peer.
+    /// Epochs with age-eligible retained bodies for one origin peer.
     ///
     /// Rows without an epoch are deliberately skipped: no epoch-scoped fence can
     /// prove their retained bodies are safe to reclaim.
     pub fn send_log_compaction_epochs(&self, peer_fp: &str) -> Result<Vec<String>, StoreError> {
+        let cutoff_ms = now_unix_ms().saturating_sub(BODY_RETENTION_FLOOR_MS);
         self.store.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT DISTINCT peer_ledger_epoch FROM send_log
@@ -3037,10 +3038,14 @@ impl FedStore {
                    AND body_compacted = 0
                    AND outcome_body IS NOT NULL
                    AND peer_ledger_epoch IS NOT NULL
+                   AND settled_ms IS NOT NULL
+                   AND settled_ms <= ?2
                  ORDER BY peer_ledger_epoch ASC",
             )?;
             let epochs = stmt
-                .query_map(rusqlite::params![peer_fp], |row| row.get(0))?
+                .query_map(rusqlite::params![peer_fp, cutoff_ms as i64], |row| {
+                    row.get(0)
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(epochs)
         })
@@ -8283,15 +8288,17 @@ mod tests {
                 let mut statement = conn.prepare(
                     "EXPLAIN QUERY PLAN
                      SELECT DISTINCT peer_ledger_epoch FROM send_log
-                      WHERE peer_fp = ?1
-                        AND state = 'recorded'
-                        AND body_compacted = 0
-                        AND outcome_body IS NOT NULL
-                        AND peer_ledger_epoch IS NOT NULL
-                      ORDER BY peer_ledger_epoch ASC",
+                       WHERE peer_fp = ?1
+                         AND state = 'recorded'
+                         AND body_compacted = 0
+                         AND outcome_body IS NOT NULL
+                         AND peer_ledger_epoch IS NOT NULL
+                         AND settled_ms IS NOT NULL
+                         AND settled_ms <= ?2
+                       ORDER BY peer_ledger_epoch ASC",
                 )?;
                 let plans = statement
-                    .query_map(rusqlite::params!["peer-plan"], |row| {
+                    .query_map(rusqlite::params!["peer-plan", 0_i64], |row| {
                         row.get::<_, String>(3)
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
