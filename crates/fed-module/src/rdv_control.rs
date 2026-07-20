@@ -365,6 +365,7 @@ enum ControlError {
     AccountKeyMismatch,
     TombstoneNotDurable,
     RegistrySnapshotNotDurable,
+    RegistryDeltaNotDurable,
     SequenceViolation,
     ResyncRequired,
 }
@@ -385,6 +386,10 @@ impl fmt::Display for ControlError {
             Self::RegistrySnapshotNotDurable => write!(
                 f,
                 "authoritative registry snapshot application failed; reconnecting for replay"
+            ),
+            Self::RegistryDeltaNotDurable => write!(
+                f,
+                "authoritative registry delta application failed; reconnecting for replay"
             ),
             Self::SequenceViolation => {
                 write!(f, "rendezvous server sequence requires a fresh barrier")
@@ -1019,9 +1024,16 @@ where
     );
     match persistence {
         RegistryRowPersistence::PerRow => {
-            runtime
+            if let Err(error) = runtime
                 .apply_registry_row(&row, authoritative_server_seq)
                 .await
+            {
+                log::warn!(
+                    "could not persist authoritative rendezvous delta for {}: {error}",
+                    pubkey.fingerprint()
+                );
+                return Err(ControlError::RegistryDeltaNotDurable);
+            }
         }
         RegistryRowPersistence::SnapshotCommitted => runtime.notify_registry_row(&row).await,
     }
@@ -1648,7 +1660,8 @@ mod tests {
         let peer = DeviceKeypair::generate().unwrap().public();
         runtime
             .apply_registry_row(&registry_row(peer, vec![]), 0)
-            .await;
+            .await
+            .unwrap();
         let offered = registry_candidate(CandidateKind::Public, Some("203.0.113.8:7841"), 2);
         let self_candidates = refreshed_self_candidates(7);
         let mut state = SessionState::new();
@@ -1686,7 +1699,8 @@ mod tests {
         let peer = DeviceKeypair::generate().unwrap().public();
         runtime
             .apply_registry_row(&registry_row(peer, vec![]), 0)
-            .await;
+            .await
+            .unwrap();
         rdv_cli_upsert_pairing_window(
             &root.join("store.db"),
             &peer.to_hex(),
@@ -1766,7 +1780,8 @@ mod tests {
         let peer = DeviceKeypair::generate().unwrap().public();
         runtime
             .apply_registry_row(&registry_row(peer, vec![]), 0)
-            .await;
+            .await
+            .unwrap();
         shared
             .store
             .rdv_upsert_pairing_window(&peer.to_hex(), unix_now_ms())
@@ -2234,6 +2249,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_authoritative_delta_forces_reconnect_and_snapshot_replay() {
+        let (root, shared, runtime) = test_runtime("failed-delta-replay");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [14; 32]);
+        let peer = loop {
+            let candidate = DeviceKeypair::generate().unwrap().public();
+            if lower_pubkey_initiates(shared.keypair.public(), candidate) {
+                break candidate;
+            }
+        };
+        let candidates = vec![registry_candidate(
+            CandidateKind::Public,
+            Some("203.0.113.12:7841"),
+            1,
+        )];
+        let row = registry_row(peer, candidates.clone());
+        let mut failed_state = SessionState::new();
+        let mut failed_sink = RecordingSink::default();
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut failed_state,
+            &mut failed_sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: Vec::new(),
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        shared
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::RdvApplyAuthoritativeRow);
+
+        let error = deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut failed_state,
+            &mut failed_sink,
+            serde_json::to_value(SignedPayload::RegistryDelta(RegistryDelta {
+                server_seq: DecimalString::from(2),
+                device: row.clone(),
+                change: RegistryChange::Updated,
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("a failed authoritative delta must terminate the control session");
+        assert!(matches!(error, ControlError::RegistryDeltaNotDurable));
+        assert_eq!(failed_state.server_cursor.expected_next, Some(3));
+        assert_eq!(
+            runtime.peer_count(),
+            0,
+            "an uncommitted row must not publish"
+        );
+        assert!(
+            shared.store.rdv_candidates(peer).unwrap().is_empty(),
+            "an uncommitted row must not replace durable candidates"
+        );
+        assert!(
+            shared.store.rdv_supersession_for(peer).unwrap().is_none(),
+            "an uncommitted row must not advance the supersession watermark"
+        );
+        assert!(
+            failed_sink.sent.is_empty(),
+            "an uncommitted row must not send connect_request"
+        );
+
+        let mut replay_state = SessionState::new();
+        let mut replay_sink = RecordingSink::default();
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut replay_state,
+            &mut replay_sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![row],
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("a fresh control session must apply the replayed row");
+        assert_eq!(runtime.peer_count(), 1);
+        assert_eq!(shared.store.rdv_candidates(peer).unwrap(), candidates);
+        assert_eq!(
+            shared
+                .store
+                .rdv_supersession_for(peer)
+                .unwrap()
+                .unwrap()
+                .superseded_through_generation,
+            2
+        );
+        assert_eq!(replay_state.server_cursor.expected_next, Some(2));
+        assert_eq!(
+            replay_sink.sent.len(),
+            1,
+            "replay may now request a connection"
+        );
+        let bytes = message_bytes(replay_sink.sent.pop().unwrap()).unwrap();
+        assert!(matches!(
+            parse_client_message(&bytes).unwrap(),
+            ClientMessage::ConnectRequest(_)
+        ));
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
     async fn snapshot_candidate_wake_observes_the_committed_bulk_state() {
         let (root, shared, runtime) = test_runtime("snapshot-wake-after-commit");
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [12; 32]);
@@ -2518,7 +2650,7 @@ mod tests {
             "a multi-peer authoritative snapshot must not open per-peer clear transactions"
         );
         let commits_before = shared.store.durable_transaction_commit_count();
-        runtime.apply_registry_row(&rows[0], 11).await;
+        runtime.apply_registry_row(&rows[0], 11).await.unwrap();
         assert_eq!(
             shared.store.durable_transaction_commit_count() - commits_before,
             1,
@@ -2609,7 +2741,7 @@ mod tests {
         row.enrollment_id = "new-enrollment".into();
         row.supersession_generation = Some(DecimalString::from(5));
         row.reenrolled_after_tombstone = true;
-        runtime.apply_registry_row(&row, 10).await;
+        runtime.apply_registry_row(&row, 10).await.unwrap();
         let pending = shared.store.roster_entry(peer).unwrap().unwrap();
         assert!(!pending.effective_verified());
         assert_eq!(
@@ -2627,7 +2759,10 @@ mod tests {
 
         let mut candidate_advance = row.clone();
         candidate_advance.supersession_generation = Some(DecimalString::from(6));
-        runtime.apply_registry_row(&candidate_advance, 11).await;
+        runtime
+            .apply_registry_row(&candidate_advance, 11)
+            .await
+            .unwrap();
         let same_lineage = shared.store.roster_entry(peer).unwrap().unwrap();
         assert!(
             same_lineage.effective_verified(),
@@ -2647,7 +2782,7 @@ mod tests {
         let mut second = row;
         second.enrollment_id = "second-enrollment".into();
         second.supersession_generation = Some(DecimalString::from(7));
-        runtime.apply_registry_row(&second, 11).await;
+        runtime.apply_registry_row(&second, 11).await.unwrap();
         let pending = shared.store.roster_entry(peer).unwrap().unwrap();
         assert_eq!(
             pending.reenrollment_enrollment_id.as_deref(),
