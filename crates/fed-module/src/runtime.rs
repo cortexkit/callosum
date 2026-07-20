@@ -38,7 +38,10 @@ use std::{
 
 use cortexkit_store::StoreError;
 use fed_core::{
-    catalog::{build_snapshot, translate_snapshot, RemoteModule, WireExecutionMode, WireOpKind},
+    catalog::{
+        build_snapshot_with_exposure, translate_snapshot, RemoteModule, WireExecutionMode,
+        WireOpKind,
+    },
     frame::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
     },
@@ -3110,6 +3113,26 @@ struct ProviderGeneration {
     force_cancel: CancellationToken,
 }
 
+/// The generation-bearing authority state handed to the forwarder.
+///
+/// The exposure value is kept as the optional org-grant projection rather than
+/// copying the static profile. `None` therefore retains the static fallback,
+/// while `Some([])` remains an explicit deny-all authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthoritySnapshot {
+    pub effective_verified: bool,
+    pub org_grant_exposure: Option<Vec<ExposeEntry>>,
+    pub session_generation: u64,
+    pub authority_generation: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ExposureProvenance {
+    Local,
+    OrgGrant,
+}
+
 struct PeerAdmissionState {
     tombstoned: bool,
     tombstone_token: CancellationToken,
@@ -3125,6 +3148,20 @@ struct PeerAdmissionState {
     gate_generation: u64,
     session: Option<AdmissionSession>,
     session_generation: u64,
+    /// Optional compiled org authority. `None` means the static profile is
+    /// still authoritative; `Some([])` is an explicit deny-all grant.
+    org_grant_exposure: Option<Vec<ExposeEntry>>,
+    #[allow(dead_code)]
+    exposure_provenance: ExposureProvenance,
+    /// An authority change prevents calls that captured the previous snapshot
+    /// from reaching dispatch. The generation value lets the final
+    /// authorization check detect that change.
+    authority_generation: u64,
+    /// Reserved for a future compare-and-swap operation that will safely update
+    /// in-memory exposure while reconciling it with the current org-grant
+    /// authority; it is currently unused.
+    #[allow(dead_code)]
+    exposure_generation: u64,
     demand_generation: u64,
     demand_capacity: Arc<Semaphore>,
     generations: BTreeMap<u64, GenerationObligations>,
@@ -3174,6 +3211,10 @@ impl PeerAdmission {
                 gate_generation: 0,
                 session: None,
                 session_generation: 0,
+                org_grant_exposure: None,
+                exposure_provenance: ExposureProvenance::Local,
+                authority_generation: 0,
+                exposure_generation: 0,
                 demand_generation: 0,
                 demand_capacity: Arc::new(Semaphore::new(1)),
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
@@ -3213,6 +3254,67 @@ impl PeerAdmission {
         authority
     }
 
+    fn checked_generation_increment(value: u64, counter: &'static str) -> Option<u64> {
+        value.checked_add(1).or_else(|| {
+            log::error!("{counter} exhausted; refusing the authority transition");
+            None
+        })
+    }
+
+    fn effective_verified_locked(state: &PeerAdmissionState) -> bool {
+        !state.membership_latched
+            && state
+                .roster_entry
+                .as_ref()
+                .is_some_and(RosterEntry::effective_verified)
+    }
+
+    pub(crate) fn authority_snapshot(&self) -> AuthoritySnapshot {
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        AuthoritySnapshot {
+            effective_verified: Self::effective_verified_locked(&state),
+            org_grant_exposure: state.org_grant_exposure.clone(),
+            session_generation: state
+                .session
+                .as_ref()
+                .map_or(state.session_generation, |session| session.generation),
+            authority_generation: state.authority_generation,
+        }
+    }
+
+    /// This setter only publishes the new capability authority. It updates the
+    /// authority atomically under the state lock and fails closed; reconciliation
+    /// and its serialized caller are implemented separately.
+    #[allow(dead_code)]
+    pub(crate) fn set_org_grant_exposure(
+        &self,
+        exposure: Option<Vec<ExposeEntry>>,
+        provenance: ExposureProvenance,
+    ) -> bool {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let changed =
+            state.org_grant_exposure != exposure || state.exposure_provenance != provenance;
+        if !changed {
+            return true;
+        }
+        let Some(next_generation) =
+            Self::checked_generation_increment(state.authority_generation, "authority_generation")
+        else {
+            Self::close_locked(&mut state, "authority generation exhausted");
+            let gate = state.gate.clone();
+            drop(state);
+            self.mirror_gate(&gate);
+            self.changed.notify_waiters();
+            return false;
+        };
+        state.org_grant_exposure = exposure;
+        state.exposure_provenance = provenance;
+        state.authority_generation = next_generation;
+        drop(state);
+        self.changed.notify_waiters();
+        true
+    }
+
     fn mirror_gate(&self, gate: &MutationGateState) {
         let Some((health, peer_name)) = self.health.as_ref() else {
             return;
@@ -3228,16 +3330,26 @@ impl PeerAdmission {
         handle: SessionHandle,
         negotiated: &NegotiatedSession,
         poisoned: bool,
-    ) -> Option<(u64, CancellationToken)> {
+    ) -> Option<(u64, u64, CancellationToken)> {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         if state.tombstoned || !Self::new_session_allowed_locked(&state, unix_now_ms()) {
             return None;
         }
+        let Some(next_session_generation) =
+            Self::checked_generation_increment(state.session_generation, "session_generation")
+        else {
+            Self::close_locked(&mut state, "session generation exhausted");
+            let gate = state.gate.clone();
+            drop(state);
+            self.mirror_gate(&gate);
+            self.changed.notify_waiters();
+            return None;
+        };
         if let Some(previous) = state.session.take() {
             previous.handle.fence();
             previous.fence.cancel();
         }
-        state.session_generation = state.session_generation.wrapping_add(1);
+        state.session_generation = next_session_generation;
         let generation = state.session_generation;
         state.org_transport_gate.start_generation(generation);
         state.gate_generation = state.gate_generation.wrapping_add(1);
@@ -3266,10 +3378,11 @@ impl PeerAdmission {
             "session recovery has not completed".to_string()
         });
         let gate = state.gate.clone();
+        let authority_generation = state.authority_generation;
         drop(state);
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
-        Some((generation, fence))
+        Some((generation, authority_generation, fence))
     }
 
     fn final_install(
@@ -3371,8 +3484,22 @@ impl PeerAdmission {
         self.changed.notify_waiters();
     }
 
-    fn publish_roster_entry(&self, entry: RosterEntry) {
+    fn publish_roster_entry(&self, entry: RosterEntry) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state.roster_entry.as_ref() != Some(&entry) {
+            let Some(next_generation) = Self::checked_generation_increment(
+                state.authority_generation,
+                "authority_generation",
+            ) else {
+                Self::close_locked(&mut state, "authority generation exhausted");
+                let gate = state.gate.clone();
+                drop(state);
+                self.mirror_gate(&gate);
+                self.changed.notify_waiters();
+                return false;
+            };
+            state.authority_generation = next_generation;
+        }
         state.roster_entry = Some(entry.clone());
         state
             .org_transport_gate
@@ -3383,13 +3510,28 @@ impl PeerAdmission {
         }
         drop(state);
         self.changed.notify_waiters();
+        true
     }
 
     /// Publish a downgrade before its durable write. The lock, gate, provider
     /// authority, and close signal all move together so no reader can admit a
     /// mutation after the downgrade becomes observable.
-    fn publish_roster_downgrade(&self, entry: RosterEntry) {
+    fn publish_roster_downgrade(&self, entry: RosterEntry) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if state.roster_entry.as_ref() != Some(&entry) {
+            let Some(next_generation) = Self::checked_generation_increment(
+                state.authority_generation,
+                "authority_generation",
+            ) else {
+                Self::close_locked(&mut state, "authority generation exhausted");
+                let gate = state.gate.clone();
+                drop(state);
+                self.mirror_gate(&gate);
+                self.changed.notify_waiters();
+                return false;
+            };
+            state.authority_generation = next_generation;
+        }
         let hard_fence = matches!(
             entry.provenance,
             Provenance::OrgGrant(OrgMembership::Tombstoned)
@@ -3415,15 +3557,54 @@ impl PeerAdmission {
         drop(state);
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
+        true
     }
 
     fn effective_verified(&self) -> bool {
         let state = self.state.lock().expect("peer admission lock poisoned");
-        !state.membership_latched
-            && state
-                .roster_entry
-                .as_ref()
-                .is_some_and(RosterEntry::effective_verified)
+        Self::effective_verified_locked(&state)
+    }
+
+    /// Recheck every authorization predicate at the dispatch linearization
+    /// point. The lock is held while the current trust and capability state are
+    /// read and while the call is marked running, so a concurrent withdrawal
+    /// cannot slip between validation and execution.
+    pub(crate) fn final_start(
+        self: &Arc<Self>,
+        peer: &Peer,
+        surface: CallSurfaceKind,
+        module: &str,
+        name: &str,
+        snapshot: &AuthoritySnapshot,
+    ) -> Option<InboundDispatchGuard> {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let session_valid = state.session.as_ref().is_some_and(|session| {
+            session.generation == snapshot.session_generation && !session.fence.is_cancelled()
+        });
+        if state.tombstoned
+            || state.membership_latched
+            || state.tombstone_token.is_cancelled()
+            || !session_valid
+            || state.authority_generation != snapshot.authority_generation
+            || !Self::effective_verified_locked(&state)
+        {
+            return None;
+        }
+        let exposed = match surface {
+            CallSurfaceKind::Tool => {
+                peer.exposes_tool(module, name, true, state.org_grant_exposure.as_deref())
+            }
+            CallSurfaceKind::Management => {
+                peer.exposes_operation(module, name, true, state.org_grant_exposure.as_deref())
+            }
+        };
+        if !exposed {
+            return None;
+        }
+        state.inbound_dispatches = state.inbound_dispatches.checked_add(1)?;
+        Some(InboundDispatchGuard {
+            authority: Arc::downgrade(self),
+        })
     }
 
     fn roster_entry(&self) -> Option<RosterEntry> {
@@ -4153,10 +4334,21 @@ impl PeerAdmission {
         }
     }
 
-    fn inbound_permit(self: &Arc<Self>, generation: u64) -> Option<InboundAdmissionPermit> {
+    fn inbound_permit(
+        self: &Arc<Self>,
+        generation: u64,
+        authority_generation: u64,
+    ) -> Option<InboundAdmissionPermit> {
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
-        (!state.tombstoned
+        let snapshot = AuthoritySnapshot {
+            effective_verified: Self::effective_verified_locked(&state),
+            org_grant_exposure: state.org_grant_exposure.clone(),
+            session_generation: session.generation,
+            authority_generation: state.authority_generation,
+        };
+        (state.authority_generation == authority_generation
+            && !state.tombstoned
             && !state.membership_latched
             && session.generation == generation
             && !session.fence.is_cancelled()
@@ -4164,6 +4356,7 @@ impl PeerAdmission {
         .then(|| InboundAdmissionPermit {
             authority: Arc::downgrade(self),
             generation,
+            snapshot,
         })
     }
 
@@ -4442,9 +4635,10 @@ enum MutationAdmissionError {
 struct InboundAdmissionPermit {
     authority: Weak<PeerAdmission>,
     generation: u64,
+    snapshot: AuthoritySnapshot,
 }
 
-struct InboundDispatchGuard {
+pub(crate) struct InboundDispatchGuard {
     authority: Weak<PeerAdmission>,
 }
 
@@ -4455,16 +4649,19 @@ impl InboundAdmissionPermit {
             .state
             .lock()
             .expect("peer admission lock poisoned");
-        let admitted = !state.tombstoned
+        let admitted = state.authority_generation == self.snapshot.authority_generation
+            && !state.tombstoned
             && !state.membership_latched
             && state.session.as_ref().is_some_and(|session| {
-                session.generation == self.generation && !session.fence.is_cancelled()
+                session.generation == self.generation
+                    && session.generation == self.snapshot.session_generation
+                    && !session.fence.is_cancelled()
             })
             && !state.tombstone_token.is_cancelled();
         if !admitted {
             return None;
         }
-        state.inbound_dispatches += 1;
+        state.inbound_dispatches = state.inbound_dispatches.checked_add(1)?;
         Some(InboundDispatchGuard {
             authority: Arc::downgrade(&authority),
         })
@@ -6282,10 +6479,10 @@ impl ConnectionManager {
             &peer.name,
             poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
         );
-        let Some((admission_generation, session_fence)) =
-            self.link
-                .admission
-                .bind_session(handle.clone(), &negotiated, poisoned)
+        let Some((admission_generation, authority_generation, session_fence)) = self
+            .link
+            .admission
+            .bind_session(handle.clone(), &negotiated, poisoned)
         else {
             driver_task.abort();
             return None;
@@ -6326,6 +6523,7 @@ impl ConnectionManager {
             link: Arc::clone(&self.link),
             startup_barrier,
             admission_generation,
+            authority_generation,
             session_fence,
             tombstone_token: self.link.admission.tombstone_token(),
             membership_token: self.link.admission.membership_token(),
@@ -6917,6 +7115,7 @@ struct PeerSession {
     link: Arc<PeerLink>,
     startup_barrier: Option<StartupBarrier>,
     admission_generation: u64,
+    authority_generation: u64,
     session_fence: CancellationToken,
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
@@ -7122,7 +7321,7 @@ impl PeerSession {
             Arc::clone(&reachability),
         ));
         let admission = self.serving_admission(Arc::clone(&reachability));
-        let forwarder = Arc::new(Forwarder::with_execution_budget(
+        let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
             dispatch,
             admission,
             Arc::clone(&self.shared.store),
@@ -7131,6 +7330,7 @@ impl PeerSession {
             Duration::from_millis(peer.ledger_dispatch_max_ms),
             self.negotiated.peer_supports_effects(),
             self.negotiated.peer_max_body_bytes,
+            Some(Arc::clone(&self.link.admission)),
             fwd_out_tx,
         ));
 
@@ -7388,7 +7588,7 @@ impl PeerSession {
                 let admitted = self
                     .link
                     .admission
-                    .inbound_permit(self.admission_generation)
+                    .inbound_permit(self.admission_generation, self.authority_generation)
                     .and_then(|permit| permit.admit_dispatch());
                 let Some(_admission_guard) = admitted else {
                     return Some(CloseReason::LocalBye {
@@ -7459,10 +7659,12 @@ impl PeerSession {
             return;
         }
 
-        let body_value = build_snapshot(
+        let authority = self.link.admission.authority_snapshot();
+        let body_value = build_snapshot_with_exposure(
             &local.modules,
             self.peer(),
-            self.link.admission.effective_verified(),
+            authority.effective_verified,
+            authority.org_grant_exposure.as_deref(),
             self.negotiated.peer_supports_mgmt(),
         );
         let body = serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
@@ -7551,7 +7753,7 @@ impl PeerSession {
                 let Some(permit) = self
                     .link
                     .admission
-                    .inbound_permit(self.admission_generation)
+                    .inbound_permit(self.admission_generation, self.authority_generation)
                 else {
                     if self.link.admission.membership_refused() {
                         self.refuse_inbound_call(
@@ -7587,6 +7789,7 @@ impl PeerSession {
                         retention.note_watermark(watermark);
                     }
                 }
+                let authority_snapshot = permit.snapshot.clone();
                 forwarder
                     .on_call(
                         self.peer(),
@@ -7597,7 +7800,7 @@ impl PeerSession {
                             mutating,
                             confirmed_watermark,
                             peer_mgmt_v1: self.negotiated.peer_supports_mgmt(),
-                            effective_verified: self.link.admission.effective_verified(),
+                            authority_snapshot,
                             deadline_ms,
                             body: frame.body,
                         },
@@ -9763,7 +9966,7 @@ mod tests {
         });
         entered_rx.await.unwrap();
 
-        let (replacement_generation, _) = first
+        let (replacement_generation, _, _) = first
             .admission
             .bind_session(second.handle.clone(), &second.negotiated, false)
             .expect("replacement session binds through admission activation");
@@ -9827,7 +10030,7 @@ mod tests {
         assert!(guard.commit_succeeded());
         let token = guard.transmit_token().unwrap();
 
-        let (replacement_generation, _) = first
+        let (replacement_generation, _, _) = first
             .admission
             .bind_session(second.handle.clone(), &second.negotiated, false)
             .expect("replacement session binds through admission activation");
@@ -9910,15 +10113,17 @@ mod tests {
     #[tokio::test]
     async fn tombstone_revokes_existing_and_future_inbound_permits() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let generation = harness
-            .admission
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .session_generation;
+        let (generation, authority_generation) = {
+            let state = harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            (state.session_generation, state.authority_generation)
+        };
         let permit = harness
             .admission
-            .inbound_permit(generation)
+            .inbound_permit(generation, authority_generation)
             .expect("active session admits inbound calls");
 
         // Publication between permit mint and dispatch must win the authority linearization.
@@ -9928,7 +10133,10 @@ mod tests {
             *dispatch_count.lock().unwrap() += 1;
         }
         assert_eq!(*dispatch_count.lock().unwrap(), 0);
-        assert!(harness.admission.inbound_permit(generation).is_none());
+        assert!(harness
+            .admission
+            .inbound_permit(generation, authority_generation)
+            .is_none());
         harness.cleanup();
     }
 
@@ -10111,7 +10319,7 @@ mod tests {
                 DEFAULT_MAX_BODY_BYTES,
             );
             admission.reconstruct_origin_send_log_capacity(&store, &peer_fp);
-            let (generation, _) = admission
+            let (generation, _, _) = admission
                 .bind_session(handle.clone(), &origin_negotiated, false)
                 .expect("test peer is not tombstoned");
             let execution_budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
@@ -10244,6 +10452,7 @@ mod tests {
                 link,
                 startup_barrier,
                 admission_generation: generation,
+                authority_generation: self.admission.authority_snapshot().authority_generation,
                 session_fence: fence,
                 tombstone_token: self.admission.tombstone_token(),
                 membership_token: self.admission.membership_token(),
@@ -10558,7 +10767,12 @@ mod tests {
             mutating: None,
             confirmed_watermark: None,
             peer_mgmt_v1: false,
-            effective_verified: true,
+            authority_snapshot: AuthoritySnapshot {
+                effective_verified: true,
+                org_grant_exposure: None,
+                session_generation: 1,
+                authority_generation: 0,
+            },
             deadline_ms: 5_000,
             body: br#"{"name":"mutate","arguments":{}}"#.to_vec(),
         }
@@ -16275,6 +16489,250 @@ mod tests {
             PeerAdmission::mint_guard_locked(&mut state, 1, None, Some("epoch".into())).is_ok(),
             "a zero-row post-drain pass clears the latch below recovery"
         );
+    }
+
+    #[test]
+    fn authority_generation_changes_only_when_exposure_authority_changes() {
+        let admission = PeerAdmission::new();
+        let initial = admission.authority_snapshot();
+        assert_eq!(initial.authority_generation, 0);
+        let exposure = vec![ExposeEntry::Tool {
+            module: "org-only".to_string(),
+            tool: "read".to_string(),
+        }];
+        assert!(
+            admission.set_org_grant_exposure(Some(exposure.clone()), ExposureProvenance::OrgGrant,)
+        );
+        let changed = admission.authority_snapshot();
+        assert_eq!(changed.authority_generation, 1);
+        assert_eq!(changed.org_grant_exposure, Some(exposure.clone()));
+        assert!(admission.set_org_grant_exposure(Some(exposure), ExposureProvenance::OrgGrant,));
+        assert_eq!(admission.authority_snapshot().authority_generation, 1);
+        assert!(admission.set_org_grant_exposure(None, ExposureProvenance::Local));
+        assert_eq!(admission.authority_snapshot().authority_generation, 2);
+    }
+
+    #[test]
+    fn checked_generation_increment_refuses_the_terminal_value() {
+        assert_eq!(
+            PeerAdmission::checked_generation_increment(u64::MAX, "test_generation"),
+            None
+        );
+        assert_eq!(
+            PeerAdmission::checked_generation_increment(u64::MAX - 1, "test_generation"),
+            Some(u64::MAX)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_generation_overflow_fences_the_peer_instead_of_wrapping() {
+        let harness = Harness::new(&[]).await;
+        {
+            let mut state = harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            state.session_generation = u64::MAX;
+        }
+        assert!(harness
+            .admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .is_none());
+        assert!(
+            harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned")
+                .session
+                .as_ref()
+                .is_some_and(|session| session.fence.is_cancelled()),
+            "a terminal session generation must fence the current session"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn final_start_rechecks_current_exposure_and_allows_running_calls_to_finish() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let snapshot = harness.admission.authority_snapshot();
+        let running = harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Tool,
+                "remote",
+                "mutate",
+                &snapshot,
+            )
+            .expect("the exposed call starts under the original authority");
+
+        assert!(harness
+            .admission
+            .set_org_grant_exposure(Some(Vec::new()), ExposureProvenance::OrgGrant));
+        assert!(
+            harness
+                .admission
+                .final_start(
+                    session.peer(),
+                    CallSurfaceKind::Tool,
+                    "remote",
+                    "mutate",
+                    &snapshot,
+                )
+                .is_none(),
+            "a call authorized before withdrawal must fail the final-start fence"
+        );
+        assert_eq!(
+            harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned")
+                .inbound_dispatches,
+            1,
+            "the already-running call remains admitted"
+        );
+        drop(running);
+        assert_eq!(
+            harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned")
+                .inbound_dispatches,
+            0
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn final_start_full_conjunction_rejects_current_capability_with_matching_generation() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let snapshot = harness.admission.authority_snapshot();
+        {
+            let mut state = harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            // This models the fail-closed in-memory narrowing window. The
+            // capability changes before its generation is published, so the
+            // membership check must not be the only final-start predicate.
+            state.org_grant_exposure = Some(Vec::new());
+            assert_eq!(state.authority_generation, snapshot.authority_generation);
+        }
+        assert!(
+            harness
+                .admission
+                .final_start(
+                    session.peer(),
+                    CallSurfaceKind::Tool,
+                    "remote",
+                    "mutate",
+                    &snapshot,
+                )
+                .is_none(),
+            "final-start must re-read capability membership, not reuse the captured snapshot"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn inbound_permit_fences_a_stale_authority_generation() {
+        let harness = Harness::new(&[]).await;
+        let snapshot = harness.admission.authority_snapshot();
+        let permit = harness
+            .admission
+            .inbound_permit(snapshot.session_generation, snapshot.authority_generation)
+            .expect("the original authority admits the call");
+        assert!(harness
+            .admission
+            .set_org_grant_exposure(Some(Vec::new()), ExposureProvenance::OrgGrant));
+        assert!(
+            permit.admit_dispatch().is_none(),
+            "the early dispatch permit must reject a stale authority generation"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn org_grant_only_module_is_admitted_by_the_production_forwarder() {
+        let harness = Harness::new(&[]).await;
+        let own_key = DeviceKeypair::generate().expect("test key generation");
+        let peer_profile = Profile::parse(
+            &format!(
+                r#"{{
+                    "device_key_path": "/tmp/fed-test.key",
+                    "peers": [{{
+                        "name": "org-only-peer",
+                        "public_key_hex": "{}",
+                        "expose": [],
+                        "bind_identity": {{"project_root":".","harness":"h","session":"s"}}
+                    }}]
+                }}"#,
+                harness.peer_public.to_hex()
+            ),
+            own_key.public(),
+        )
+        .expect("org-only peer profile parses");
+        let peer = peer_profile
+            .peers
+            .into_iter()
+            .next()
+            .expect("profile contains one peer");
+        let exposure = vec![ExposeEntry::Tool {
+            module: "org-only".to_string(),
+            tool: "read".to_string(),
+        }];
+        assert!(harness
+            .admission
+            .set_org_grant_exposure(Some(exposure), ExposureProvenance::OrgGrant,));
+        let dispatch = Arc::new(CountingPureDispatch {
+            calls: AtomicUsize::new(0),
+        });
+        let (out, mut incoming) = mpsc::channel(2);
+        let forwarder = Forwarder::with_execution_budget_and_authority(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            ExecutionBudget::new(1),
+            Duration::from_secs(30),
+            false,
+            u64::MAX,
+            Some(Arc::clone(&harness.admission)),
+            out,
+        );
+        forwarder
+            .on_call(
+                &peer,
+                InboundCall {
+                    effect: EffectRef {
+                        incarnation: INC_B.to_string(),
+                        seq: 91_001,
+                    },
+                    module: "org-only".to_string(),
+                    surface: CallSurface::Tool,
+                    mutating: None,
+                    confirmed_watermark: None,
+                    peer_mgmt_v1: false,
+                    authority_snapshot: harness.admission.authority_snapshot(),
+                    deadline_ms: 5_000,
+                    body: br#"{"name":"read","arguments":{}}"#.to_vec(),
+                },
+            )
+            .await;
+        assert_eq!(
+            incoming.recv().await.expect("forwarder response").kind,
+            "response"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        forwarder.shutdown();
+        harness.cleanup();
     }
 
     #[tokio::test]
