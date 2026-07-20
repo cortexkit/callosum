@@ -16419,9 +16419,24 @@ mod tests {
             outbound: Arc::clone(&harness.outbound),
         };
         assert_eq!(owner.effects(), vec![effect.clone()]);
+        assert_eq!(
+            harness
+                .store
+                .send_log_compaction_epochs(&harness.peer_fp)
+                .unwrap(),
+            vec![epoch.clone()]
+        );
         assert!(
             !run_origin_compaction_pass(&harness.store, &harness.peer_fp, &harness.admission).await,
             "a retained owner makes its epoch non-quiescent"
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_compaction_epochs(&harness.peer_fp)
+                .unwrap(),
+            vec![epoch.clone()],
+            "a fenced pass must not cursor past an epoch that needs retry"
         );
         assert!(
             !harness
