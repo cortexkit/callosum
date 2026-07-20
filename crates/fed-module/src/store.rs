@@ -17,7 +17,12 @@
 //! - **serving dedup ledger** (fed-wire §8.8): per-origin metadata plus one
 //!   durable row per admitted mutating effect on the serving side.
 
-use std::{collections::BTreeSet, fmt, path::Path, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+    sync::Mutex,
+};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -485,6 +490,11 @@ pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Resu
         "CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
             peer_pubkey_hex TEXT PRIMARY KEY,
             expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
+        );
+        CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            expected_enrollment_id TEXT NULL,
+            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0)
         )",
     )
     .map_err(|error| StoreError::Backend(format!("create pairing-window table: {error}")))?;
@@ -493,7 +503,253 @@ pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Resu
         rusqlite::params![peer_pubkey_hex],
     )
     .map_err(|error| StoreError::Backend(format!("delete fed pairing window: {error}")))?;
+    conn.execute(
+        "DELETE FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![peer_pubkey_hex],
+    )
+    .map_err(|error| StoreError::Backend(format!("delete pairing ceremony: {error}")))?;
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdvPairingCeremony {
+    pub expected_enrollment_id: Option<String>,
+    pub expected_roster_version: u64,
+}
+
+/// Pin the authoritative enrollment and roster version when a pairing window
+/// opens. The confirmation command later consumes this exact ceremony snapshot.
+pub fn rdv_cli_begin_pairing_ceremony(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    expires_at_ms: u64,
+) -> Result<(), StoreError> {
+    let expires_at_ms = i64::try_from(expires_at_ms)
+        .map_err(|_| StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into()))?;
+    let mut conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS roster (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            provenance TEXT NOT NULL,
+            roster_version INTEGER NOT NULL,
+            device_epoch INTEGER NOT NULL,
+            org TEXT NULL,
+            account TEXT NULL,
+            membership_epoch INTEGER NULL,
+            grant_ref TEXT NULL,
+            session_assertion_anchor_ms INTEGER NULL,
+            reenrollment_enrollment_id TEXT NULL,
+            resync_required INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS rdv_supersession (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            superseded_through_generation TEXT NOT NULL,
+            reenrollment_enrollment_id TEXT NOT NULL,
+            authoritative_server_seq TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
+        );
+        CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            expected_enrollment_id TEXT NULL,
+            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0)
+        )",
+    )
+    .map_err(|error| StoreError::Backend(format!("create pairing ceremony tables: {error}")))?;
+    let roster_version: Option<i64> = conn
+        .query_row(
+            "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| StoreError::Backend(format!("read ceremony roster version: {error}")))?;
+    let roster_version = roster_version
+        .map(|value| nonnegative_i64(value, "roster_version"))
+        .transpose()
+        .map_err(|error| StoreError::Backend(format!("read ceremony roster version: {error}")))?
+        .unwrap_or(0);
+    let expected_enrollment_id: Option<String> = conn
+        .query_row(
+            "SELECT reenrollment_enrollment_id FROM rdv_supersession
+             WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| StoreError::Backend(format!("read ceremony enrollment: {error}")))?;
+    let transaction = conn
+        .transaction()
+        .map_err(|error| StoreError::Backend(format!("begin pairing ceremony: {error}")))?;
+    transaction
+        .execute(
+            "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
+             VALUES (?1, ?2)
+             ON CONFLICT(peer_pubkey_hex) DO UPDATE SET expires_at_ms = excluded.expires_at_ms",
+            rusqlite::params![peer_pubkey_hex, expires_at_ms],
+        )
+        .map_err(|error| StoreError::Backend(format!("write fed pairing window: {error}")))?;
+    transaction
+        .execute(
+            "INSERT INTO rdv_pairing_ceremonies
+                 (peer_pubkey_hex, expected_enrollment_id, expected_roster_version)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                 expected_enrollment_id = excluded.expected_enrollment_id,
+                 expected_roster_version = excluded.expected_roster_version",
+            rusqlite::params![
+                peer_pubkey_hex,
+                expected_enrollment_id,
+                i64::try_from(roster_version).map_err(|_| StoreError::Backend(
+                    "roster_version exceeds SQLite INTEGER".to_string()
+                ))?,
+            ],
+        )
+        .map_err(|error| StoreError::Backend(format!("write pairing ceremony: {error}")))?;
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit pairing ceremony: {error}")))
+}
+
+pub fn rdv_cli_pairing_ceremony(
+    path: &Path,
+    peer_pubkey_hex: &str,
+) -> Result<Option<RdvPairingCeremony>, StoreError> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            expected_enrollment_id TEXT NULL,
+            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0)
+        )",
+    )
+    .map_err(|error| StoreError::Backend(format!("create pairing ceremony table: {error}")))?;
+    conn.query_row(
+        "SELECT expected_enrollment_id, expected_roster_version
+         FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![peer_pubkey_hex],
+        |row| {
+            Ok(RdvPairingCeremony {
+                expected_enrollment_id: row.get(0)?,
+                expected_roster_version: nonnegative_i64(row.get(1)?, "roster_version")?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| StoreError::Backend(format!("read pairing ceremony: {error}")))
+}
+
+/// Commit a re-enrollment pairing grant only if both ceremony coordinates still
+/// identify the same durable roster row. A zero-row update is a stale ceremony.
+pub fn roster_cli_compare_and_grant(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    expected_enrollment_id: &str,
+    expected_roster_version: u64,
+) -> Result<bool, StoreError> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS roster (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            provenance TEXT NOT NULL,
+            roster_version INTEGER NOT NULL,
+            device_epoch INTEGER NOT NULL,
+            org TEXT NULL,
+            account TEXT NULL,
+            membership_epoch INTEGER NULL,
+            grant_ref TEXT NULL,
+            session_assertion_anchor_ms INTEGER NULL,
+            reenrollment_enrollment_id TEXT NULL,
+            resync_required INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .map_err(|error| StoreError::Backend(format!("create roster table: {error}")))?;
+    let expected_version = decimal_sql_value(expected_roster_version, "roster_version")?;
+    let next_version = expected_roster_version
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Backend("roster_version overflow".into()))?;
+    let next_version = decimal_sql_value(next_version, "roster_version")?;
+    let changed = conn
+        .execute(
+            "UPDATE roster SET provenance = 'local_verified', roster_version = ?1
+             WHERE peer_pubkey_hex = ?2
+               AND reenrollment_enrollment_id = ?3
+               AND roster_version = ?4",
+            rusqlite::params![
+                next_version,
+                peer_pubkey_hex,
+                expected_enrollment_id,
+                expected_version
+            ],
+        )
+        .map_err(|error| StoreError::Backend(format!("conditional roster grant: {error}")))?;
+    Ok(changed == 1)
+}
+
+/// Return pending roster entries whose authoritative generation strictly
+/// supersedes a local tombstone. This is the CLI's re-pair-required surface.
+pub fn roster_cli_reenrolled_pending(path: &Path) -> Result<Vec<String>, StoreError> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let mut statement = conn
+        .prepare(
+            "SELECT r.peer_pubkey_hex, r.reenrollment_enrollment_id,
+                    s.superseded_through_generation, t.record_json
+             FROM roster r
+             JOIN rdv_supersession s ON s.peer_pubkey_hex = r.peer_pubkey_hex
+             JOIN rdv_tombstones t ON t.x25519_pubkey_hex = r.peer_pubkey_hex
+             WHERE r.provenance = 'local_pending'
+               AND r.reenrollment_enrollment_id = s.reenrollment_enrollment_id",
+        )
+        .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?;
+    let mut histories: BTreeMap<String, (String, u64, Option<u64>, bool)> = BTreeMap::new();
+    for row in rows {
+        let (peer, enrollment_id, watermark, record_json) = row.map_err(|error| {
+            StoreError::Backend(format!("read re-enrolled device row: {error}"))
+        })?;
+        let watermark = watermark
+            .parse::<u64>()
+            .map_err(|error| StoreError::Backend(format!("re-enrollment watermark: {error}")))?;
+        let entry = histories
+            .entry(peer)
+            .or_insert((enrollment_id, watermark, None, false));
+        let record: LocalTombstoneRecord = serde_json::from_str(&record_json)
+            .map_err(|error| StoreError::Backend(format!("read re-enrolled tombstone: {error}")))?;
+        let Some(generation) = record.supersession_generation else {
+            entry.3 = true;
+            continue;
+        };
+        let generation = generation.parse_u64().map_err(|error| {
+            StoreError::Backend(format!("re-enrolled tombstone generation: {error}"))
+        })?;
+        entry.2 = Some(
+            entry
+                .2
+                .map_or(generation, |current| current.max(generation)),
+        );
+    }
+    Ok(histories
+        .into_iter()
+        .filter_map(|(peer, (enrollment_id, watermark, maximum, legacy))| {
+            (!legacy && !enrollment_id.is_empty() && maximum.is_some_and(|max| max < watermark))
+                .then_some(peer)
+        })
+        .collect())
 }
 
 /// Durable origin-side row for one ledgered mutating call (fed-wire §8.8).
@@ -3883,8 +4139,10 @@ pub fn roster_cli_commit_verified(path: &Path, peer_pubkey_hex: &str) -> Result<
             org TEXT NULL,
             account TEXT NULL,
              membership_epoch INTEGER NULL,
-             grant_ref TEXT NULL,
-             session_assertion_anchor_ms INTEGER NULL
+            grant_ref TEXT NULL,
+            session_assertion_anchor_ms INTEGER NULL,
+            reenrollment_enrollment_id TEXT NULL,
+            resync_required INTEGER NOT NULL DEFAULT 0
          )",
     )
     .map_err(|error| StoreError::Backend(format!("create roster table: {error}")))?;
@@ -3906,9 +4164,10 @@ pub fn roster_cli_commit_verified(path: &Path, peer_pubkey_hex: &str) -> Result<
     transaction
         .execute(
             "INSERT INTO roster
-                (peer_pubkey_hex, provenance, roster_version, device_epoch,
-                 org, account, membership_epoch, grant_ref, session_assertion_anchor_ms)
-             VALUES (?1, 'local_verified', ?2, 0, NULL, NULL, NULL, NULL, NULL)
+                  (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                   org, account, membership_epoch, grant_ref, session_assertion_anchor_ms,
+                   reenrollment_enrollment_id, resync_required)
+               VALUES (?1, 'local_verified', ?2, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0)
              ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
                  provenance = 'local_verified', roster_version = excluded.roster_version",
             rusqlite::params![peer_pubkey_hex, next],

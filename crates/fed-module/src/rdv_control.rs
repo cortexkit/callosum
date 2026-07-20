@@ -1250,9 +1250,9 @@ mod tests {
         profile::Profile,
         rdv::{
             parse_client_message, AccountSigningKeyPair, CandidateKind, CandidateProvenance,
-            ConnectOffer, DeviceJoined, EpochPush, HelloChallenge, RawSignedEnvelope,
-            RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, RelayGrant,
-            SignedEnvelope, Tombstone,
+            ConnectOffer, DeviceJoined, EpochPush, HelloChallenge, LocalTombstoneRecord,
+            RawSignedEnvelope, RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot,
+            RelayGrant, SignedEnvelope, Tombstone,
         },
     };
     use futures_util::{Sink, SinkExt};
@@ -2429,5 +2429,119 @@ mod tests {
         drop(durable_runtime);
         drop(durable_shared);
         std::fs::remove_dir_all(durable_root).ok();
+    }
+
+    #[tokio::test]
+    async fn authoritative_reenrollment_resets_trust_before_supersession_and_survives_revoke() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("t1-ordered-reset", Some((peer, true)));
+        shared
+            .store
+            .roster_commit(
+                peer,
+                RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+            )
+            .unwrap();
+        let tombstone = LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: "old-enrollment".into(),
+            generation: DecimalString::from(1),
+            supersession_generation: Some(DecimalString::from(3)),
+            issued_at_ms: DecimalString::from(1),
+        };
+        assert!(runtime.apply_tombstone(&tombstone).await);
+        assert!(shared.store.rdv_is_tombstoned(peer).unwrap());
+
+        let mut row = registry_row(peer, Vec::new());
+        row.enrollment_id = "new-enrollment".into();
+        row.supersession_generation = Some(DecimalString::from(5));
+        row.reenrolled_after_tombstone = true;
+        runtime.apply_registry_row(&row, 10).await;
+        let pending = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert!(!pending.effective_verified());
+        assert_eq!(
+            pending.reenrollment_enrollment_id.as_deref(),
+            Some("new-enrollment")
+        );
+        assert!(!shared.store.rdv_is_tombstoned(peer).unwrap());
+        assert_eq!(runtime.effective_verified(peer), Some(false));
+
+        let mut second = row;
+        second.enrollment_id = "second-enrollment".into();
+        second.supersession_generation = Some(DecimalString::from(7));
+        runtime.apply_registry_row(&second, 11).await;
+        let pending = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            pending.reenrollment_enrollment_id.as_deref(),
+            Some("second-enrollment")
+        );
+        let second_tombstone = LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: "second-enrollment".into(),
+            generation: DecimalString::from(2),
+            supersession_generation: Some(DecimalString::from(8)),
+            issued_at_ms: DecimalString::from(2),
+        };
+        assert!(runtime.apply_tombstone(&second_tombstone).await);
+        assert!(shared.store.rdv_is_tombstoned(peer).unwrap());
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        let reopened = FedStore::open(&StorageDescriptor {
+            module_id: "fed-rdv-control-test".into(),
+            storage_namespace: "t1-ordered-reset".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: root.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        let persisted = reopened.roster_entry(peer).unwrap().unwrap();
+        assert!(!persisted.effective_verified());
+        assert!(reopened.rdv_is_tombstoned(peer).unwrap());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn crash_boundary_after_pending_commit_remains_tombstoned_and_unverified() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("t1-crash-boundary", Some((peer, true)));
+        shared
+            .store
+            .roster_commit(
+                peer,
+                RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+            )
+            .unwrap();
+        runtime
+            .apply_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: "old-enrollment".into(),
+                generation: DecimalString::from(1),
+                supersession_generation: Some(DecimalString::from(3)),
+                issued_at_ms: DecimalString::from(1),
+            })
+            .await;
+        runtime.set_after_roster_downgrade_hook(|| {
+            panic!("simulated crash between durable trust reset and supersession clear")
+        });
+        let mut row = registry_row(peer, Vec::new());
+        row.enrollment_id = "new-enrollment".into();
+        row.supersession_generation = Some(DecimalString::from(5));
+        let task_runtime = Arc::clone(&runtime);
+        let crashed =
+            tokio::spawn(async move { task_runtime.apply_registry_row(&row, 10).await }).await;
+        assert!(crashed.is_err());
+        let persisted = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert!(!persisted.effective_verified());
+        assert!(shared.store.rdv_is_tombstoned(peer).unwrap());
+        assert!(shared.store.rdv_supersession_for(peer).unwrap().is_none());
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
     }
 }

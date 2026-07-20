@@ -27,7 +27,7 @@
 //! session to the owning peer's runtime.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -763,6 +763,7 @@ enum PeerControl {
     RosterChanged(RosterEntry),
     RelayGrant(Box<RelayGrantTicket>),
     Tombstone,
+    TombstoneCleared,
 }
 
 /// Result of handling a couriered epoch push. Equal redelivery is an
@@ -783,6 +784,8 @@ pub struct RendezvousRuntime {
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
     before_candidate_refresh: Arc<StdMutex<Option<OneShotTestHook>>>,
+    #[cfg(test)]
+    after_roster_downgrade: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
     live_candidate_applications: Arc<AtomicU64>,
 }
@@ -805,9 +808,16 @@ pub struct AcceptRouter {
     inner: Arc<AcceptRouterInner>,
 }
 
+#[derive(Debug, Default)]
+struct TransientTombstoneState {
+    legacy: bool,
+    generations: BTreeMap<u64, BTreeSet<String>>,
+}
+
 struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
-    transient_tombstones: StdMutex<HashSet<PublicKey>>,
+    transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
+    tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
     tombstone_retries: StdMutex<HashSet<PublicKey>>,
     roster_retries: StdMutex<HashSet<PublicKey>>,
@@ -819,7 +829,8 @@ impl AcceptRouter {
         Self {
             inner: Arc::new(AcceptRouterInner {
                 senders: StdMutex::new(HashMap::new()),
-                transient_tombstones: StdMutex::new(HashSet::new()),
+                transient_tombstones: StdMutex::new(HashMap::new()),
+                tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
                 tombstone_retries: StdMutex::new(HashSet::new()),
                 roster_retries: StdMutex::new(HashSet::new()),
@@ -852,20 +863,96 @@ impl AcceptRouter {
             .remove(&pubkey);
     }
 
-    fn publish_tombstone(&self, pubkey: PublicKey) {
+    fn tombstone_gate(&self, pubkey: PublicKey) -> Arc<StdMutex<()>> {
         self.inner
-            .transient_tombstones
+            .tombstone_gates
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(pubkey);
+            .entry(pubkey)
+            .or_insert_with(|| Arc::new(StdMutex::new(())))
+            .clone()
     }
 
-    fn confirm_tombstone_durable(&self, pubkey: PublicKey) {
-        self.inner
+    fn publish_tombstone(
+        &self,
+        pubkey: PublicKey,
+        supersession_generation: Option<u64>,
+        enrollment_id: &str,
+    ) {
+        let gate = self.tombstone_gate(pubkey);
+        let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.publish_tombstone_locked(pubkey, supersession_generation, enrollment_id);
+    }
+
+    fn publish_tombstone_locked(
+        &self,
+        pubkey: PublicKey,
+        supersession_generation: Option<u64>,
+        enrollment_id: &str,
+    ) {
+        let mut tombstones = self
+            .inner
             .transient_tombstones
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&pubkey);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = tombstones.entry(pubkey).or_default();
+        match supersession_generation {
+            Some(generation) => {
+                state
+                    .generations
+                    .entry(generation)
+                    .or_default()
+                    .insert(enrollment_id.to_string());
+            }
+            // Missing or malformed capability metadata is a permanent local
+            // refusal. It must not be treated as generation zero.
+            None => state.legacy = true,
+        }
+    }
+
+    fn publish_tombstone_and_admission(
+        &self,
+        pubkey: PublicKey,
+        supersession_generation: Option<u64>,
+        enrollment_id: &str,
+        admission: &PeerAdmission,
+    ) {
+        let gate = self.tombstone_gate(pubkey);
+        let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.publish_tombstone_locked(pubkey, supersession_generation, enrollment_id);
+        admission.publish_tombstone();
+    }
+
+    fn confirm_tombstone_durable(
+        &self,
+        pubkey: PublicKey,
+        supersession_generation: Option<u64>,
+        enrollment_id: &str,
+    ) {
+        let gate = self.tombstone_gate(pubkey);
+        let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut tombstones = self
+            .inner
+            .transient_tombstones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(state) = tombstones.get_mut(&pubkey) else {
+            return;
+        };
+        match supersession_generation {
+            Some(generation) => {
+                if let Some(enrollments) = state.generations.get_mut(&generation) {
+                    enrollments.remove(enrollment_id);
+                    if enrollments.is_empty() {
+                        state.generations.remove(&generation);
+                    }
+                }
+            }
+            None => state.legacy = false,
+        }
+        if !state.legacy && state.generations.is_empty() {
+            tombstones.remove(&pubkey);
+        }
     }
 
     fn transiently_tombstoned(&self, pubkey: PublicKey) -> bool {
@@ -873,7 +960,47 @@ impl AcceptRouter {
             .transient_tombstones
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&pubkey)
+            .get(&pubkey)
+            .is_some_and(|state| state.legacy || !state.generations.is_empty())
+    }
+
+    fn reconcile_tombstone_and_admission(
+        &self,
+        pubkey: PublicKey,
+        watermark: Option<u64>,
+        admission: &PeerAdmission,
+    ) -> bool {
+        let gate = self.tombstone_gate(pubkey);
+        let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut tombstones = self
+            .inner
+            .transient_tombstones
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let safe = tombstones.get_mut(&pubkey).is_none_or(|state| {
+            if state.legacy
+                || state
+                    .generations
+                    .keys()
+                    .next_back()
+                    .is_some_and(|generation| {
+                        watermark.is_none_or(|watermark| *generation > watermark)
+                    })
+            {
+                return false;
+            }
+            if let Some(watermark) = watermark {
+                state
+                    .generations
+                    .retain(|generation, _| *generation > watermark);
+            }
+            !state.legacy && state.generations.is_empty()
+        });
+        if safe {
+            tombstones.remove(&pubkey);
+            admission.clear_tombstone();
+        }
+        safe
     }
 
     fn begin_roster_retry(&self, pubkey: PublicKey) -> bool {
@@ -949,7 +1076,14 @@ impl AcceptRouter {
             {
                 return;
             }
-            Ok(Some(_)) | Ok(None) => {}
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                log::warn!(
+                    "accepted peer {} has no roster authority; refusing connection",
+                    peer_static.fingerprint()
+                );
+                return;
+            }
             Err(error) => {
                 log::error!(
                     "roster lookup for accepted peer {} failed: {error}",
@@ -983,6 +1117,8 @@ impl RendezvousRuntime {
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             before_candidate_refresh: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            after_roster_downgrade: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             live_candidate_applications: Arc::new(AtomicU64::new(0)),
         }
@@ -1028,6 +1164,26 @@ impl RendezvousRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_after_roster_downgrade_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_roster_downgrade
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_after_roster_downgrade_hook(&self) {
+        let hook = self
+            .after_roster_downgrade
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     fn add_peer_runtime(&self, peer: Peer, origin: PeerOrigin) -> PeerRuntime {
         let peer = Arc::new(peer);
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
@@ -1037,8 +1193,26 @@ impl RendezvousRuntime {
             peer.name.clone(),
             peer.max_body_bytes,
         );
-        if let Some(entry) = self.shared.roster.entry(peer.public_key) {
-            admission.publish_roster_entry(entry);
+        let roster_entry = match self.shared.store.roster_entry(peer.public_key) {
+            Ok(Some(entry)) => Some(entry),
+            Ok(None) => self.shared.roster.entry(peer.public_key),
+            Err(error) => {
+                log::error!(
+                    "roster lookup during peer creation failed for {}; refusing peer: {error}",
+                    peer.public_key.fingerprint()
+                );
+                None
+            }
+        };
+        if let Some(entry) = roster_entry {
+            self.shared.roster.publish(peer.public_key, entry.clone());
+            if entry.effective_verified() {
+                admission.publish_roster_entry(entry);
+                self.router.confirm_roster_grant(peer.public_key);
+            } else {
+                admission.publish_roster_downgrade(entry);
+                self.router.publish_roster_refusal(peer.public_key);
+            }
         }
         #[cfg(test)]
         if origin == PeerOrigin::RendezvousDiscovered
@@ -1077,7 +1251,7 @@ impl RendezvousRuntime {
         if tombstoned {
             admission.publish_tombstone();
         }
-        PeerRuntime {
+        let runtime = PeerRuntime {
             shared: Arc::clone(&self.shared),
             peer,
             origin,
@@ -1085,7 +1259,14 @@ impl RendezvousRuntime {
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
             control_rx,
-        }
+        };
+        reconcile_tombstone_inner(
+            &self.shared.store,
+            &self.peers,
+            &self.router,
+            runtime.peer.public_key,
+        );
+        runtime
     }
 
     pub fn peer_count(&self) -> usize {
@@ -1180,6 +1361,87 @@ impl RendezvousRuntime {
         result
     }
 
+    /// Return whether this authoritative row is a new lineage after a durable
+    /// tombstone. A row only triggers trust reset when its validated generation
+    /// is strictly newer than every generation in the tombstone history.
+    fn needs_reenrollment_reset(
+        &self,
+        pubkey: PublicKey,
+        supersession_generation: u64,
+    ) -> Result<bool, StoreError> {
+        let tombstones = self.shared.store.rdv_tombstones(pubkey)?;
+        let mut maximum = None;
+        for tombstone in tombstones {
+            let Some(generation) = tombstone.supersession_generation else {
+                // Legacy tombstones have no total-order lineage and remain
+                // permanently enforced. Never infer a generation for them.
+                return Ok(false);
+            };
+            let generation = generation.parse_u64().map_err(|error| {
+                StoreError::Backend(format!(
+                    "tombstone supersession generation is invalid: {error}"
+                ))
+            })?;
+            maximum = Some(maximum.map_or(generation, |current: u64| current.max(generation)));
+        }
+        let Some(maximum) = maximum else {
+            return Ok(false);
+        };
+        if supersession_generation <= maximum {
+            return Ok(false);
+        }
+        Ok(self
+            .shared
+            .store
+            .rdv_supersession_for(pubkey)?
+            .is_none_or(|state| state.superseded_through_generation < supersession_generation))
+    }
+
+    /// Close the roster trust axis before the supersession watermark can open
+    /// the durable tombstone axis. `apply_roster_change` is deliberately used
+    /// rather than publishing the roster directly so every consumer and the
+    /// peer control loop observe the downgrade before the commit returns.
+    async fn reset_reenrolled_peer(&self, pubkey: PublicKey, enrollment_id: &str) -> bool {
+        let current = self
+            .shared
+            .store
+            .roster_entry(pubkey)
+            .ok()
+            .flatten()
+            .or_else(|| self.shared.roster.entry(pubkey));
+        let mut pending = RosterEntry::local(
+            LocalTrust::Pending,
+            current.as_ref().map_or(0, |entry| entry.roster_version),
+        );
+        pending.reenrollment_enrollment_id = Some(enrollment_id.to_string());
+        let committed = self.apply_roster_change(pubkey, pending).await;
+        #[cfg(test)]
+        if committed {
+            self.run_after_roster_downgrade_hook();
+        }
+        committed
+    }
+
+    async fn prepare_reenrollment_reset(
+        &self,
+        pubkey: PublicKey,
+        supersession_generation: Option<u64>,
+        enrollment_id: &str,
+    ) -> Result<bool, StoreError> {
+        let Some(generation) = supersession_generation else {
+            return Ok(true);
+        };
+        if !self.needs_reenrollment_reset(pubkey, generation)? {
+            return Ok(true);
+        }
+        if enrollment_id.is_empty() {
+            return Err(StoreError::Backend(
+                "authoritative supersession row has no enrollment_id".into(),
+            ));
+        }
+        Ok(self.reset_reenrolled_peer(pubkey, enrollment_id).await)
+    }
+
     pub async fn apply_registry_row(&self, row: &RegistryRow, authoritative_server_seq: u64) {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             log::warn!(
@@ -1196,23 +1458,71 @@ impl RendezvousRuntime {
             .as_ref()
             .map(DecimalString::parse_u64)
             .transpose();
-        let persisted = match supersession_generation {
-            Ok(supersession_generation) => self.shared.store.rdv_apply_authoritative_registry_row(
-                pubkey,
-                &row.candidates,
-                supersession_generation,
-                supersession_generation.map(|_| row.enrollment_id.as_str()),
-                authoritative_server_seq,
-            ),
-            Err(error) => Err(StoreError::Backend(format!(
-                "registry supersession generation is invalid: {error}"
-            ))),
+        let supersession_generation = match supersession_generation {
+            Ok(generation) => generation,
+            Err(error) => {
+                log::warn!(
+                    "could not validate authoritative registry row for {}: {error}",
+                    pubkey.fingerprint()
+                );
+                return;
+            }
         };
-        if let Err(e) = persisted {
+        if !self
+            .prepare_reenrollment_reset(pubkey, supersession_generation, &row.enrollment_id)
+            .await
+            .unwrap_or_else(|error| {
+                log::warn!(
+                    "could not prepare authoritative re-enrollment for {}: {error}",
+                    pubkey.fingerprint()
+                );
+                false
+            })
+        {
             log::warn!(
-                "could not persist authoritative rendezvous row for {}: {e}",
+                "authoritative re-enrollment reset for {} was not durable; refusing registry row",
                 pubkey.fingerprint()
             );
+            return;
+        }
+        let persisted = self.shared.store.rdv_apply_authoritative_registry_row(
+            pubkey,
+            &row.candidates,
+            supersession_generation,
+            supersession_generation.map(|_| row.enrollment_id.as_str()),
+            authoritative_server_seq,
+        );
+        match persisted {
+            Ok(()) => {
+                if let Some(generation) = supersession_generation {
+                    // The data-layer row records the authoritative artifact in
+                    // the same candidate transaction. This compare-and-clear is
+                    // intentionally last: the reset above has already committed
+                    // the Local(Pending) trust downgrade.
+                    if let Err(error) = self.shared.store.clear_tombstone(
+                        pubkey,
+                        generation,
+                        authoritative_server_seq,
+                    ) {
+                        log::warn!(
+                            "could not activate supersession for {}: {error}",
+                            pubkey.fingerprint()
+                        );
+                    }
+                    reconcile_tombstone_inner(
+                        &self.shared.store,
+                        &self.peers,
+                        &self.router,
+                        pubkey,
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "could not persist authoritative rendezvous row for {}: {error}",
+                    pubkey.fingerprint()
+                );
+            }
         }
         self.notify_registry_row_with_pubkey(row, pubkey).await;
     }
@@ -1273,10 +1583,10 @@ impl RendezvousRuntime {
             .iter()
             .map(|(pubkey, _)| *pubkey)
             .collect::<HashSet<_>>();
-        let authoritative_rows = parsed
+        let parsed_generations = parsed
             .iter()
             .map(|(pubkey, row)| {
-                let supersession_generation = row
+                let generation = row
                     .supersession_generation
                     .as_ref()
                     .map(DecimalString::parse_u64)
@@ -1286,36 +1596,108 @@ impl RendezvousRuntime {
                             "registry supersession generation is invalid: {error}"
                         ))
                     })?;
-                let candidates = if *pubkey == self.shared.keypair.public() {
-                    &[]
-                } else {
-                    row.candidates.as_slice()
-                };
-                Ok((
-                    *pubkey,
-                    candidates,
-                    supersession_generation,
-                    supersession_generation.map(|_| row.enrollment_id.as_str()),
-                ))
+                Ok((*pubkey, *row, generation))
             })
             .collect::<Result<Vec<_>, StoreError>>();
+
+        let mut reset_ready = true;
+        let mut rows_with_generations = Vec::new();
+        let authoritative_rows = match parsed_generations {
+            Ok(parsed_generations) => {
+                for (pubkey, row, generation) in &parsed_generations {
+                    if *pubkey == self.shared.keypair.public() {
+                        continue;
+                    }
+                    match self
+                        .prepare_reenrollment_reset(*pubkey, *generation, &row.enrollment_id)
+                        .await
+                    {
+                        Ok(true) => {
+                            if let Some(generation) = generation {
+                                rows_with_generations.push((*pubkey, *generation));
+                            }
+                        }
+                        Ok(false) => {
+                            reset_ready = false;
+                            log::warn!(
+                                "authoritative re-enrollment reset for {} was not durable",
+                                pubkey.fingerprint()
+                            );
+                        }
+                        Err(error) => {
+                            reset_ready = false;
+                            log::warn!(
+                                "could not prepare authoritative re-enrollment for {}: {error}",
+                                pubkey.fingerprint()
+                            );
+                        }
+                    }
+                }
+                if !reset_ready {
+                    None
+                } else {
+                    Some(
+                        parsed_generations
+                            .iter()
+                            .map(|(pubkey, row, generation)| {
+                                let candidates = if *pubkey == self.shared.keypair.public() {
+                                    &[][..]
+                                } else {
+                                    row.candidates.as_slice()
+                                };
+                                (
+                                    *pubkey,
+                                    candidates,
+                                    *generation,
+                                    generation.map(|_| row.enrollment_id.as_str()),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            }
+            Err(error) => {
+                log::warn!("could not validate rendezvous registry snapshot: {error}");
+                None
+            }
+        };
         let persisted = match authoritative_rows {
-            Ok(authoritative_rows) => {
+            Some(authoritative_rows) => {
                 match self.shared.store.rdv_apply_authoritative_registry_snapshot(
                     &authoritative_rows,
                     authoritative_server_seq,
                 ) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        for (pubkey, generation) in rows_with_generations {
+                            // `rdv_apply_authoritative_registry_snapshot` has
+                            // committed the artifact. This final compare-and-clear
+                            // is deliberately after the durable trust reset.
+                            if let Err(error) = self.shared.store.clear_tombstone(
+                                pubkey,
+                                generation,
+                                authoritative_server_seq,
+                            ) {
+                                log::warn!(
+                                    "could not activate supersession for {}: {error}",
+                                    pubkey.fingerprint()
+                                );
+                            }
+                            reconcile_tombstone_inner(
+                                &self.shared.store,
+                                &self.peers,
+                                &self.router,
+                                pubkey,
+                            );
+                        }
+                        true
+                    }
                     Err(error) => {
                         log::warn!("could not persist rendezvous registry snapshot: {error}");
                         false
                     }
                 }
             }
-            Err(error) => {
-                log::warn!("could not validate rendezvous registry snapshot: {error}");
-                false
-            }
+            None => false,
         };
 
         let withdrawals = {
@@ -1393,7 +1775,14 @@ impl RendezvousRuntime {
     /// Reconcile one durable roster projection. Downgrades publish the
     /// fail-closed in-memory authority before committing; grants commit first.
     pub async fn apply_roster_change(&self, pubkey: PublicKey, mut new_entry: RosterEntry) -> bool {
-        if let Some(current) = self.shared.roster.entry(pubkey) {
+        let current = self
+            .shared
+            .store
+            .roster_entry(pubkey)
+            .ok()
+            .flatten()
+            .or_else(|| self.shared.roster.entry(pubkey));
+        if let Some(current) = current {
             if new_entry.roster_version <= current.roster_version {
                 new_entry.roster_version = current
                     .roster_version
@@ -1442,6 +1831,9 @@ impl RendezvousRuntime {
                 false
             }
         };
+        if committed {
+            reconcile_tombstone_inner(&self.shared.store, &self.peers, &self.router, pubkey);
+        }
         committed
     }
 
@@ -1451,6 +1843,7 @@ impl RendezvousRuntime {
         }
         let store = Arc::clone(&self.shared.store);
         let roster = Arc::clone(&self.shared.roster);
+        let peers = Arc::clone(&self.peers);
         let router = self.router.clone();
         let target = self
             .peers
@@ -1482,6 +1875,7 @@ impl RendezvousRuntime {
                             admission.publish_roster_downgrade(committed.clone());
                             control.try_send(PeerControl::RosterChanged(committed));
                         }
+                        reconcile_tombstone_inner(&store, &peers, &router, pubkey);
                         router.finish_roster_retry(pubkey);
                         return;
                     }
@@ -1766,6 +2160,85 @@ impl RendezvousRuntime {
     }
 }
 
+/// Reconcile the synchronous tombstone latch against durable lineage without
+/// holding the authority lock over store I/O. A latch is cleared only after the
+/// durable predicate is false and every pending publication is at or below the
+/// durable supersession watermark.
+fn reconcile_tombstone_inner(
+    store: &FedStore,
+    peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    router: &AcceptRouter,
+    pubkey: PublicKey,
+) {
+    let durable_tombstoned = match store.rdv_is_tombstoned(pubkey) {
+        Ok(value) => value,
+        Err(error) => {
+            log::error!(
+                "tombstone reconciliation lookup for {} failed: {error}; refusal remains active",
+                pubkey.fingerprint()
+            );
+            if let Some(peer) = peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&pubkey)
+            {
+                peer.admission.publish_tombstone();
+            }
+            return;
+        }
+    };
+    if durable_tombstoned {
+        return;
+    }
+    let watermark = match store.rdv_supersession_for(pubkey) {
+        Ok(state) => state.map(|state| state.superseded_through_generation),
+        Err(error) => {
+            log::error!(
+                "tombstone reconciliation watermark lookup for {} failed: {error}; refusal remains active",
+                pubkey.fingerprint()
+            );
+            return;
+        }
+    };
+    let target = peers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&pubkey)
+        .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+    let Some((admission, control)) = target else {
+        return;
+    };
+    let roster = match store.roster_entry(pubkey) {
+        Ok(roster) => roster,
+        Err(error) => {
+            log::error!(
+                "tombstone reconciliation roster lookup for {} failed: {error}; refusal remains active",
+                pubkey.fingerprint()
+            );
+            return;
+        }
+    };
+    if let Some(entry) = roster {
+        if entry.effective_verified() {
+            // An untombstone must never resurrect a durable Verified row. The
+            // authoritative re-enrollment path must downgrade it first.
+            return;
+        }
+        if admission.effective_verified() {
+            admission.publish_roster_downgrade(entry.clone());
+            router.publish_roster_refusal(pubkey);
+        }
+    } else if admission.effective_verified() {
+        // Missing roster authority is fail-closed even if a test-only or stale
+        // in-memory projection says Verified.
+        return;
+    }
+    if !router.reconcile_tombstone_and_admission(pubkey, watermark, &admission) {
+        return;
+    }
+    control.try_send(PeerControl::TombstoneCleared);
+}
+
 async fn apply_tombstone_inner(
     store: &Arc<FedStore>,
     peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
@@ -1782,7 +2255,10 @@ async fn apply_tombstone_inner(
     };
     // Refusal is published synchronously before storage I/O. A failed append
     // therefore leaves both accepted and future peer authorities fail-closed.
-    router.publish_tombstone(pubkey);
+    let supersession_generation = record
+        .supersession_generation
+        .as_ref()
+        .and_then(|generation| generation.parse_u64().ok());
     let target = peers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1790,13 +2266,26 @@ async fn apply_tombstone_inner(
         .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
     if let Some((admission, _)) = target.as_ref() {
         // Publish directly so startup-buffered calls are revoked even if the
-        // best-effort control wake is dropped.
-        admission.publish_tombstone();
+        // best-effort control wake is dropped. The per-peer tombstone gate
+        // linearizes this publication with compare-and-clear reconciliation.
+        router.publish_tombstone_and_admission(
+            pubkey,
+            supersession_generation,
+            &record.enrollment_id,
+            admission,
+        );
+    } else {
+        router.publish_tombstone(pubkey, supersession_generation, &record.enrollment_id);
     }
 
     let durable = match store.rdv_append_tombstone(record) {
         Ok(()) => {
-            router.confirm_tombstone_durable(pubkey);
+            router.confirm_tombstone_durable(
+                pubkey,
+                supersession_generation,
+                &record.enrollment_id,
+            );
+            reconcile_tombstone_inner(store, peers, router, pubkey);
             true
         }
         Err(error) => {
@@ -1806,6 +2295,7 @@ async fn apply_tombstone_inner(
             );
             spawn_tombstone_retry(
                 Arc::clone(store),
+                Arc::clone(peers),
                 router.clone(),
                 shutdown.clone(),
                 pubkey,
@@ -1825,6 +2315,7 @@ async fn apply_tombstone_inner(
 
 fn spawn_tombstone_retry(
     store: Arc<FedStore>,
+    peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
     router: AcceptRouter,
     shutdown: CancellationToken,
     pubkey: PublicKey,
@@ -1845,7 +2336,23 @@ fn spawn_tombstone_retry(
             }
             match store.rdv_append_tombstone(&record) {
                 Ok(()) => {
-                    router.confirm_tombstone_durable(pubkey);
+                    let supersession_generation = record
+                        .supersession_generation
+                        .as_ref()
+                        .and_then(|generation| generation.parse_u64().ok());
+                    router.confirm_tombstone_durable(
+                        pubkey,
+                        supersession_generation,
+                        &record.enrollment_id,
+                    );
+                    reconcile_tombstone_inner(&store, &peers, &router, pubkey);
+                    if let Some(peer) = peers
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&pubkey)
+                    {
+                        peer.control.try_send(PeerControl::Tombstone);
+                    }
                     router.finish_tombstone_retry(pubkey);
                     log::info!(
                         "rendezvous tombstone retry persisted {}",
@@ -2953,7 +3460,7 @@ impl PeerAdmission {
         }
         match store.roster_entry(peer.public_key) {
             Ok(Some(entry)) => !entry.effective_verified(),
-            Ok(None) => false,
+            Ok(None) => true,
             Err(error) => {
                 log::error!(
                     "membership lookup for {} failed; refusing reach: {error}",
@@ -2994,6 +3501,21 @@ impl PeerAdmission {
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
+    /// Clear only the tombstone axis. The roster latch remains authoritative,
+    /// so a superseded peer cannot become admissible without a fresh pairing.
+    fn clear_tombstone(&self) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if !state.tombstoned {
+            return;
+        }
+        state.tombstoned = false;
+        // Never uncancel the old token: guards and stale tasks retain the
+        // cancellation observed when the tombstone was published.
+        state.tombstone_token = CancellationToken::new();
+        drop(state);
         self.changed.notify_waiters();
     }
 
@@ -4873,6 +5395,28 @@ impl ConnectionManager {
         }
     }
 
+    fn dial_admitted(store: &FedStore, peer: PublicKey, admission: &PeerAdmission) -> bool {
+        if !admission.new_session_allowed() || admission.is_tombstoned() {
+            return false;
+        }
+        match store.rdv_is_tombstoned(peer) {
+            Ok(false) => {}
+            Ok(true) => return false,
+            Err(error) => {
+                log::error!(
+                    "tombstone lookup before dial for {} failed: {error}",
+                    peer.fingerprint()
+                );
+                return false;
+            }
+        }
+        // The in-memory admission authority is the roster effective_verified
+        // check used by every peer-loop boundary. The durable read above adds
+        // the second, independent tombstone axis without holding a lock across
+        // the subsequent network await.
+        true
+    }
+
     fn enter_dormant(&self, negotiated: NegotiatedSession) -> DormantPeerState {
         let now = Instant::now();
         let deadline = now + Duration::from_millis(self.peer().reconnect_grace_ms);
@@ -4929,6 +5473,7 @@ impl ConnectionManager {
         let raw = tokio::select! {
             dialed = Self::dial_candidates_with(
                 keypair,
+                Arc::clone(&self.runtime.shared.store),
                 peer_key,
                 peer_name,
                 &dialable,
@@ -5237,6 +5782,7 @@ impl ConnectionManager {
         tokio::select! {
             dialed = Self::dial_candidates_with(
                 keypair,
+                Arc::clone(&self.runtime.shared.store),
                 peer_key,
                 peer_name.clone(),
                 &candidates,
@@ -5273,7 +5819,11 @@ impl ConnectionManager {
     async fn handle_dial_control(&mut self, command: PeerControl) -> DialAttempt {
         match classify_dial_control(command) {
             DialControlAction::ConnectRelay(ticket) => {
-                if !self.runtime.admission.new_session_allowed() {
+                if !Self::dial_admitted(
+                    &self.runtime.shared.store,
+                    self.peer().public_key,
+                    &self.runtime.admission,
+                ) {
                     return DialAttempt::Backoff;
                 }
                 self.relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
@@ -5293,6 +5843,7 @@ impl ConnectionManager {
 
     async fn dial_candidates_with(
         keypair: Arc<DeviceKeypair>,
+        store: Arc<FedStore>,
         peer_key: PublicKey,
         peer_name: String,
         candidates: &[DirectCandidate],
@@ -5302,7 +5853,7 @@ impl ConnectionManager {
         for candidate in candidates {
             // Re-read immediately before either relay-grant request or socket
             // creation; a wake from a parked select must not outrun a drain.
-            if !admission.new_session_allowed() {
+            if !Self::dial_admitted(&store, peer_key, &admission) {
                 return None;
             }
             let attempt_id = mint_connection_attempt_id();
@@ -5316,7 +5867,7 @@ impl ConnectionManager {
                     );
                     continue;
                 };
-                if !admission.new_session_allowed() {
+                if !Self::dial_admitted(&store, peer_key, &admission) {
                     return None;
                 }
                 let grant =
@@ -5352,7 +5903,7 @@ impl ConnectionManager {
             let Some(addr) = candidate.addr.as_deref() else {
                 continue;
             };
-            if !admission.new_session_allowed() {
+            if !Self::dial_admitted(&store, peer_key, &admission) {
                 return None;
             }
             let connect =
@@ -6038,6 +6589,10 @@ impl ConnectionManager {
                 self.close_active_for_tombstone(active, dormant).await;
                 let name = self.peer().name.clone();
                 self.runtime.shared.health.set(&name, "closed:tombstoned");
+            }
+            PeerControl::TombstoneCleared => {
+                self.link.admission.clear_tombstone();
+                self.backoff = DIAL_BACKOFF_INITIAL;
             }
         }
     }
@@ -10736,6 +11291,29 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    #[test]
+    fn transient_tombstones_reconcile_by_generation_not_pubkey_membership() {
+        let root = temp_dir("transient-generation-accounting");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let admission = PeerAdmission::new();
+        admission.publish_tombstone();
+        router.publish_tombstone(peer, Some(3), "enrollment-a");
+        router.publish_tombstone(peer, Some(7), "enrollment-b");
+        router.confirm_tombstone_durable(peer, Some(3), "enrollment-a");
+        assert!(router.transiently_tombstoned(peer));
+        assert!(!router.reconcile_tombstone_and_admission(peer, Some(5), &admission));
+        assert!(
+            router.transiently_tombstoned(peer),
+            "a newer pending generation must keep the transient gate closed"
+        );
+        assert!(router.reconcile_tombstone_and_admission(peer, Some(7), &admission));
+        assert!(!router.transiently_tombstoned(peer));
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[tokio::test]
     async fn accept_router_tombstone_lookup_error_refuses_accepted_connection() {
         let peer_key = DeviceKeypair::generate().unwrap();
@@ -11214,6 +11792,8 @@ mod tests {
         let local = Arc::new(DeviceKeypair::generate().unwrap());
         let peer = DeviceKeypair::generate().unwrap();
         let peer_key = peer.public();
+        let store =
+            Arc::new(FedStore::open(&descriptor(&temp_dir("noise-fallback-store"))).unwrap());
 
         let garbage_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let garbage_addr = garbage_listener.local_addr().unwrap();
@@ -11248,6 +11828,7 @@ mod tests {
             Duration::from_secs(2),
             ConnectionManager::dial_candidates_with(
                 local,
+                Arc::clone(&store),
                 peer_key,
                 "noise-fallback-peer".to_string(),
                 &candidates,
@@ -14860,6 +15441,8 @@ mod tests {
 
     #[tokio::test]
     async fn dial_initiation_refuses_suspended_peer_before_socket_open() {
+        let store =
+            Arc::new(FedStore::open(&descriptor(&temp_dir("suspended-dial-store"))).unwrap());
         let admission = PeerAdmission::new();
         admission.publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
         admission.publish_roster_downgrade(RosterEntry {
@@ -14874,6 +15457,7 @@ mod tests {
         };
         let result = ConnectionManager::dial_candidates_with(
             Arc::new(DeviceKeypair::generate().unwrap()),
+            Arc::clone(&store),
             DeviceKeypair::generate().unwrap().public(),
             "suspended".into(),
             &[candidate],

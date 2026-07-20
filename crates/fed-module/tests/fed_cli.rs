@@ -12,9 +12,10 @@ use fed_core::profile::Profile;
 use fed_core::rdv::{
     parse_enroll_challenge_request, parse_enroll_request, prove_enroll_context,
     AccountSigningKeyPin, ChallengeBody, DecimalString, EnrollPopContext, EnrollmentResponse,
-    RegistrySnapshot, SignedEnvelope, SignedPayload,
+    LocalTombstoneRecord, RegistrySnapshot, SignedEnvelope, SignedPayload,
 };
 use fed_module::rdv_control::load_credential;
+use fed_module::roster::{LocalTrust, RosterEntry};
 use fed_module::store::FedStore;
 
 // The operator CLI is now the same binary subc supervises: `ck-callosum <cmd>` with
@@ -472,6 +473,130 @@ fn fed_cli_verify_code_detects_swapped_keys() {
     ]);
     assert_ne!(code_a, code_b);
     assert_ne!(a_pub, b_pub);
+}
+
+#[test]
+fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
+    let temp = TempDir::new("reenrollment-pair");
+    let local_key = temp.path.join("local.key");
+    let profile_path = temp.path.join("profile.json");
+    let store_path = temp.path.join("store.db");
+    let (_local_pub, _) = keygen(&local_key);
+    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer_pub,
+    ]);
+    initialize_store(&store_path);
+    let peer = PublicKey::from_hex(&peer_pub).unwrap();
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
+    pending.reenrollment_enrollment_id = Some("enrollment-a".into());
+    store.roster_commit(peer, pending).unwrap();
+    store
+        .rdv_append_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: peer_pub.clone(),
+            enrollment_id: "enrollment-old".into(),
+            generation: DecimalString::from(1),
+            supersession_generation: Some(DecimalString::from(3)),
+            issued_at_ms: DecimalString::from(1),
+        })
+        .unwrap();
+    store
+        .rdv_record_supersession(peer, 5, "enrollment-a", 10)
+        .unwrap();
+    drop(store);
+
+    let devices = run_ok(&["devices", "--store", store_path.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&devices.stdout)
+        .contains("previously removed device re-enrolling — re-pair required"));
+    let code = stdout(&[
+        "verify-code",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+    ]);
+    run_ok(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    run_ok(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        &code,
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    assert!(store
+        .roster_entry(peer)
+        .unwrap()
+        .unwrap()
+        .effective_verified());
+    let mut second = RosterEntry::local(LocalTrust::Pending, 0);
+    second.reenrollment_enrollment_id = Some("enrollment-b".into());
+    store.roster_commit(peer, second).unwrap();
+    store
+        .rdv_record_supersession(peer, 7, "enrollment-b", 11)
+        .unwrap();
+    drop(store);
+
+    run_ok(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let mut third = RosterEntry::local(LocalTrust::Pending, 0);
+    third.reenrollment_enrollment_id = Some("enrollment-c".into());
+    store.roster_commit(peer, third).unwrap();
+    store
+        .rdv_record_supersession(peer, 9, "enrollment-c", 12)
+        .unwrap();
+    drop(store);
+    let stale = run(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        &code,
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    assert_eq!(stale.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let current = store.roster_entry(peer).unwrap().unwrap();
+    assert!(!current.effective_verified());
+    assert_eq!(
+        current.reenrollment_enrollment_id.as_deref(),
+        Some("enrollment-c")
+    );
 }
 
 fn keygen(path: &Path) -> (String, String) {
