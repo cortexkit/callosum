@@ -257,9 +257,9 @@ pub enum ExposureClaimPresence {
 /// The A2-consumer type FED authorization code uses to read the per-member
 /// `federation_exposure` claim (spec §8). This is the ONLY shape authorization
 /// code receives; it carries the precompiled exposure set + the claim-presence
-/// discriminant and OMITS `role_acls[]` (the bundle-body field). Re-derivation
-/// of exposure from `role_acls` is unrepresentable, not merely prohibited: the
-/// consumer type has no `role_acls` field at all.
+/// discriminant and omits the bundle-body role-ACL array. Re-derivation of
+/// exposure from that bundle-body authority is unrepresentable, not merely
+/// prohibited: the consumer type has no role-ACL field at all.
 ///
 /// Mapping to §5.2 semantics:
 /// - present + non-empty → `Some([...])` (the set governs);

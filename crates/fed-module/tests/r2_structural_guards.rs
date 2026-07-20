@@ -1,0 +1,132 @@
+use std::path::Path;
+
+use fed_core::profile::{parse_federation_exposure, ExposeEntry};
+use serde_json::Value;
+
+fn visit_production_sources(path: &Path, violations: &mut Vec<String>) {
+    let metadata = std::fs::metadata(path).expect("production source metadata");
+    if metadata.is_dir() {
+        for child in std::fs::read_dir(path).expect("production source readable") {
+            let child = child.expect("production source entry").path();
+            if child.file_name().is_some_and(|name| name == "tests") {
+                continue;
+            }
+            visit_production_sources(&child, violations);
+        }
+        return;
+    }
+
+    if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+        return;
+    }
+
+    let source = std::fs::read_to_string(path).expect("production Rust source readable");
+    for (line_number, line) in source.lines().enumerate() {
+        if line.contains("role_acls") {
+            violations.push(format!(
+                "{}:{}: {}",
+                path.display(),
+                line_number + 1,
+                line.trim()
+            ));
+        }
+    }
+}
+
+#[test]
+fn source_tree_has_no_role_acls_in_authz() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = manifest
+        .parent()
+        .expect("fed-module has a workspace parent");
+    let mut violations = Vec::new();
+    visit_production_sources(&workspace.join("fed-core/src"), &mut violations);
+    visit_production_sources(&manifest.join("src"), &mut violations);
+
+    assert!(
+        violations.is_empty(),
+        "production code must not reference role_acls; exposure is consumed only via the precompiled federation_exposure claim — re-derivation is unrepresentable:\n{}",
+        violations.join("\n")
+    );
+}
+
+fn carriage_fixture() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/room2-fed-exposure-carriage.json");
+    let bytes = std::fs::read(&path).expect("vendored carriage fixture readable");
+    serde_json::from_slice(&bytes).expect("vendored carriage fixture is valid JSON")
+}
+
+fn case<'a>(fixture: &'a Value, name: &str) -> &'a Value {
+    fixture
+        .get("cases")
+        .and_then(Value::as_object)
+        .and_then(|cases| cases.get(name))
+        .unwrap_or_else(|| panic!("carriage fixture is missing case {name:?}"))
+}
+
+fn claim_bytes(case: &Value) -> Vec<u8> {
+    let claim = case
+        .get("federation_exposure")
+        .unwrap_or_else(|| panic!("carriage case is missing federation_exposure"));
+    serde_json::to_vec(claim).expect("federation_exposure case serializes")
+}
+
+#[test]
+fn carriage_claim_names_match_ckcred_and_parse_as_federation_exposure() {
+    let fixture = carriage_fixture();
+    assert_eq!(fixture["source_family"], "a2_ceiling");
+
+    let claim_names = fixture["claim_names"]
+        .as_array()
+        .expect("carriage fixture claim_names is an array");
+    assert_eq!(claim_names.len(), 1);
+    let claim_name = claim_names[0]
+        .as_str()
+        .expect("carriage fixture claim name is a string");
+    let ckcred_claim_name = b"federation_exposure";
+    assert_eq!(claim_name.as_bytes(), ckcred_claim_name);
+
+    let claim_names_bytes = serde_json::to_vec(claim_names).expect("claim names serialize");
+    assert_eq!(
+        claim_names_bytes.as_slice(),
+        br#"["federation_exposure"]"#,
+        "claim names must remain byte-identical to CKCRED's A2 claim name"
+    );
+    assert_eq!(
+        blake3::hash(&claim_names_bytes),
+        blake3::hash(br#"["federation_exposure"]"#),
+        "claim-name compatibility hash drifted from CKCRED"
+    );
+
+    let non_empty = parse_federation_exposure(&claim_bytes(case(&fixture, "present_non_empty")))
+        .expect("CKCRED's non-empty federation_exposure claim must parse");
+    assert_eq!(
+        non_empty,
+        vec![
+            ExposeEntry::Tool {
+                module: "cortexkit-credentials".into(),
+                tool: "credential_get".into(),
+            },
+            ExposeEntry::Operation {
+                module: "ck-quota".into(),
+                operation: "usage.read".into(),
+            },
+        ]
+    );
+
+    let withdrawal =
+        parse_federation_exposure(&claim_bytes(case(&fixture, "present_empty_withdrawal")))
+            .expect("an explicit empty federation_exposure claim must parse");
+    assert!(withdrawal.is_empty(), "empty [] is the withdrawal case");
+
+    let absent = case(&fixture, "absent_for_non_member");
+    assert!(absent.is_object(), "absent case must be an A2 object");
+    assert!(
+        !absent
+            .as_object()
+            .unwrap()
+            .contains_key("federation_exposure"),
+        "absent case must omit the federation_exposure claim rather than encode null"
+    );
+}
