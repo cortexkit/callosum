@@ -1510,16 +1510,20 @@ impl RendezvousRuntime {
         }
     }
 
-    pub async fn apply_registry_row(&self, row: &RegistryRow, authoritative_server_seq: u64) {
+    pub async fn apply_registry_row(
+        &self,
+        row: &RegistryRow,
+        authoritative_server_seq: u64,
+    ) -> Result<(), StoreError> {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             log::warn!(
                 "rendezvous registry row with invalid X25519 key ignored: {}",
                 row.x25519_pubkey_hex
             );
-            return;
+            return Ok(());
         };
         if pubkey == self.shared.keypair.public() {
-            return;
+            return Ok(());
         }
         let supersession_generation = row
             .supersession_generation
@@ -1533,46 +1537,30 @@ impl RendezvousRuntime {
                     "could not validate authoritative registry row for {}: {error}",
                     pubkey.fingerprint()
                 );
-                return;
+                return Ok(());
             }
         };
-        if !self
+        let reset_ready = self
             .prepare_reenrollment_reset(pubkey, supersession_generation, &row.enrollment_id)
-            .await
-            .unwrap_or_else(|error| {
-                log::warn!(
-                    "could not prepare authoritative re-enrollment for {}: {error}",
-                    pubkey.fingerprint()
-                );
-                false
-            })
-        {
-            log::warn!(
-                "authoritative re-enrollment reset for {} was not durable; refusing registry row",
+            .await?;
+        if !reset_ready {
+            return Err(StoreError::Backend(format!(
+                "authoritative re-enrollment reset for {} was not durable",
                 pubkey.fingerprint()
-            );
-            return;
+            )));
         }
-        let persisted = self.shared.store.rdv_apply_authoritative_registry_row(
+        let reconciliation = self.shared.store.rdv_apply_authoritative_registry_row(
             pubkey,
             &row.candidates,
             supersession_generation,
             supersession_generation.map(|_| row.enrollment_id.as_str()),
             authoritative_server_seq,
-        );
-        match persisted {
-            Ok(Some(reconciliation)) => {
-                self.apply_supersession_reconciliation(reconciliation);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                log::warn!(
-                    "could not persist authoritative rendezvous row for {}: {error}",
-                    pubkey.fingerprint()
-                );
-            }
+        )?;
+        if let Some(reconciliation) = reconciliation {
+            self.apply_supersession_reconciliation(reconciliation);
         }
         self.notify_registry_row_with_pubkey(row, pubkey).await;
+        Ok(())
     }
 
     pub(crate) async fn notify_registry_row(&self, row: &RegistryRow) {

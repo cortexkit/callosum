@@ -2211,6 +2211,12 @@ impl FedStore {
         enrollment_id: Option<&str>,
         authoritative_server_seq: u64,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RdvApplyAuthoritativeRow) {
+            return Err(StoreError::Backend(
+                "fault hook rejected authoritative registry row".into(),
+            ));
+        }
         let candidate_row = prepare_candidate_row(peer, candidates)?;
         if supersession_generation.is_some() && enrollment_id.is_none_or(str::is_empty) {
             return Err(StoreError::Backend(
@@ -5851,6 +5857,7 @@ pub enum FaultPoint {
     RdvAppendTombstone,
     AfterRdvTombstoneBeforeSummary,
     RdvApplyAuthoritativeSnapshot,
+    RdvApplyAuthoritativeRow,
     RosterCommit,
     ExposureCas,
     ExposureAfterLatch,
