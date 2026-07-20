@@ -3583,6 +3583,9 @@ impl PeerAdmission {
             next_authority
         };
         self.changed.notify_waiters();
+        // Test-only observation point after the fail-closed intersection is installed and before durable storage is touched.
+        #[cfg(any(test, feature = "fault-hooks"))]
+        store.fault_hooks().check(FaultPoint::ExposureAfterLatch);
 
         let next_exposure_generation = match cas_base.checked_add(1) {
             Some(next) => next,
@@ -3663,6 +3666,12 @@ impl PeerAdmission {
             self.changed.notify_waiters();
             return false;
         }
+
+        // Test-only observation point after the target is durably stored and before in-memory publication.
+        #[cfg(any(test, feature = "fault-hooks"))]
+        store
+            .fault_hooks()
+            .check(FaultPoint::ExposureAfterCommitBeforePublish);
 
         // Fetch the committed row off-lock and publish only if this reconcile
         // still owns the latch and the winning generation belongs to it.
@@ -9855,6 +9864,10 @@ mod tests {
         store::LedgerMeta,
         subc::ScriptedCatalogResult,
     };
+
+    mod exposure_conformance {
+        include!("exposure_conformance.rs");
+    }
     use std::{
         collections::VecDeque,
         path::PathBuf,

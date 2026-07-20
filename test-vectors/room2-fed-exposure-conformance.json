@@ -2,7 +2,7 @@
   "family": "fed-exposure-conformance",
   "contract": "room2-ceilings-taxonomy-quorum r5 (d3cf7487)",
   "appendix": "subc-federation docs/room2-fed-appendix.md r3",
-  "note": "FED §8 partition first deliverable: §6.6 exposure gate + §6.8 exposure-transition vectors (incl. r5 N1 widening-order). The exposure gate is a pure {verified, org_grant_exposure, static_expose, request} -> decision comparison (condition-table form, per CKCRED's ceiling_gate precedent). The transition vectors are state-machine scenarios; effective_before_durable is the in-memory latch state, effective_after_durable is post-durable-commit. Consumers vendor by commit hash. ExposeEntry shape: exactly-one-of {module, tool} | {module, operation}, deny-unknown-fields (crates/fed-core/src/profile.rs:133-137).",
+  "note": "FED §8 partition: §6.6 exposure-gate vectors, §6.8 executable exposure-transition vectors, and shape vectors. Transition records are executed by the generic runner in fed-module runtime tests; the durable/in-memory values are effective sets, so null org_grant_exposure uses static_expose and [] remains deny-all.",
   "gate_vectors": [
     {
       "name": "org_grant_supersedes_static_tool_only_in_static_denied",
@@ -94,91 +94,218 @@
     }
   ],
   "shape_vectors": [
-    {
-      "name": "valid_tool_entry",
-      "entry": {"module": "aft", "tool": "read"},
-      "valid": true
-    },
-    {
-      "name": "valid_operation_entry",
-      "entry": {"module": "quota", "operation": "grant.show"},
-      "valid": true
-    },
-    {
-      "name": "both_tool_and_operation_rejected",
-      "entry": {"module": "aft", "tool": "read", "operation": "x"},
-      "valid": false,
-      "rationale": "exactly-one-of; both present -> rejected at parse (fail-closed)"
-    },
-    {
-      "name": "neither_tool_nor_operation_rejected",
-      "entry": {"module": "aft"},
-      "valid": false,
-      "rationale": "exactly-one-of; neither present -> rejected"
-    },
-    {
-      "name": "unknown_field_rejected",
-      "entry": {"module": "aft", "tool": "read", "unexpected": true},
-      "valid": false,
-      "rationale": "deny-unknown-fields"
-    },
-    {
-      "name": "duplicate_entry_rejected",
-      "exposure": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "read"}],
-      "valid": false,
-      "rationale": "duplicate (module, tool) -> rejected (matches existing profile validation)"
-    }
+    {"name": "valid_tool_entry", "entry": {"module": "aft", "tool": "read"}, "valid": true},
+    {"name": "valid_operation_entry", "entry": {"module": "quota", "operation": "grant.show"}, "valid": true},
+    {"name": "both_tool_and_operation_rejected", "entry": {"module": "aft", "tool": "read", "operation": "x"}, "valid": false, "rationale": "exactly-one-of; both present -> rejected at parse (fail-closed)"},
+    {"name": "neither_tool_nor_operation_rejected", "entry": {"module": "aft"}, "valid": false, "rationale": "exactly-one-of; neither present -> rejected"},
+    {"name": "unknown_field_rejected", "entry": {"module": "aft", "tool": "read", "unexpected": true}, "valid": false, "rationale": "deny-unknown-fields"},
+    {"name": "duplicate_entry_rejected", "exposure": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "read"}], "valid": false, "rationale": "duplicate (module, tool) -> rejected (matches existing profile validation)"}
   ],
   "transition_vectors": [
     {
       "name": "withdrawal_to_broader_static_delays_until_durable_N1",
       "initial_org_grant": [{"module": "aft", "tool": "read"}],
       "static_expose": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
-      "event": "explicit_withdrawal_complete",
-      "effective_before_durable": [{"module": "aft", "tool": "read"}],
-      "effective_after_durable": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
-      "crash_between_latch_and_durable": "effective set never wider than last durable state (read only); write (the widening) is NOT exposed before the durable commit",
-      "rationale": "r5 N1: static {read,write} is BROADER than org-grant {read}; the widening (write) delays until durable; never widen in-memory before durable (fail-open)"
+      "event": "authoritative_withdrawal",
+      "arriving_org_grant": null,
+      "D0": [{"module": "aft", "tool": "read"}],
+      "target": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "latch_intersection_D0_cap_T": [{"module": "aft", "tool": "read"}],
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "latch", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "durable_commit", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "publish", "in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}
+      ],
+      "fault_points": [{"name": "after_latch_before_commit", "phase": 2, "crash": "crash_after_latch_before_commit"}, {"name": "after_commit_before_publish", "phase": 3, "crash": "crash_after_commit_before_publish"}],
+      "requests": {
+        "after_latch_before_commit": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_before_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}]
+      },
+      "assertions": {"D_minus_T_denied_from_latch": [], "T_minus_D_denied_until_publish": [{"module": "aft", "tool": "write"}]},
+      "crash_after_latch_before_commit": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; effective equals target after commit+publish"
     },
     {
       "name": "withdrawal_to_narrower_static_latches_immediately",
       "initial_org_grant": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
       "static_expose": [{"module": "aft", "tool": "read"}],
-      "event": "explicit_withdrawal_complete",
-      "effective_before_durable": [{"module": "aft", "tool": "read"}],
-      "effective_after_durable": [{"module": "aft", "tool": "read"}],
-      "crash_between_latch_and_durable": "effective set already narrowed (write removed in-memory immediately); fail-closed shrink",
-      "rationale": "static {read} is NARROWER than org-grant {read,write}; the narrowing (write removed) latches in-memory immediately under 0.3 latch-before-durable"
+      "event": "authoritative_withdrawal",
+      "arriving_org_grant": null,
+      "D0": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "target": [{"module": "aft", "tool": "read"}],
+      "latch_intersection_D0_cap_T": [{"module": "aft", "tool": "read"}],
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "latch", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "durable_commit", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "publish", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}
+      ],
+      "fault_points": [{"name": "after_latch_before_commit", "phase": 2, "crash": "crash_after_latch_before_commit"}, {"name": "after_commit_before_publish", "phase": 3, "crash": "crash_after_commit_before_publish"}],
+      "requests": {
+        "after_latch_before_commit": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_before_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}]
+      },
+      "assertions": {"D_minus_T_denied_from_latch": [{"module": "aft", "tool": "write"}], "T_minus_D_denied_until_publish": []},
+      "crash_after_latch_before_commit": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; effective equals target after commit+publish"
     },
     {
       "name": "withdrawal_partial_overlap_decomposes",
       "initial_org_grant": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
       "static_expose": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}],
-      "event": "explicit_withdrawal_complete",
-      "effective_before_durable": [{"module": "aft", "tool": "write"}],
-      "effective_after_durable": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}],
-      "crash_between_latch_and_durable": "read removed immediately (narrowing); delete (widening) NOT exposed before durable; write persists throughout",
-      "rationale": "partial overlap: read is org-grant-only (removed immediately, narrowing); delete is static-only (added only after durable, widening); write is in both (persists)"
+      "event": "authoritative_withdrawal",
+      "arriving_org_grant": null,
+      "D0": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "target": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}],
+      "latch_intersection_D0_cap_T": [{"module": "aft", "tool": "write"}],
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "latch", "in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "durable_commit", "in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}]},
+        {"name": "publish", "in_memory_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}], "last_durable_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}]}
+      ],
+      "fault_points": [{"name": "after_latch_before_commit", "phase": 2, "crash": "crash_after_latch_before_commit"}, {"name": "after_commit_before_publish", "phase": 3, "crash": "crash_after_commit_before_publish"}],
+      "requests": {
+        "after_latch_before_commit": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "delete"}, "expected": "denied"}],
+        "after_commit_before_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "delete"}, "expected": "denied"}],
+        "after_commit_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "delete"}, "expected": "allowed"}]
+      },
+      "assertions": {"D_minus_T_denied_from_latch": [{"module": "aft", "tool": "read"}], "T_minus_D_denied_until_publish": [{"module": "aft", "tool": "delete"}]},
+      "crash_after_latch_before_commit": {"in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "served_requests": [{"module": "aft", "tool": "write"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}], "served_requests": [{"module": "aft", "tool": "write"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}], "last_durable_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}]}},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; effective equals target after commit+publish"
+    },
+    {
+      "name": "role_change_partial_overlap",
+      "initial_org_grant": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "static_expose": [{"module": "aft", "tool": "read"}],
+      "event": "role_change",
+      "arriving_org_grant": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}],
+      "D0": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "target": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}],
+      "latch_intersection_D0_cap_T": [{"module": "aft", "tool": "write"}],
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "latch", "in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "durable_commit", "in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}]},
+        {"name": "publish", "in_memory_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}], "last_durable_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}]}
+      ],
+      "fault_points": [{"name": "after_latch_before_commit", "phase": 2, "crash": "crash_after_latch_before_commit"}, {"name": "after_commit_before_publish", "phase": 3, "crash": "crash_after_commit_before_publish"}],
+      "requests": {
+        "after_latch_before_commit": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "delete"}, "expected": "denied"}],
+        "after_commit_before_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "delete"}, "expected": "denied"}],
+        "after_commit_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "delete"}, "expected": "allowed"}]
+      },
+      "assertions": {"D_minus_T_denied_from_latch": [{"module": "aft", "tool": "read"}], "T_minus_D_denied_until_publish": [{"module": "aft", "tool": "delete"}]},
+      "crash_after_latch_before_commit": {"in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "served_requests": [{"module": "aft", "tool": "write"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}], "served_requests": [{"module": "aft", "tool": "write"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}], "last_durable_effective": [{"module": "aft", "tool": "write"}, {"module": "aft", "tool": "delete"}]}},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; effective equals target after commit+publish"
+    },
+    {
+      "name": "pure_widening",
+      "initial_org_grant": [{"module": "aft", "tool": "read"}],
+      "static_expose": [{"module": "aft", "tool": "read"}],
+      "event": "role_change",
+      "arriving_org_grant": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "D0": [{"module": "aft", "tool": "read"}],
+      "target": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "latch_intersection_D0_cap_T": [{"module": "aft", "tool": "read"}],
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "latch", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "durable_commit", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "publish", "in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}
+      ],
+      "fault_points": [{"name": "after_latch_before_commit", "phase": 2, "crash": "crash_after_latch_before_commit"}, {"name": "after_commit_before_publish", "phase": 3, "crash": "crash_after_commit_before_publish"}],
+      "requests": {
+        "after_latch_before_commit": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_before_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}]
+      },
+      "assertions": {"D_minus_T_denied_from_latch": [], "T_minus_D_denied_until_publish": [{"module": "aft", "tool": "write"}]},
+      "crash_after_latch_before_commit": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; effective equals target after commit+publish"
+    },
+    {
+      "name": "pure_narrowing",
+      "initial_org_grant": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "static_expose": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "event": "role_change",
+      "arriving_org_grant": [{"module": "aft", "tool": "read"}],
+      "D0": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "target": [{"module": "aft", "tool": "read"}],
+      "latch_intersection_D0_cap_T": [{"module": "aft", "tool": "read"}],
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "latch", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "durable_commit", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "publish", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}
+      ],
+      "fault_points": [{"name": "after_latch_before_commit", "phase": 2, "crash": "crash_after_latch_before_commit"}, {"name": "after_commit_before_publish", "phase": 3, "crash": "crash_after_commit_before_publish"}],
+      "requests": {
+        "after_latch_before_commit": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_before_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}]
+      },
+      "assertions": {"D_minus_T_denied_from_latch": [{"module": "aft", "tool": "write"}], "T_minus_D_denied_until_publish": []},
+      "crash_after_latch_before_commit": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; effective equals target after commit+publish"
     },
     {
       "name": "interruption_never_widens",
       "initial_org_grant": [{"module": "aft", "tool": "read"}],
       "static_expose": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
-      "event": "reconcile_failed_or_partial_or_stale",
-      "effective_before_durable": [{"module": "aft", "tool": "read"}],
-      "effective_after_durable": [{"module": "aft", "tool": "read"}],
-      "crash_between_latch_and_durable": "no change; last durable org-grant {read} governs; the broader static {read,write} is NOT applied on a transient fault",
-      "rationale": "F4: a failed/partial/stale reconcile changes NOTHING; never widen to static on a transient fault (fail-open). The forwarder holds the last durable org-grant set; no representable mid-reconcile provenance"
+      "event": "interruption",
+      "arriving_org_grant": null,
+      "D0": [{"module": "aft", "tool": "read"}],
+      "target": [{"module": "aft", "tool": "read"}],
+      "latch_intersection_D0_cap_T": [{"module": "aft", "tool": "read"}],
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "latch", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "durable_commit", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "publish", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}
+      ],
+      "fault_points": [],
+      "requests": {"stable": [{"capability": {"module": "aft", "tool": "read"}, "expected": "allowed"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}]},
+      "assertions": {"D_minus_T_denied_from_latch": [], "T_minus_D_denied_until_publish": []},
+      "crash_after_latch_before_commit": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}], "served_requests": [{"module": "aft", "tool": "read"}], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; interruption is no-change and never falls back to static"
     },
     {
-      "name": "explicit_withdrawal_vs_interruption_distinction",
-      "initial_org_grant": [{"module": "aft", "tool": "read"}],
-      "static_expose": [],
-      "event": "explicit_withdrawal_complete",
-      "effective_before_durable": [],
-      "effective_after_durable": [],
-      "crash_between_latch_and_durable": "narrowing to empty (deny all) latches immediately; fail-closed",
-      "rationale": "a COMPLETE reconcile carrying grant-absent -> None (static governs; here static is empty -> deny all). Contrast: a failed reconcile with the same inputs would leave org-grant {read} governing (no change)"
+      "name": "authoritative_withdrawal_vs_indeterminate_absence",
+      "initial_org_grant": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "static_expose": [{"module": "aft", "tool": "read"}],
+      "event": "withdrawal_empty",
+      "arriving_org_grant": [],
+      "D0": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}],
+      "target": [],
+      "latch_intersection_D0_cap_T": [],
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "latch", "in_memory_effective": [], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]},
+        {"name": "durable_commit", "in_memory_effective": [], "last_durable_effective": []},
+        {"name": "publish", "in_memory_effective": [], "last_durable_effective": []}
+      ],
+      "fault_points": [{"name": "after_latch_before_commit", "phase": 2, "crash": "crash_after_latch_before_commit"}, {"name": "after_commit_before_publish", "phase": 3, "crash": "crash_after_commit_before_publish"}],
+      "requests": {
+        "after_latch_before_commit": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_before_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}]
+      },
+      "assertions": {"D_minus_T_denied_from_latch": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "T_minus_D_denied_until_publish": []},
+      "crash_after_latch_before_commit": {"in_memory_effective": [], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "served_requests": [], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [], "last_durable_effective": [], "served_requests": [], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [], "last_durable_effective": []}},
+      "indeterminate_absence": {"event": "interruption", "arriving_org_grant": null, "target": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "in_memory_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "read"}, {"module": "aft", "tool": "write"}], "invariant": "absence for an active member is no-change; it is not withdrawal and never falls back to static"},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; empty is deny-all while absent-for-member is no-change"
     },
     {
       "name": "org_grant_arrives_supersedes_static",
@@ -189,18 +316,22 @@
       "D0": [{"module": "aft", "tool": "read"}],
       "target": [{"module": "aft", "tool": "write"}],
       "latch_intersection_D0_cap_T": [],
-      "effective_before_durable": [],
-      "effective_after_durable": [{"module": "aft", "tool": "write"}],
-      "denied_from_latch": [{"module": "aft", "tool": "read"}],
-      "denied_until_after_publish": [{"module": "aft", "tool": "write"}],
-      "crash_after_latch_before_commit": {
-        "in_memory_effective": [],
-        "last_durable_effective": [{"module": "aft", "tool": "read"}],
-        "invariant": "in_memory {} is a subset of durable {read}; read (D0 minus T) is denied from the latch point, NOT served; the old fail-open (serving read after the org authorized only write) is impossible",
-        "served_requests": []
+      "phases": [
+        {"name": "compute", "in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "latch", "in_memory_effective": [], "last_durable_effective": [{"module": "aft", "tool": "read"}]},
+        {"name": "durable_commit", "in_memory_effective": [], "last_durable_effective": [{"module": "aft", "tool": "write"}]},
+        {"name": "publish", "in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "write"}]}
+      ],
+      "fault_points": [{"name": "after_latch_before_commit", "phase": 2, "crash": "crash_after_latch_before_commit"}, {"name": "after_commit_before_publish", "phase": 3, "crash": "crash_after_commit_before_publish"}],
+      "requests": {
+        "after_latch_before_commit": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_before_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "denied"}],
+        "after_commit_publish": [{"capability": {"module": "aft", "tool": "read"}, "expected": "denied"}, {"capability": {"module": "aft", "tool": "write"}, "expected": "allowed"}]
       },
-      "invariant": "effective_in_memory is a subset of last_durable_effective at every fault point; effective == target {write} after commit+publish",
-      "rationale": "r3 section 5.5: D0 = static {read} (the durable effective set before any org_grant row); arriving OrgGrant T = {write}; phase 2 latches D0 intersection T = {} (EMPTY - read removed immediately, write not yet added); phase 3 commits {write}; phase 4 publishes {write}. The latch removes the static read capability the instant the authoritative target is accepted, so a build can NOT keep serving static read after accepting an OrgGrant that only grants write. Corrected per Athena round-2 C10 (the r1/r2 vector kept {read} before durable, encoding the old fail-open as conformance)."
+      "assertions": {"D_minus_T_denied_from_latch": [{"module": "aft", "tool": "read"}], "T_minus_D_denied_until_publish": [{"module": "aft", "tool": "write"}]},
+      "crash_after_latch_before_commit": {"in_memory_effective": [], "last_durable_effective": [{"module": "aft", "tool": "read"}], "served_requests": [], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "read"}], "last_durable_effective": [{"module": "aft", "tool": "read"}]}},
+      "crash_after_commit_before_publish": {"in_memory_effective": [], "last_durable_effective": [{"module": "aft", "tool": "write"}], "served_requests": [], "invariant": "effective_in_memory subset_of last_durable_effective", "restart_reconstruction": {"in_memory_effective": [{"module": "aft", "tool": "write"}], "last_durable_effective": [{"module": "aft", "tool": "write"}]}},
+      "invariant": "effective_in_memory subset_of last_durable_effective at every fault point; effective equals target after commit+publish"
     }
   ]
 }
