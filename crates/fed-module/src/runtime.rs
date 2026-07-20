@@ -11942,18 +11942,18 @@ mod tests {
     }
 
     #[test]
-    fn connection_manager_tombstone_lookup_error_fails_closed() {
+    fn connection_manager_malformed_tombstone_summary_fails_closed() {
         let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
         let (root, store) = store_with_malformed_tombstone(peer.public_key);
         assert!(
-            store.rdv_is_tombstoned(peer.public_key).is_err(),
-            "malformed tombstone record must make the lookup fail"
+            store.rdv_is_tombstoned(peer.public_key).unwrap(),
+            "malformed tombstone history must be represented as a permanent ban"
         );
 
-        // Invariant: a tombstone lookup error fails closed, so the peer is refused.
+        // Invariant: malformed durable history fails closed, so the peer is refused.
         assert!(
             ConnectionManager::is_tombstoned(&store, &peer, &PeerAdmission::new()),
-            "a lookup error must refuse a possibly-revoked peer"
+            "malformed history must refuse a possibly-revoked peer"
         );
 
         drop(store);
@@ -11984,13 +11984,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accept_router_tombstone_lookup_error_refuses_accepted_connection() {
+    async fn accept_router_malformed_tombstone_summary_refuses_accepted_connection() {
         let peer_key = DeviceKeypair::generate().unwrap();
         let peer_public = peer_key.public();
         let (root, store) = store_with_malformed_tombstone(peer_public);
         assert!(
-            store.rdv_is_tombstoned(peer_public).is_err(),
-            "malformed tombstone record must make the lookup fail"
+            store.rdv_is_tombstoned(peer_public).unwrap(),
+            "malformed tombstone history must be represented as a permanent ban"
         );
 
         let router = AcceptRouter::new(Arc::clone(&store));
@@ -12015,12 +12015,12 @@ mod tests {
         };
         tokio::join!(accept, dial);
 
-        // Invariant: a tombstone lookup error fails closed, so the peer is refused.
+        // Invariant: malformed durable history fails closed, so the peer is refused.
         assert!(
             timeout(Duration::from_millis(100), accepted_rx.recv())
                 .await
                 .is_err(),
-            "an accepted connection must not reach a peer after its tombstone lookup fails"
+            "an accepted connection must not reach a peer with malformed tombstone history"
         );
 
         drop(router);

@@ -2495,7 +2495,7 @@ mod tests {
         assert!(runtime.apply_registry_snapshot(&rows, 10).await);
 
         assert_eq!(runtime.tombstoned_for_test(malformed), Some(true));
-        assert!(shared.store.rdv_is_tombstoned(malformed).is_err());
+        assert!(shared.store.rdv_is_tombstoned(malformed).unwrap());
         assert_eq!(
             shared.store.rdv_candidates(valid).unwrap(),
             valid_candidates
