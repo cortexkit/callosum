@@ -324,6 +324,48 @@ pub fn parse_federation_exposure(
     parse_federation_exposure_entries(raw)
 }
 
+/// Parse the optional `federation_exposure` member from an already decoded A2.
+///
+/// `None` means that the A2 omitted the field; an explicit JSON array, including
+/// `[]`, is present authority. Any other JSON value is malformed authority and
+/// is rejected rather than being treated as an omitted claim. The caller supplies
+/// the independently verified org-membership fact because this parser consumes
+/// only the precompiled exposure claim and must not infer policy from bundle
+/// role data.
+pub fn parse_federation_exposure_claim(
+    claim: Option<&serde_json::Value>,
+) -> Result<Option<FederationExposure>, FederationExposureError> {
+    let Some(claim) = claim else {
+        return Ok(None);
+    };
+    if !claim.is_array() {
+        return Err(FederationExposureError::Parse(
+            "federation_exposure claim must be an array".to_string(),
+        ));
+    }
+    let bytes = serde_json::to_vec(claim)
+        .map_err(|error| FederationExposureError::Parse(error.to_string()))?;
+    parse_federation_exposure(&bytes).map(Some)
+}
+
+/// Decode the consumer-facing exposure view from an A2-shaped JSON object.
+///
+/// The A2 delivery path owns authentication and membership validation; it passes
+/// that result as `has_org_membership`. This helper only extracts the compiled
+/// claim and applies the explicit absent/member discriminant. A malformed claim
+/// returns an error so a delivery caller can retain the last durable authority
+/// instead of accidentally widening to the static profile.
+pub fn parse_a2_member_exposure_claims(
+    a2: &serde_json::Value,
+    has_org_membership: bool,
+) -> Result<MemberExposureClaims, FederationExposureError> {
+    let object = a2.as_object().ok_or_else(|| {
+        FederationExposureError::Parse("A2 assertion must be a JSON object".to_string())
+    })?;
+    let claim = parse_federation_exposure_claim(object.get("federation_exposure"))?;
+    Ok(MemberExposureClaims::from_claim(claim, has_org_membership))
+}
+
 fn parse_federation_exposure_entries(
     raw: Vec<RawFederationEntry>,
 ) -> Result<FederationExposure, FederationExposureError> {
@@ -1606,6 +1648,50 @@ mod tests {
         // present + empty [] is the withdrawal signal (deny-all), a valid shape.
         let set = parse_federation_exposure(b"[]").unwrap();
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn a2_exposure_parser_preserves_absent_empty_and_populated_claims() {
+        let populated = serde_json::json!({
+            "federation_exposure": [{ "module": "m", "tool": "read" }]
+        });
+        let parsed = parse_a2_member_exposure_claims(&populated, true).unwrap();
+        assert_eq!(parsed.presence, ExposureClaimPresence::PresentNonEmpty);
+        assert_eq!(
+            parsed.federation_exposure,
+            Some(vec![ExposeEntry::Tool {
+                module: "m".into(),
+                tool: "read".into(),
+            }])
+        );
+
+        let empty = serde_json::json!({ "federation_exposure": [] });
+        let parsed = parse_a2_member_exposure_claims(&empty, true).unwrap();
+        assert_eq!(parsed.presence, ExposureClaimPresence::PresentEmpty);
+        assert_eq!(parsed.federation_exposure, Some(Vec::new()));
+
+        let absent_member = serde_json::json!({});
+        let parsed = parse_a2_member_exposure_claims(&absent_member, true).unwrap();
+        assert_eq!(parsed.presence, ExposureClaimPresence::AbsentMember);
+        assert!(parsed.federation_exposure.is_none());
+
+        let absent_non_member = parse_a2_member_exposure_claims(&absent_member, false).unwrap();
+        assert_eq!(
+            absent_non_member.presence,
+            ExposureClaimPresence::AbsentNoMember
+        );
+        assert!(absent_non_member.federation_exposure.is_none());
+    }
+
+    #[test]
+    fn a2_exposure_parser_rejects_malformed_claim_instead_of_treating_it_as_absent() {
+        for a2 in [
+            serde_json::json!({ "federation_exposure": null }),
+            serde_json::json!({ "federation_exposure": { "module": "m" } }),
+            serde_json::json!([{"module": "m", "tool": "read"}]),
+        ] {
+            assert!(parse_a2_member_exposure_claims(&a2, true).is_err());
+        }
     }
 
     #[test]

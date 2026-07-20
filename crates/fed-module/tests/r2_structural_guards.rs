@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use fed_core::profile::{parse_federation_exposure, ExposeEntry};
+use fed_core::profile::{
+    parse_a2_member_exposure_claims, parse_federation_exposure, ExposeEntry, ExposureClaimPresence,
+};
 use serde_json::Value;
 
 fn visit_production_sources(path: &Path, violations: &mut Vec<String>) {
@@ -119,6 +121,21 @@ fn carriage_claim_names_match_ckcred_and_parse_as_federation_exposure() {
         parse_federation_exposure(&claim_bytes(case(&fixture, "present_empty_withdrawal")))
             .expect("an explicit empty federation_exposure claim must parse");
     assert!(withdrawal.is_empty(), "empty [] is the withdrawal case");
+
+    let populated_claims =
+        parse_a2_member_exposure_claims(case(&fixture, "present_non_empty"), true)
+            .expect("the populated A2 claim must preserve its presence discriminant");
+    assert_eq!(
+        populated_claims.presence,
+        ExposureClaimPresence::PresentNonEmpty
+    );
+    assert_eq!(populated_claims.federation_exposure, Some(non_empty));
+
+    let empty_claims =
+        parse_a2_member_exposure_claims(case(&fixture, "present_empty_withdrawal"), true)
+            .expect("the empty A2 claim must preserve its presence discriminant");
+    assert_eq!(empty_claims.presence, ExposureClaimPresence::PresentEmpty);
+    assert_eq!(empty_claims.federation_exposure, Some(Vec::new()));
 
     let absent = case(&fixture, "absent_for_non_member");
     assert!(absent.is_object(), "absent case must be an A2 object");
