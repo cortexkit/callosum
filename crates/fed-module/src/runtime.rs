@@ -20223,17 +20223,30 @@ mod tests {
         let (root, store, admission, peer) = exposure_test_authority();
         let read = exposure_entry("mod", "read");
         let write = exposure_entry("mod", "write");
+        let static_expose = vec![read.clone(), write.clone()];
+        assert!(
+            admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(static_expose.clone()), true),
+                    &static_expose,
+                )
+                .await
+        );
         store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
 
         assert!(
             !admission
                 .reconcile_exposure(
-                    MemberExposureClaims::from_claim(Some(vec![write.clone()]), true),
-                    &[read],
+                    MemberExposureClaims::from_claim(Some(vec![read.clone()]), true),
+                    &static_expose,
                 )
                 .await
         );
-        assert_eq!(admission.exposure_retry_state(), (true, Some(1), 1));
+        assert_eq!(admission.exposure_retry_state(), (true, Some(2), 1));
+        assert_eq!(
+            admission.authority_snapshot().org_grant_exposure.as_deref(),
+            Some(&[read.clone()][..])
+        );
 
         tokio::task::yield_now().await;
         tokio::time::advance(EXPOSURE_RECOVERY_RETRY_INITIAL).await;
@@ -20248,11 +20261,11 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .org_grant_exposure,
-            Some(vec![write.clone()])
+            Some(vec![read.clone()])
         );
         assert_eq!(
             admission.authority_snapshot().org_grant_exposure.as_deref(),
-            Some(&[write][..])
+            Some(&[read][..])
         );
         std::fs::remove_dir_all(root).ok();
     }
@@ -20361,6 +20374,10 @@ mod tests {
         store
             .exposure_record_set_for_test(peer, &durable)
             .expect("seed durable org exposure");
+        let local = RosterEntry::local(LocalTrust::Verified, 9);
+        store
+            .roster_upsert(peer, local.clone())
+            .expect("seed durable local roster");
         let admission = PeerAdmission::new_for_peer_with_exposure(
             Arc::clone(&store),
             peer,
@@ -20368,7 +20385,6 @@ mod tests {
             "exposure-peer".to_string(),
             DEFAULT_MAX_BODY_BYTES,
         );
-        let local = RosterEntry::local(LocalTrust::Verified, 9);
         admission.publish_roster_entry(local.clone());
         store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
         assert!(
@@ -20390,15 +20406,33 @@ mod tests {
         assert_eq!(admission.exposure_retry_state(), (false, Some(1), 1));
         drop(admission);
 
-        let restarted = PeerAdmission::new_for_peer_with_exposure(
-            Arc::clone(&store),
-            peer,
-            Arc::new(HealthState::default()),
-            "exposure-peer".to_string(),
-            DEFAULT_MAX_BODY_BYTES,
-        );
-        restarted.publish_roster_entry(local.clone());
-        assert!(restarted.prime_exposure_retry_from_roster(&local, &[read]));
+        let keypair = Arc::new(DeviceKeypair::generate().expect("generate restart identity"));
+        let mut profile_peer = peer_for_tombstone_test(peer);
+        profile_peer.expose = vec![read];
+        let shared = Arc::new(Shared {
+            keypair,
+            profile: Profile {
+                device_key_path: root.join("restart-device.key"),
+                listen_addr: None,
+                rendezvous: None,
+                peers: vec![profile_peer],
+            },
+            store: Arc::clone(&store),
+            roster: RosterAuthority::new(),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            catalog_tx: new_catalog_watch(),
+            active_peers: Default::default(),
+            catalog_hub_wake: Default::default(),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "exposure-restart-test".to_string(),
+            health: Arc::new(HealthState::default()),
+            shutdown: CancellationToken::new(),
+            catalog_parse_permits: new_catalog_parse_permits(),
+        });
+        let (runtimes, _, _) = build_runtimes_with_control(shared);
+        let restarted = Arc::clone(&runtimes[0].admission);
         assert_eq!(
             restarted.authority_snapshot().org_grant_exposure.as_deref(),
             Some(&[][..]),
