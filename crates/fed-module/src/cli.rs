@@ -736,7 +736,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn confirm_pairing_ceremony(store_path: &Path, peer_pubkey_hex: &str) -> Result<(), CliError> {
-    let outcome = rdv_cli_confirm_pairing_ceremony(store_path, peer_pubkey_hex, unix_now_ms())
+    let outcome = rdv_cli_confirm_pairing_ceremony(store_path, peer_pubkey_hex)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("pairing confirmation failed: {e}")))?;
     match outcome {
         RdvPairingConfirmationOutcome::Granted => Ok(()),

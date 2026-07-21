@@ -1004,10 +1004,15 @@ pub fn rdv_cli_pairing_ceremony(
 pub fn rdv_cli_confirm_pairing_ceremony(
     path: &Path,
     peer_pubkey_hex: &str,
-    now_ms: u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    let now_ms = i64::try_from(now_ms)
-        .map_err(|_| StoreError::Backend("current time exceeds SQLite INTEGER".into()))?;
+    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer_pubkey_hex, now_unix_ms)
+}
+
+fn rdv_cli_confirm_pairing_ceremony_with_clock(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    now: impl FnOnce() -> u64,
+) -> Result<RdvPairingConfirmationOutcome, StoreError> {
     let mut conn = rusqlite::Connection::open(path)
         .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
     conn.execute_batch(
@@ -1052,6 +1057,11 @@ pub fn rdv_cli_confirm_pairing_ceremony(
         )
         .optional()
         .map_err(|error| StoreError::Backend(format!("read pairing-window expiry: {error}")))?;
+    // The transaction acquisition is the confirmation linearization point.
+    // Read the clock only after it, so a serialized replacement cannot be
+    // evaluated against a timestamp captured before that replacement existed.
+    let now_ms = i64::try_from(now())
+        .map_err(|_| StoreError::Backend("current time exceeds SQLite INTEGER".into()))?;
 
     let outcome = match expires_at_ms {
         None => RdvPairingConfirmationOutcome::Missing,
@@ -8965,7 +8975,7 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &expired.to_hex(), 100).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony(&path, &expired.to_hex(), 101).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &expired.to_hex(), || 101).unwrap(),
             RdvPairingConfirmationOutcome::Expired
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -8978,7 +8988,7 @@ mod tests {
         let boundary = DeviceKeypair::generate().unwrap().public();
         rdv_cli_begin_pairing_ceremony(&path, &boundary.to_hex(), 200).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony(&path, &boundary.to_hex(), 200).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &boundary.to_hex(), || 200).unwrap(),
             RdvPairingConfirmationOutcome::Expired
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -8988,7 +8998,8 @@ mod tests {
         let unexpired = DeviceKeypair::generate().unwrap().public();
         rdv_cli_begin_pairing_ceremony(&path, &unexpired.to_hex(), 300).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony(&path, &unexpired.to_hex(), 299).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &unexpired.to_hex(), || 299)
+                .unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -9005,7 +9016,7 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &modern.to_hex(), 400).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony(&path, &modern.to_hex(), 399).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &modern.to_hex(), || 399).unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -9028,13 +9039,40 @@ mod tests {
             .unwrap();
         drop(store);
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony(&path, &stale.to_hex(), 499).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &stale.to_hex(), || 499).unwrap(),
             RdvPairingConfirmationOutcome::Stale
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         assert!(store.roster_entry(stale).unwrap().is_none());
         drop(store);
 
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn pairing_confirmation_uses_transaction_time_after_replacement() {
+        let dir = temp_dir("cli-pairing-transaction-time");
+        let path = dir.join("store.db");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        drop(store);
+
+        let caller_sampled_at = 100;
+        let replacement_expiry = 200;
+        let transaction_time = 201;
+        assert!(caller_sampled_at < replacement_expiry);
+        rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), replacement_expiry).unwrap();
+
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &peer.to_hex(), || transaction_time)
+                .unwrap(),
+            RdvPairingConfirmationOutcome::Expired,
+            "a replacement window that expired before the confirmation transaction must not grant trust"
+        );
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert!(store.roster_entry(peer).unwrap().is_none());
+
+        drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
 
