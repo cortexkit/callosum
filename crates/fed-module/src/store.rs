@@ -6593,12 +6593,12 @@ impl FaultHooks {
     }
 
     pub fn check(&self, point: FaultPoint) {
-        if let Some(callback) = self
+        let callback = self
             .callbacks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&point)
-        {
+            .remove(&point);
+        if let Some(callback) = callback {
             callback();
             return;
         }

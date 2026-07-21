@@ -2704,11 +2704,8 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .filter_map(|(pubkey, peer)| {
-                peer.admission
-                    .exposure_indeterminate()
-                    .then(|| (*pubkey, Arc::clone(&peer.admission)))
-            })
+            .filter(|(_, peer)| peer.admission.exposure_indeterminate())
+            .map(|(pubkey, peer)| (*pubkey, Arc::clone(&peer.admission)))
             .collect::<Vec<_>>();
         let mut unresolved = 0;
         for (pubkey, admission) in targets {
@@ -4095,6 +4092,7 @@ impl PeerAdmission {
             .exposure_indeterminate
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_exposure_indeterminate(&self) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let changed = !state.exposure_indeterminate;
@@ -4164,12 +4162,14 @@ impl PeerAdmission {
         if !self.exposure_indeterminate() {
             return Ok(false);
         }
-        let record = store.exposure_record(peer)?.unwrap_or(DurableExposureRecord {
-            org_grant_exposure: None,
-            exposure_provenance: ExposureProvenance::Local,
-            exposure_generation: 0,
-            authority_generation: 0,
-        });
+        let record = store
+            .exposure_record(peer)?
+            .unwrap_or(DurableExposureRecord {
+                org_grant_exposure: None,
+                exposure_provenance: ExposureProvenance::Local,
+                exposure_generation: 0,
+                authority_generation: 0,
+            });
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         if !state.exposure_indeterminate {
             return Ok(false);
@@ -8838,7 +8838,11 @@ impl PeerSession {
     /// Build and send the peer-filtered snapshot for a new daemon generation.
     /// The wire generation remains independently minted per peer. Failed sends
     /// deliberately leave the daemon generation stale so the prune tick retries.
-    async fn send_snapshot(&self, local: &LocalCatalog, last_sent_catalog: &mut Option<(u64, u64)>) {
+    async fn send_snapshot(
+        &self,
+        local: &LocalCatalog,
+        last_sent_catalog: &mut Option<(u64, u64)>,
+    ) {
         let authority = self.link.admission.authority_snapshot();
         let catalog_key = (local.generation, authority.authority_generation);
         if *last_sent_catalog == Some(catalog_key) {
@@ -19257,6 +19261,280 @@ mod tests {
             DEFAULT_MAX_BODY_BYTES,
         );
         (root, store, admission, peer)
+    }
+
+    fn exposure_catalog_module() -> fed_core::catalog::LocalModule {
+        fed_core::catalog::LocalModule {
+            module_id: "remote".to_string(),
+            module_version: "1".to_string(),
+            concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
+            tools: vec![fed_core::catalog::LocalTool {
+                name: "mutate".to_string(),
+                description: None,
+                execution_mode: WireExecutionMode::Mutating,
+                schema: serde_json::json!({"type": "object"}),
+            }],
+            management: None,
+        }
+    }
+
+    fn catalog_module_count(frame: FedFrame) -> usize {
+        serde_json::from_slice::<serde_json::Value>(&frame.body).expect("catalog body is JSON")
+            ["modules"]
+            .as_array()
+            .expect("catalog modules is an array")
+            .len()
+    }
+
+    #[tokio::test]
+    async fn restart_exposure_read_failure_stays_denied_until_periodic_recovery() {
+        let (root, mut shared) = catalog_test_shared("exposure-restart-error", Vec::new());
+        let peer = DeviceKeypair::generate()
+            .expect("generate exposure peer")
+            .public();
+        Arc::get_mut(&mut shared)
+            .expect("test shared has one owner")
+            .profile = Profile::parse(
+            &format!(
+                r#"{{
+                  "device_key_path": "/tmp/fed-exposure-restart.key",
+                  "peers": [{{
+                    "name": "exposure-restart-peer",
+                    "public_key_hex": "{}",
+                    "expose": [{{ "module": "remote", "tool": "mutate" }}],
+                    "bind_identity": {{ "project_root": ".", "harness": "h", "session": "s" }}
+                  }}]
+                }}"#,
+                peer.to_hex()
+            ),
+            shared.keypair.public(),
+        )
+        .expect("exposure restart profile parses");
+        let durable = DurableExposureRecord {
+            org_grant_exposure: Some(Vec::new()),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 3,
+            authority_generation: 4,
+        };
+        shared
+            .store
+            .exposure_record_set_for_test(peer, &durable)
+            .expect("seed deny-all exposure");
+        shared
+            .store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .expect("seed verified roster");
+        shared.store.fault_hooks().arm(FaultPoint::ExposureRead);
+
+        let (_peers, _router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        let admission = runtime
+            .peers
+            .lock()
+            .expect("peer map lock")
+            .get(&peer)
+            .expect("profile peer runtime")
+            .admission
+            .clone();
+        let failed = admission.authority_snapshot();
+        assert!(failed.effective_verified, "the roster read succeeded");
+        assert!(failed.exposure_indeterminate);
+        assert_eq!(failed.org_grant_exposure, None);
+        assert!(!admission.new_session_allowed());
+
+        let recovery = runtime.spawn_exposure_recovery();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while admission.exposure_indeterminate() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("periodic recovery resolves the readable durable row");
+        let recovered = admission.authority_snapshot();
+        assert!(!recovered.exposure_indeterminate);
+        assert_eq!(recovered.org_grant_exposure.as_deref(), Some(&[][..]));
+        assert_eq!(recovered.exposure_provenance, ExposureProvenance::OrgGrant);
+        assert_eq!(recovered.exposure_generation, durable.exposure_generation);
+        assert!(recovered.authority_generation > failed.authority_generation);
+        assert!(recovered.authority_generation > durable.authority_generation);
+        assert!(admission.new_session_allowed());
+
+        shared.shutdown.cancel();
+        recovery.await.expect("exposure recovery task exits");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn indeterminate_exposure_denies_every_surface_and_catalog_recovers_same_generation() {
+        let mut harness = Harness::new(&[]).await;
+        let durable = DurableExposureRecord {
+            org_grant_exposure: Some(vec![exposure_entry("remote", "mutate")]),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 7,
+            authority_generation: 4,
+        };
+        harness
+            .store
+            .exposure_record_set_for_test(harness.peer_public, &durable)
+            .expect("seed granted exposure");
+        let admission = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&harness.store),
+            harness.peer_public,
+            Arc::clone(&harness.health),
+            "peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        admission.reconstruct_origin_send_log_capacity(&harness.store, &harness.peer_fp);
+        let (generation, _, _) = admission
+            .bind_session(harness.handle.clone(), &harness.negotiated, false)
+            .expect("resolved exposure permits the session");
+        let slot = PeerLinkHandle::with_session(harness.handle.clone());
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(admission.final_install(
+            generation,
+            &slot,
+            &budget,
+            DEFAULT_MAX_IN_FLIGHT as usize,
+        ));
+        harness.admission = Arc::clone(&admission);
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let local = LocalCatalog {
+            generation: 41,
+            modules: vec![exposure_catalog_module()],
+        };
+        let mut last_sent = None;
+        session.send_snapshot(&local, &mut last_sent).await;
+        assert_eq!(
+            catalog_module_count(harness.next_peer_frame(Duration::from_secs(1)).await),
+            1
+        );
+
+        let before = admission.authority_snapshot();
+        let permit = admission
+            .inbound_permit(before.session_generation, before.authority_generation)
+            .expect("resolved authority mints an early permit");
+        assert!(admission.mark_exposure_indeterminate());
+        let denied = admission.authority_snapshot();
+        assert!(denied.exposure_indeterminate);
+        assert!(denied.authority_generation > before.authority_generation);
+        assert!(!admission.new_session_allowed());
+        assert!(admission
+            .inbound_permit(denied.session_generation, denied.authority_generation)
+            .is_none());
+        assert!(permit.admit_dispatch().is_none());
+        let bypassed_early_gate = InboundAdmissionPermit {
+            authority: Arc::downgrade(&admission),
+            generation: denied.session_generation,
+            snapshot: denied.clone(),
+        };
+        assert!(
+            bypassed_early_gate.admit_dispatch().is_none(),
+            "admit_dispatch independently rejects matching indeterminate authority"
+        );
+        assert!(admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Tool,
+                "remote",
+                "mutate",
+                &denied,
+            )
+            .is_none());
+
+        session.send_snapshot(&local, &mut last_sent).await;
+        assert_eq!(
+            catalog_module_count(harness.next_peer_frame(Duration::from_secs(1)).await),
+            0,
+            "the same local catalog generation publishes an authority withdrawal"
+        );
+
+        assert!(admission
+            .recover_indeterminate_exposure()
+            .await
+            .expect("durable recovery succeeds"));
+        let restored = admission.authority_snapshot();
+        assert!(!restored.exposure_indeterminate);
+        assert_eq!(
+            restored.org_grant_exposure.as_deref(),
+            durable.org_grant_exposure.as_deref()
+        );
+        assert_eq!(restored.exposure_generation, durable.exposure_generation);
+        assert!(restored.authority_generation > denied.authority_generation);
+        assert!(admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Tool,
+                "remote",
+                "mutate",
+                &restored,
+            )
+            .is_some());
+        session.send_snapshot(&local, &mut last_sent).await;
+        assert_eq!(
+            catalog_module_count(harness.next_peer_frame(Duration::from_secs(1)).await),
+            1,
+            "recovery republishes the catalog without a daemon catalog change"
+        );
+
+        drop(session);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn absent_member_recovers_existing_record_and_repeated_errors_never_fallback() {
+        let (root, store, _admission, peer) = exposure_test_authority();
+        let durable = DurableExposureRecord {
+            org_grant_exposure: Some(vec![exposure_entry("mod", "narrow")]),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 5,
+            authority_generation: 8,
+        };
+        store
+            .exposure_record_set_for_test(peer, &durable)
+            .expect("seed narrow durable exposure");
+        store.fault_hooks().arm(FaultPoint::ExposureRead);
+        let admission = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "exposure-peer".to_string(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let latched_generation = admission.authority_snapshot().authority_generation;
+        for _ in 0..3 {
+            store.fault_hooks().arm(FaultPoint::ExposureRead);
+            assert!(admission.recover_indeterminate_exposure().await.is_err());
+            let snapshot = admission.authority_snapshot();
+            assert!(snapshot.exposure_indeterminate);
+            assert_eq!(snapshot.org_grant_exposure, None);
+            assert_eq!(snapshot.authority_generation, latched_generation);
+        }
+
+        let commits = store.durable_transaction_commit_count();
+        assert!(
+            admission
+                .reconcile_exposure(MemberExposureClaims::from_claim(None, true), &[])
+                .await
+        );
+        let recovered = admission.authority_snapshot();
+        assert!(!recovered.exposure_indeterminate);
+        assert_eq!(
+            recovered.org_grant_exposure.as_deref(),
+            durable.org_grant_exposure.as_deref()
+        );
+        assert_eq!(recovered.exposure_provenance, durable.exposure_provenance);
+        assert_eq!(recovered.exposure_generation, durable.exposure_generation);
+        assert!(recovered.authority_generation > latched_generation);
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            commits,
+            "AbsentMember recovery reads existing authority without persisting a target"
+        );
+        assert_eq!(
+            store.exposure_record(peer).unwrap().unwrap(),
+            durable,
+            "AbsentMember recovery never synthesizes static fallback or withdrawal"
+        );
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
