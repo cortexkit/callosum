@@ -1991,7 +1991,10 @@ impl RendezvousRuntime {
         }
         let runtime = self.clone();
         tokio::spawn(async move {
+            let outage_predecessor = initial.expected_predecessor.clone();
             let mut request = initial;
+            let mut request_is_outage_chain = true;
+            let mut chain_tip = None;
             loop {
                 let mut backoff = TOMBSTONE_RETRY_INITIAL;
                 let outcome = loop {
@@ -2018,7 +2021,6 @@ impl RendezvousRuntime {
                     }
                 };
 
-                let previous_predecessor = request.expected_predecessor.clone();
                 let applied = match outcome {
                     RosterRetryCommit::Applied { entry, .. } => {
                         let downgrade = !entry.effective_verified();
@@ -2055,18 +2057,25 @@ impl RendezvousRuntime {
                     RosterRetryCommit::Superseded => None,
                 };
 
+                if request_is_outage_chain {
+                    // Retain an applied row as the next predecessor. A superseded
+                    // outcome stores None, so later requests cannot inherit an
+                    // authority row that this retry did not commit.
+                    chain_tip = applied;
+                }
+
                 let Some(mut next) = runtime.router.next_roster_retry(pubkey) else {
                     return;
                 };
-                // A later failed foreground transition may have observed the same
-                // predecessor while this retry owned the per-peer key. If this
-                // retry applied, advance only that directly-blocked request onto
-                // the committed row; any unrelated intervening commit still makes
-                // its exact-predecessor CAS fail.
-                if next.expected_predecessor == previous_predecessor {
-                    if let Some(applied) = applied {
-                        next.expected_predecessor = Some(applied);
-                    }
+                // Every transition queued during one write outage observed the
+                // same original durable row. Chain all of those requests through
+                // the latest applied row. A request that observed another durable
+                // predecessor remains untouched so its exact CAS can reject an
+                // unrelated intervening commit.
+                request_is_outage_chain =
+                    next.expected_predecessor == outage_predecessor && chain_tip.is_some();
+                if request_is_outage_chain {
+                    next.expected_predecessor = chain_tip.clone();
                 }
                 request = next;
             }
@@ -15017,6 +15026,166 @@ mod tests {
             Provenance::OrgGrant(OrgMembership::Dissolved)
         ));
         assert_eq!(shared.roster.entry(peer), Some(recovered));
+        assert!(router.inner.roster_retries.lock().unwrap().is_empty());
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn roster_retry_chains_every_transition_from_one_write_outage() {
+        let (root, shared) = catalog_test_shared("roster-retry-three-transition-chain", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router.clone());
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let initial = seed_org_member(&shared, peer, 1);
+
+        let store_for_second = Arc::clone(&shared.store);
+        let store_for_third = Arc::clone(&shared.store);
+        shared
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::RosterCommit, move || {
+                store_for_second
+                    .fault_hooks()
+                    .arm_callback(FaultPoint::RosterCommit, move || {
+                        store_for_third.fault_hooks().arm(FaultPoint::RosterCommit)
+                    });
+            });
+        for (new_epoch, reason) in [
+            (2, EpochPushReason::Revoked),
+            (3, EpochPushReason::Revoked),
+            (4, EpochPushReason::OrgDissolved),
+        ] {
+            assert_eq!(
+                runtime
+                    .apply_epoch_push(
+                        peer,
+                        EpochPushClaims {
+                            org: "org".into(),
+                            account: "account".into(),
+                            new_epoch,
+                            reason,
+                        },
+                    )
+                    .await,
+                EpochPushDisposition::Refused
+            );
+        }
+
+        {
+            let retries = router.inner.roster_retries.lock().unwrap();
+            let queued = retries.get(&peer).expect("active retry queue");
+            assert_eq!(queued.len(), 2);
+            assert!(queued
+                .iter()
+                .all(|request| request.expected_predecessor.as_ref() == Some(&initial)));
+        }
+
+        advance_one_roster_retry().await;
+        advance_one_roster_retry().await;
+        advance_one_roster_retry().await;
+
+        let recovered = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(recovered.membership_epoch, Some(4));
+        assert_eq!(recovered.roster_version, initial.roster_version + 3);
+        assert!(matches!(
+            recovered.provenance,
+            Provenance::OrgGrant(OrgMembership::Dissolved)
+        ));
+        assert_eq!(shared.roster.entry(peer), Some(recovered));
+        assert!(router.inner.roster_retries.lock().unwrap().is_empty());
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn roster_retry_does_not_chain_a_different_durable_predecessor() {
+        let (root, shared) = catalog_test_shared("roster-retry-unrelated-predecessor", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router.clone());
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let initial = seed_org_member(&shared, peer, 1);
+
+        shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 2,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 3,
+                        reason: EpochPushReason::OrgDissolved,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        let unrelated_predecessor = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_ne!(unrelated_predecessor, initial);
+
+        shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 4,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+        {
+            let retries = router.inner.roster_retries.lock().unwrap();
+            let queued = retries.get(&peer).expect("active retry queue");
+            assert_eq!(queued.len(), 1);
+            assert_eq!(
+                queued.front().unwrap().expected_predecessor.as_ref(),
+                Some(&unrelated_predecessor)
+            );
+        }
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 5,
+                        reason: EpochPushReason::OrgDissolved,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        let unrelated_winner = shared.store.roster_entry(peer).unwrap().unwrap();
+
+        advance_one_roster_retry().await;
+        advance_one_roster_retry().await;
+
+        assert_eq!(
+            shared.store.roster_entry(peer).unwrap(),
+            Some(unrelated_winner.clone())
+        );
+        assert_eq!(shared.roster.entry(peer), Some(unrelated_winner));
         assert!(router.inner.roster_retries.lock().unwrap().is_empty());
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
