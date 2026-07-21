@@ -175,18 +175,15 @@ pub(crate) async fn reconcile_peer(
     // The highest recorded row is a same-epoch tripwire against false complete misses.
     // Its outcome is already durable locally, so an omitted response body still
     // proves that the peer has the row; recovery never consumes the answer body.
-    let sentinel = match store.send_log_recorded_sentinel(&peer_fp, &peer_ledger_epoch) {
+    let sentinel = match store.send_log_recorded_sentinel_meta(&peer_fp, &peer_ledger_epoch) {
         Ok(sentinel) => sentinel,
         Err(error) => {
             log::error!("send-log sentinel scan failed for peer {peer_fp}: {error}");
             return ReconcileResult::Incomplete;
         }
     };
-    if let Some(row) = sentinel {
-        let effect = EffectRef {
-            incarnation: row.incarnation,
-            seq: row.seq,
-        };
+    if let Some((incarnation, seq)) = sentinel {
+        let effect = EffectRef { incarnation, seq };
         let answer = match query_with_retries(&handle, &pending, &effect, &peer_ledger_epoch).await
         {
             Ok(answer) => answer,
@@ -930,6 +927,7 @@ mod tests {
             CallFrameKind::Response,
             b"recorded"
         ));
+        let sentinel_reads_before = harness.store.send_log_sentinel_read_counts();
         let recovery = harness.spawn_recovery();
         assert_eq!(harness.next_status_query().await, sentinel);
         harness
@@ -944,6 +942,11 @@ mod tests {
             .await;
 
         assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        assert_eq!(
+            harness.store.send_log_sentinel_read_counts(),
+            (sentinel_reads_before.0, sentinel_reads_before.1 + 1),
+            "recovery must re-read the metadata sentinel inside the recovery permit"
+        );
         harness.cleanup();
     }
 

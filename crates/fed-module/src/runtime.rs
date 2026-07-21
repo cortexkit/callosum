@@ -7990,18 +7990,10 @@ impl ConnectionManager {
                 true
             }
         };
-        let sentinel_present = match self
-            .runtime
-            .shared
-            .store
-            .send_log_recorded_sentinel(&peer_fp, &prepared.negotiated.peer_ledger_epoch)
-        {
-            Ok(sentinel) => sentinel.is_some(),
-            Err(error) => {
-                log::error!("send-log sentinel activation scan failed for peer {peer_fp}: {error}");
-                true
-            }
-        };
+        let sentinel_present = self.recorded_sentinel_present_for_activation(
+            &peer_fp,
+            &prepared.negotiated.peer_ledger_epoch,
+        );
         let recovery = activation_recovery_for_state(
             self.has_connected_before,
             durable_unsettled,
@@ -8010,6 +8002,30 @@ impl ConnectionManager {
         );
         self.activate_prepared_with_recovery(prepared, recovery, None)
             .await
+    }
+
+    fn recorded_sentinel_present_for_activation(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+    ) -> bool {
+        // Every session after the first is synchronously reconciled regardless of
+        // sentinel state, so a durable existence read cannot change its mode.
+        if self.has_connected_before {
+            return false;
+        }
+        match self
+            .runtime
+            .shared
+            .store
+            .send_log_has_recorded_for_epoch(peer_fp, peer_ledger_epoch)
+        {
+            Ok(present) => present,
+            Err(error) => {
+                log::error!("send-log sentinel activation scan failed for peer {peer_fp}: {error}");
+                true
+            }
+        }
     }
 
     async fn activate_prepared_with_recovery(
@@ -15230,9 +15246,8 @@ mod tests {
         let fresh_authority = PeerAdmission::new();
         let durable_unsettled = store.send_log_has_unsettled_for_peer(peer_fp).unwrap();
         let sentinel_present = store
-            .send_log_recorded_sentinel(peer_fp, "peer-ledger-epoch")
-            .unwrap()
-            .is_some();
+            .send_log_has_recorded_for_epoch(peer_fp, "peer-ledger-epoch")
+            .unwrap();
         assert_eq!(
             activation_recovery_for_state(
                 false,
@@ -15250,6 +15265,57 @@ mod tests {
         );
         assert!(ActivationRecovery::SynchronousReconnect.is_synchronous());
         drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn reconnect_classification_skips_the_redundant_sentinel_existence_read() {
+        let (root, shared) = catalog_test_shared("reconnect-sentinel-skip", Vec::new());
+        let mut manager = registry_test_manager(Arc::clone(&shared));
+        let peer_fp = manager.peer().public_key.fingerprint();
+        let peer_epoch = "peer-ledger-epoch";
+        let sentinel = EffectRef {
+            incarnation: shared.store.incarnation().to_string(),
+            seq: 1,
+        };
+        shared
+            .store
+            .send_log_intent(&peer_fp, INC_B, peer_epoch, &sentinel, "remote", "mutate")
+            .unwrap();
+        let large_body = vec![0x5a; 1024 * 1024];
+        shared
+            .store
+            .send_log_settle(&sentinel, "response", &large_body)
+            .unwrap();
+
+        assert_eq!(shared.store.send_log_sentinel_read_counts(), (0, 0));
+        let first_sentinel_present =
+            manager.recorded_sentinel_present_for_activation(&peer_fp, peer_epoch);
+        assert!(first_sentinel_present);
+        assert_eq!(
+            activation_recovery_for_state(false, false, first_sentinel_present, true),
+            ActivationRecovery::SynchronousReconnect,
+            "a first connect with a recorded sentinel must retain the synchronous barrier"
+        );
+        assert_eq!(shared.store.send_log_sentinel_read_counts(), (1, 0));
+
+        manager.has_connected_before = true;
+        let reconnect_sentinel_present =
+            manager.recorded_sentinel_present_for_activation(&peer_fp, peer_epoch);
+        assert!(!reconnect_sentinel_present);
+        assert_eq!(
+            activation_recovery_for_state(true, false, reconnect_sentinel_present, true),
+            ActivationRecovery::SynchronousReconnect,
+            "has_connected_before must preserve synchronous recovery without a sentinel scan"
+        );
+        assert_eq!(
+            shared.store.send_log_sentinel_read_counts(),
+            (1, 0),
+            "ordinary reconnect classification must not touch the durable sentinel"
+        );
+
+        drop(manager);
+        drop(shared);
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -15349,9 +15415,8 @@ mod tests {
         let mut manager = ConnectionManager::new(runtime);
         let durable_unsettled = store.send_log_has_unsettled_for_peer(&peer_fp).unwrap();
         let sentinel_present = store
-            .send_log_recorded_sentinel(&peer_fp, &local_negotiated.peer_ledger_epoch)
-            .unwrap()
-            .is_some();
+            .send_log_has_recorded_for_epoch(&peer_fp, &local_negotiated.peer_ledger_epoch)
+            .unwrap();
         let recovery = activation_recovery_for_state(
             manager.has_connected_before,
             durable_unsettled,

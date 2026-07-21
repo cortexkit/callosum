@@ -150,6 +150,14 @@ const SEND_LOG_COMPACTION_CANDIDATES_QUERY: &str =
       ORDER BY seq ASC
       LIMIT ?5";
 
+const SEND_LOG_HAS_RECORDED_FOR_EPOCH_QUERY: &str = "SELECT 1 FROM send_log
+      WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2 AND state = 'recorded'
+      LIMIT 1";
+
+const SEND_LOG_RECORDED_SENTINEL_META_QUERY: &str = "SELECT incarnation, seq FROM send_log
+      WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2 AND state = 'recorded'
+      ORDER BY seq DESC LIMIT 1";
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -1510,6 +1518,10 @@ pub struct FedStore {
     #[cfg(test)]
     compaction_body_reads: AtomicUsize,
     #[cfg(test)]
+    recorded_sentinel_existence_reads: AtomicUsize,
+    #[cfg(test)]
+    recorded_sentinel_metadata_reads: AtomicUsize,
+    #[cfg(test)]
     roster_entries_reads: AtomicUsize,
     #[cfg(test)]
     roster_entry_reads: AtomicUsize,
@@ -1618,6 +1630,10 @@ impl FedStore {
             durable_transaction_commits: AtomicUsize::new(0),
             #[cfg(test)]
             compaction_body_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            recorded_sentinel_existence_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            recorded_sentinel_metadata_reads: AtomicUsize::new(0),
             #[cfg(test)]
             roster_entries_reads: AtomicUsize::new(0),
             #[cfg(test)]
@@ -3715,22 +3731,53 @@ impl FedStore {
         })
     }
 
-    /// Highest outcome-confirmed row for this exact peer ledger epoch.
-    pub fn send_log_recorded_sentinel(
+    /// Whether this peer ledger epoch has any outcome-confirmed row.
+    ///
+    /// Activation needs only existence, so this query never projects a retained
+    /// outcome body.
+    pub fn send_log_has_recorded_for_epoch(
         &self,
         peer_fp: &str,
         peer_ledger_epoch: &str,
-    ) -> Result<Option<SendLogRow>, StoreError> {
+    ) -> Result<bool, StoreError> {
+        #[cfg(test)]
+        self.recorded_sentinel_existence_reads
+            .fetch_add(1, Ordering::SeqCst);
         self.store.with_conn(|conn| {
             conn.query_row(
-                "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
-                        state, module, name, mutating, outcome_kind, outcome_body,
-                        created_ms, settled_ms, body_compacted, body_digest
-                 FROM send_log
-                 WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2 AND state = 'recorded'
-                 ORDER BY seq DESC LIMIT 1",
+                SEND_LOG_HAS_RECORDED_FOR_EPOCH_QUERY,
                 rusqlite::params![peer_fp, peer_ledger_epoch],
-                row_to_send_log,
+                |_| Ok(true),
+            )
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                other => Err(other),
+            })
+        })
+    }
+
+    /// Identity of the highest outcome-confirmed row for this peer ledger epoch.
+    ///
+    /// Recovery uses this row only as an existence tripwire and effect-status
+    /// key, so projecting the retained outcome body would be wasted work.
+    pub fn send_log_recorded_sentinel_meta(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        #[cfg(test)]
+        self.recorded_sentinel_metadata_reads
+            .fetch_add(1, Ordering::SeqCst);
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                SEND_LOG_RECORDED_SENTINEL_META_QUERY,
+                rusqlite::params![peer_fp, peer_ledger_epoch],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        nonnegative_i64(row.get(1)?, "send-log sentinel sequence")?,
+                    ))
+                },
             )
             .map(Some)
             .or_else(|error| match error {
@@ -3738,6 +3785,15 @@ impl FedStore {
                 other => Err(other),
             })
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_log_sentinel_read_counts(&self) -> (usize, usize) {
+        (
+            self.recorded_sentinel_existence_reads
+                .load(Ordering::SeqCst),
+            self.recorded_sentinel_metadata_reads.load(Ordering::SeqCst),
+        )
     }
 
     /// Append an epoch poison alarm. Poison history is intentionally never deleted.
@@ -7084,9 +7140,48 @@ mod tests {
     }
 
     #[test]
-    fn recorded_sentinel_excludes_nonrecorded_and_null_epoch_rows() {
-        let dir = temp_dir("sentinel-eligibility");
+    fn recorded_sentinel_queries_return_only_existence_and_highest_identity() {
+        const LEGACY_FULL_ROW_QUERY: &str =
+            "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
+                    state, module, name, mutating, outcome_kind, outcome_body,
+                    created_ms, settled_ms, body_compacted, body_digest
+               FROM send_log
+              WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2 AND state = 'recorded'
+              ORDER BY seq DESC LIMIT 1";
+
+        let dir = temp_dir("sentinel-metadata-only");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let projected_columns = store
+            .store
+            .with_conn(|connection| {
+                let columns = |query: &str| -> rusqlite::Result<Vec<String>> {
+                    Ok(connection
+                        .prepare(query)?
+                        .column_names()
+                        .iter()
+                        .map(|column| (*column).to_string())
+                        .collect())
+                };
+                Ok((
+                    columns(LEGACY_FULL_ROW_QUERY)?,
+                    columns(SEND_LOG_HAS_RECORDED_FOR_EPOCH_QUERY)?,
+                    columns(SEND_LOG_RECORDED_SENTINEL_META_QUERY)?,
+                ))
+            })
+            .unwrap();
+        assert!(projected_columns
+            .0
+            .iter()
+            .any(|column| column == "outcome_body"));
+        assert!(!projected_columns
+            .1
+            .iter()
+            .any(|column| column == "outcome_body"));
+        assert!(!projected_columns
+            .2
+            .iter()
+            .any(|column| column == "outcome_body"));
+
         let not_sent = EffectRef {
             incarnation: store.incarnation().to_string(),
             seq: 1,
@@ -7102,8 +7197,11 @@ mod tests {
             )
             .unwrap();
         store.send_log_settle_state(&not_sent, "not_sent").unwrap();
+        assert!(!store
+            .send_log_has_recorded_for_epoch("peer-a", "peer-epoch")
+            .unwrap());
         assert!(store
-            .send_log_recorded_sentinel("peer-a", "peer-epoch")
+            .send_log_recorded_sentinel_meta("peer-a", "peer-epoch")
             .unwrap()
             .is_none());
 
@@ -7134,12 +7232,15 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert!(!store
+            .send_log_has_recorded_for_epoch("peer-a", "peer-epoch")
+            .unwrap());
         assert!(store
-            .send_log_recorded_sentinel("peer-a", "peer-epoch")
+            .send_log_recorded_sentinel_meta("peer-a", "peer-epoch")
             .unwrap()
             .is_none());
 
-        let recorded = EffectRef {
+        let older_recorded = EffectRef {
             incarnation: store.incarnation().to_string(),
             seq: 3,
         };
@@ -7148,20 +7249,56 @@ mod tests {
                 "peer-a",
                 "peer-incarnation",
                 "peer-epoch",
-                &recorded,
+                &older_recorded,
                 "mod",
                 "op",
             )
             .unwrap();
-        store.send_log_settle(&recorded, "response", b"ok").unwrap();
+        store
+            .send_log_settle(&older_recorded, "response", b"older")
+            .unwrap();
+        let newest_recorded = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 4,
+        };
+        store
+            .send_log_intent(
+                "peer-a",
+                "peer-incarnation",
+                "peer-epoch",
+                &newest_recorded,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        let large_body = vec![0x5a; 1024 * 1024];
+        store
+            .send_log_settle(&newest_recorded, "response", &large_body)
+            .unwrap();
+
+        let before = store.send_log_sentinel_read_counts();
+        assert!(store
+            .send_log_has_recorded_for_epoch("peer-a", "peer-epoch")
+            .unwrap());
         assert_eq!(
             store
-                .send_log_recorded_sentinel("peer-a", "peer-epoch")
-                .unwrap()
-                .unwrap()
-                .seq,
-            3
+                .send_log_recorded_sentinel_meta("peer-a", "peer-epoch")
+                .unwrap(),
+            Some((newest_recorded.incarnation.clone(), newest_recorded.seq))
         );
+        let after = store.send_log_sentinel_read_counts();
+        assert_eq!(after, (before.0 + 1, before.1 + 1));
+        assert_eq!(
+            store
+                .send_log_get(&newest_recorded)
+                .unwrap()
+                .unwrap()
+                .outcome_body
+                .as_deref(),
+            Some(large_body.as_slice()),
+            "the metadata-only reads must leave the retained large body untouched"
+        );
+
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -11537,7 +11674,7 @@ mod tests {
             1
         );
         let sentinel = store
-            .send_log_recorded_sentinel("peer-digest", "peer-epoch")
+            .send_log_get(&old[2])
             .unwrap()
             .expect("compaction retains the sentinel row");
         assert_eq!(sentinel.seq, 3);
