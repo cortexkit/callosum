@@ -575,6 +575,15 @@ pub struct DurableExposureRecord {
     pub authority_generation: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RosterRetryCommit {
+    Applied {
+        entry: RosterEntry,
+        exposure: DurableExposureRecord,
+    },
+    Superseded,
+}
+
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
 /// initial `allowed` append and set by [`FedStore::settle_audit`] when the
 /// effect settles; refusals append with the refusal code as decision and an
@@ -1487,39 +1496,8 @@ impl FedStore {
     /// Load one peer's current roster projection.
     pub fn roster_entry(&self, peer: PublicKey) -> Result<Option<RosterEntry>, StoreError> {
         let peer_hex = peer.to_hex();
-        self.store.with_conn(|conn| {
-            conn.query_row(
-                "SELECT provenance, roster_version, device_epoch, org, account,
-                        membership_epoch, grant_ref, session_assertion_anchor_ms,
-                        reenrollment_enrollment_id, resync_required
-                 FROM roster WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer_hex],
-                |row| {
-                    let membership_epoch = row
-                        .get::<_, Option<i64>>(5)?
-                        .map(|value| nonnegative_i64(value, "membership_epoch"))
-                        .transpose()?;
-                    let session_assertion_anchor_ms = row
-                        .get::<_, Option<i64>>(7)?
-                        .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
-                        .transpose()?;
-                    decode_roster_entry(
-                        &row.get::<_, String>(0)?,
-                        nonnegative_i64(row.get(1)?, "roster_version")?,
-                        nonnegative_i64(row.get(2)?, "device_epoch")?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        membership_epoch,
-                        row.get(6)?,
-                        session_assertion_anchor_ms,
-                        row.get(8)?,
-                        row.get::<_, i64>(9)? != 0,
-                    )
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-                },
-            )
-            .optional()
-        })
+        self.store
+            .with_conn(|conn| roster_entry_conn(conn, &peer_hex))
     }
 
     /// CRUD aliases keep the store surface explicit for callers that do not
@@ -1550,50 +1528,8 @@ impl FedStore {
         peer: PublicKey,
     ) -> Result<Option<DurableExposureRecord>, StoreError> {
         let peer_hex = peer.to_hex();
-        self.store.with_conn(|conn| {
-            conn.query_row(
-                "SELECT org_grant_exposure, exposure_provenance,
-                        exposure_generation, authority_generation
-                   FROM fed_exposure WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer_hex],
-                |row| {
-                    let exposure_json = row.get::<_, Option<String>>(0)?;
-                    let exposure = exposure_json
-                        .as_deref()
-                        .map(|json| {
-                            parse_federation_exposure(json.as_bytes()).map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    0,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })
-                        })
-                        .transpose()?;
-                    let provenance = match row.get::<_, String>(1)?.as_str() {
-                        "local" => ExposureProvenance::Local,
-                        "org_grant" => ExposureProvenance::OrgGrant,
-                        value => {
-                            return Err(rusqlite::Error::FromSqlConversionFailure(
-                                1,
-                                rusqlite::types::Type::Text,
-                                Box::new(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    format!("unknown exposure provenance {value}"),
-                                )),
-                            ));
-                        }
-                    };
-                    Ok(DurableExposureRecord {
-                        org_grant_exposure: exposure,
-                        exposure_provenance: provenance,
-                        exposure_generation: nonnegative_i64(row.get(2)?, "exposure_generation")?,
-                        authority_generation: nonnegative_i64(row.get(3)?, "authority_generation")?,
-                    })
-                },
-            )
-            .optional()
-        })
+        self.store
+            .with_conn(|conn| exposure_record_conn(conn, &peer_hex))
     }
 
     /// Compare and swap the durable exposure authority. A missing row has
@@ -1811,26 +1747,8 @@ impl FedStore {
         self.roster_commit(peer, entry)
     }
 
-    /// Co-commit a roster transition and the durable exposure projection in
-    /// ONE transaction (spec §6 atomicity — round-2 C5/F-03). The roster trust
-    /// state and the exposure authority move together durably, so a crash can
-    /// never leave roster membership and exposure inconsistent (e.g.
-    /// verified=OrgGrant(Member) with no exposure row, which a naive restart
-    /// would widen to the static fallback).
-    ///
-    /// The exposure projection is CARRIED FORWARD from the current durable row
-    /// (value + provenance + both generation counters unchanged); if no row
-    /// exists, an initial record (None / Local / 0 / 0) is written so the row
-    /// always exists after a roster transition. The co-commit does NOT advance
-    /// `exposure_generation` (there is no exposure change here — the roster
-    /// transition does not by itself change the exposure authority); a
-    /// subsequent `reconcile_exposure` CAS updates the exposure if the
-    /// authority-asserted claim changes it. Because the carried-forward
-    /// generation is unchanged, the CAS base a reconcile reads stays valid
-    /// across this co-commit.
-    ///
-    /// Returns the committed roster entry and the carried-forward exposure
-    /// record that now accompanies it durably.
+    /// Co-commit a roster transition and its durable exposure projection.
+    /// The exposure row is carried forward unchanged in the same transaction.
     pub fn roster_commit_with_exposure(
         &self,
         peer: PublicKey,
@@ -1843,182 +1761,57 @@ impl FedStore {
             ));
         }
         let peer_hex = peer.to_hex();
-        let encoded = encode_provenance(entry.provenance);
-        let (committed_entry, exposure) = with_write_transaction(self, |tx| {
-            let current: Option<i64> = tx
-                .query_row(
-                    "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
-                    rusqlite::params![peer_hex],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let current = current
-                .map(|value| nonnegative_i64(value, "roster_version"))
-                .transpose()?;
-            let next = current
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or_else(|| counter_error("roster_version overflow"))?;
-            entry.roster_version = entry.roster_version.max(next);
-            tx.execute(
-                "INSERT INTO roster
-                    (peer_pubkey_hex, provenance, roster_version, device_epoch,
-                     org, account, membership_epoch, grant_ref,
-                     session_assertion_anchor_ms, reenrollment_enrollment_id,
-                     resync_required)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                  ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
-                    provenance = excluded.provenance,
-                    roster_version = excluded.roster_version,
-                    device_epoch = excluded.device_epoch,
-                    org = excluded.org,
-                    account = excluded.account,
-                    membership_epoch = excluded.membership_epoch,
-                     grant_ref = excluded.grant_ref,
-                     session_assertion_anchor_ms = excluded.session_assertion_anchor_ms,
-                     reenrollment_enrollment_id = excluded.reenrollment_enrollment_id,
-                     resync_required = excluded.resync_required",
-                rusqlite::params![
-                    peer_hex,
-                    encoded,
-                    i64::try_from(entry.roster_version)
-                        .map_err(|_| counter_error("roster_version exceeds SQLite INTEGER"))?,
-                    i64::try_from(entry.device_epoch)
-                        .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
-                    entry.org,
-                    entry.account,
-                    entry
-                        .membership_epoch
-                        .map(i64::try_from)
-                        .transpose()
-                        .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
-                    entry.grant_ref,
-                    entry
-                        .session_assertion_anchor_ms
-                        .map(i64::try_from)
-                        .transpose()
-                        .map_err(|_| {
-                            counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
-                        })?,
-                    entry.reenrollment_enrollment_id,
-                    i64::from(entry.resync_required),
-                ],
-            )?;
-
-            // Carry forward the current durable exposure projection, or seed
-            // an initial row, in the SAME transaction as the roster commit.
-            // Reading the existing row inside this transaction observes any
-            // reconcile CAS that committed before this transaction began.
-            let carried = tx
-                .query_row(
-                    "SELECT org_grant_exposure, exposure_provenance,
-                            exposure_generation, authority_generation
-                       FROM fed_exposure WHERE peer_pubkey_hex = ?1",
-                    rusqlite::params![peer_hex],
-                    |row| {
-                        let exposure_json = row.get::<_, Option<String>>(0)?;
-                        let exposure = exposure_json
-                            .as_deref()
-                            .map(|json| {
-                                parse_federation_exposure(json.as_bytes()).map_err(|error| {
-                                    rusqlite::Error::FromSqlConversionFailure(
-                                        0,
-                                        rusqlite::types::Type::Text,
-                                        Box::new(error),
-                                    )
-                                })
-                            })
-                            .transpose()?;
-                        let provenance = match row.get::<_, String>(1)?.as_str() {
-                            "local" => ExposureProvenance::Local,
-                            "org_grant" => ExposureProvenance::OrgGrant,
-                            value => {
-                                return Err(rusqlite::Error::FromSqlConversionFailure(
-                                    1,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidData,
-                                        format!("unknown exposure provenance {value}"),
-                                    )),
-                                ));
-                            }
-                        };
-                        Ok(DurableExposureRecord {
-                            org_grant_exposure: exposure,
-                            exposure_provenance: provenance,
-                            exposure_generation: nonnegative_i64(
-                                row.get(2)?,
-                                "exposure_generation",
-                            )?,
-                            authority_generation: nonnegative_i64(
-                                row.get(3)?,
-                                "authority_generation",
-                            )?,
-                        })
-                    },
-                )
-                .optional()?;
-            let record = carried.unwrap_or(DurableExposureRecord {
-                org_grant_exposure: None,
-                exposure_provenance: ExposureProvenance::Local,
-                exposure_generation: 0,
-                authority_generation: 0,
-            });
-            let exposure_json = record
-                .org_grant_exposure
-                .as_deref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("serialize exposure record: {error}"),
-                        )),
-                    )
-                })?;
-            let provenance = match record.exposure_provenance {
-                ExposureProvenance::Local => "local",
-                ExposureProvenance::OrgGrant => "org_grant",
-            };
-            let exposure_generation = i64::try_from(record.exposure_generation).map_err(|_| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Integer,
-                    Box::new(counter_error("exposure_generation exceeds SQLite INTEGER")),
-                )
+        with_write_transaction(self, |tx| {
+            let current = roster_entry_conn(tx, &peer_hex)?;
+            let next = current.as_ref().map_or(Ok(1), |current| {
+                current
+                    .roster_version
+                    .checked_add(1)
+                    .ok_or_else(|| counter_error("roster_version overflow"))
             })?;
-            let authority_generation =
-                i64::try_from(record.authority_generation).map_err(|_| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        3,
-                        rusqlite::types::Type::Integer,
-                        Box::new(counter_error("authority_generation exceeds SQLite INTEGER")),
-                    )
-                })?;
-            tx.execute(
-                "INSERT INTO fed_exposure
-                    (peer_pubkey_hex, org_grant_exposure, exposure_provenance,
-                     exposure_generation, authority_generation)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
-                    org_grant_exposure = excluded.org_grant_exposure,
-                    exposure_provenance = excluded.exposure_provenance,
-                    exposure_generation = excluded.exposure_generation,
-                    authority_generation = excluded.authority_generation",
-                rusqlite::params![
-                    peer_hex,
-                    exposure_json,
-                    provenance,
-                    exposure_generation,
-                    authority_generation,
-                ],
-            )?;
-            Ok((entry.clone(), record))
-        })?;
-        Ok((committed_entry, exposure))
+            entry.roster_version = entry.roster_version.max(next);
+            write_roster_entry_conn(tx, &peer_hex, &entry)?;
+            let exposure = carry_forward_exposure_conn(tx, &peer_hex)?;
+            Ok((entry.clone(), exposure))
+        })
+    }
+
+    /// Retry a failed roster transition only while its exact durable predecessor
+    /// is still current. The full decoded entry is compared, including version,
+    /// membership epoch, provenance, and grant identity. Any intervening roster
+    /// commit makes the retry a terminal no-op, including a provenance change at
+    /// the same membership epoch.
+    pub fn roster_commit_retry_with_exposure(
+        &self,
+        peer: PublicKey,
+        mut desired: RosterEntry,
+        expected_predecessor: Option<&RosterEntry>,
+    ) -> Result<RosterRetryCommit, StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RosterCommit) {
+            return Err(StoreError::Backend(
+                "fault hook rejected roster commit".to_string(),
+            ));
+        }
+        let peer_hex = peer.to_hex();
+        with_write_transaction(self, |tx| {
+            let current = roster_entry_conn(tx, &peer_hex)?;
+            if current.as_ref() != expected_predecessor {
+                return Ok(RosterRetryCommit::Superseded);
+            }
+            desired.roster_version = expected_predecessor.map_or(Ok(1), |predecessor| {
+                predecessor
+                    .roster_version
+                    .checked_add(1)
+                    .ok_or_else(|| counter_error("roster_version overflow"))
+            })?;
+            write_roster_entry_conn(tx, &peer_hex, &desired)?;
+            let exposure = carry_forward_exposure_conn(tx, &peer_hex)?;
+            Ok(RosterRetryCommit::Applied {
+                entry: desired.clone(),
+                exposure,
+            })
+        })
     }
 
     /// Conditionally grant local trust to the enrollment ceremony that was
@@ -4935,6 +4728,207 @@ fn drain_orphan_releases(
             settled_bytes: checked_nonnegative(usage.settled_bytes, "settled_bytes")?,
         },
     )
+}
+
+fn roster_entry_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<Option<RosterEntry>> {
+    conn.query_row(
+        "SELECT provenance, roster_version, device_epoch, org, account,
+                membership_epoch, grant_ref, session_assertion_anchor_ms,
+                reenrollment_enrollment_id, resync_required
+         FROM roster WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![peer_hex],
+        |row| {
+            let membership_epoch = row
+                .get::<_, Option<i64>>(5)?
+                .map(|value| nonnegative_i64(value, "membership_epoch"))
+                .transpose()?;
+            let session_assertion_anchor_ms = row
+                .get::<_, Option<i64>>(7)?
+                .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
+                .transpose()?;
+            decode_roster_entry(
+                &row.get::<_, String>(0)?,
+                nonnegative_i64(row.get(1)?, "roster_version")?,
+                nonnegative_i64(row.get(2)?, "device_epoch")?,
+                row.get(3)?,
+                row.get(4)?,
+                membership_epoch,
+                row.get(6)?,
+                session_assertion_anchor_ms,
+                row.get(8)?,
+                row.get::<_, i64>(9)? != 0,
+            )
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        },
+    )
+    .optional()
+}
+
+fn write_roster_entry_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    entry: &RosterEntry,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO roster
+            (peer_pubkey_hex, provenance, roster_version, device_epoch,
+             org, account, membership_epoch, grant_ref,
+             session_assertion_anchor_ms, reenrollment_enrollment_id,
+             resync_required)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+            provenance = excluded.provenance,
+            roster_version = excluded.roster_version,
+            device_epoch = excluded.device_epoch,
+            org = excluded.org,
+            account = excluded.account,
+            membership_epoch = excluded.membership_epoch,
+            grant_ref = excluded.grant_ref,
+            session_assertion_anchor_ms = excluded.session_assertion_anchor_ms,
+            reenrollment_enrollment_id = excluded.reenrollment_enrollment_id,
+            resync_required = excluded.resync_required",
+        rusqlite::params![
+            peer_hex,
+            encode_provenance(entry.provenance),
+            i64::try_from(entry.roster_version)
+                .map_err(|_| counter_error("roster_version exceeds SQLite INTEGER"))?,
+            i64::try_from(entry.device_epoch)
+                .map_err(|_| counter_error("device_epoch exceeds SQLite INTEGER"))?,
+            entry.org,
+            entry.account,
+            entry
+                .membership_epoch
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| counter_error("membership_epoch exceeds SQLite INTEGER"))?,
+            entry.grant_ref,
+            entry
+                .session_assertion_anchor_ms
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| {
+                    counter_error("session_assertion_anchor_ms exceeds SQLite INTEGER")
+                })?,
+            entry.reenrollment_enrollment_id,
+            i64::from(entry.resync_required),
+        ],
+    )?;
+    Ok(())
+}
+
+fn exposure_record_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<Option<DurableExposureRecord>> {
+    conn.query_row(
+        "SELECT org_grant_exposure, exposure_provenance,
+                exposure_generation, authority_generation
+         FROM fed_exposure WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![peer_hex],
+        |row| {
+            let exposure_json = row.get::<_, Option<String>>(0)?;
+            let exposure = exposure_json
+                .as_deref()
+                .map(|json| {
+                    parse_federation_exposure(json.as_bytes()).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+                })
+                .transpose()?;
+            let provenance = match row.get::<_, String>(1)?.as_str() {
+                "local" => ExposureProvenance::Local,
+                "org_grant" => ExposureProvenance::OrgGrant,
+                value => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("unknown exposure provenance {value}"),
+                        )),
+                    ));
+                }
+            };
+            Ok(DurableExposureRecord {
+                org_grant_exposure: exposure,
+                exposure_provenance: provenance,
+                exposure_generation: nonnegative_i64(row.get(2)?, "exposure_generation")?,
+                authority_generation: nonnegative_i64(row.get(3)?, "authority_generation")?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn carry_forward_exposure_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<DurableExposureRecord> {
+    let record = exposure_record_conn(conn, peer_hex)?.unwrap_or(DurableExposureRecord {
+        org_grant_exposure: None,
+        exposure_provenance: ExposureProvenance::Local,
+        exposure_generation: 0,
+        authority_generation: 0,
+    });
+    let exposure_json = record
+        .org_grant_exposure
+        .as_deref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("serialize exposure record: {error}"),
+                )),
+            )
+        })?;
+    let provenance = match record.exposure_provenance {
+        ExposureProvenance::Local => "local",
+        ExposureProvenance::OrgGrant => "org_grant",
+    };
+    let exposure_generation = i64::try_from(record.exposure_generation).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Integer,
+            Box::new(counter_error("exposure_generation exceeds SQLite INTEGER")),
+        )
+    })?;
+    let authority_generation = i64::try_from(record.authority_generation).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Integer,
+            Box::new(counter_error("authority_generation exceeds SQLite INTEGER")),
+        )
+    })?;
+    conn.execute(
+        "INSERT INTO fed_exposure
+            (peer_pubkey_hex, org_grant_exposure, exposure_provenance,
+             exposure_generation, authority_generation)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+            org_grant_exposure = excluded.org_grant_exposure,
+            exposure_provenance = excluded.exposure_provenance,
+            exposure_generation = excluded.exposure_generation,
+            authority_generation = excluded.authority_generation",
+        rusqlite::params![
+            peer_hex,
+            exposure_json,
+            provenance,
+            exposure_generation,
+            authority_generation,
+        ],
+    )?;
+    Ok(record)
 }
 
 fn encode_provenance(provenance: Provenance) -> &'static str {
@@ -9759,6 +9753,90 @@ mod tests {
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn roster_retry_cas_requires_exact_predecessor_and_carries_exposure() {
+        let dir = temp_dir("roster-retry-cas");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = store
+            .roster_commit_with_exposure(
+                peer,
+                RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Member),
+                    roster_version: 0,
+                    device_epoch: 7,
+                    org: Some("org".into()),
+                    account: Some("account".into()),
+                    membership_epoch: Some(1),
+                    grant_ref: Some("grant-1".into()),
+                    session_assertion_anchor_ms: Some(10),
+                    reenrollment_enrollment_id: Some("enrollment-1".into()),
+                    resync_required: false,
+                },
+            )
+            .unwrap()
+            .0;
+        let exposure = DurableExposureRecord {
+            org_grant_exposure: Some(Vec::new()),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 4,
+            authority_generation: 9,
+        };
+        store.exposure_record_set_for_test(peer, &exposure).unwrap();
+
+        let mut suspended = predecessor.clone();
+        suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
+        suspended.membership_epoch = Some(2);
+        suspended.grant_ref = Some("epoch-push:2".into());
+        suspended.roster_version = 99;
+        let committed = match store
+            .roster_commit_retry_with_exposure(peer, suspended, Some(&predecessor))
+            .unwrap()
+        {
+            RosterRetryCommit::Applied { entry, exposure } => {
+                assert_eq!(exposure, store.exposure_record(peer).unwrap().unwrap());
+                assert_eq!(exposure.exposure_generation, 4);
+                entry
+            }
+            RosterRetryCommit::Superseded => panic!("matching predecessor must apply"),
+        };
+        assert_eq!(committed.roster_version, predecessor.roster_version + 1);
+        assert_eq!(store.exposure_record(peer).unwrap(), Some(exposure));
+
+        let mut stale = committed.clone();
+        stale.provenance = Provenance::OrgGrant(OrgMembership::Dissolved);
+        stale.membership_epoch = Some(3);
+        assert_eq!(
+            store
+                .roster_commit_retry_with_exposure(peer, stale.clone(), Some(&predecessor))
+                .unwrap(),
+            RosterRetryCommit::Superseded
+        );
+        let mut wrong_identity = committed.clone();
+        wrong_identity.grant_ref = Some("different-same-version-grant".into());
+        assert_eq!(
+            store
+                .roster_commit_retry_with_exposure(peer, stale, Some(&wrong_identity))
+                .unwrap(),
+            RosterRetryCommit::Superseded
+        );
+        assert_eq!(store.roster_entry(peer).unwrap(), Some(committed));
+
+        let absent_peer = DeviceKeypair::generate().unwrap().public();
+        assert!(matches!(
+            store
+                .roster_commit_retry_with_exposure(
+                    absent_peer,
+                    RosterEntry::local(LocalTrust::Pending, 44),
+                    None,
+                )
+                .unwrap(),
+            RosterRetryCommit::Applied { entry, .. } if entry.roster_version == 1
+        ));
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
