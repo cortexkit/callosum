@@ -347,8 +347,19 @@ impl PendingRelayGrants {
     ) -> Option<RelayGrantTicket> {
         self.prune_expired();
         let seq = if let Some(of_seq) = of_seq {
-            if !self.by_seq.contains_key(of_seq) {
+            let Some((stored_peer, _, _)) = self.by_seq.get(of_seq) else {
                 log::debug!("discarding stale relay_grant for unknown relay_open seq {of_seq}");
+                return None;
+            };
+            let Ok(grant_peer) = PublicKey::from_hex(&ticket.grant.peer) else {
+                return None;
+            };
+            if grant_peer != *stored_peer {
+                log::debug!(
+                    "discarding relay_grant for seq {of_seq}: grant peer {} does not match pending peer {}",
+                    grant_peer.fingerprint(),
+                    stored_peer.fingerprint()
+                );
                 return None;
             }
             of_seq.to_string()
@@ -3123,7 +3134,7 @@ mod tests {
     #[tokio::test]
     async fn relay_grant_of_seq_targets_exact_pending_open_and_stale_grants_drop() {
         let peer = DeviceKeypair::generate().unwrap().public();
-        let (response, receive) = tokio::sync::oneshot::channel();
+        let (response, mut receive) = tokio::sync::oneshot::channel();
         let mut pending = PendingRelayGrants::new();
         assert!(pending
             .insert(
@@ -3148,6 +3159,18 @@ mod tests {
         };
         assert!(pending.grant(ticket.clone(), Some("stale")).is_none());
         assert!(pending.by_seq.contains_key("7"));
+
+        let wrong_peer = DeviceKeypair::generate().unwrap().public();
+        let mut wrong_ticket = ticket.clone();
+        wrong_ticket.grant.peer = wrong_peer.to_hex();
+        assert!(pending.grant(wrong_ticket, Some("7")).is_none());
+        assert!(pending.by_seq.contains_key("7"));
+        assert_eq!(pending.by_peer.get(&peer).map(String::as_str), Some("7"));
+        assert!(matches!(
+            receive.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
         assert!(pending.grant(ticket, Some("7")).is_none());
         assert!(receive.await.unwrap().is_ok());
     }
