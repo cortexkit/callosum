@@ -89,6 +89,9 @@ async fn replay_roster_then_bind(
     for (pubkey, entry) in entries {
         runtime.publish_roster_entry_startup(pubkey, entry);
     }
+    for record in tombstones {
+        runtime.publish_local_tombstone_startup(record);
+    }
     replay_tombstones_then_bind(store, tombstones, listen_addr).await
 }
 
@@ -287,6 +290,7 @@ async fn run_module() -> Result<(), String> {
         own_module_id: module_id,
         store: Arc::clone(&store),
         roster: fed_module::roster::RosterAuthority::new(),
+        local_membership: fed_module::roster::LocalMembershipAuthority::new(),
         profile,
         relay_control,
         health: Arc::clone(&health),

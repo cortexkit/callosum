@@ -99,8 +99,8 @@ use crate::{
         CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
     roster::{
-        org_session_admission_fresh, LocalTrust, OrgMembership, Provenance, RosterAuthority,
-        RosterEntry,
+        org_session_admission_fresh, LocalMembershipAuthority, LocalTrust, OrgMembership,
+        Provenance, RosterAuthority, RosterEntry,
     },
     store::{
         DurableExposureRecord, FedStore, LedgerAnswer, RdvReenrollmentResetRequirement,
@@ -193,6 +193,8 @@ pub struct Shared {
     pub store: Arc<FedStore>,
     /// Live roster projection shared by every peer runtime and control path.
     pub roster: Arc<RosterAuthority>,
+    /// Shared local account/org membership authority consumed by every peer.
+    pub local_membership: Arc<LocalMembershipAuthority>,
     pub catalog: CatalogClient,
     /// Retained catalog sender. It lives here so dropping the poller cannot make
     /// receiver closure look like an incompatible daemon.
@@ -791,6 +793,9 @@ enum PeerControl {
     /// peer. Static profile configuration remains, but live sessions must close.
     SnapshotWithdrawn,
     RosterChanged(RosterEntry),
+    LocalMembershipChanged {
+        hard_fence: bool,
+    },
     RelayGrant(Box<RelayGrantTicket>),
     Tombstone,
     TombstoneCleared,
@@ -878,15 +883,20 @@ struct AcceptRouterInner {
     grace_retry_spawns: AtomicU64,
     store: Arc<FedStore>,
     roster: Arc<RosterAuthority>,
+    local_membership: Option<Arc<LocalMembershipAuthority>>,
 }
 
 impl AcceptRouter {
     #[cfg(test)]
     fn new(store: Arc<FedStore>) -> Self {
-        Self::new_with_roster(store, RosterAuthority::new())
+        Self::new_with_roster(store, RosterAuthority::new(), None)
     }
 
-    fn new_with_roster(store: Arc<FedStore>, roster: Arc<RosterAuthority>) -> Self {
+    fn new_with_roster(
+        store: Arc<FedStore>,
+        roster: Arc<RosterAuthority>,
+        local_membership: Option<Arc<LocalMembershipAuthority>>,
+    ) -> Self {
         Self {
             inner: Arc::new(AcceptRouterInner {
                 senders: StdMutex::new(HashMap::new()),
@@ -900,6 +910,7 @@ impl AcceptRouter {
                 grace_retry_spawns: AtomicU64::new(0),
                 store,
                 roster,
+                local_membership,
             }),
         }
     }
@@ -1251,6 +1262,19 @@ impl AcceptRouter {
 
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
         let peer_static = session.peer_static();
+        let _local_barrier = self
+            .inner
+            .local_membership
+            .as_ref()
+            .map(|authority| authority.admission_barrier());
+        if self
+            .inner
+            .local_membership
+            .as_ref()
+            .is_some_and(|authority| !authority.snapshot().allows_new)
+        {
+            return;
+        }
         if self.transiently_tombstoned(peer_static)
             || self
                 .inner
@@ -1424,7 +1448,7 @@ impl RendezvousRuntime {
         let peer = Arc::new(peer);
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
-        let admission = PeerAdmission::new_for_peer_with_reconnect_authority(
+        let admission = PeerAdmission::new_for_peer_with_reconnect_authority_and_local(
             Arc::clone(&self.shared.store),
             peer.public_key,
             Arc::clone(&self.shared.health),
@@ -1432,6 +1456,7 @@ impl RendezvousRuntime {
             peer.max_body_bytes,
             Arc::clone(&self.shared.roster),
             self.shared.shutdown.clone(),
+            Arc::clone(&self.shared.local_membership),
         );
         let roster_entry = match self.shared.store.roster_entry(peer.public_key) {
             Ok(Some(entry)) => Some(entry),
@@ -1525,6 +1550,17 @@ impl RendezvousRuntime {
     /// performed here because the row was loaded from the durable store.
     pub fn publish_roster_entry_startup(&self, pubkey: PublicKey, entry: RosterEntry) {
         self.shared.roster.publish(pubkey, entry.clone());
+        if pubkey == self.shared.keypair.public() {
+            let hard_fence = matches!(
+                entry.provenance,
+                Provenance::OrgGrant(OrgMembership::Tombstoned)
+            );
+            let _ = self.shared.local_membership.publish_entry(entry);
+            if !self.shared.local_membership.allows_new() {
+                self.publish_local_membership_to_peers(hard_fence);
+            }
+            return;
+        }
         if let Some(peer) = self
             .peers
             .lock()
@@ -1538,6 +1574,51 @@ impl RendezvousRuntime {
                 peer.admission.publish_roster_downgrade(entry);
                 self.router.publish_roster_refusal(pubkey);
             }
+        }
+    }
+
+    fn publish_local_membership_to_peers(&self, hard_fence: bool) {
+        let peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()))
+            .collect::<Vec<_>>();
+        for (admission, _) in &peers {
+            admission.publish_local_membership_downgrade(hard_fence);
+        }
+        for (_, control) in peers {
+            control.try_send(PeerControl::LocalMembershipChanged { hard_fence });
+        }
+    }
+
+    fn latch_local_membership(&self, entry: RosterEntry, hard_fence: bool) -> bool {
+        let Some(_) = self
+            .shared
+            .local_membership
+            .latch_downgrade(entry.clone(), hard_fence)
+        else {
+            return false;
+        };
+        self.shared
+            .roster
+            .publish(self.shared.keypair.public(), entry);
+        self.publish_local_membership_to_peers(hard_fence);
+        true
+    }
+
+    pub fn publish_local_tombstone_startup(&self, record: &LocalTombstoneRecord) {
+        if PublicKey::from_hex(&record.x25519_pubkey_hex).ok() == Some(self.shared.keypair.public())
+        {
+            let entry = self
+                .shared
+                .local_membership
+                .snapshot()
+                .entry
+                .unwrap_or_else(|| RosterEntry::local(LocalTrust::Pending, 0));
+            let _ = self.shared.local_membership.latch_downgrade(entry, true);
+            self.publish_local_membership_to_peers(true);
         }
     }
 
@@ -2098,13 +2179,24 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get(&pubkey)
             .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
+        let local = pubkey == self.shared.keypair.public();
         let downgrade = !new_entry.effective_verified();
         if downgrade {
-            self.shared.roster.publish(pubkey, new_entry.clone());
-            self.router.publish_roster_refusal(pubkey);
-            if let Some((admission, control)) = target.as_ref() {
-                admission.publish_roster_downgrade(new_entry.clone());
-                control.try_send(PeerControl::RosterChanged(new_entry.clone()));
+            if local {
+                let hard_fence = matches!(
+                    new_entry.provenance,
+                    Provenance::OrgGrant(OrgMembership::Tombstoned)
+                );
+                if !self.latch_local_membership(new_entry.clone(), hard_fence) {
+                    return false;
+                }
+            } else {
+                self.shared.roster.publish(pubkey, new_entry.clone());
+                self.router.publish_roster_refusal(pubkey);
+                if let Some((admission, control)) = target.as_ref() {
+                    admission.publish_roster_downgrade(new_entry.clone());
+                    control.try_send(PeerControl::RosterChanged(new_entry.clone()));
+                }
             }
         }
 
@@ -2115,6 +2207,9 @@ impl RendezvousRuntime {
         {
             Ok((entry, _carried_exposure)) => {
                 self.shared.roster.publish(pubkey, entry.clone());
+                if local {
+                    let _ = self.shared.local_membership.publish_entry(entry.clone());
+                }
                 if let Some((admission, control)) = target {
                     if downgrade {
                         admission.publish_roster_downgrade(entry.clone());
@@ -2123,7 +2218,7 @@ impl RendezvousRuntime {
                         self.router.confirm_roster_grant(pubkey);
                     }
                     control.try_send(PeerControl::RosterChanged(entry));
-                } else if !downgrade {
+                } else if !downgrade && !local {
                     self.router.confirm_roster_grant(pubkey);
                 }
                 true
@@ -2281,7 +2376,11 @@ impl RendezvousRuntime {
                 let applied = match outcome {
                     RosterRetryCommit::Applied { entry, .. } => {
                         let downgrade = !entry.effective_verified();
+                        let local = pubkey == runtime.shared.keypair.public();
                         runtime.shared.roster.publish(pubkey, entry.clone());
+                        if local {
+                            let _ = runtime.shared.local_membership.publish_entry(entry.clone());
+                        }
                         let target = runtime
                             .peers
                             .lock()
@@ -2297,9 +2396,9 @@ impl RendezvousRuntime {
                                 runtime.router.confirm_roster_grant(pubkey);
                             }
                             control.try_send(PeerControl::RosterChanged(entry.clone()));
-                        } else if downgrade {
+                        } else if downgrade && !local {
                             runtime.router.publish_roster_refusal(pubkey);
-                        } else {
+                        } else if !downgrade && !local {
                             runtime.router.confirm_roster_grant(pubkey);
                         }
                         if let Some(generation) = request.freshness_generation {
@@ -2368,13 +2467,22 @@ impl RendezvousRuntime {
                     return EpochPushDisposition::Refused;
                 }
                 if claims.new_epoch == recorded {
+                    let local = pubkey == self.shared.keypair.public();
                     let entry = match self
                         .shared
                         .store
                         .roster_clear_resync_required(pubkey, claims.new_epoch)
                     {
                         Ok(Some(entry)) => entry,
+                        Ok(None) if local => (*current).clone(),
                         Ok(None) => return EpochPushDisposition::Refused,
+                        Err(error) if local => {
+                            log::warn!(
+                                "could not durably clear local roster resync mark for {}; reconciling the equal-epoch authority from the retained row: {error}",
+                                pubkey.fingerprint()
+                            );
+                            (*current).clone()
+                        }
                         Err(error) => {
                             log::error!(
                                 "could not durably clear roster resync mark for {}: {error}",
@@ -2411,6 +2519,14 @@ impl RendezvousRuntime {
                 .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
         };
+        if pubkey == self.shared.keypair.public()
+            && !self.latch_local_membership(
+                entry.clone(),
+                claims.reason == EpochPushReason::Compromised,
+            )
+        {
+            return EpochPushDisposition::Refused;
+        }
         if !self
             .apply_roster_change_with_freshness(pubkey, entry, Some(freshness_generation))
             .await
@@ -2818,6 +2934,16 @@ impl RendezvousRuntime {
 
     async fn publish_durable_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
         self.shared.roster.publish(pubkey, entry.clone());
+        if pubkey == self.shared.keypair.public() {
+            let was_denied = !self.shared.local_membership.allows_new();
+            let _ = self.shared.local_membership.publish_entry(entry);
+            if was_denied && !self.shared.local_membership.allows_new() {
+                self.publish_local_membership_to_peers(
+                    self.shared.local_membership.snapshot().hard_fenced,
+                );
+            }
+            return;
+        }
         let target = self
             .peers
             .lock()
@@ -2841,6 +2967,19 @@ impl RendezvousRuntime {
     }
 
     async fn reconcile_refreshed_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
+        if pubkey == self.shared.keypair.public() {
+            let current = self.shared.local_membership.snapshot().entry;
+            if current
+                .as_ref()
+                .is_some_and(|current| current.roster_version > entry.roster_version)
+            {
+                return;
+            }
+            // Equal-version durable rows still reconcile the separate local
+            // authority; this is the idempotent epoch-push/startup path.
+            self.publish_durable_roster_entry(pubkey, entry).await;
+            return;
+        }
         let current = self.shared.roster.entry(pubkey);
         if current.as_ref().is_some_and(|current| {
             current.roster_version > entry.roster_version || current == &entry
@@ -2879,14 +3018,56 @@ impl RendezvousRuntime {
     }
 
     pub async fn apply_tombstone(&self, record: &LocalTombstoneRecord) -> bool {
-        apply_tombstone_inner(
-            &self.shared.store,
-            &self.peers,
-            &self.router,
-            &self.shared.shutdown,
-            record,
-        )
-        .await
+        let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
+            return false;
+        };
+        if pubkey != self.shared.keypair.public() {
+            return apply_tombstone_inner(
+                &self.shared.store,
+                &self.peers,
+                &self.router,
+                &self.shared.shutdown,
+                record,
+            )
+            .await;
+        }
+
+        let entry = self
+            .shared
+            .local_membership
+            .snapshot()
+            .entry
+            .unwrap_or_else(|| RosterEntry::local(LocalTrust::Pending, 0));
+        if self
+            .shared
+            .local_membership
+            .latch_downgrade(entry, true)
+            .is_none()
+        {
+            return false;
+        }
+        self.publish_local_membership_to_peers(true);
+        match self.shared.store.rdv_append_tombstone(record) {
+            Ok(()) => true,
+            Err(error) => {
+                log::error!(
+                    "could not persist local rendezvous tombstone for {}; refusal remains active: {error}",
+                    pubkey.fingerprint()
+                );
+                // The shared local authority remains hard-fenced while the
+                // existing durable retry worker retries the append. No remote
+                // PeerAdmission or remote transport tombstone is published.
+                spawn_tombstone_retry(
+                    Arc::clone(&self.shared.store),
+                    Arc::clone(&self.peers),
+                    self.router.clone(),
+                    self.shared.shutdown.clone(),
+                    pubkey,
+                    record.clone(),
+                );
+                false
+            }
+        }
     }
 }
 
@@ -3117,8 +3298,11 @@ pub fn build_runtimes(shared: Arc<Shared>) -> (Vec<PeerRuntime>, AcceptRouter) {
 pub fn build_runtimes_with_control(
     shared: Arc<Shared>,
 ) -> (Vec<PeerRuntime>, AcceptRouter, Arc<RendezvousRuntime>) {
-    let router =
-        AcceptRouter::new_with_roster(Arc::clone(&shared.store), Arc::clone(&shared.roster));
+    let router = AcceptRouter::new_with_roster(
+        Arc::clone(&shared.store),
+        Arc::clone(&shared.roster),
+        Some(Arc::clone(&shared.local_membership)),
+    );
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
     let mut runtimes = Vec::new();
     for peer in &shared.profile.peers {
@@ -3858,6 +4042,7 @@ pub(crate) struct AuthoritySnapshot {
     pub exposure_indeterminate: bool,
     pub session_generation: u64,
     pub authority_generation: u64,
+    pub local_membership_generation: u64,
     pub exposure_provenance: ExposureProvenance,
     pub exposure_generation: u64,
 }
@@ -3934,6 +4119,7 @@ pub(crate) struct PeerAdmission {
     exposure_context: Option<(PublicKey, Arc<FedStore>)>,
     exposure_retry_shutdown: CancellationToken,
     reconnect_authority: Option<(PublicKey, Arc<RosterAuthority>)>,
+    local_membership: Arc<LocalMembershipAuthority>,
     changed: Notify,
     /// Coalesced wakeups for the per-peer origin body compactor.
     compaction_quiescent: Notify,
@@ -4055,6 +4241,7 @@ impl PeerAdmission {
             exposure_context: None,
             exposure_retry_shutdown: CancellationToken::new(),
             reconnect_authority: None,
+            local_membership: LocalMembershipAuthority::new(),
             changed: Notify::new(),
             compaction_quiescent: Notify::new(),
             compaction_capacity: Notify::new(),
@@ -4135,6 +4322,7 @@ impl PeerAdmission {
         authority
     }
 
+    #[allow(dead_code)]
     fn new_for_peer_with_reconnect_authority(
         store: Arc<FedStore>,
         peer: PublicKey,
@@ -4144,11 +4332,35 @@ impl PeerAdmission {
         roster: Arc<RosterAuthority>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        Self::new_for_peer_with_reconnect_authority_and_local(
+            store,
+            peer,
+            health,
+            peer_name,
+            reservation_bytes,
+            roster,
+            shutdown,
+            LocalMembershipAuthority::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_for_peer_with_reconnect_authority_and_local(
+        store: Arc<FedStore>,
+        peer: PublicKey,
+        health: Arc<HealthState>,
+        peer_name: String,
+        reservation_bytes: u64,
+        roster: Arc<RosterAuthority>,
+        shutdown: CancellationToken,
+        local_membership: Arc<LocalMembershipAuthority>,
+    ) -> Arc<Self> {
         let mut authority =
             Self::new_for_peer_with_exposure(store, peer, health, peer_name, reservation_bytes);
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
         authority_mut.reconnect_authority = Some((peer, roster));
         authority_mut.exposure_retry_shutdown = shutdown;
+        authority_mut.local_membership = local_membership;
         authority
     }
 
@@ -4245,6 +4457,8 @@ impl PeerAdmission {
     }
 
     pub(crate) fn authority_snapshot(&self) -> AuthoritySnapshot {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let state = self.state.lock().expect("peer admission lock poisoned");
         AuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
@@ -4255,6 +4469,7 @@ impl PeerAdmission {
                 .as_ref()
                 .map_or(state.session_generation, |session| session.generation),
             authority_generation: state.authority_generation,
+            local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
         }
@@ -4889,8 +5104,13 @@ impl PeerAdmission {
         negotiated: &NegotiatedSession,
         poisoned: bool,
     ) -> Option<(u64, u64, CancellationToken)> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        if state.tombstoned || !self.new_session_allowed_locked(&state, unix_now_ms()) {
+        if state.tombstoned
+            || !local.allows_new
+            || !self.new_session_allowed_locked(&state, unix_now_ms())
+        {
             return None;
         }
         let Some(next_session_generation) =
@@ -4950,8 +5170,11 @@ impl PeerAdmission {
         execution_budget: &ExecutionBudget,
         max_in_flight: usize,
     ) -> bool {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        let valid = !state.tombstoned
+        let valid = local.allows_new
+            && !state.tombstoned
             && self.new_session_allowed_locked(&state, unix_now_ms())
             // This is the same generation-scoped authority lock as the
             // mutation gate: no final install can bypass an armed transport
@@ -5118,6 +5341,26 @@ impl PeerAdmission {
         true
     }
 
+    /// Latch the local membership axis in this peer's synchronous state. The
+    /// shared authority is the source of truth; this local state only closes
+    /// the mutation/provider gates and drives the existing drain machinery.
+    fn publish_local_membership_downgrade(&self, hard_fence: bool) {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        for provider in state.providers.values_mut() {
+            provider.lifecycle = ProviderLifecycle::Draining;
+        }
+        if hard_fence {
+            Self::close_locked(&mut state, "fed_tombstoned");
+        } else {
+            Self::close_gate_locked(&mut state, FED_SUSPENDED_BYE);
+        }
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
     fn effective_verified(&self) -> bool {
         let state = self.state.lock().expect("peer admission lock poisoned");
         Self::effective_verified_locked(&state)
@@ -5135,6 +5378,8 @@ impl PeerAdmission {
         name: &str,
         snapshot: &AuthoritySnapshot,
     ) -> Option<InboundDispatchGuard> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let session_valid = state.session.as_ref().is_some_and(|session| {
             session.generation == snapshot.session_generation && !session.fence.is_cancelled()
@@ -5146,6 +5391,8 @@ impl PeerAdmission {
             || state.tombstone_token.is_cancelled()
             || !session_valid
             || state.authority_generation != snapshot.authority_generation
+            || !local.allows_new
+            || local.generation != snapshot.local_membership_generation
             || !Self::effective_verified_locked(&state)
         {
             return None;
@@ -5185,10 +5432,13 @@ impl PeerAdmission {
     }
 
     fn membership_refused(&self) -> bool {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local_refused = !self.local_membership.snapshot().allows_new;
         self.state
             .lock()
             .expect("peer admission lock poisoned")
             .membership_latched
+            || local_refused
     }
 
     fn membership_refused_with_store(
@@ -5213,8 +5463,10 @@ impl PeerAdmission {
     }
 
     fn new_session_allowed(&self) -> bool {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let state = self.state.lock().expect("peer admission lock poisoned");
-        self.new_session_allowed_locked(&state, unix_now_ms())
+        local.allows_new && self.new_session_allowed_locked(&state, unix_now_ms())
     }
 
     fn new_session_allowed_locked(&self, state: &PeerAdmissionState, now_ms: u64) -> bool {
@@ -5297,8 +5549,13 @@ impl PeerAdmission {
             .clone()
     }
 
-    fn register_provider(&self) -> u64 {
+    fn try_register_provider(&self) -> Option<u64> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if !local.allows_new || state.tombstoned || state.membership_latched {
+            return None;
+        }
         let generation = state.next_provider_generation;
         state.next_provider_generation = state.next_provider_generation.wrapping_add(1);
         state.providers.insert(
@@ -5310,10 +5567,18 @@ impl PeerAdmission {
                 force_cancel: CancellationToken::new(),
             },
         );
-        generation
+        Some(generation)
+    }
+
+    #[cfg(test)]
+    fn register_provider(&self) -> u64 {
+        self.try_register_provider()
+            .expect("provider registration requires an admitted local membership")
     }
 
     fn activate_provider(&self, generation: u64) -> bool {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let old_generations_clear = state.providers.iter().all(|(old_generation, provider)| {
             *old_generation == generation
@@ -5321,7 +5586,8 @@ impl PeerAdmission {
                 || (provider.serve_terminated
                     && Self::provider_quiescent_locked(&state, *old_generation))
         });
-        let valid = !state.tombstoned
+        let valid = local.allows_new
+            && !state.tombstoned
             && !state.membership_latched
             && old_generations_clear
             && state
@@ -5467,8 +5733,10 @@ impl PeerAdmission {
     }
 
     fn handler_permit(self: &Arc<Self>, generation: u64) -> Option<HandlerPermit> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        if state.tombstoned || state.membership_latched {
+        if !local.allows_new || state.tombstoned || state.membership_latched {
             return None;
         }
         let facts = state
@@ -5792,7 +6060,12 @@ impl PeerAdmission {
     ) -> Result<MutationAdmission, MutationAdmissionError> {
         loop {
             let (demand_generation, capacity) = {
+                let _local_barrier = self.local_membership.admission_barrier();
+                let local = self.local_membership.snapshot();
                 let state = self.state.lock().expect("peer admission lock poisoned");
+                if !local.allows_new {
+                    return Err(MutationAdmissionError::Suspended);
+                }
                 if state.tombstoned {
                     return Err(MutationAdmissionError::Tombstoned);
                 }
@@ -5807,7 +6080,12 @@ impl PeerAdmission {
             loop {
                 let notified = self.changed.notified();
                 let ready = {
+                    let _local_barrier = self.local_membership.admission_barrier();
+                    let local = self.local_membership.snapshot();
                     let state = self.state.lock().expect("peer admission lock poisoned");
+                    if !local.allows_new {
+                        return Err(MutationAdmissionError::Suspended);
+                    }
                     if state.tombstoned {
                         return Err(MutationAdmissionError::Tombstoned);
                     }
@@ -5829,13 +6107,16 @@ impl PeerAdmission {
                     Some(false) => notified.await,
                     Some(true) => {
                         let lane_guard = Arc::clone(&lane).lock_owned().await;
+                        let _local_barrier = self.local_membership.admission_barrier();
+                        let local = self.local_membership.snapshot();
                         let mut state = self.state.lock().expect("peer admission lock poisoned");
                         let Some(session) = state.session.as_ref() else {
                             drop(state);
                             drop(lane_guard);
                             break;
                         };
-                        if state.tombstoned
+                        if !local.allows_new
+                            || state.tombstoned
                             || state.membership_latched
                             || state.demand_generation != demand_generation
                             || !matches!(state.gate, MutationGateState::Open)
@@ -5898,11 +6179,27 @@ impl PeerAdmission {
         }
     }
 
+    #[allow(dead_code)]
     fn inbound_permit(
         self: &Arc<Self>,
         generation: u64,
         authority_generation: u64,
     ) -> Option<InboundAdmissionPermit> {
+        self.inbound_permit_with_local_generation(
+            generation,
+            authority_generation,
+            self.local_membership.generation(),
+        )
+    }
+
+    fn inbound_permit_with_local_generation(
+        self: &Arc<Self>,
+        generation: u64,
+        authority_generation: u64,
+        local_membership_generation: u64,
+    ) -> Option<InboundAdmissionPermit> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         let snapshot = AuthoritySnapshot {
@@ -5911,10 +6208,13 @@ impl PeerAdmission {
             exposure_indeterminate: state.exposure_indeterminate,
             session_generation: session.generation,
             authority_generation: state.authority_generation,
+            local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
         };
         (state.authority_generation == authority_generation
+            && local.allows_new
+            && local.generation == local_membership_generation
             && !state.tombstoned
             && !state.membership_latched
             && !state.exposure_indeterminate
@@ -5929,9 +6229,12 @@ impl PeerAdmission {
     }
 
     fn current_exact_session(&self, generation: u64) -> Option<ExactSession> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
-        (!state.tombstoned
+        (local.allows_new
+            && !state.tombstoned
             && !state.membership_latched
             && matches!(state.gate, MutationGateState::Open)
             && session.generation == generation
@@ -5943,10 +6246,15 @@ impl PeerAdmission {
     }
 
     fn pure_facts(&self) -> Option<SessionFacts> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.snapshot();
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
-        (!state.tombstoned && !state.membership_latched && !session.fence.is_cancelled())
-            .then(|| session.facts.clone())
+        (local.allows_new
+            && !state.tombstoned
+            && !state.membership_latched
+            && !session.fence.is_cancelled())
+        .then(|| session.facts.clone())
     }
 
     fn owns_recovery(&self, effect: &EffectRef) -> bool {
@@ -6213,11 +6521,15 @@ pub(crate) struct InboundDispatchGuard {
 impl InboundAdmissionPermit {
     fn admit_dispatch(&self) -> Option<InboundDispatchGuard> {
         let authority = self.authority.upgrade()?;
+        let _local_barrier = authority.local_membership.admission_barrier();
+        let local = authority.local_membership.snapshot();
         let mut state = authority
             .state
             .lock()
             .expect("peer admission lock poisoned");
         let admitted = state.authority_generation == self.snapshot.authority_generation
+            && local.allows_new
+            && local.generation == self.snapshot.local_membership_generation
             && !state.tombstoned
             && !state.membership_latched
             && !state.exposure_indeterminate
@@ -6327,6 +6639,8 @@ struct MutationGuard {
 #[allow(dead_code)]
 impl MutationGuard {
     fn transmit_token(&self) -> Result<TransmitToken, TransmitTokenError> {
+        let _local_barrier = self.authority.local_membership.admission_barrier();
+        let local = self.authority.local_membership.snapshot();
         let state = self
             .authority
             .state
@@ -6338,6 +6652,9 @@ impl MutationGuard {
             .ok_or(TransmitTokenError::GuardNotArmed)?;
         if entry.state != MutationGuardState::Armed {
             return Err(TransmitTokenError::GuardNotArmed);
+        }
+        if !local.allows_new {
+            return Err(TransmitTokenError::GateClosed);
         }
         if state.tombstoned {
             return Err(TransmitTokenError::Tombstoned);
@@ -7649,6 +7966,9 @@ impl ConnectionManager {
                         return None;
                     }
                 };
+                if !Self::dial_admitted(&store, peer_key, &admission) {
+                    return None;
+                }
                 let pipe_id = ticket.grant.pipe_id.clone();
                 match Self::relay_ticket_to_raw(
                     &keypair,
@@ -8072,6 +8392,7 @@ impl ConnectionManager {
             driver_task.abort();
             return None;
         };
+        let local_membership_generation = self.runtime.shared.local_membership.generation();
         match self
             .runtime
             .shared
@@ -8109,6 +8430,7 @@ impl ConnectionManager {
             startup_barrier,
             admission_generation,
             authority_generation,
+            local_membership_generation,
             session_fence,
             tombstone_token: self.link.admission.tombstone_token(),
             membership_token: self.link.admission.membership_token(),
@@ -8336,6 +8658,15 @@ impl ConnectionManager {
                     self.link.invalidate_roster(entry).await;
                 }
             }
+            PeerControl::LocalMembershipChanged { hard_fence } => {
+                if hard_fence {
+                    self.close_active_for_local_hard_fence(active, dormant)
+                        .await;
+                } else {
+                    self.close_active_for_roster(active, dormant).await;
+                }
+                self.link.teardown_providers().await;
+            }
             PeerControl::RelayGrant(ticket) => {
                 if !self.runtime.admission.new_session_allowed() {
                     return;
@@ -8454,6 +8785,28 @@ impl ConnectionManager {
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
+        if let Some(active) = self.take_active_session(active) {
+            let carrier = active.carrier;
+            let _ = active.handle.bye(TOMBSTONE_BYE).await;
+            let reason = active
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            self.after_session_close(&reason, carrier).await;
+        }
+    }
+
+    async fn close_active_for_local_hard_fence(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        if dormant.take().is_some() {
+            self.link.teardown_reachable_close().await;
+        }
+        self.link.admission.fence_session(TOMBSTONE_BYE);
         if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
             let _ = active.handle.bye(TOMBSTONE_BYE).await;
@@ -8828,6 +9181,7 @@ struct PeerSession {
     startup_barrier: Option<StartupBarrier>,
     admission_generation: u64,
     authority_generation: u64,
+    local_membership_generation: u64,
     session_fence: CancellationToken,
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
@@ -9346,7 +9700,11 @@ impl PeerSession {
                 let admitted = self
                     .link
                     .admission
-                    .inbound_permit(self.admission_generation, self.authority_generation)
+                    .inbound_permit_with_local_generation(
+                        self.admission_generation,
+                        self.authority_generation,
+                        self.local_membership_generation,
+                    )
                     .and_then(|permit| permit.admit_dispatch());
                 let Some(_admission_guard) = admitted else {
                     return Some(CloseReason::LocalBye {
@@ -9512,11 +9870,11 @@ impl PeerSession {
                     let _ = self.handle.bye("fed_protocol_violation").await;
                     return;
                 }
-                let Some(permit) = self
-                    .link
-                    .admission
-                    .inbound_permit(self.admission_generation, self.authority_generation)
-                else {
+                let Some(permit) = self.link.admission.inbound_permit_with_local_generation(
+                    self.admission_generation,
+                    self.authority_generation,
+                    self.local_membership_generation,
+                ) else {
                     if self.link.admission.membership_refused() {
                         self.refuse_inbound_call(
                             &effect,
@@ -10225,7 +10583,14 @@ impl ProviderSet {
     ) -> Result<SpawnedProvider, String> {
         let manifest = reexport_manifest(&self.fingerprint, module);
         let (tool_modes, ops_modes) = provider_modes(module);
-        let authority_generation = self.admission.register_provider();
+        let local_membership_generation = self
+            .admission
+            .local_membership
+            .snapshot_with_barrier()
+            .generation;
+        let Some(authority_generation) = self.admission.try_register_provider() else {
+            return Err("local membership refused provider registration".to_string());
+        };
         #[cfg(test)]
         self.registration_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -10249,6 +10614,13 @@ impl ProviderSet {
             ));
             registration.attach_task(&task);
             self.wait_after_provider_attached().await;
+            if !self
+                .admission
+                .local_membership
+                .valid_for(local_membership_generation)
+            {
+                return Err("local membership changed during provider activation".to_string());
+            }
             return Ok(SpawnedProvider {
                 entry: ProviderEntry {
                     modules_hash: module_hash(module),
@@ -10287,6 +10659,13 @@ impl ProviderSet {
                 Ok(provider) => provider,
                 Err(error) => return Err(error.to_string()),
             };
+        if !self
+            .admission
+            .local_membership
+            .valid_for(local_membership_generation)
+        {
+            return Err("local membership changed during provider activation".to_string());
+        }
         let termination = ProviderTaskTermination {
             admission: Arc::clone(&self.admission),
             generation: authority_generation,
@@ -11340,6 +11719,12 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         &self,
         request: &subc_client_rs::RouteBindRequest,
     ) -> subc_client_rs::BindDecision {
+        if !self.admission.local_membership.allows_new() {
+            return subc_client_rs::BindDecision::reject(
+                FED_SUSPENDED_BYE,
+                "local membership is suspended",
+            );
+        }
         match self.bind_surface(request.handle.channel, &request.target) {
             Ok(()) => subc_client_rs::BindDecision::accept(),
             Err(message) => subc_client_rs::BindDecision::reject("fed_bad_route", message),
@@ -11463,6 +11848,7 @@ mod tests {
                 profile,
                 store,
                 roster: RosterAuthority::new(),
+                local_membership: LocalMembershipAuthority::new(),
                 catalog: CatalogClient::scripted(results),
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
@@ -12094,6 +12480,45 @@ mod tests {
         harness.cleanup();
     }
 
+    #[tokio::test]
+    async fn local_hard_fence_closes_real_session_without_remote_tombstone() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (generation, authority_generation) = {
+            let state = harness
+                .admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            (state.session_generation, state.authority_generation)
+        };
+        let permit = harness
+            .admission
+            .inbound_permit(generation, authority_generation)
+            .expect("active session admits inbound calls");
+        let entry = RosterEntry::local(LocalTrust::Revoked, 2);
+        assert!(harness
+            .admission
+            .local_membership
+            .latch_downgrade(entry, true)
+            .is_some());
+        harness.admission.publish_local_membership_downgrade(true);
+        assert!(harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fence.is_cancelled()));
+        assert!(!harness.admission.is_tombstoned());
+        assert!(permit.admit_dispatch().is_none());
+        assert!(harness
+            .admission
+            .inbound_permit(generation, authority_generation)
+            .is_none());
+        harness.cleanup();
+    }
+
     #[test]
     fn serving_replay_header_marks_an_omitted_body() {
         let header = call_frame_header(INC_B, 7, "response", false, true, true);
@@ -12364,6 +12789,7 @@ mod tests {
                 profile,
                 store: Arc::clone(&self.store),
                 roster: RosterAuthority::new(),
+                local_membership: LocalMembershipAuthority::new(),
                 catalog,
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
@@ -12408,6 +12834,10 @@ mod tests {
                 startup_barrier,
                 admission_generation: generation,
                 authority_generation: self.admission.authority_snapshot().authority_generation,
+                local_membership_generation: self
+                    .admission
+                    .authority_snapshot()
+                    .local_membership_generation,
                 session_fence: fence,
                 tombstone_token: self.admission.tombstone_token(),
                 membership_token: self.admission.membership_token(),
@@ -12731,6 +13161,7 @@ mod tests {
                 exposure_indeterminate: false,
                 session_generation: 1,
                 authority_generation: 0,
+                local_membership_generation: 0,
                 exposure_provenance: ExposureProvenance::Local,
                 exposure_generation: 0,
             },
@@ -13635,6 +14066,7 @@ mod tests {
             profile,
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
+            local_membership: LocalMembershipAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -15383,6 +15815,7 @@ mod tests {
             profile,
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
+            local_membership: LocalMembershipAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -15738,6 +16171,7 @@ mod tests {
             profile,
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
+            local_membership: LocalMembershipAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -15914,6 +16348,7 @@ mod tests {
             profile,
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
+            local_membership: LocalMembershipAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -21033,6 +21468,7 @@ mod tests {
             },
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
+            local_membership: LocalMembershipAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),

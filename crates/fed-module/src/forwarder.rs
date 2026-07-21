@@ -2660,6 +2660,7 @@ mod tests {
             exposure_indeterminate: false,
             session_generation: 1,
             authority_generation: 0,
+            local_membership_generation: 0,
             exposure_provenance: crate::store::ExposureProvenance::Local,
             exposure_generation: 0,
         }

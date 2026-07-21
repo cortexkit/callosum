@@ -263,6 +263,7 @@ fn assert_crash(
         exposure_indeterminate: false,
         session_generation: 0,
         authority_generation: 0,
+        local_membership_generation: 0,
         exposure_provenance: ExposureProvenance::OrgGrant,
         exposure_generation: 0,
     };
@@ -542,6 +543,7 @@ async fn run_vector(vector: &TransitionVector) {
                 exposure_indeterminate: false,
                 session_generation: 0,
                 authority_generation: 0,
+                local_membership_generation: 0,
                 exposure_provenance: ExposureProvenance::OrgGrant,
                 exposure_generation: 0,
             };
