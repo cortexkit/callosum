@@ -12789,7 +12789,7 @@ mod tests {
                 profile,
                 store: Arc::clone(&self.store),
                 roster: RosterAuthority::new(),
-                local_membership: Arc::clone(&self.admission.local_membership),
+                local_membership: LocalMembershipAuthority::new(),
                 catalog,
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
