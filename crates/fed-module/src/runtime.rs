@@ -130,6 +130,9 @@ const PROVIDER_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
+const EXPOSURE_RECOVERY_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const EXPOSURE_RECOVERY_RETRY_CAP: Duration = Duration::from_secs(60);
+const EXPOSURE_RECOVERY_IDLE_POLL: Duration = Duration::from_secs(30);
 const INCOMPATIBLE_DAEMON_BYE: &str = "incompatible_daemon";
 const FED_SUSPENDED_BYE: &str = fed_core::rdv::FED_SUSPENDED_TERMINAL;
 
@@ -2695,6 +2698,58 @@ impl RendezvousRuntime {
         })
     }
 
+    async fn retry_indeterminate_exposures(&self) -> usize {
+        let targets = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(|(pubkey, peer)| {
+                peer.admission
+                    .exposure_indeterminate()
+                    .then(|| (*pubkey, Arc::clone(&peer.admission)))
+            })
+            .collect::<Vec<_>>();
+        let mut unresolved = 0;
+        for (pubkey, admission) in targets {
+            if let Err(error) = admission.recover_indeterminate_exposure().await {
+                unresolved += 1;
+                log::error!(
+                    "durable exposure for {} remains unreadable; federation exposure stays denied: {error}",
+                    pubkey.fingerprint()
+                );
+            } else if admission.exposure_indeterminate() {
+                unresolved += 1;
+            }
+        }
+        unresolved
+    }
+
+    pub fn spawn_exposure_recovery(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut backoff = EXPOSURE_RECOVERY_RETRY_INITIAL;
+            loop {
+                if runtime.shared.shutdown.is_cancelled() {
+                    return;
+                }
+                let unresolved = runtime.retry_indeterminate_exposures().await;
+                let delay = if unresolved == 0 {
+                    backoff = EXPOSURE_RECOVERY_RETRY_INITIAL;
+                    EXPOSURE_RECOVERY_IDLE_POLL
+                } else {
+                    let delay = backoff.mul_f64(0.8 + rand_f64() * 0.4);
+                    backoff = (backoff * 2).min(EXPOSURE_RECOVERY_RETRY_CAP);
+                    delay
+                };
+                tokio::select! {
+                    () = runtime.shared.shutdown.cancelled() => return,
+                    () = sleep(delay) => {}
+                }
+            }
+        })
+    }
+
     /// Poll all durable roster state for CLI writes while the WAN is quiet.
     /// Connect offers use a separate primary-key lookup for their sender.
     pub fn spawn_roster_poller(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -3852,6 +3907,9 @@ fn install_exposure_record_locked(state: &mut PeerAdmissionState, record: Durabl
 }
 
 fn mark_exposure_indeterminate_locked(state: &mut PeerAdmissionState) -> bool {
+    if state.exposure_indeterminate {
+        return true;
+    }
     state.exposure_indeterminate = true;
     state.latch_owner = None;
     let Some(next_authority) = state.authority_generation.checked_add(1) else {
@@ -4030,6 +4088,24 @@ impl PeerAdmission {
                 .is_some_and(RosterEntry::effective_verified)
     }
 
+    fn exposure_indeterminate(&self) -> bool {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .exposure_indeterminate
+    }
+
+    pub(crate) fn mark_exposure_indeterminate(&self) -> bool {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        let changed = !state.exposure_indeterminate;
+        let advanced = mark_exposure_indeterminate_locked(&mut state);
+        drop(state);
+        if changed {
+            self.changed.notify_waiters();
+        }
+        advanced
+    }
+
     pub(crate) fn authority_snapshot(&self) -> AuthoritySnapshot {
         let state = self.state.lock().expect("peer admission lock poisoned");
         AuthoritySnapshot {
@@ -4080,6 +4156,42 @@ impl PeerAdmission {
         true
     }
 
+    fn recover_indeterminate_exposure_locked(
+        &self,
+        peer: PublicKey,
+        store: &FedStore,
+    ) -> Result<bool, StoreError> {
+        if !self.exposure_indeterminate() {
+            return Ok(false);
+        }
+        let record = store.exposure_record(peer)?.unwrap_or(DurableExposureRecord {
+            org_grant_exposure: None,
+            exposure_provenance: ExposureProvenance::Local,
+            exposure_generation: 0,
+            authority_generation: 0,
+        });
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        if !state.exposure_indeterminate {
+            return Ok(false);
+        }
+        if !install_recovered_exposure_record_locked(&mut state, record) {
+            return Err(StoreError::Backend(
+                "authority_generation exhausted while resolving exposure".to_string(),
+            ));
+        }
+        drop(state);
+        self.changed.notify_waiters();
+        Ok(true)
+    }
+
+    async fn recover_indeterminate_exposure(&self) -> Result<bool, StoreError> {
+        let Some((peer, store)) = self.exposure_context.as_ref().cloned() else {
+            return Ok(false);
+        };
+        let _reconcile_guard = self.reconcile_lock.lock().await;
+        self.recover_indeterminate_exposure_locked(peer, &store)
+    }
+
     /// Reconcile the precompiled per-member exposure claim in four short-lock
     /// sections: read the durable row, publish the intersection, CAS the durable
     /// record, and publish the committed result. The async `reconcile_lock` is
@@ -4096,11 +4208,34 @@ impl PeerAdmission {
             return false;
         };
         let _reconcile_guard = self.reconcile_lock.lock().await;
-        // Classify the authoritative-absent discriminant before any durable
-        // lookup. An absent claim for an active member is a schema violation,
-        // not a withdrawal and not a static fallback.
+        // AbsentMember remains a no-change claim. When the baseline is
+        // indeterminate, however, the same delivery is an opportunity to reload
+        // the existing durable authority without synthesizing any target.
+        if claims.presence == ExposureClaimPresence::AbsentMember {
+            return match self.recover_indeterminate_exposure_locked(peer, &store) {
+                Ok(_) => true,
+                Err(error) => {
+                    log::error!(
+                        "exposure recovery read failed for {}; retaining indeterminate denial: {error}",
+                        peer.fingerprint()
+                    );
+                    false
+                }
+            };
+        }
+        if self.exposure_indeterminate() {
+            if let Err(error) = self.recover_indeterminate_exposure_locked(peer, &store) {
+                log::error!(
+                    "exposure recovery before reconcile failed for {}; retaining indeterminate denial: {error}",
+                    peer.fingerprint()
+                );
+                return false;
+            }
+        }
+        // Classify the authoritative-absent discriminant before the transition
+        // read. Absence with no membership is the valid static fallback.
         let target = match claims.presence {
-            ExposureClaimPresence::AbsentMember => return true,
+            ExposureClaimPresence::AbsentMember => unreachable!("handled above"),
             ExposureClaimPresence::AbsentNoMember => (None, ExposureProvenance::Local),
             ExposureClaimPresence::PresentEmpty => (
                 Some(Arc::<[ExposeEntry]>::from(Vec::new())),
