@@ -3186,10 +3186,15 @@ mod tests {
         let third = DeviceKeypair::generate().unwrap().public();
         let (root, shared, runtime) =
             test_runtime_with_peer("t1-single-transaction", Some((first, false)));
+        let mut local_row = registry_row(shared.keypair.public(), Vec::new());
+        local_row.reenrolled_after_tombstone = true;
+        local_row.enrollment_id = "local-reenrollment".into();
+        local_row.supersession_generation = Some(DecimalString::from(3));
         let rows = vec![
             registry_row(first, Vec::new()),
             registry_row(second, Vec::new()),
             registry_row(third, Vec::new()),
+            local_row,
         ];
         let commits_before = shared.store.durable_transaction_commit_count();
 

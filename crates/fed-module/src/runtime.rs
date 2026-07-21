@@ -1937,7 +1937,8 @@ impl RendezvousRuntime {
                                     candidates,
                                     *generation,
                                     generation.map(|_| row.enrollment_id.as_str()),
-                                    row.reenrolled_after_tombstone,
+                                    row.reenrolled_after_tombstone
+                                        && *pubkey != self.shared.keypair.public(),
                                 )
                             })
                             .collect::<Vec<_>>(),
