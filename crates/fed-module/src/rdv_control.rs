@@ -18,10 +18,11 @@ use fed_core::{
     identity::PublicKey,
     rdv::{
         canonical_json, is_global_unicast, parse_epoch_push_jws, parse_server_message,
-        prove_hello_context, verify_payload_signature, AccountSigningKeyPin, Candidate,
-        CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept, ConnectRequest,
-        DecimalString, DeviceJoinedReceipt, EnvelopeVerificationError, Hello, HelloPopContext,
-        LanCandidate, LocalTombstoneRecord, PublicCandidate, Refusal, RegistryRow, RelayOpen,
+        parse_signed_payload_value, prove_hello_context, verify_payload_signature,
+        AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody, ClientMessage,
+        ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedReceipt,
+        EnvelopeVerificationError, Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord,
+        MessageError, PublicCandidate, RawSignedEnvelope, Refusal, RegistryRow, RelayOpen,
         ServerMessage, SignedPayload, TombstoneAck,
     },
 };
@@ -679,6 +680,45 @@ struct ControlSessionContext<'a> {
     claims: &'a DeviceTokenClaims,
 }
 
+struct AuthenticatedSignedPayload {
+    payload: SignedPayload,
+    join_event_id: Option<String>,
+    is_snapshot: bool,
+}
+
+fn authenticate_signed_payload<P>(
+    pin: &AccountSigningKeyPin,
+    state: &mut SessionState,
+    raw: RawSignedEnvelope,
+    bytes: &[u8],
+    parse_payload: P,
+) -> Result<Option<AuthenticatedSignedPayload>, ControlError>
+where
+    P: FnOnce(Value) -> Result<SignedPayload, MessageError>,
+{
+    // Authentication must precede cursor mutation and typed payload parsing.
+    verify_signed_payload(pin, &raw.key_id, &raw.payload, &raw.sig_hex)?;
+    let server_seq = signed_server_seq(&raw.payload)?;
+    let payload_type = raw.payload.get("type").and_then(Value::as_str);
+    let is_snapshot = payload_type.is_some_and(|kind| kind == "registry_snapshot");
+    match state.observe_server_frame(server_seq, is_snapshot, bytes) {
+        CursorAction::Process => {}
+        CursorAction::Drop => return Ok(None),
+        CursorAction::Close => return Err(ControlError::SequenceViolation),
+    }
+    let join_event_id = (payload_type == Some("device_joined"))
+        .then(|| raw.payload.get("join_event_id").and_then(Value::as_str))
+        .flatten()
+        .map(str::to_owned);
+    let payload = parse_payload(raw.payload)
+        .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
+    Ok(Some(AuthenticatedSignedPayload {
+        payload,
+        join_event_id,
+        is_snapshot,
+    }))
+}
+
 async fn handle_server_message<W>(
     ws: &mut W,
     context: ControlSessionContext<'_>,
@@ -693,36 +733,28 @@ where
 {
     match server {
         ServerMessage::Signed(raw) => {
-            // Signature verification deliberately precedes sequence handling. A
-            // signed gap is actionable quarantine only after its authority is
-            // established; an invalid envelope is never allowed to influence the
-            // cursor or reconnect behavior.
-            verify_signed_payload(
+            let Some(authenticated) = authenticate_signed_payload(
                 &context.credential.account_signing_key,
-                &raw.key_id,
-                &raw.payload,
-                &raw.sig_hex,
-            )?;
-            let server_seq = signed_server_seq(&raw.payload)?;
-            let is_snapshot = raw
-                .payload
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind == "registry_snapshot");
-            match state.observe_server_frame(server_seq, is_snapshot, bytes) {
-                CursorAction::Process => {}
-                CursorAction::Drop => return Ok(()),
-                CursorAction::Close => return Err(ControlError::SequenceViolation),
-            }
-            let payload: SignedPayload = serde_json::from_value(raw.payload.clone())
-                .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
+                state,
+                raw,
+                bytes,
+                parse_signed_payload_value,
+            )?
+            else {
+                return Ok(());
+            };
+            let AuthenticatedSignedPayload {
+                payload,
+                join_event_id,
+                is_snapshot,
+            } = authenticated;
             handle_signed_payload(
                 ws,
                 context.shared,
                 context.runtime,
                 state,
                 payload,
-                &raw.payload,
+                join_event_id.as_deref(),
             )
             .await?;
             if is_snapshot {
@@ -897,7 +929,7 @@ async fn handle_signed_payload<W>(
     runtime: &Arc<RendezvousRuntime>,
     state: &mut SessionState,
     payload: SignedPayload,
-    raw_payload: &Value,
+    join_event_id: Option<&str>,
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Unpin,
@@ -987,7 +1019,7 @@ where
                 .await;
         }
         SignedPayload::DeviceJoined(joined) => {
-            if let Some(join_event_id) = raw_payload.get("join_event_id").and_then(Value::as_str) {
+            if let Some(join_event_id) = join_event_id {
                 let pubkey =
                     PublicKey::from_hex(&joined.device.x25519_pubkey_hex).map_err(|e| {
                         ControlError::Protocol(format!("device_joined has invalid public key: {e}"))
@@ -1313,6 +1345,7 @@ fn lower_pubkey_initiates(local: PublicKey, peer: PublicKey) -> bool {
 mod tests {
     use super::*;
     use std::{
+        cell::Cell,
         convert::Infallible,
         path::PathBuf,
         pin::Pin,
@@ -1637,10 +1670,125 @@ mod tests {
         sink: &mut RecordingSink,
         payload: SignedPayload,
     ) {
-        let raw_payload = serde_json::to_value(&payload).unwrap();
-        handle_signed_payload(sink, shared, runtime, state, payload, &raw_payload)
+        handle_signed_payload(sink, shared, runtime, state, payload, None)
             .await
             .unwrap();
+    }
+
+    fn signed_raw(
+        account_key: &AccountSigningKeyPair,
+        payload: Value,
+    ) -> (RawSignedEnvelope, Vec<u8>) {
+        let raw = RawSignedEnvelope {
+            key_id: account_key.key_id().to_string(),
+            sig_hex: account_key.sign_value(&payload).unwrap(),
+            payload,
+        };
+        let bytes = canonical_json(&ServerMessage::Signed(raw.clone()))
+            .unwrap()
+            .into_bytes();
+        (raw, bytes)
+    }
+
+    #[test]
+    fn authenticated_signed_payload_parses_once_and_carries_join_event_id() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [31; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut payload = serde_json::to_value(SignedPayload::DeviceJoined(DeviceJoined {
+            server_seq: DecimalString::from(1),
+            device: registry_row(peer, Vec::new()),
+            issued_at_ms: DecimalString::new("4102444700000").unwrap(),
+        }))
+        .unwrap();
+        payload.as_object_mut().unwrap().insert(
+            "join_event_id".to_string(),
+            Value::String("join-event-parse-once".to_string()),
+        );
+        let (_, bytes) = signed_raw(&account_key, payload);
+        let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
+            panic!("expected signed device_joined");
+        };
+        let parse_count = Cell::new(0);
+        let mut state = SessionState::new();
+
+        let authenticated =
+            authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
+                parse_count.set(parse_count.get() + 1);
+                parse_signed_payload_value(value)
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(parse_count.get(), 1);
+        assert_eq!(
+            authenticated.join_event_id.as_deref(),
+            Some("join-event-parse-once")
+        );
+        assert!(matches!(
+            authenticated.payload,
+            SignedPayload::DeviceJoined(_)
+        ));
+    }
+
+    #[test]
+    fn invalid_signature_prevents_typed_parse_and_cursor_mutation() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [32; 32]);
+        let payload = serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices: Vec::new(),
+        }))
+        .unwrap();
+        let (mut raw, _) = signed_raw(&account_key, payload);
+        raw.sig_hex = "00".repeat(64);
+        let bytes = canonical_json(&ServerMessage::Signed(raw.clone()))
+            .unwrap()
+            .into_bytes();
+        let parse_count = Cell::new(0);
+        let mut state = SessionState::new();
+
+        let result =
+            authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
+                parse_count.set(parse_count.get() + 1);
+                parse_signed_payload_value(value)
+            });
+
+        assert!(matches!(result, Err(ControlError::Protocol(_))));
+        assert_eq!(parse_count.get(), 0);
+        assert_eq!(state.server_cursor.expected_next, None);
+        assert!(!state.server_cursor.legacy);
+    }
+
+    #[test]
+    fn malformed_signed_payload_is_rejected_by_single_post_signature_parse() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [33; 32]);
+        let candidate = registry_candidate(CandidateKind::Lan, Some("192.168.1.70:7841"), 1);
+        let payload = serde_json::json!({
+            "type": "registry_snapshot",
+            "server_seq": "1",
+            "devices": [registry_row(
+                DeviceKeypair::generate().unwrap().public(),
+                vec![candidate; 5]
+            )]
+        });
+        let (_, bytes) = signed_raw(&account_key, payload);
+        let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
+            panic!("outer parser must retain the signed envelope");
+        };
+        let parse_count = Cell::new(0);
+        let mut state = SessionState::new();
+
+        let result =
+            authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
+                parse_count.set(parse_count.get() + 1);
+                parse_signed_payload_value(value)
+            });
+
+        assert!(matches!(
+            result,
+            Err(ControlError::Protocol(message)) if message.contains("at most 4 lan")
+        ));
+        assert_eq!(parse_count.get(), 1);
+        assert_eq!(state.server_cursor.expected_next, Some(2));
     }
 
     #[tokio::test]

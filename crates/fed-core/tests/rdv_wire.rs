@@ -1133,7 +1133,11 @@ fn parse_signed_payload_wire(payload: Value) -> Result<ServerMessage, fed_core::
         "payload": payload,
         "sig_hex": "00"
     });
-    parse_server_message(canonical_json(&wire).unwrap().as_bytes())
+    let message = parse_server_message(canonical_json(&wire).unwrap().as_bytes())?;
+    if let ServerMessage::Signed(envelope) = &message {
+        fed_core::rdv::parse_signed_payload_value(envelope.payload.clone())?;
+    }
+    Ok(message)
 }
 
 #[test]
