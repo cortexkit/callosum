@@ -8097,6 +8097,7 @@ impl ConnectionManager {
             tombstone_token: self.link.admission.tombstone_token(),
             membership_token: self.link.admission.membership_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
+            startup_buffer_policy: StartupBufferPolicy::default(),
             #[cfg(test)]
             startup_buffered: None,
             #[cfg(test)]
@@ -8741,10 +8742,6 @@ struct StartupEventQueue {
 }
 
 impl StartupEventQueue {
-    fn new(aggregate: Arc<StartupBufferBudget>) -> Self {
-        Self::with_policy(StartupBufferPolicy::default(), aggregate)
-    }
-
     fn with_policy(policy: StartupBufferPolicy, aggregate: Arc<StartupBufferBudget>) -> Self {
         Self {
             events: VecDeque::new(),
@@ -8819,6 +8816,7 @@ struct PeerSession {
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
+    startup_buffer_policy: StartupBufferPolicy,
     #[cfg(test)]
     startup_buffered: Option<Arc<Notify>>,
     #[cfg(test)]
@@ -9033,8 +9031,10 @@ impl PeerSession {
             fwd_out_tx,
         ));
 
-        let mut buffered_events =
-            StartupEventQueue::new(Arc::clone(&self.shared.startup_buffer_budget));
+        let mut buffered_events = StartupEventQueue::with_policy(
+            self.startup_buffer_policy,
+            Arc::clone(&self.shared.startup_buffer_budget),
+        );
         if let Some(barrier) = startup_barrier {
             if let Some(reason) = self
                 .wait_for_startup_barrier(&mut events, &mut buffered_events, barrier, &catalog_rx)
@@ -12391,6 +12391,7 @@ mod tests {
                 tombstone_token: self.admission.tombstone_token(),
                 membership_token: self.admission.membership_token(),
                 effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
+                startup_buffer_policy: StartupBufferPolicy::default(),
                 startup_buffered,
                 snapshot_send_failures: Arc::new(AtomicU64::new(0)),
                 snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
@@ -13175,6 +13176,331 @@ mod tests {
         )
         .unwrap();
         (root, Arc::new(FedStore::open(&store_descriptor).unwrap()))
+    }
+
+    fn startup_call_event(seq: u64, body_len: usize) -> SessionEvent {
+        SessionEvent::Frame(FedFrame {
+            header: FedHeader::Call {
+                effect: EffectRef {
+                    incarnation: INC_B.to_string(),
+                    seq,
+                },
+                module: "remote".to_string(),
+                surface: CallSurface::Tool,
+                mutating: Some(false),
+                confirmed_watermark: None,
+                deadline_ms: 30_000,
+            },
+            body: vec![b'x'; body_len],
+        })
+    }
+
+    fn startup_event_seq(event: SessionEvent) -> u64 {
+        match event {
+            SessionEvent::Frame(FedFrame {
+                header: FedHeader::Call { effect, .. },
+                ..
+            }) => effect.seq,
+            other => panic!("expected buffered call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_watermarks_consume_the_event_count_budget() {
+        let aggregate = Arc::new(StartupBufferBudget::new(1024));
+        let mut queue = StartupEventQueue::with_policy(
+            StartupBufferPolicy {
+                event_limit: 1,
+                session_byte_limit: 1024,
+            },
+            aggregate,
+        );
+        let first = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 1,
+        };
+        let second = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 2,
+        };
+
+        assert!(queue.try_push(SessionEvent::Watermark(first)).is_ok());
+        assert_eq!(
+            queue.try_push(SessionEvent::Watermark(second)),
+            Err(StartupBufferOverflow::EventCount)
+        );
+        assert_eq!(queue.events.len(), 1);
+        assert_eq!(queue.retained_body_bytes, 0);
+    }
+
+    #[test]
+    fn startup_process_byte_quota_is_shared_and_released() {
+        let aggregate = Arc::new(StartupBufferBudget::new(6));
+        let policy = StartupBufferPolicy {
+            event_limit: 8,
+            session_byte_limit: 8,
+        };
+        let mut first = StartupEventQueue::with_policy(policy, Arc::clone(&aggregate));
+        let mut second = StartupEventQueue::with_policy(policy, Arc::clone(&aggregate));
+
+        assert!(first.try_push(startup_call_event(1, 4)).is_ok());
+        assert!(second.try_push(startup_call_event(2, 2)).is_ok());
+        assert_eq!(aggregate.retained_body_bytes(), 6);
+        assert_eq!(
+            second.try_push(startup_call_event(3, 1)),
+            Err(StartupBufferOverflow::ProcessBytes)
+        );
+        assert_eq!(second.events.len(), 1);
+
+        assert_eq!(startup_event_seq(first.pop_front().unwrap()), 1);
+        assert_eq!(aggregate.retained_body_bytes(), 2);
+        assert!(second.try_push(startup_call_event(3, 1)).is_ok());
+        assert_eq!(aggregate.retained_body_bytes(), 3);
+        drop(first);
+        drop(second);
+        assert_eq!(aggregate.retained_body_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn startup_process_quota_exhaustion_closes_the_second_session() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _driver_events, _dispatch, _link) = harness.peer_session(None, None);
+        let aggregate = Arc::new(StartupBufferBudget::new(6));
+        let policy = StartupBufferPolicy {
+            event_limit: 8,
+            session_byte_limit: 8,
+        };
+        let mut first_session_queue =
+            StartupEventQueue::with_policy(policy, Arc::clone(&aggregate));
+        assert!(first_session_queue
+            .try_push(startup_call_event(1, 4))
+            .is_ok());
+
+        let mut second_session_queue =
+            StartupEventQueue::with_policy(policy, Arc::clone(&aggregate));
+        let pending = pending_status_queries();
+        let (pending_tx, pending_rx) = oneshot::channel();
+        pending.lock().await.insert(
+            EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 99,
+            },
+            pending_tx,
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        event_tx.send(startup_call_event(2, 3)).await.unwrap();
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let catalog_rx = session.shared.catalog_tx.subscribe();
+
+        let reason = session
+            .wait_for_startup_barrier(
+                &mut event_rx,
+                &mut second_session_queue,
+                StartupBarrier {
+                    done: barrier_rx,
+                    pending_status: Arc::clone(&pending),
+                },
+                &catalog_rx,
+            )
+            .await;
+
+        assert!(matches!(
+            reason,
+            Some(CloseReason::LocalBye { code }) if code == STARTUP_BUFFER_OVERFLOW_BYE
+        ));
+        assert_eq!(aggregate.retained_body_bytes(), 4);
+        assert!(second_session_queue.events.is_empty());
+        assert!(pending.lock().await.is_empty());
+        assert!(pending_rx.await.is_err());
+        assert!(barrier_tx.send(()).is_err());
+        drop(first_session_queue);
+        assert_eq!(aggregate.retained_body_bytes(), 0);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn startup_count_overflow_closes_clears_recovery_and_never_dispatches() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let pending_effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 99,
+        };
+        let (pending_tx, pending_rx) = oneshot::channel();
+        pending.lock().await.insert(pending_effect, pending_tx);
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let buffered_signal = buffered.notified();
+        let (mut session, events, dispatch, _link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: Arc::clone(&pending),
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        session.startup_buffer_policy = StartupBufferPolicy {
+            event_limit: 1,
+            session_byte_limit: 1024,
+        };
+        let aggregate = Arc::clone(&session.shared.startup_buffer_budget);
+        let session_task = tokio::spawn(session.run(events));
+
+        harness
+            .send_mutating_call(&EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 1,
+            })
+            .await;
+        timeout(Duration::from_secs(1), buffered_signal)
+            .await
+            .expect("first call must fill the one-event startup queue");
+        assert!(aggregate.retained_body_bytes() > 0);
+        harness
+            .send_mutating_call(&EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 2,
+            })
+            .await;
+
+        let reason = timeout(Duration::from_secs(2), session_task)
+            .await
+            .expect("count overflow must close the session")
+            .unwrap();
+        assert!(matches!(
+            reason,
+            CloseReason::LocalBye { code } if code == STARTUP_BUFFER_OVERFLOW_BYE
+        ));
+        assert!(pending.lock().await.is_empty());
+        assert!(timeout(Duration::from_secs(1), pending_rx)
+            .await
+            .unwrap()
+            .is_err());
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        assert_eq!(aggregate.retained_body_bytes(), 0);
+        assert!(barrier_tx.send(()).is_err());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn startup_byte_overflow_closes_after_exact_quota_body() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let buffered_signal = buffered.notified();
+        let (mut session, events, _dispatch, _link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: pending_status_queries(),
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        session.startup_buffer_policy = StartupBufferPolicy {
+            event_limit: 8,
+            session_byte_limit: 64,
+        };
+        let aggregate = Arc::clone(&session.shared.startup_buffer_budget);
+        let session_task = tokio::spawn(session.run(events));
+
+        harness.send_catalog(1, vec![b'a'; 64]).await;
+        timeout(Duration::from_secs(1), buffered_signal)
+            .await
+            .expect("body at the exact byte quota must remain buffered");
+        assert_eq!(aggregate.retained_body_bytes(), 64);
+        harness.send_catalog(2, vec![b'b'; 65]).await;
+
+        let reason = timeout(Duration::from_secs(2), session_task)
+            .await
+            .expect("body above the byte quota must close the session")
+            .unwrap();
+        assert!(matches!(
+            reason,
+            CloseReason::LocalBye { code } if code == STARTUP_BUFFER_OVERFLOW_BYE
+        ));
+        assert_eq!(aggregate.retained_body_bytes(), 0);
+        assert!(barrier_tx.send(()).is_err());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_result_bypasses_full_queue_then_calls_replay_fifo() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _driver_events, _dispatch, _link) = harness.peer_session(None, None);
+        let pending = pending_status_queries();
+        let status_effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 99,
+        };
+        let (status_tx, status_rx) = oneshot::channel();
+        pending
+            .lock()
+            .await
+            .insert(status_effect.clone(), status_tx);
+        let aggregate = Arc::new(StartupBufferBudget::new(128));
+        let mut queue = StartupEventQueue::with_policy(
+            StartupBufferPolicy {
+                event_limit: 2,
+                session_byte_limit: 128,
+            },
+            Arc::clone(&aggregate),
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(3);
+        event_tx.send(startup_call_event(1, 5)).await.unwrap();
+        event_tx.send(startup_call_event(2, 7)).await.unwrap();
+        event_tx
+            .send(SessionEvent::Frame(FedFrame {
+                header: FedHeader::EffectStatusResult {
+                    effect: status_effect,
+                    status: EffectStatusKind::NotFound,
+                    k: None,
+                    body_omitted: false,
+                    ledger_complete: true,
+                    ledger_epoch: "peer-ledger-epoch".to_string(),
+                },
+                body: Vec::new(),
+            }))
+            .await
+            .unwrap();
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let barrier_opener = tokio::spawn(async move {
+            let _event_tx = event_tx;
+            let answer = status_rx
+                .await
+                .expect("matching recovery result must reach its pending query");
+            assert!(matches!(
+                answer,
+                StatusQueryAnswer::NotFound {
+                    ledger_complete: true,
+                    ..
+                }
+            ));
+            barrier_tx.send(()).unwrap();
+        });
+        let catalog_rx = session.shared.catalog_tx.subscribe();
+
+        let reason = session
+            .wait_for_startup_barrier(
+                &mut event_rx,
+                &mut queue,
+                StartupBarrier {
+                    done: barrier_rx,
+                    pending_status: Arc::clone(&pending),
+                },
+                &catalog_rx,
+            )
+            .await;
+        barrier_opener.await.unwrap();
+
+        assert_eq!(reason, None);
+        assert!(pending.lock().await.is_empty());
+        assert_eq!(
+            queue.events.len(),
+            2,
+            "status result must bypass the full queue"
+        );
+        assert_eq!(startup_event_seq(queue.pop_front().unwrap()), 1);
+        assert_eq!(startup_event_seq(queue.pop_front().unwrap()), 2);
+        assert_eq!(aggregate.retained_body_bytes(), 0);
+        harness.cleanup();
     }
 
     #[tokio::test]
