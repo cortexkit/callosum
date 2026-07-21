@@ -829,6 +829,7 @@ struct TransientTombstoneState {
 struct RosterRetryRequest {
     desired: RosterEntry,
     expected_predecessor: Option<RosterEntry>,
+    freshness_generation: Option<u64>,
 }
 
 struct AcceptRouterInner {
@@ -841,10 +842,16 @@ struct AcceptRouterInner {
     /// foreground transitions that must run after that owner releases the key.
     roster_retries: StdMutex<HashMap<PublicKey, VecDeque<RosterRetryRequest>>>,
     store: Arc<FedStore>,
+    roster: Arc<RosterAuthority>,
 }
 
 impl AcceptRouter {
+    #[cfg(test)]
     fn new(store: Arc<FedStore>) -> Self {
+        Self::new_with_roster(store, RosterAuthority::new())
+    }
+
+    fn new_with_roster(store: Arc<FedStore>, roster: Arc<RosterAuthority>) -> Self {
         Self {
             inner: Arc::new(AcceptRouterInner {
                 senders: StdMutex::new(HashMap::new()),
@@ -854,6 +861,7 @@ impl AcceptRouter {
                 tombstone_retries: StdMutex::new(HashMap::new()),
                 roster_retries: StdMutex::new(HashMap::new()),
                 store,
+                roster,
             }),
         }
     }
@@ -1146,7 +1154,11 @@ impl AcceptRouter {
         match self.inner.store.roster_entry(peer_static) {
             Ok(Some(entry))
                 if !entry.effective_verified()
-                    || !org_session_admission_fresh(&entry, unix_now_ms()) =>
+                    || !self.inner.roster.org_session_admission_fresh(
+                        peer_static,
+                        &entry,
+                        unix_now_ms(),
+                    ) =>
             {
                 return;
             }
@@ -1262,12 +1274,13 @@ impl RendezvousRuntime {
         let peer = Arc::new(peer);
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
-        let admission = PeerAdmission::new_for_peer_with_exposure(
+        let admission = PeerAdmission::new_for_peer_with_reconnect_authority(
             Arc::clone(&self.shared.store),
             peer.public_key,
             Arc::clone(&self.shared.health),
             peer.name.clone(),
             peer.max_body_bytes,
+            Arc::clone(&self.shared.roster),
         );
         let roster_entry = match self.shared.store.roster_entry(peer.public_key) {
             Ok(Some(entry)) => Some(entry),
@@ -1375,6 +1388,15 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get(&pubkey)
             .map(|entry| entry.admission.effective_verified())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_session_allowed_for_test(&self, pubkey: PublicKey) -> Option<bool> {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| entry.admission.new_session_allowed())
     }
 
     #[cfg(test)]
@@ -1854,7 +1876,17 @@ impl RendezvousRuntime {
 
     /// Reconcile one durable roster projection. Downgrades publish the
     /// fail-closed in-memory authority before committing; grants commit first.
-    pub async fn apply_roster_change(&self, pubkey: PublicKey, mut new_entry: RosterEntry) -> bool {
+    pub async fn apply_roster_change(&self, pubkey: PublicKey, new_entry: RosterEntry) -> bool {
+        self.apply_roster_change_with_freshness(pubkey, new_entry, None)
+            .await
+    }
+
+    async fn apply_roster_change_with_freshness(
+        &self,
+        pubkey: PublicKey,
+        mut new_entry: RosterEntry,
+        freshness_generation: Option<u64>,
+    ) -> bool {
         // A retry may write only if this exact durable predecessor is still
         // current. Keep the full row identity, not only membership_epoch, because
         // entries can share an epoch while differing in provenance, and a
@@ -1919,6 +1951,7 @@ impl RendezvousRuntime {
                         pubkey,
                         new_entry.clone(),
                         expected_predecessor,
+                        freshness_generation,
                     ),
                     Err(predecessor_error) => log::error!(
                         "could not capture a safe roster retry predecessor for {}: {predecessor_error}",
@@ -1929,6 +1962,9 @@ impl RendezvousRuntime {
             }
         };
         if committed {
+            if let Some(generation) = freshness_generation {
+                self.shared.roster.mark_fresh(pubkey, generation);
+            }
             self.reconcile_exposure_for_roster(pubkey, &new_entry).await;
             reconcile_tombstone_inner(&self.shared.store, &self.peers, &self.router, pubkey);
         }
@@ -2013,10 +2049,12 @@ impl RendezvousRuntime {
         pubkey: PublicKey,
         entry: RosterEntry,
         expected_predecessor: Option<RosterEntry>,
+        freshness_generation: Option<u64>,
     ) {
         let initial = RosterRetryRequest {
             desired: entry,
             expected_predecessor,
+            freshness_generation,
         };
         if !self.router.enqueue_roster_retry(pubkey, initial.clone()) {
             return;
@@ -2077,6 +2115,9 @@ impl RendezvousRuntime {
                         } else {
                             runtime.router.confirm_roster_grant(pubkey);
                         }
+                        if let Some(generation) = request.freshness_generation {
+                            runtime.shared.roster.mark_fresh(pubkey, generation);
+                        }
                         runtime.reconcile_exposure_for_roster(pubkey, &entry).await;
                         reconcile_tombstone_inner(
                             &runtime.shared.store,
@@ -2122,6 +2163,7 @@ impl RendezvousRuntime {
         pubkey: PublicKey,
         claims: EpochPushClaims,
     ) -> EpochPushDisposition {
+        let freshness_generation = self.shared.roster.reconnect_generation();
         let current = self
             .shared
             .roster
@@ -2139,14 +2181,23 @@ impl RendezvousRuntime {
                     return EpochPushDisposition::Refused;
                 }
                 if claims.new_epoch == recorded {
-                    if self
+                    let entry = match self
                         .shared
                         .store
-                        .roster_clear_resync_required(pubkey)
-                        .unwrap_or(false)
+                        .roster_clear_resync_required(pubkey, claims.new_epoch)
                     {
-                        self.refresh_roster_from_store().await;
-                    }
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => return EpochPushDisposition::Refused,
+                        Err(error) => {
+                            log::error!(
+                                "could not durably clear roster resync mark for {}: {error}",
+                                pubkey.fingerprint()
+                            );
+                            return EpochPushDisposition::Refused;
+                        }
+                    };
+                    self.reconcile_refreshed_roster_entry(pubkey, entry).await;
+                    self.shared.roster.mark_fresh(pubkey, freshness_generation);
                     return EpochPushDisposition::Idempotent;
                 }
             }
@@ -2173,7 +2224,10 @@ impl RendezvousRuntime {
                 .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
         };
-        if !self.apply_roster_change(pubkey, entry).await {
+        if !self
+            .apply_roster_change_with_freshness(pubkey, entry, Some(freshness_generation))
+            .await
+        {
             return EpochPushDisposition::Refused;
         }
 
@@ -2204,6 +2258,7 @@ impl RendezvousRuntime {
         grant_ref: String,
         anchor_ms: u64,
     ) -> EpochPushDisposition {
+        let freshness_generation = self.shared.roster.reconnect_generation();
         let current = self
             .shared
             .roster
@@ -2215,16 +2270,33 @@ impl RendezvousRuntime {
                     return EpochPushDisposition::Refused;
                 }
                 if membership_epoch == recorded {
-                    if matches!(
+                    if !matches!(
                         current.provenance,
                         Provenance::OrgGrant(OrgMembership::Member)
-                    ) && current.org.as_deref() == Some(org.as_str())
-                        && current.account.as_deref() == Some(account.as_str())
-                        && current.grant_ref.as_deref() == Some(grant_ref.as_str())
+                    ) || current.org.as_deref() != Some(org.as_str())
+                        || current.account.as_deref() != Some(account.as_str())
+                        || current.grant_ref.as_deref() != Some(grant_ref.as_str())
                     {
-                        return EpochPushDisposition::Idempotent;
+                        return EpochPushDisposition::Refused;
                     }
-                    return EpochPushDisposition::Refused;
+                    let entry = match self
+                        .shared
+                        .store
+                        .roster_clear_resync_required(pubkey, membership_epoch)
+                    {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => return EpochPushDisposition::Refused,
+                        Err(error) => {
+                            log::error!(
+                                "could not durably refresh org grant for {}: {error}",
+                                pubkey.fingerprint()
+                            );
+                            return EpochPushDisposition::Refused;
+                        }
+                    };
+                    self.reconcile_refreshed_roster_entry(pubkey, entry).await;
+                    self.shared.roster.mark_fresh(pubkey, freshness_generation);
+                    return EpochPushDisposition::Idempotent;
                 }
             }
         }
@@ -2242,7 +2314,10 @@ impl RendezvousRuntime {
                 .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
         };
-        if self.apply_roster_change(pubkey, entry).await {
+        if self
+            .apply_roster_change_with_freshness(pubkey, entry, Some(freshness_generation))
+            .await
+        {
             EpochPushDisposition::Applied
         } else {
             EpochPushDisposition::Refused
@@ -2251,6 +2326,7 @@ impl RendezvousRuntime {
 
     /// Store hook used by every fed-observed successful assertion refresh.
     pub async fn record_assertion_refresh(&self, pubkey: PublicKey, anchor_ms: u64) -> bool {
+        let freshness_generation = self.shared.roster.reconnect_generation();
         let Ok(Some(entry)) = self
             .shared
             .store
@@ -2259,6 +2335,7 @@ impl RendezvousRuntime {
             return false;
         };
         self.shared.roster.publish(pubkey, entry.clone());
+        self.shared.roster.mark_fresh(pubkey, freshness_generation);
         if let Some(peer) = self
             .peers
             .lock()
@@ -2271,32 +2348,54 @@ impl RendezvousRuntime {
         true
     }
 
-    /// Mark all org grants fail-closed until the next push or bundle freshness
-    /// confirmation after a control-WS reconnect.
-    pub async fn mark_org_resync_required(&self) {
-        let entries = match self.shared.store.roster_mark_resync_required() {
-            Ok(entries) => entries,
-            Err(error) => {
-                log::error!("could not persist org roster resync mark: {error}");
-                return;
-            }
-        };
-        for (pubkey, entry) in entries {
-            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
-        }
+    /// Install the account-wide new-session backstop before a control reconnect
+    /// performs any network handshaking.
+    pub(crate) fn begin_control_reconnect(&self) -> u64 {
+        self.shared.roster.begin_reconnect()
     }
 
-    pub async fn confirm_bundle_freshness(&self) {
-        let entries = match self.shared.store.roster_confirm_bundle_freshness() {
-            Ok(entries) => entries,
-            Err(error) => {
-                log::error!("could not clear org roster resync mark: {error}");
-                return;
-            }
-        };
+    /// Durably mark every org authority closed for one reconnect generation.
+    /// The generation overlay remains closed after success until verified freshness.
+    pub async fn mark_org_resync_required(&self, generation: u64) -> Result<(), StoreError> {
+        if self.shared.roster.reconnect_generation() != generation {
+            return Err(StoreError::Backend(
+                "org resync mark belongs to a superseded reconnect".to_string(),
+            ));
+        }
+        let entries = self.shared.store.roster_mark_resync_required()?;
+        if self.shared.roster.reconnect_generation() != generation {
+            return Err(StoreError::Backend(
+                "org resync mark completed for a superseded reconnect".to_string(),
+            ));
+        }
         for (pubkey, entry) in entries {
             self.reconcile_refreshed_roster_entry(pubkey, entry).await;
         }
+        if self.shared.roster.reconnect_generation() != generation {
+            return Err(StoreError::Backend(
+                "org resync publication belongs to a superseded reconnect".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn confirm_bundle_freshness(&self, generation: u64) -> Result<(), StoreError> {
+        let entries = self.shared.store.roster_confirm_bundle_freshness()?;
+        if self.shared.roster.reconnect_generation() != generation {
+            return Err(StoreError::Backend(
+                "bundle freshness belongs to a superseded reconnect".to_string(),
+            ));
+        }
+        for (pubkey, entry) in entries {
+            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
+            self.shared.roster.mark_fresh(pubkey, generation);
+        }
+        if self.shared.roster.reconnect_generation() != generation {
+            return Err(StoreError::Backend(
+                "bundle freshness publication belongs to a superseded reconnect".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Sweep manually anchored assertion clocks. Downgrade publication remains
@@ -2641,7 +2740,8 @@ pub fn build_runtimes(shared: Arc<Shared>) -> (Vec<PeerRuntime>, AcceptRouter) {
 pub fn build_runtimes_with_control(
     shared: Arc<Shared>,
 ) -> (Vec<PeerRuntime>, AcceptRouter, Arc<RendezvousRuntime>) {
-    let router = AcceptRouter::new(Arc::clone(&shared.store));
+    let router =
+        AcceptRouter::new_with_roster(Arc::clone(&shared.store), Arc::clone(&shared.roster));
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
     let mut runtimes = Vec::new();
     for peer in &shared.profile.peers {
@@ -3447,6 +3547,7 @@ pub(crate) struct PeerAdmission {
     reconcile_lock: Arc<Mutex<()>>,
     reconcile_sequence: AtomicU64,
     exposure_context: Option<(PublicKey, Arc<FedStore>)>,
+    reconnect_authority: Option<(PublicKey, Arc<RosterAuthority>)>,
     changed: Notify,
     /// Coalesced wakeups for the per-peer origin body compactor.
     compaction_quiescent: Notify,
@@ -3509,6 +3610,7 @@ impl PeerAdmission {
             reconcile_lock: Arc::new(Mutex::new(())),
             reconcile_sequence: AtomicU64::new(1),
             exposure_context: None,
+            reconnect_authority: None,
             changed: Notify::new(),
             compaction_quiescent: Notify::new(),
             compaction_capacity: Notify::new(),
@@ -3579,6 +3681,22 @@ impl PeerAdmission {
                 );
             }
         }
+        authority
+    }
+
+    fn new_for_peer_with_reconnect_authority(
+        store: Arc<FedStore>,
+        peer: PublicKey,
+        health: Arc<HealthState>,
+        peer_name: String,
+        reservation_bytes: u64,
+        roster: Arc<RosterAuthority>,
+    ) -> Arc<Self> {
+        let mut authority =
+            Self::new_for_peer_with_exposure(store, peer, health, peer_name, reservation_bytes);
+        Arc::get_mut(&mut authority)
+            .expect("new authority has one owner")
+            .reconnect_authority = Some((peer, roster));
         authority
     }
 
@@ -3929,7 +4047,7 @@ impl PeerAdmission {
         poisoned: bool,
     ) -> Option<(u64, u64, CancellationToken)> {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        if state.tombstoned || !Self::new_session_allowed_locked(&state, unix_now_ms()) {
+        if state.tombstoned || !self.new_session_allowed_locked(&state, unix_now_ms()) {
             return None;
         }
         let Some(next_session_generation) =
@@ -3991,7 +4109,7 @@ impl PeerAdmission {
     ) -> bool {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let valid = !state.tombstoned
-            && Self::new_session_allowed_locked(&state, unix_now_ms())
+            && self.new_session_allowed_locked(&state, unix_now_ms())
             // This is the same generation-scoped authority lock as the
             // mutation gate: no final install can bypass an armed transport
             // refusal or accidentally consume another generation's result.
@@ -4251,16 +4369,20 @@ impl PeerAdmission {
 
     fn new_session_allowed(&self) -> bool {
         let state = self.state.lock().expect("peer admission lock poisoned");
-        Self::new_session_allowed_locked(&state, unix_now_ms())
+        self.new_session_allowed_locked(&state, unix_now_ms())
     }
 
-    fn new_session_allowed_locked(state: &PeerAdmissionState, now_ms: u64) -> bool {
-        !state.tombstoned
-            && !state.membership_latched
-            && state
-                .roster_entry
-                .as_ref()
-                .is_some_and(|entry| org_session_admission_fresh(entry, now_ms))
+    fn new_session_allowed_locked(&self, state: &PeerAdmissionState, now_ms: u64) -> bool {
+        if state.tombstoned || state.membership_latched {
+            return false;
+        }
+        let Some(entry) = state.roster_entry.as_ref() else {
+            return false;
+        };
+        match self.reconnect_authority.as_ref() {
+            Some((peer, roster)) => roster.org_session_admission_fresh(*peer, entry, now_ms),
+            None => org_session_admission_fresh(entry, now_ms),
+        }
     }
 
     fn membership_token(&self) -> CancellationToken {

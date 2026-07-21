@@ -5,7 +5,7 @@
 //! rewriting that profile or restarting the daemon.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use fed_core::{
     identity::PublicKey,
@@ -126,6 +126,13 @@ pub fn org_session_grace_expired(entry: &RosterEntry, now_ms: u64) -> bool {
 #[derive(Debug, Default)]
 pub struct RosterAuthority {
     entries: Mutex<HashMap<PublicKey, RosterEntry>>,
+    reconnect: RwLock<ReconnectFreshness>,
+}
+
+#[derive(Debug, Default)]
+struct ReconnectFreshness {
+    generation: u64,
+    fresh_peers: HashMap<PublicKey, u64>,
 }
 
 impl RosterAuthority {
@@ -154,6 +161,58 @@ impl RosterAuthority {
     pub fn effective_verified(&self, peer: PublicKey) -> bool {
         self.entry(peer)
             .is_some_and(|entry| entry.effective_verified())
+    }
+
+    /// Close new org-grant session admission at the start of a control reconnect.
+    /// Existing sessions use the separate grace predicate and are not fenced here.
+    pub fn begin_reconnect(&self) -> u64 {
+        let mut reconnect = self
+            .reconnect
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reconnect.generation = reconnect.generation.saturating_add(1);
+        reconnect.fresh_peers.clear();
+        reconnect.generation
+    }
+
+    pub fn reconnect_generation(&self) -> u64 {
+        self.reconnect
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation
+    }
+
+    /// Mark one verified authority fresh only for the reconnect that verified it.
+    pub fn mark_fresh(&self, peer: PublicKey, generation: u64) -> bool {
+        let mut reconnect = self
+            .reconnect
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reconnect.generation != generation {
+            return false;
+        }
+        reconnect.fresh_peers.insert(peer, generation);
+        true
+    }
+
+    /// Apply the persistent roster predicate plus the account-wide reconnect backstop.
+    pub fn org_session_admission_fresh(
+        &self,
+        peer: PublicKey,
+        entry: &RosterEntry,
+        now_ms: u64,
+    ) -> bool {
+        if !org_session_admission_fresh(entry, now_ms) {
+            return false;
+        }
+        if matches!(entry.provenance, Provenance::Local(_)) {
+            return true;
+        }
+        let reconnect = self
+            .reconnect
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reconnect.generation == 0 || reconnect.fresh_peers.get(&peer) == Some(&reconnect.generation)
     }
 
     pub fn entries(&self) -> Vec<(PublicKey, RosterEntry)> {
@@ -244,6 +303,40 @@ mod tests {
         let entry = RosterEntry::local(LocalTrust::Verified, 1);
         assert!(org_session_admission_fresh(&entry, u64::MAX));
         assert!(!org_session_grace_expired(&entry, u64::MAX));
+    }
+
+    #[test]
+    fn reconnect_freshness_is_generation_scoped_and_local_exempt() {
+        let authority = RosterAuthority::new();
+        let peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let member = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 1,
+            device_epoch: 1,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(1),
+            grant_ref: Some("grant".into()),
+            session_assertion_anchor_ms: Some(1_000),
+            reenrollment_enrollment_id: None,
+            resync_required: false,
+        };
+        let first = authority.begin_reconnect();
+        assert!(!authority.org_session_admission_fresh(peer, &member, 1_000));
+        assert!(authority.mark_fresh(peer, first));
+        assert!(authority.org_session_admission_fresh(peer, &member, 1_000));
+
+        let second = authority.begin_reconnect();
+        assert_ne!(first, second);
+        assert!(!authority.mark_fresh(peer, first));
+        assert!(!authority.org_session_admission_fresh(peer, &member, 1_000));
+        assert!(authority.org_session_admission_fresh(
+            peer,
+            &RosterEntry::local(LocalTrust::Verified, 1),
+            u64::MAX,
+        ));
     }
 
     fn visit(path: &Path, violations: &mut Vec<String>) {
