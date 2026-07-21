@@ -291,6 +291,60 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
 }
 
 #[test]
+fn fed_cli_expired_pairing_ceremony_cannot_grant_trust() {
+    let temp = TempDir::new("expired-pairing-ceremony");
+    let local_key = temp.path.join("local.key");
+    let profile_path = temp.path.join("profile.json");
+    let store_path = temp.path.join("store.db");
+    let (_local_pub, _) = keygen(&local_key);
+    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer_pub,
+    ]);
+    initialize_store(&store_path);
+
+    let opened = stdout(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "0",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    let code = opened.lines().next().unwrap();
+    assert!(!pairing_window_open(&store_path, &peer_pub));
+
+    let expired = run(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "0",
+        "--confirm-code",
+        code,
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    assert_eq!(expired.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&expired.stderr).contains("expired"));
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    assert!(store
+        .roster_entry(PublicKey::from_hex(&peer_pub).unwrap())
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
     let temp = TempDir::new("modern-first-contact");
     let local_key = temp.path.join("local.key");

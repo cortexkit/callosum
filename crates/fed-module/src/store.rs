@@ -856,6 +856,19 @@ pub struct RdvPairingCeremony {
     pub expected_roster_version: u64,
 }
 
+/// Result of atomically checking and consuming a local pairing ceremony.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdvPairingConfirmationOutcome {
+    /// The live window and pinned authority coordinates matched; trust was granted.
+    Granted,
+    /// The window existed but was no longer live at the confirmation instant.
+    Expired,
+    /// The peer's durable enrollment lineage or roster version changed.
+    Stale,
+    /// Either the pairing window or its associated ceremony was absent.
+    Missing,
+}
+
 /// Pin the authoritative enrollment and roster version when a pairing window
 /// opens. The confirmation command later consumes this exact ceremony snapshot.
 pub fn rdv_cli_begin_pairing_ceremony(
@@ -985,10 +998,130 @@ pub fn rdv_cli_pairing_ceremony(
     .map_err(|error| StoreError::Backend(format!("read pairing ceremony: {error}")))
 }
 
+/// Confirm one ceremony only while its pairing window and pinned authority
+/// coordinates are current. Expiry, comparison, grant, and ceremony consumption
+/// share one immediate transaction so permanent trust cannot outlive the window.
+pub fn rdv_cli_confirm_pairing_ceremony(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    now_ms: u64,
+) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    let now_ms = i64::try_from(now_ms)
+        .map_err(|_| StoreError::Backend("current time exceeds SQLite INTEGER".into()))?;
+    let mut conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS roster (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            provenance TEXT NOT NULL,
+            roster_version INTEGER NOT NULL,
+            device_epoch INTEGER NOT NULL,
+            org TEXT NULL,
+            account TEXT NULL,
+            membership_epoch INTEGER NULL,
+            grant_ref TEXT NULL,
+            session_assertion_anchor_ms INTEGER NULL,
+            reenrollment_enrollment_id TEXT NULL,
+            resync_required INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS rdv_supersession (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            superseded_through_generation TEXT NOT NULL,
+            reenrollment_enrollment_id TEXT NOT NULL,
+            authoritative_server_seq TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
+        );
+        CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
+            peer_pubkey_hex TEXT PRIMARY KEY,
+            expected_enrollment_id TEXT NULL,
+            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0)
+        )",
+    )
+    .map_err(|error| StoreError::Backend(format!("create pairing confirmation tables: {error}")))?;
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(format!("begin pairing confirmation: {error}")))?;
+    let expires_at_ms: Option<i64> = transaction
+        .query_row(
+            "SELECT expires_at_ms FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| StoreError::Backend(format!("read pairing-window expiry: {error}")))?;
+
+    let outcome = match expires_at_ms {
+        None => RdvPairingConfirmationOutcome::Missing,
+        Some(expires_at_ms) if expires_at_ms <= now_ms => RdvPairingConfirmationOutcome::Expired,
+        Some(_) => {
+            let ceremony = transaction
+                .query_row(
+                    "SELECT expected_enrollment_id, expected_roster_version
+                     FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer_pubkey_hex],
+                    |row| {
+                        Ok(RdvPairingCeremony {
+                            expected_enrollment_id: row.get(0)?,
+                            expected_roster_version: nonnegative_i64(
+                                row.get(1)?,
+                                "roster_version",
+                            )?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|error| StoreError::Backend(format!("read pairing ceremony: {error}")))?;
+            match ceremony {
+                None => RdvPairingConfirmationOutcome::Missing,
+                Some(ceremony) => {
+                    if roster_cli_compare_and_grant_tx(
+                        &transaction,
+                        peer_pubkey_hex,
+                        ceremony.expected_enrollment_id.as_deref(),
+                        ceremony.expected_roster_version,
+                    )? {
+                        RdvPairingConfirmationOutcome::Granted
+                    } else {
+                        RdvPairingConfirmationOutcome::Stale
+                    }
+                }
+            }
+        }
+    };
+
+    consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit pairing confirmation: {error}")))?;
+    Ok(outcome)
+}
+
+fn consume_pairing_ceremony_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    peer_pubkey_hex: &str,
+) -> Result<(), StoreError> {
+    transaction
+        .execute(
+            "DELETE FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+        )
+        .map_err(|error| StoreError::Backend(format!("consume pairing ceremony: {error}")))?;
+    transaction
+        .execute(
+            "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+        )
+        .map_err(|error| StoreError::Backend(format!("consume pairing window: {error}")))?;
+    Ok(())
+}
+
 /// Commit a pairing grant only if the durable roster and current rendezvous
-/// lineage still match the coordinates pinned when the ceremony opened. `None`
-/// is a real enrollment coordinate and compares equal only to an absent
-/// supersession row.
+/// lineage still match the supplied coordinates. This lower-level helper does
+/// not enforce a pairing-window lifetime; CLI confirmation uses
+/// [`rdv_cli_confirm_pairing_ceremony`] so expiry is checked in the grant transaction.
 ///
 /// A first pairing has no roster row and pins version zero. Modern workers have
 /// already published an enrollment coordinate by then, while legacy workers
@@ -1019,14 +1152,32 @@ pub fn roster_cli_compare_and_grant(
         )",
     )
     .map_err(|error| StoreError::Backend(format!("create roster table: {error}")))?;
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(format!("begin conditional roster grant: {error}")))?;
+    let changed = roster_cli_compare_and_grant_tx(
+        &transaction,
+        peer_pubkey_hex,
+        expected_enrollment_id,
+        expected_roster_version,
+    )?;
+    transaction.commit().map_err(|error| {
+        StoreError::Backend(format!("commit conditional roster grant: {error}"))
+    })?;
+    Ok(changed)
+}
+
+fn roster_cli_compare_and_grant_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    peer_pubkey_hex: &str,
+    expected_enrollment_id: Option<&str>,
+    expected_roster_version: u64,
+) -> Result<bool, StoreError> {
     let expected_version = decimal_sql_value(expected_roster_version, "roster_version")?;
     let next_version = expected_roster_version
         .checked_add(1)
         .ok_or_else(|| StoreError::Backend("roster_version overflow".into()))?;
     let next_version = decimal_sql_value(next_version, "roster_version")?;
-    let transaction = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| StoreError::Backend(format!("begin conditional roster grant: {error}")))?;
     let current_enrollment_id: Option<String> = transaction
         .query_row(
             "SELECT reenrollment_enrollment_id FROM rdv_supersession
@@ -1081,9 +1232,6 @@ pub fn roster_cli_compare_and_grant(
     } else {
         0
     };
-    transaction.commit().map_err(|error| {
-        StoreError::Backend(format!("commit conditional roster grant: {error}"))
-    })?;
     Ok(changed == 1)
 }
 
@@ -8804,6 +8952,89 @@ mod tests {
         assert!(!store.rdv_is_tombstoned(retained).unwrap());
 
         drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cli_pairing_confirmation_requires_live_window_and_preserves_coordinates() {
+        let dir = temp_dir("cli-pairing-confirmation");
+        let path = dir.join("store.db");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+
+        let expired = DeviceKeypair::generate().unwrap().public();
+        drop(store);
+        rdv_cli_begin_pairing_ceremony(&path, &expired.to_hex(), 100).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony(&path, &expired.to_hex(), 101).unwrap(),
+            RdvPairingConfirmationOutcome::Expired
+        );
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert!(store.roster_entry(expired).unwrap().is_none());
+        drop(store);
+        assert!(rdv_cli_pairing_ceremony(&path, &expired.to_hex())
+            .unwrap()
+            .is_none());
+
+        let boundary = DeviceKeypair::generate().unwrap().public();
+        rdv_cli_begin_pairing_ceremony(&path, &boundary.to_hex(), 200).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony(&path, &boundary.to_hex(), 200).unwrap(),
+            RdvPairingConfirmationOutcome::Expired
+        );
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert!(store.roster_entry(boundary).unwrap().is_none());
+        drop(store);
+
+        let unexpired = DeviceKeypair::generate().unwrap().public();
+        rdv_cli_begin_pairing_ceremony(&path, &unexpired.to_hex(), 300).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony(&path, &unexpired.to_hex(), 299).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let unexpired_grant = store.roster_entry(unexpired).unwrap().unwrap();
+        assert_eq!(
+            unexpired_grant.provenance,
+            Provenance::Local(LocalTrust::Verified)
+        );
+
+        let modern = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_apply_authoritative_registry_row(modern, &[], Some(1), Some("first-enrollment"), 1)
+            .unwrap();
+        drop(store);
+        rdv_cli_begin_pairing_ceremony(&path, &modern.to_hex(), 400).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony(&path, &modern.to_hex(), 399).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let modern_grant = store.roster_entry(modern).unwrap().unwrap();
+        assert_eq!(modern_grant.roster_version, 1);
+        assert_eq!(
+            modern_grant.reenrollment_enrollment_id.as_deref(),
+            Some("first-enrollment")
+        );
+
+        let stale = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_apply_authoritative_registry_row(stale, &[], Some(1), Some("enrollment-a"), 1)
+            .unwrap();
+        drop(store);
+        rdv_cli_begin_pairing_ceremony(&path, &stale.to_hex(), 500).unwrap();
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        store
+            .rdv_apply_authoritative_registry_row(stale, &[], Some(2), Some("enrollment-b"), 2)
+            .unwrap();
+        drop(store);
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony(&path, &stale.to_hex(), 499).unwrap(),
+            RdvPairingConfirmationOutcome::Stale
+        );
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert!(store.roster_entry(stale).unwrap().is_none());
+        drop(store);
+
         std::fs::remove_dir_all(dir).ok();
     }
 

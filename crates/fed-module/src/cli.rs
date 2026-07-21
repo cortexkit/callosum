@@ -20,9 +20,9 @@ use serde_json::{Map, Value};
 
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::store::{
-    rdv_cli_begin_pairing_ceremony, rdv_cli_delete_pairing_window, rdv_cli_join_notices,
-    rdv_cli_pairing_ceremony, rdv_cli_request_join_acks, roster_cli_compare_and_grant,
-    roster_cli_effective_verified, roster_cli_reenrolled_pending,
+    rdv_cli_begin_pairing_ceremony, rdv_cli_confirm_pairing_ceremony,
+    rdv_cli_delete_pairing_window, rdv_cli_join_notices, rdv_cli_request_join_acks,
+    roster_cli_effective_verified, roster_cli_reenrolled_pending, RdvPairingConfirmationOutcome,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -736,31 +736,23 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn confirm_pairing_ceremony(store_path: &Path, peer_pubkey_hex: &str) -> Result<(), CliError> {
-    let ceremony = rdv_cli_pairing_ceremony(store_path, peer_pubkey_hex)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair ceremony read failed: {e}")))?
-        .ok_or_else(|| {
-            CliError::new(
-                EXIT_UNVERIFIED,
-                "pairing ceremony is missing; open a new pairing window before confirming",
-            )
-        })?;
-    let granted = roster_cli_compare_and_grant(
-        store_path,
-        peer_pubkey_hex,
-        ceremony.expected_enrollment_id.as_deref(),
-        ceremony.expected_roster_version,
-    )
-    .map_err(|e| CliError::new(EXIT_FAILURE, format!("roster grant failed: {e}")))?;
-    if !granted {
-        rdv_cli_delete_pairing_window(store_path, peer_pubkey_hex)
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))?;
-        return Err(CliError::new(
+    let outcome = rdv_cli_confirm_pairing_ceremony(store_path, peer_pubkey_hex, unix_now_ms())
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pairing confirmation failed: {e}")))?;
+    match outcome {
+        RdvPairingConfirmationOutcome::Granted => Ok(()),
+        RdvPairingConfirmationOutcome::Expired => Err(CliError::new(
+            EXIT_UNVERIFIED,
+            "pairing window has expired; open a new pairing window before confirming",
+        )),
+        RdvPairingConfirmationOutcome::Stale => Err(CliError::new(
             EXIT_UNVERIFIED,
             "pairing ceremony is stale; re-pair required",
-        ));
+        )),
+        RdvPairingConfirmationOutcome::Missing => Err(CliError::new(
+            EXIT_UNVERIFIED,
+            "pairing ceremony is missing; open a new pairing window before confirming",
+        )),
     }
-    rdv_cli_delete_pairing_window(store_path, peer_pubkey_hex)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window cleanup failed: {e}")))
 }
 
 fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
