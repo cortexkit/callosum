@@ -836,7 +836,7 @@ struct AcceptRouterInner {
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
-    tombstone_retries: StdMutex<HashSet<PublicKey>>,
+    tombstone_retries: StdMutex<HashMap<PublicKey, VecDeque<LocalTombstoneRecord>>>,
     /// The map key is the active retry owner; queued requests are later failed
     /// foreground transitions that must run after that owner releases the key.
     roster_retries: StdMutex<HashMap<PublicKey, VecDeque<RosterRetryRequest>>>,
@@ -851,7 +851,7 @@ impl AcceptRouter {
                 transient_tombstones: StdMutex::new(HashMap::new()),
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
-                tombstone_retries: StdMutex::new(HashSet::new()),
+                tombstone_retries: StdMutex::new(HashMap::new()),
                 roster_retries: StdMutex::new(HashMap::new()),
                 store,
             }),
@@ -1061,12 +1061,44 @@ impl AcceptRouter {
             .remove(&pubkey);
     }
 
-    fn begin_tombstone_retry(&self, pubkey: PublicKey) -> bool {
-        self.inner
+    fn enqueue_tombstone_retry(&self, pubkey: PublicKey, record: LocalTombstoneRecord) -> bool {
+        let mut retries = self
+            .inner
             .tombstone_retries
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(pubkey)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match retries.entry(pubkey) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(VecDeque::new());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if !entry.get().contains(&record) {
+                    entry.get_mut().push_back(record);
+                }
+                false
+            }
+        }
+    }
+
+    fn next_tombstone_retry(
+        &self,
+        pubkey: PublicKey,
+        completed: &LocalTombstoneRecord,
+    ) -> Option<LocalTombstoneRecord> {
+        let mut retries = self
+            .inner
+            .tombstone_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = retries.get_mut(&pubkey).and_then(|queue| {
+            queue.retain(|record| record != completed);
+            queue.pop_front()
+        });
+        if next.is_none() {
+            retries.remove(&pubkey);
+        }
+        next
     }
 
     fn finish_tombstone_retry(&self, pubkey: PublicKey) {
@@ -2533,10 +2565,11 @@ fn spawn_tombstone_retry(
     pubkey: PublicKey,
     record: LocalTombstoneRecord,
 ) {
-    if !router.begin_tombstone_retry(pubkey) {
+    if !router.enqueue_tombstone_retry(pubkey, record.clone()) {
         return;
     }
     tokio::spawn(async move {
+        let mut current = record;
         let mut backoff = TOMBSTONE_RETRY_INITIAL;
         loop {
             tokio::select! {
@@ -2546,16 +2579,16 @@ fn spawn_tombstone_retry(
                     return;
                 }
             }
-            match store.rdv_append_tombstone(&record) {
+            match store.rdv_append_tombstone(&current) {
                 Ok(()) => {
-                    let supersession_generation = record
+                    let supersession_generation = current
                         .supersession_generation
                         .as_ref()
                         .and_then(|generation| generation.parse_u64().ok());
                     router.confirm_tombstone_durable(
                         pubkey,
                         supersession_generation,
-                        &record.enrollment_id,
+                        &current.enrollment_id,
                     );
                     reconcile_tombstone_inner(&store, &peers, &router, pubkey);
                     if let Some(peer) = peers
@@ -2565,12 +2598,16 @@ fn spawn_tombstone_retry(
                     {
                         peer.control.try_send(PeerControl::Tombstone);
                     }
-                    router.finish_tombstone_retry(pubkey);
                     log::info!(
-                        "rendezvous tombstone retry persisted {}",
-                        pubkey.fingerprint()
+                        "rendezvous tombstone retry persisted {} generation {}",
+                        pubkey.fingerprint(),
+                        current.generation.as_str()
                     );
-                    return;
+                    let Some(next) = router.next_tombstone_retry(pubkey, &current) else {
+                        return;
+                    };
+                    current = next;
+                    backoff = TOMBSTONE_RETRY_INITIAL;
                 }
                 Err(error) => {
                     log::error!(
@@ -12231,6 +12268,242 @@ mod tests {
         .expect("bounded-backoff retry did not persist the tombstone");
         assert!(!router.transiently_tombstoned(harness.peer_public));
         harness.cleanup();
+    }
+
+    fn supersession_tombstone_for_retry_test(
+        peer: PublicKey,
+        enrollment_id: &str,
+        revoke_generation: u64,
+        supersession_generation: u64,
+    ) -> LocalTombstoneRecord {
+        LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: enrollment_id.to_string(),
+            generation: DecimalString::new(revoke_generation.to_string()).unwrap(),
+            supersession_generation: Some(
+                DecimalString::new(supersession_generation.to_string()).unwrap(),
+            ),
+            issued_at_ms: DecimalString::new(revoke_generation.to_string()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn tombstone_retry_queue_coalesces_identical_records_and_releases_after_drain() {
+        let root = temp_dir("tombstone-retry-queue-shape");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let first = supersession_tombstone_for_retry_test(peer, "enrollment-1", 1, 10);
+        let second = supersession_tombstone_for_retry_test(peer, "enrollment-2", 2, 30);
+
+        assert!(router.enqueue_tombstone_retry(peer, first.clone()));
+        assert!(!router.enqueue_tombstone_retry(peer, first.clone()));
+        assert!(!router.enqueue_tombstone_retry(peer, second.clone()));
+        assert_eq!(
+            router
+                .inner
+                .tombstone_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&peer)
+                .cloned(),
+            Some(VecDeque::from([first.clone(), second.clone()])),
+            "the active record may be queued once as a replay, while a distinct generation must follow it"
+        );
+
+        assert_eq!(
+            router.next_tombstone_retry(peer, &first),
+            Some(second.clone()),
+            "completing T1 must coalesce its byte-identical replay and retain distinct T2"
+        );
+        assert!(
+            router
+                .inner
+                .tombstone_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&peer),
+            "ownership must remain held while T2 is outstanding"
+        );
+        assert_eq!(router.next_tombstone_retry(peer, &second), None);
+        assert!(
+            !router
+                .inner
+                .tombstone_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&peer),
+            "ownership may be released only after every distinct record drains"
+        );
+
+        drop(router);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_re_revocation_survives_reenrollment_and_restart() {
+        let root = temp_dir("tombstone-retry-rerevocation");
+        let store_descriptor = descriptor(&root);
+        let store = Arc::new(FedStore::open(&store_descriptor).unwrap());
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let peers = Arc::new(StdMutex::new(HashMap::new()));
+        let shutdown = CancellationToken::new();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let first = supersession_tombstone_for_retry_test(peer, "enrollment-1", 1, 10);
+        let second = supersession_tombstone_for_retry_test(peer, "enrollment-2", 2, 30);
+
+        store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
+        assert!(
+            !apply_tombstone_inner(&store, &peers, &router, &shutdown, &first).await,
+            "T1 must enter the retry owner after its initial append fails"
+        );
+        tokio::task::yield_now().await;
+        assert!(router
+            .inner
+            .tombstone_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&peer));
+
+        assert!(
+            apply_tombstone_inner(&store, &peers, &router, &shutdown, &first).await,
+            "control replay must persist T1 while its old retry remains asleep"
+        );
+        assert!(store
+            .rdv_record_supersession(peer, 20, "enrollment-2", 20)
+            .unwrap());
+        let mut repaired = RosterEntry::local(LocalTrust::Verified, 1);
+        repaired.reenrollment_enrollment_id = Some("enrollment-2".to_string());
+        store.roster_commit(peer, repaired).unwrap();
+        assert!(
+            !store.rdv_is_tombstoned(peer).unwrap(),
+            "the re-enrollment watermark must supersede only T1"
+        );
+
+        store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
+        assert!(
+            !apply_tombstone_inner(&store, &peers, &router, &shutdown, &second).await,
+            "T2 must take the failed-append path while T1 still owns retry"
+        );
+        assert_eq!(
+            router
+                .inner
+                .tombstone_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&peer)
+                .cloned(),
+            Some(VecDeque::from([second.clone()])),
+            "the newer re-revocation must be queued instead of discarded"
+        );
+
+        tokio::time::advance(TOMBSTONE_RETRY_INITIAL).await;
+        tokio::task::yield_now().await;
+        assert!(
+            router
+                .inner
+                .tombstone_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&peer),
+            "the owner must remain registered after T1 while queued T2 is pending"
+        );
+        assert!(
+            !store.rdv_is_tombstoned(peer).unwrap(),
+            "T1 alone must remain superseded before T2's retry runs"
+        );
+
+        tokio::time::advance(TOMBSTONE_RETRY_INITIAL).await;
+        for _ in 0..10 {
+            if store.rdv_is_tombstoned(peer).unwrap() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(store.rdv_is_tombstoned(peer).unwrap());
+        assert_eq!(
+            store.rdv_tombstones(peer).unwrap(),
+            vec![first.clone(), second.clone()],
+            "the idempotent T1 replay and distinct T2 must leave exactly two durable rows"
+        );
+        assert!(
+            !router
+                .inner
+                .tombstone_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&peer),
+            "the owner must release only after T2 is durable"
+        );
+
+        shutdown.cancel();
+        drop(router);
+        drop(peers);
+        drop(store);
+        let reopened = FedStore::open(&store_descriptor).unwrap();
+        assert!(
+            reopened.rdv_is_tombstoned(peer).unwrap(),
+            "T2 must survive restart and override the re-enrollment watermark"
+        );
+        assert_eq!(reopened.rdv_tombstones(peer).unwrap().len(), 2);
+        drop(reopened);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tombstone_retry_shutdown_releases_queued_ownership() {
+        let root = temp_dir("tombstone-retry-shutdown");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let peers = Arc::new(StdMutex::new(HashMap::new()));
+        let shutdown = CancellationToken::new();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let record = supersession_tombstone_for_retry_test(peer, "enrollment-1", 1, 10);
+
+        spawn_tombstone_retry(
+            Arc::clone(&store),
+            peers,
+            router.clone(),
+            shutdown.clone(),
+            peer,
+            record,
+        );
+        tokio::task::yield_now().await;
+        assert!(router
+            .inner
+            .tombstone_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&peer));
+
+        shutdown.cancel();
+        for _ in 0..10 {
+            if !router
+                .inner
+                .tombstone_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&peer)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !router
+                .inner
+                .tombstone_retries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&peer),
+            "shutdown must release retry ownership"
+        );
+        assert!(store.rdv_tombstones(peer).unwrap().is_empty());
+
+        drop(router);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
