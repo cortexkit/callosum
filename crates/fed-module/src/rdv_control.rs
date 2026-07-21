@@ -5,7 +5,7 @@
 //! touch the data-plane SessionDriver or its staleness reaper.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt, fs,
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -53,6 +53,7 @@ const CANDIDATE_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const PENDING_RELAY_TTL: Duration = Duration::from_secs(60);
 const REQUEST_RETRY_TTL: Duration = Duration::from_secs(60);
+const SERVER_CURSOR_WINDOW: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RendezvousCredential {
@@ -91,13 +92,36 @@ struct SessionState {
     server_cursor: ServerCursor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameDigest {
+    hash: blake3::Hash,
+    len: usize,
+}
+
+impl FrameDigest {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            hash: blake3::hash(bytes),
+            len: bytes.len(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct ServerCursor {
     expected_next: Option<u64>,
     legacy: bool,
     quarantined: bool,
-    seen: HashMap<u64, Vec<u8>>,
+    seen: HashMap<u64, FrameDigest>,
+    seen_order: VecDeque<u64>,
     duplicate_count: u64,
+}
+
+impl ServerCursor {
+    fn reset_seen(&mut self) {
+        self.seen.clear();
+        self.seen_order.clear();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +191,7 @@ impl SessionState {
         if is_snapshot {
             self.server_cursor.quarantined = false;
             self.server_cursor.expected_next = Some(server_seq.saturating_add(1));
-            self.server_cursor.seen.clear();
+            self.server_cursor.reset_seen();
             self.remember_server_frame(server_seq, bytes);
             return CursorAction::Process;
         }
@@ -187,7 +211,7 @@ impl SessionState {
             self.server_cursor.duplicate_count =
                 self.server_cursor.duplicate_count.saturating_add(1);
             if let Some(previous) = self.server_cursor.seen.get(&server_seq) {
-                if previous != bytes {
+                if *previous != FrameDigest::from_bytes(bytes) {
                     log::error!(
                         "rendezvous server_seq {} carried different bytes on a repeated frame; closing control WS",
                         server_seq
@@ -219,11 +243,23 @@ impl SessionState {
     }
 
     fn remember_server_frame(&mut self, server_seq: u64, bytes: &[u8]) {
-        self.server_cursor.seen.insert(server_seq, bytes.to_vec());
-        if self.server_cursor.seen.len() > 4096 {
-            if let Some(oldest) = self.server_cursor.seen.keys().next().copied() {
-                self.server_cursor.seen.remove(&oldest);
-            }
+        let previous = self
+            .server_cursor
+            .seen
+            .insert(server_seq, FrameDigest::from_bytes(bytes));
+        debug_assert!(
+            previous.is_none(),
+            "only new monotonic frames are remembered"
+        );
+        self.server_cursor.seen_order.push_back(server_seq);
+        if self.server_cursor.seen_order.len() > SERVER_CURSOR_WINDOW {
+            let oldest = self
+                .server_cursor
+                .seen_order
+                .pop_front()
+                .expect("cursor window exceeded only after an insertion");
+            let removed = self.server_cursor.seen.remove(&oldest);
+            debug_assert!(removed.is_some(), "cursor order and digest map must agree");
         }
     }
 }
@@ -2678,7 +2714,7 @@ mod tests {
     }
 
     #[test]
-    fn server_cursor_drops_exact_duplicates_and_closes_different_bytes() {
+    fn server_cursor_drops_exact_digest_duplicates_and_closes_on_a_byte_flip() {
         let mut state = SessionState::new();
         assert_eq!(
             state.observe_server_frame(Some(1), true, b"snapshot"),
@@ -2688,14 +2724,94 @@ mod tests {
             state.observe_server_frame(Some(2), false, b"next"),
             CursorAction::Process
         );
+        let retained = state.server_cursor.seen[&2];
+        assert_eq!(retained, FrameDigest::from_bytes(b"next"));
         assert_eq!(
             state.observe_server_frame(Some(2), false, b"next"),
             CursorAction::Drop
         );
+
+        let mut changed = *b"next";
+        changed[0] ^= 1;
+        assert_eq!(changed.len(), retained.len);
+        assert_ne!(FrameDigest::from_bytes(&changed), retained);
         assert_eq!(
-            state.observe_server_frame(Some(2), false, b"different"),
+            state.observe_server_frame(Some(2), false, &changed),
             CursorAction::Close
         );
+    }
+
+    #[test]
+    fn server_cursor_window_evicts_oldest_sequence_and_retains_only_fixed_metadata() {
+        let mut state = SessionState::new();
+        let large_snapshot = vec![b'x'; 64 * 1024];
+        assert_eq!(
+            state.observe_server_frame(Some(1), true, &large_snapshot),
+            CursorAction::Process
+        );
+        assert_eq!(state.server_cursor.seen[&1].len, large_snapshot.len());
+        drop(large_snapshot);
+        assert_eq!(std::mem::size_of::<blake3::Hash>(), 32);
+        assert_eq!(
+            std::mem::size_of::<FrameDigest>(),
+            32 + std::mem::size_of::<usize>()
+        );
+
+        for server_seq in 2..=(SERVER_CURSOR_WINDOW as u64 + 1) {
+            assert_eq!(
+                state.observe_server_frame(Some(server_seq), false, &server_seq.to_le_bytes()),
+                CursorAction::Process
+            );
+        }
+
+        assert_eq!(state.server_cursor.seen.len(), SERVER_CURSOR_WINDOW);
+        assert_eq!(state.server_cursor.seen_order.len(), SERVER_CURSOR_WINDOW);
+        assert_eq!(state.server_cursor.seen_order.front(), Some(&2));
+        assert_eq!(
+            state.server_cursor.seen_order.back(),
+            Some(&(SERVER_CURSOR_WINDOW as u64 + 1))
+        );
+        assert!(!state.server_cursor.seen.contains_key(&1));
+        assert!(state.server_cursor.seen.contains_key(&2));
+        assert_eq!(
+            state.server_cursor.seen.len() * std::mem::size_of::<FrameDigest>(),
+            SERVER_CURSOR_WINDOW * (32 + std::mem::size_of::<usize>())
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(1), false, b"evicted-regression"),
+            CursorAction::Drop
+        );
+    }
+
+    #[test]
+    fn server_cursor_snapshot_reset_clears_digest_window_and_order() {
+        let mut state = SessionState::new();
+        assert_eq!(
+            state.observe_server_frame(Some(1), true, b"snapshot-1"),
+            CursorAction::Process
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(2), false, b"frame-2"),
+            CursorAction::Process
+        );
+        assert_eq!(
+            state.observe_server_frame(Some(4), false, b"gap"),
+            CursorAction::Close
+        );
+        assert!(state.server_cursor.quarantined);
+
+        assert_eq!(
+            state.observe_server_frame(Some(20), true, b"snapshot-20"),
+            CursorAction::Process
+        );
+        assert!(!state.server_cursor.quarantined);
+        assert_eq!(state.server_cursor.expected_next, Some(21));
+        assert_eq!(state.server_cursor.seen.len(), 1);
+        assert_eq!(state.server_cursor.seen_order.len(), 1);
+        assert_eq!(state.server_cursor.seen_order.front(), Some(&20));
+        assert!(state.server_cursor.seen.contains_key(&20));
+        assert!(!state.server_cursor.seen.contains_key(&1));
+        assert!(!state.server_cursor.seen.contains_key(&2));
     }
 
     #[tokio::test]
