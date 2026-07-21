@@ -1957,24 +1957,74 @@ impl FedStore {
         self.roster_set_resync_required_bulk(true)
     }
 
-    /// Clear one subject's reconnect mark after an accepted epoch push.
-    pub fn roster_clear_resync_required(&self, peer: PublicKey) -> Result<bool, StoreError> {
-        let Some(mut entry) = self.roster_entry(peer)? else {
-            return Ok(false);
-        };
-        if !entry.resync_required {
-            return Ok(false);
-        }
-        entry.resync_required = false;
-        self.roster_commit(peer, entry)?;
-        Ok(true)
+    /// Durably clear one subject's reconnect mark after an accepted epoch push.
+    /// The expected epoch prevents a replay from clearing a concurrently newer row.
+    pub fn roster_clear_resync_required(
+        &self,
+        peer: PublicKey,
+        expected_membership_epoch: u64,
+    ) -> Result<Option<RosterEntry>, StoreError> {
+        let peer_hex = peer.to_hex();
+        with_write_transaction(self, |tx| {
+            let Some(mut entry) = roster_entry_conn(tx, &peer_hex)? else {
+                return Ok(None);
+            };
+            if entry.membership_epoch != Some(expected_membership_epoch) {
+                return Ok(None);
+            }
+            entry.roster_version = entry
+                .roster_version
+                .checked_add(1)
+                .ok_or_else(|| counter_error("roster_version overflow"))?;
+            entry.resync_required = false;
+            write_roster_entry_conn(tx, &peer_hex, &entry)?;
+            Ok(Some(entry))
+        })
     }
 
-    /// Clear reconnect resync marks after a bundle-freshness confirmation.
+    /// Clear reconnect resync marks after a verified bundle-freshness confirmation.
+    /// Every applicable final row is returned, including already-clear rows, so
+    /// the reconnect-generation admission backstop can reopen store-only peers.
     pub fn roster_confirm_bundle_freshness(
         &self,
     ) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
-        self.roster_set_resync_required_bulk(false)
+        with_maybe_write_transaction(self, |tx| {
+            let mut statement = tx.prepare(
+                "SELECT peer_pubkey_hex FROM roster
+                 WHERE provenance IN ('org_member', 'org_suspended', 'org_dissolved', 'org_tombstoned')
+                 ORDER BY peer_pubkey_hex ASC",
+            )?;
+            let peer_hexes = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            drop(statement);
+
+            let mut changed = false;
+            let mut entries = Vec::with_capacity(peer_hexes.len());
+            for peer_hex in peer_hexes {
+                let mut entry = roster_entry_conn(tx, &peer_hex)?.ok_or_else(|| {
+                    counter_error(
+                        "bundle-freshness roster candidate disappeared inside transaction",
+                    )
+                })?;
+                if entry.resync_required {
+                    entry.roster_version = entry
+                        .roster_version
+                        .checked_add(1)
+                        .ok_or_else(|| counter_error("roster_version overflow"))?;
+                    entry.resync_required = false;
+                    write_roster_entry_conn(tx, &peer_hex, &entry)?;
+                    changed = true;
+                }
+                let peer = PublicKey::from_hex(&peer_hex).map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(StoreError::Backend(format!(
+                        "roster peer key {peer_hex}: {error}"
+                    ))))
+                })?;
+                entries.push((peer, entry));
+            }
+            Ok((entries, changed))
+        })
     }
 
     /// Change every qualifying org-grant resync marker in one durable commit.
@@ -5250,6 +5300,29 @@ where
             .durable_transaction_commits
             .fetch_add(1, Ordering::SeqCst);
         Ok(Some(value))
+    })
+}
+
+/// Run one immediate transaction and let the operation choose commit or rollback
+/// while retaining a result from either path.
+fn with_maybe_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
+where
+    F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<(T, bool)>,
+{
+    store.store.with_conn(|conn| {
+        let transaction =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let (value, commit) = f(&transaction)?;
+        if commit {
+            transaction.commit()?;
+            #[cfg(test)]
+            store
+                .durable_transaction_commits
+                .fetch_add(1, Ordering::SeqCst);
+        } else {
+            transaction.rollback()?;
+        }
+        Ok(value)
     })
 }
 
@@ -10201,7 +10274,11 @@ mod tests {
         assert_eq!(store.exposure_record(member).unwrap(), Some(exposure));
 
         let commits_after_clear = store.durable_transaction_commit_count();
-        assert!(store.roster_confirm_bundle_freshness().unwrap().is_empty());
+        let already_clear = store.roster_confirm_bundle_freshness().unwrap();
+        assert_eq!(already_clear.len(), 3);
+        assert!(already_clear
+            .iter()
+            .all(|(_, entry)| !entry.resync_required));
         assert_eq!(
             store.durable_transaction_commit_count(),
             commits_after_clear

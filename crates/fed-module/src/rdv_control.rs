@@ -402,6 +402,7 @@ enum ControlError {
     TombstoneNotDurable,
     RegistrySnapshotNotDurable,
     RegistryDeltaNotDurable,
+    RosterResyncNotDurable,
     SequenceViolation,
     ResyncRequired,
 }
@@ -426,6 +427,10 @@ impl fmt::Display for ControlError {
             Self::RegistryDeltaNotDurable => write!(
                 f,
                 "authoritative registry delta application failed; reconnecting for replay"
+            ),
+            Self::RosterResyncNotDurable => write!(
+                f,
+                "mandatory org roster resync mark failed; reconnecting fail-closed"
             ),
             Self::SequenceViolation => {
                 write!(f, "rendezvous server sequence requires a fresh barrier")
@@ -485,12 +490,26 @@ pub fn spawn_control_client(
     }))
 }
 
+async fn commit_reconnect_resync(
+    runtime: &RendezvousRuntime,
+    generation: u64,
+) -> Result<(), ControlError> {
+    runtime
+        .mark_org_resync_required(generation)
+        .await
+        .map_err(|error| {
+            log::error!("could not persist org roster resync mark: {error}");
+            ControlError::RosterResyncNotDurable
+        })
+}
+
 async fn run_control_session(
     shared: Arc<Shared>,
     runtime: Arc<RendezvousRuntime>,
     config: &fed_core::profile::RendezvousConfig,
     relay_requests: &mut RelayControlReceiver,
 ) -> Result<(), ControlError> {
+    let reconnect_generation = runtime.begin_control_reconnect();
     let credential = load_credential(&config.device_token_path).map_err(ControlError::Io)?;
     let claims = decode_device_token_claims(&credential.device_token)?;
     let local_pubkey = shared.keypair.public();
@@ -582,10 +601,10 @@ async fn run_control_session(
     });
     send_client_message(&mut ws, &hello).await?;
     send_candidate_update(&mut ws, &shared, &mut state).await?;
+    // The generation backstop was installed before handshaking. Do not accept
+    // freshness messages or report Connected until its durable half commits.
+    commit_reconnect_resync(&runtime, reconnect_generation).await?;
     shared.health.set_rendezvous(RendezvousHealth::Connected);
-    // A reconnect invalidates every org-grant fast path until a fresh bundle or
-    // accepted epoch push arrives; established sessions keep their grace.
-    runtime.mark_org_resync_required().await;
     log::info!(
         "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
         claims.account_id,
@@ -1368,6 +1387,21 @@ mod tests {
         test_runtime_with_peer(tag, None)
     }
 
+    fn org_member(epoch: u64, resync_required: bool) -> RosterEntry {
+        RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 0,
+            device_epoch: 1,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(epoch),
+            grant_ref: Some(format!("grant-{epoch}")),
+            session_assertion_anchor_ms: Some(unix_now_ms()),
+            reenrollment_enrollment_id: None,
+            resync_required,
+        }
+    }
+
     fn test_runtime_with_peer(
         tag: &str,
         peer: Option<(PublicKey, bool)>,
@@ -1883,7 +1917,8 @@ mod tests {
             .unwrap();
         let reads_before = shared.store.roster_read_counts();
 
-        runtime.mark_org_resync_required().await;
+        let generation = runtime.begin_control_reconnect();
+        runtime.mark_org_resync_required(generation).await.unwrap();
 
         let marked = shared.store.roster_entry(peer).unwrap().unwrap();
         assert!(marked.resync_required);
@@ -1891,13 +1926,142 @@ mod tests {
         assert_eq!(shared.roster.entry(peer), Some(marked.clone()));
         assert_eq!(shared.store.roster_read_counts().0, reads_before.0);
 
-        runtime.confirm_bundle_freshness().await;
+        runtime.confirm_bundle_freshness(generation).await.unwrap();
 
         let cleared = shared.store.roster_entry(peer).unwrap().unwrap();
         assert!(!cleared.resync_required);
         assert_eq!(cleared.roster_version, marked.roster_version + 1);
         assert_eq!(shared.roster.entry(peer), Some(cleared));
         assert_eq!(shared.store.roster_read_counts().0, reads_before.0);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_mark_keeps_all_org_admission_closed_and_tears_down() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let store_only_peer = DeviceKeypair::generate().unwrap().public();
+        let local_peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("resync-failure-backstop", Some((peer, false)));
+
+        let mut member = org_member(1, false);
+        member.roster_version = 2;
+        let member = shared.store.roster_commit(peer, member).unwrap();
+        runtime.refresh_roster_entry_from_store(peer).await;
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(true));
+
+        let generation = runtime.begin_control_reconnect();
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(false));
+
+        // This identity appears only in the durable store after the generation
+        // backstop is active; it must not escape through a missing map entry.
+        let store_only = shared
+            .store
+            .roster_commit(store_only_peer, org_member(1, false))
+            .unwrap();
+        shared
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::BeforeRosterResyncBulkCommit);
+        let result = commit_reconnect_resync(&runtime, generation).await;
+        assert!(matches!(result, Err(ControlError::RosterResyncNotDurable)));
+        assert!(
+            !shared
+                .store
+                .roster_entry(peer)
+                .unwrap()
+                .unwrap()
+                .resync_required
+        );
+
+        // The failed write and ordinary stale publication cannot reopen either
+        // a loaded admission or an identity that was store-only during marking.
+        runtime.refresh_roster_entry_from_store(peer).await;
+        assert!(!shared.roster.org_session_admission_fresh(
+            store_only_peer,
+            &store_only,
+            unix_now_ms(),
+        ));
+        shared.roster.publish(store_only_peer, store_only.clone());
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(false));
+        assert!(!shared.roster.org_session_admission_fresh(
+            store_only_peer,
+            &store_only,
+            unix_now_ms(),
+        ));
+
+        // The overlay is only a new-session backstop: established authority
+        // remains verified and therefore keeps its assertion-grace behavior.
+        assert_eq!(runtime.effective_verified(peer), Some(true));
+        assert!(shared.roster.org_session_admission_fresh(
+            local_peer,
+            &RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+            unix_now_ms(),
+        ));
+        assert_eq!(shared.roster.entry(peer), Some(member));
+
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn reconnect_freshness_clears_per_peer_for_push_and_all_peers_for_bundle() {
+        let peer_one = DeviceKeypair::generate().unwrap().public();
+        let peer_two = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) = test_runtime("resync-generation-clearing");
+        for peer in [peer_one, peer_two] {
+            let entry = shared
+                .store
+                .roster_commit(peer, org_member(1, false))
+                .unwrap();
+            shared.roster.publish(peer, entry);
+        }
+
+        let generation = runtime.begin_control_reconnect();
+        runtime.mark_org_resync_required(generation).await.unwrap();
+        for peer in [peer_one, peer_two] {
+            let entry = shared.store.roster_entry(peer).unwrap().unwrap();
+            assert!(!shared
+                .roster
+                .org_session_admission_fresh(peer, &entry, unix_now_ms(),));
+        }
+
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer_one,
+                    fed_core::rdv::EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 1,
+                        reason: fed_core::rdv::EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            crate::runtime::EpochPushDisposition::Idempotent
+        );
+        let peer_one_entry = shared.store.roster_entry(peer_one).unwrap().unwrap();
+        let peer_two_entry = shared.store.roster_entry(peer_two).unwrap().unwrap();
+        assert!(shared.roster.org_session_admission_fresh(
+            peer_one,
+            &peer_one_entry,
+            unix_now_ms(),
+        ));
+        assert!(!shared.roster.org_session_admission_fresh(
+            peer_two,
+            &peer_two_entry,
+            unix_now_ms(),
+        ));
+
+        runtime.confirm_bundle_freshness(generation).await.unwrap();
+        for peer in [peer_one, peer_two] {
+            let entry = shared.store.roster_entry(peer).unwrap().unwrap();
+            assert!(shared
+                .roster
+                .org_session_admission_fresh(peer, &entry, unix_now_ms(),));
+        }
+
+        shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }
 
