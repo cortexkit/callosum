@@ -1930,7 +1930,7 @@ mod tests {
                 .await,
             EpochPushDisposition::Applied
         );
-        assert!(shared.local_membership.snapshot().hard_fenced);
+        assert!(shared.local_membership.gate().hard_fenced);
         assert!(!shared
             .store
             .rdv_is_tombstoned(peer)

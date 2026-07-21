@@ -1271,7 +1271,7 @@ impl AcceptRouter {
             .inner
             .local_membership
             .as_ref()
-            .is_some_and(|authority| !authority.snapshot().allows_new)
+            .is_some_and(|authority| !authority.gate().allows_new)
         {
             return;
         }
@@ -2939,7 +2939,7 @@ impl RendezvousRuntime {
             let _ = self.shared.local_membership.publish_entry(entry);
             if was_denied && !self.shared.local_membership.allows_new() {
                 self.publish_local_membership_to_peers(
-                    self.shared.local_membership.snapshot().hard_fenced,
+                    self.shared.local_membership.gate().hard_fenced,
                 );
             }
             return;
@@ -4458,7 +4458,7 @@ impl PeerAdmission {
 
     pub(crate) fn authority_snapshot(&self) -> AuthoritySnapshot {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let state = self.state.lock().expect("peer admission lock poisoned");
         AuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
@@ -5105,7 +5105,7 @@ impl PeerAdmission {
         poisoned: bool,
     ) -> Option<(u64, u64, CancellationToken)> {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         if state.tombstoned
             || !local.allows_new
@@ -5171,7 +5171,7 @@ impl PeerAdmission {
         max_in_flight: usize,
     ) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let valid = local.allows_new
             && !state.tombstoned
@@ -5379,7 +5379,7 @@ impl PeerAdmission {
         snapshot: &AuthoritySnapshot,
     ) -> Option<InboundDispatchGuard> {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let session_valid = state.session.as_ref().is_some_and(|session| {
             session.generation == snapshot.session_generation && !session.fence.is_cancelled()
@@ -5433,7 +5433,7 @@ impl PeerAdmission {
 
     fn membership_refused(&self) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local_refused = !self.local_membership.snapshot().allows_new;
+        let local_refused = !self.local_membership.gate().allows_new;
         self.state
             .lock()
             .expect("peer admission lock poisoned")
@@ -5464,7 +5464,7 @@ impl PeerAdmission {
 
     fn new_session_allowed(&self) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let state = self.state.lock().expect("peer admission lock poisoned");
         local.allows_new && self.new_session_allowed_locked(&state, unix_now_ms())
     }
@@ -5551,7 +5551,7 @@ impl PeerAdmission {
 
     fn try_register_provider(&self) -> Option<u64> {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         if !local.allows_new || state.tombstoned || state.membership_latched {
             return None;
@@ -5578,7 +5578,7 @@ impl PeerAdmission {
 
     fn activate_provider(&self, generation: u64) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let old_generations_clear = state.providers.iter().all(|(old_generation, provider)| {
             *old_generation == generation
@@ -5734,7 +5734,7 @@ impl PeerAdmission {
 
     fn handler_permit(self: &Arc<Self>, generation: u64) -> Option<HandlerPermit> {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         if !local.allows_new || state.tombstoned || state.membership_latched {
             return None;
@@ -6061,7 +6061,7 @@ impl PeerAdmission {
         loop {
             let (demand_generation, capacity) = {
                 let _local_barrier = self.local_membership.admission_barrier();
-                let local = self.local_membership.snapshot();
+                let local = self.local_membership.gate();
                 let state = self.state.lock().expect("peer admission lock poisoned");
                 if !local.allows_new {
                     return Err(MutationAdmissionError::Suspended);
@@ -6081,7 +6081,7 @@ impl PeerAdmission {
                 let notified = self.changed.notified();
                 let ready = {
                     let _local_barrier = self.local_membership.admission_barrier();
-                    let local = self.local_membership.snapshot();
+                    let local = self.local_membership.gate();
                     let state = self.state.lock().expect("peer admission lock poisoned");
                     if !local.allows_new {
                         return Err(MutationAdmissionError::Suspended);
@@ -6108,7 +6108,7 @@ impl PeerAdmission {
                     Some(true) => {
                         let lane_guard = Arc::clone(&lane).lock_owned().await;
                         let _local_barrier = self.local_membership.admission_barrier();
-                        let local = self.local_membership.snapshot();
+                        let local = self.local_membership.gate();
                         let mut state = self.state.lock().expect("peer admission lock poisoned");
                         let Some(session) = state.session.as_ref() else {
                             drop(state);
@@ -6199,7 +6199,7 @@ impl PeerAdmission {
         local_membership_generation: u64,
     ) -> Option<InboundAdmissionPermit> {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         let snapshot = AuthoritySnapshot {
@@ -6230,7 +6230,7 @@ impl PeerAdmission {
 
     fn current_exact_session(&self, generation: u64) -> Option<ExactSession> {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         (local.allows_new
@@ -6247,7 +6247,7 @@ impl PeerAdmission {
 
     fn pure_facts(&self) -> Option<SessionFacts> {
         let _local_barrier = self.local_membership.admission_barrier();
-        let local = self.local_membership.snapshot();
+        let local = self.local_membership.gate();
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
         (local.allows_new
@@ -6522,7 +6522,7 @@ impl InboundAdmissionPermit {
     fn admit_dispatch(&self) -> Option<InboundDispatchGuard> {
         let authority = self.authority.upgrade()?;
         let _local_barrier = authority.local_membership.admission_barrier();
-        let local = authority.local_membership.snapshot();
+        let local = authority.local_membership.gate();
         let mut state = authority
             .state
             .lock()
@@ -6640,7 +6640,7 @@ struct MutationGuard {
 impl MutationGuard {
     fn transmit_token(&self) -> Result<TransmitToken, TransmitTokenError> {
         let _local_barrier = self.authority.local_membership.admission_barrier();
-        let local = self.authority.local_membership.snapshot();
+        let local = self.authority.local_membership.gate();
         let state = self
             .authority
             .state
@@ -10586,7 +10586,7 @@ impl ProviderSet {
         let local_membership_generation = self
             .admission
             .local_membership
-            .snapshot_with_barrier()
+            .gate_with_barrier()
             .generation;
         let Some(authority_generation) = self.admission.try_register_provider() else {
             return Err("local membership refused provider registration".to_string());
@@ -20588,6 +20588,64 @@ mod tests {
         assert_eq!(admission.authority_snapshot().authority_generation, 1);
         assert!(admission.set_org_grant_exposure(None, ExposureProvenance::Local));
         assert_eq!(admission.authority_snapshot().authority_generation, 2);
+    }
+
+    #[tokio::test]
+    async fn inbound_admission_gate_does_not_clone_the_local_roster_entry() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let local_membership = Arc::clone(&harness.admission.local_membership);
+        let generation = local_membership
+            .publish_entry(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Member),
+                roster_version: 2,
+                device_epoch: 1,
+                org: Some("org".into()),
+                account: Some("account".into()),
+                membership_epoch: Some(4),
+                grant_ref: Some("grant-4".into()),
+                session_assertion_anchor_ms: Some(10),
+                reenrollment_enrollment_id: Some("enrollment-4".into()),
+                resync_required: false,
+            })
+            .expect("local membership generation advances");
+
+        let before_full_snapshot = local_membership.full_snapshot_count();
+        let full = local_membership.snapshot();
+        assert_eq!(
+            local_membership.full_snapshot_count(),
+            before_full_snapshot + 1
+        );
+        assert_eq!(full.generation, generation);
+        let before_hot_path = local_membership.full_snapshot_count();
+
+        let permit_snapshot = harness.admission.authority_snapshot();
+        let permit = harness
+            .admission
+            .inbound_permit_with_local_generation(
+                permit_snapshot.session_generation,
+                permit_snapshot.authority_generation,
+                generation,
+            )
+            .expect("current local membership admits an inbound call");
+        let _handoff_guard = permit
+            .admit_dispatch()
+            .expect("unchanged local membership admits the handoff");
+        let dispatch_snapshot = harness.admission.authority_snapshot();
+        let _running_guard = harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Tool,
+                "remote",
+                "mutate",
+                &dispatch_snapshot,
+            )
+            .expect("unchanged local membership admits final dispatch");
+
+        assert_eq!(local_membership.full_snapshot_count(), before_hot_path);
+        drop(session);
+        harness.cleanup();
     }
 
     #[tokio::test]
