@@ -846,15 +846,15 @@ impl ServerMessage {
             | Self::RelayGrant(_)
             | Self::RelayReady(_)
             | Self::Refusal(_) => Ok(()),
-            Self::Signed(envelope) => {
-                let payload = parse_signed_payload_value(envelope.payload.clone())?;
-                payload.validate()
-            }
+            // The signed payload remains raw until its signature has been verified.
+            // Its typed schema is decoded and validated exactly once afterward.
+            Self::Signed(_) => Ok(()),
         }
     }
 }
 
-fn parse_signed_payload_value(value: Value) -> Result<SignedPayload, MessageError> {
+/// Decode and validate a signed payload after its raw envelope is authenticated.
+pub fn parse_signed_payload_value(value: Value) -> Result<SignedPayload, MessageError> {
     let payload: SignedPayload = serde_json::from_value(value)
         .map_err(|e| MessageError::Serde(format!("decode signed payload: {e}")))?;
     payload.validate()?;
@@ -1335,10 +1335,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_snapshot_rejects_more_than_fifty_devices() {
+    fn signed_snapshot_validation_is_deferred_until_after_outer_parse() {
         let bytes = signed_snapshot(vec![registry_row(Vec::new()); MAX_REGISTRY_DEVICES + 1]);
+        let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
+            panic!("expected signed registry snapshot");
+        };
         assert!(matches!(
-            parse_server_message(&bytes),
+            parse_signed_payload_value(raw.payload),
             Err(MessageError::Validation(message))
                 if message == "registry_snapshot allows at most 50 devices"
         ));
@@ -1360,8 +1363,11 @@ mod tests {
             ..candidate
         });
         let bytes = signed_snapshot(vec![registry_row(candidates)]);
+        let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
+            panic!("expected signed registry snapshot");
+        };
         assert!(matches!(
-            parse_server_message(&bytes),
+            parse_signed_payload_value(raw.payload),
             Err(MessageError::Validation(message))
                 if message.contains("at most 4 lan")
         ));
