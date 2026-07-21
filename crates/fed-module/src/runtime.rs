@@ -834,6 +834,17 @@ struct RosterRetryRequest {
     freshness_generation: Option<u64>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct GraceRetryRequest {
+    suspended: RosterEntry,
+    expected_predecessor: RosterEntry,
+}
+
+struct GraceRetryState {
+    active: GraceRetryRequest,
+    queued: Option<GraceRetryRequest>,
+}
+
 struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
@@ -843,6 +854,9 @@ struct AcceptRouterInner {
     /// The map key is the active retry owner; queued requests are later failed
     /// foreground transitions that must run after that owner releases the key.
     roster_retries: StdMutex<HashMap<PublicKey, VecDeque<RosterRetryRequest>>>,
+    grace_retries: StdMutex<HashMap<PublicKey, GraceRetryState>>,
+    #[cfg(test)]
+    grace_retry_spawns: AtomicU64,
     store: Arc<FedStore>,
     roster: Arc<RosterAuthority>,
 }
@@ -862,6 +876,9 @@ impl AcceptRouter {
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
                 tombstone_retries: StdMutex::new(HashMap::new()),
                 roster_retries: StdMutex::new(HashMap::new()),
+                grace_retries: StdMutex::new(HashMap::new()),
+                #[cfg(test)]
+                grace_retry_spawns: AtomicU64::new(0),
                 store,
                 roster,
             }),
@@ -1069,6 +1086,90 @@ impl AcceptRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&pubkey);
+    }
+
+    fn enqueue_grace_retry(&self, pubkey: PublicKey, request: GraceRetryRequest) -> bool {
+        let mut retries = self
+            .inner
+            .grace_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match retries.entry(pubkey) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(GraceRetryState {
+                    active: request,
+                    queued: None,
+                });
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let state = entry.get_mut();
+                let already_tracked = state.active.expected_predecessor
+                    == request.expected_predecessor
+                    || state.queued.as_ref().is_some_and(|queued| {
+                        queued.expected_predecessor == request.expected_predecessor
+                    });
+                let latest_version = state
+                    .queued
+                    .as_ref()
+                    .unwrap_or(&state.active)
+                    .expected_predecessor
+                    .roster_version;
+                if !already_tracked && request.expected_predecessor.roster_version > latest_version
+                {
+                    state.queued = Some(request);
+                }
+                false
+            }
+        }
+    }
+
+    fn next_grace_retry(
+        &self,
+        pubkey: PublicKey,
+        completed: &GraceRetryRequest,
+    ) -> Option<GraceRetryRequest> {
+        let mut retries = self
+            .inner
+            .grace_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = retries.get_mut(&pubkey).and_then(|state| {
+            if state.active != *completed {
+                return None;
+            }
+            let next = state.queued.take()?;
+            state.active = next.clone();
+            Some(next)
+        });
+        if next.is_none()
+            && retries
+                .get(&pubkey)
+                .is_some_and(|state| state.active == *completed)
+        {
+            retries.remove(&pubkey);
+        }
+        next
+    }
+
+    fn finish_grace_retry(&self, pubkey: PublicKey) {
+        self.inner
+            .grace_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pubkey);
+    }
+
+    #[cfg(test)]
+    fn grace_retry_counts(&self) -> (usize, u64) {
+        let owners = self
+            .inner
+            .grace_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        let spawns = self.inner.grace_retry_spawns.load(Ordering::SeqCst);
+        (owners, spawns)
     }
 
     fn enqueue_tombstone_retry(&self, pubkey: PublicKey, record: LocalTombstoneRecord) -> bool {
@@ -2477,31 +2578,51 @@ impl RendezvousRuntime {
         suspended: RosterEntry,
         expected_predecessor: RosterEntry,
     ) {
+        let initial = GraceRetryRequest {
+            suspended,
+            expected_predecessor,
+        };
+        if !self.router.enqueue_grace_retry(pubkey, initial.clone()) {
+            return;
+        }
+        #[cfg(test)]
+        self.router
+            .inner
+            .grace_retry_spawns
+            .fetch_add(1, Ordering::SeqCst);
         let runtime = self.clone();
         tokio::spawn(async move {
-            let mut backoff = TOMBSTONE_RETRY_INITIAL;
+            let mut request = initial;
             loop {
-                tokio::select! {
-                    () = sleep(backoff) => {}
-                    () = runtime.shared.shutdown.cancelled() => return,
-                }
-                match runtime.shared.store.roster_commit_if_current_with_exposure(
-                    pubkey,
-                    suspended.clone(),
-                    Some(&expected_predecessor),
-                ) {
-                    Ok(outcome) => {
-                        runtime.reconcile_grace_cas_outcome(pubkey, outcome).await;
-                        return;
+                let mut backoff = TOMBSTONE_RETRY_INITIAL;
+                let outcome = loop {
+                    tokio::select! {
+                        () = sleep(backoff) => {}
+                        () = runtime.shared.shutdown.cancelled() => {
+                            runtime.router.finish_grace_retry(pubkey);
+                            return;
+                        }
                     }
-                    Err(error) => {
-                        log::error!(
-                            "assertion grace CAS retry for {} failed: {error}",
-                            pubkey.fingerprint()
-                        );
-                        backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
+                    match runtime.shared.store.roster_commit_if_current_with_exposure(
+                        pubkey,
+                        request.suspended.clone(),
+                        Some(&request.expected_predecessor),
+                    ) {
+                        Ok(outcome) => break outcome,
+                        Err(error) => {
+                            log::error!(
+                                "assertion grace CAS retry for {} failed: {error}",
+                                pubkey.fingerprint()
+                            );
+                            backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
+                        }
                     }
-                }
+                };
+                runtime.reconcile_grace_cas_outcome(pubkey, outcome).await;
+                let Some(next) = runtime.router.next_grace_retry(pubkey, &request) else {
+                    return;
+                };
+                request = next;
             }
         });
     }
@@ -17949,6 +18070,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn repeated_failed_grace_sweeps_keep_one_retry_owner_and_refusal_latch() {
+        let (root, shared) = catalog_test_shared("grace-cas-coalesce", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = seed_org_member(&shared, peer, 1);
+        let peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        let now = predecessor.session_assertion_anchor_ms.unwrap()
+            + fed_core::rdv::ASSERTION_TTL_MS
+            + fed_core::rdv::ASSERTION_GRACE_MS
+            + 1;
+
+        for _ in 0..3 {
+            shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+            runtime.sweep_assertion_grace(now).await;
+            assert_eq!(runtime.router.grace_retry_counts(), (1, 1));
+            assert_eq!(
+                shared.store.roster_entry(peer).unwrap(),
+                Some(predecessor.clone())
+            );
+            assert_eq!(runtime.effective_verified(peer), Some(false));
+            assert!(!peer_runtime.admission.new_session_allowed());
+        }
+
+        shared.shutdown.cancel();
+        tokio::task::yield_now().await;
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn grace_cas_retry_keeps_the_latch_and_original_predecessor() {
         let (root, shared) = catalog_test_shared("grace-cas-retry", Vec::new());
         let router = AcceptRouter::new(Arc::clone(&shared.store));
@@ -17964,6 +18116,7 @@ mod tests {
                 .apply_grace_suspension(peer, predecessor.clone())
                 .await
         );
+        assert_eq!(runtime.router.grace_retry_counts(), (1, 1));
         assert_eq!(
             shared.store.roster_entry(peer).unwrap(),
             Some(predecessor.clone())
@@ -17996,7 +18149,80 @@ mod tests {
         assert_eq!(shared.roster.entry(peer), Some(committed.clone()));
         assert_eq!(peer_runtime.admission.roster_entry(), Some(committed));
         assert_eq!(runtime.effective_verified(peer), Some(false));
+        assert_eq!(runtime.router.grace_retry_counts(), (0, 1));
         shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grace_retry_owner_picks_up_a_newer_exact_predecessor() {
+        let (root, shared) = catalog_test_shared("grace-cas-newer", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = seed_org_member(&shared, peer, 1);
+        runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+        assert!(
+            !runtime
+                .apply_grace_suspension(peer, predecessor.clone())
+                .await
+        );
+
+        let refreshed_anchor = predecessor.session_assertion_anchor_ms.unwrap() + 1;
+        assert!(
+            runtime
+                .record_assertion_refresh(peer, refreshed_anchor)
+                .await
+        );
+        let newer = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(newer.roster_version, predecessor.roster_version + 1);
+        shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+        assert!(!runtime.apply_grace_suspension(peer, newer.clone()).await);
+        assert_eq!(runtime.router.grace_retry_counts(), (1, 1));
+        assert_eq!(runtime.effective_verified(peer), Some(false));
+
+        advance_one_roster_retry().await;
+        assert_eq!(
+            shared.store.roster_entry(peer).unwrap(),
+            Some(newer.clone())
+        );
+        assert_eq!(runtime.router.grace_retry_counts(), (1, 1));
+
+        advance_one_roster_retry().await;
+        let committed = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            committed.provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        );
+        assert_eq!(committed.roster_version, newer.roster_version + 1);
+        assert_eq!(
+            committed.session_assertion_anchor_ms,
+            Some(refreshed_anchor)
+        );
+        assert_eq!(runtime.router.grace_retry_counts(), (0, 1));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grace_retry_shutdown_releases_per_peer_ownership() {
+        let (root, shared) = catalog_test_shared("grace-cas-shutdown", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = seed_org_member(&shared, peer, 1);
+        runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+        assert!(!runtime.apply_grace_suspension(peer, predecessor).await);
+        assert_eq!(runtime.router.grace_retry_counts(), (1, 1));
+
+        tokio::task::yield_now().await;
+        shared.shutdown.cancel();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runtime.router.grace_retry_counts(), (0, 1));
         std::fs::remove_dir_all(root).ok();
     }
 
