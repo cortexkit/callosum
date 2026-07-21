@@ -4145,16 +4145,16 @@ impl FedStore {
                     rusqlite::Error::QueryReturnedNoRows => Ok(None),
                     other => Err(other),
                 })?;
-            if let Some((state, kind, body)) = &row {
+            let state = if let Some((state, kind, body)) = row {
                 if state == "recorded" {
-                    let kind = kind.clone().ok_or_else(|| {
+                    let kind = kind.ok_or_else(|| {
                         rusqlite::Error::InvalidColumnType(
                             1,
                             "outcome_kind".to_string(),
                             rusqlite::types::Type::Null,
                         )
                     })?;
-                    let body = body.clone().ok_or_else(|| {
+                    let body = body.ok_or_else(|| {
                         rusqlite::Error::InvalidColumnType(
                             2,
                             "outcome_body".to_string(),
@@ -4163,7 +4163,10 @@ impl FedStore {
                     })?;
                     return Ok(LedgerAnswer::Recorded { kind, body });
                 }
-            }
+                Some(state)
+            } else {
+                None
+            };
 
             let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?;
             if meta
@@ -4174,10 +4177,7 @@ impl FedStore {
                 return Ok(LedgerAnswer::Expired);
             }
 
-            if matches!(
-                row.as_ref().map(|(state, _, _)| state.as_str()),
-                Some("admitted")
-            ) {
+            if matches!(state.as_deref(), Some("admitted")) {
                 return Ok(LedgerAnswer::NotFound {
                     ledger_complete: false,
                 });
@@ -7246,17 +7246,26 @@ mod tests {
     }
 
     #[test]
-    fn recorded_rows_with_missing_outcome_fields_fail_closed() {
-        let dir = temp_dir("ledger-malformed-recorded");
+    fn ledger_lookup_moves_recorded_body_and_preserves_fallthrough_semantics() {
+        let dir = temp_dir("ledger-lookup-owned-row");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
-        let missing_body = EffectRef {
-            incarnation: "11111111-1111-4111-8111-111111111111".to_string(),
-            seq: 1,
+        let incarnation = "11111111-1111-4111-8111-111111111111";
+        let effect = |seq| EffectRef {
+            incarnation: incarnation.to_string(),
+            seq,
         };
-        let missing_both = EffectRef {
-            incarnation: missing_body.incarnation.clone(),
-            seq: 2,
-        };
+        let recorded = effect(1);
+        let missing_kind = effect(2);
+        let missing_body = effect(3);
+        let admitted = effect(4);
+        let body = (0..4096)
+            .map(|offset| (offset % 251) as u8)
+            .collect::<Vec<_>>();
+
+        store.ledger_admit("peer-a", &recorded, 0, None).unwrap();
+        store
+            .ledger_record("peer-a", &recorded, "response", &body, 0)
+            .unwrap();
         store
             .store
             .with_conn(|conn| {
@@ -7264,22 +7273,50 @@ mod tests {
                     "INSERT INTO dedup_ledger
                      (peer_fp, incarnation, seq, state, outcome_kind, outcome_body,
                       admitted_ms, recorded_ms, admitted_reachable_ms, recorded_reachable_ms)
-                     VALUES (?1, ?2, ?3, 'recorded', 'response', NULL, 0, 0, 0, 0)",
-                    rusqlite::params!["peer-a", missing_body.incarnation, missing_body.seq as i64],
+                     VALUES (?1, ?2, ?3, 'recorded', NULL, X'01', 0, 0, 0, 0)",
+                    rusqlite::params!["peer-a", missing_kind.incarnation, missing_kind.seq as i64],
                 )?;
                 conn.execute(
                     "INSERT INTO dedup_ledger
                      (peer_fp, incarnation, seq, state, outcome_kind, outcome_body,
                       admitted_ms, recorded_ms, admitted_reachable_ms, recorded_reachable_ms)
-                     VALUES (?1, ?2, ?3, 'recorded', NULL, NULL, 0, 0, 0, 0)",
-                    rusqlite::params!["peer-a", missing_both.incarnation, missing_both.seq as i64],
+                     VALUES (?1, ?2, ?3, 'recorded', 'response', NULL, 0, 0, 0, 0)",
+                    rusqlite::params!["peer-a", missing_body.incarnation, missing_body.seq as i64],
                 )?;
                 Ok(())
             })
             .unwrap();
+        store.ledger_admit("peer-a", &admitted, 0, None).unwrap();
 
-        assert!(store.ledger_lookup("peer-a", &missing_body).is_err());
-        assert!(store.ledger_lookup("peer-a", &missing_both).is_err());
+        assert_eq!(
+            store.ledger_lookup("peer-a", &recorded).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: body.clone(),
+            },
+            "moving the owned SQLite row must preserve every outcome byte"
+        );
+        for (malformed, index, column) in [
+            (&missing_kind, 1, "outcome_kind"),
+            (&missing_body, 2, "outcome_body"),
+        ] {
+            let error = store.ledger_lookup("peer-a", malformed).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("Invalid column type Null")
+                    && message.contains(&format!("index: {index}"))
+                    && message.contains(&format!("name: {column}")),
+                "recorded NULL {column} must retain InvalidColumnType semantics: {error:?}"
+            );
+        }
+        assert_eq!(
+            store.ledger_lookup("peer-a", &admitted).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
+            },
+            "consuming the row must retain admitted-row metadata fallthrough"
+        );
+
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
