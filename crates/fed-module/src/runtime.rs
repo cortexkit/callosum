@@ -20245,7 +20245,7 @@ mod tests {
         assert_eq!(admission.exposure_retry_state(), (true, Some(2), 1));
         assert_eq!(
             admission.authority_snapshot().org_grant_exposure.as_deref(),
-            Some(&[read.clone()][..])
+            Some(std::slice::from_ref(&read))
         );
 
         tokio::task::yield_now().await;
@@ -20281,7 +20281,7 @@ mod tests {
             !admission
                 .reconcile_exposure(
                     MemberExposureClaims::from_claim(Some(vec![write]), true),
-                    &[read.clone()],
+                    std::slice::from_ref(&read),
                 )
                 .await
         );
@@ -20329,7 +20329,7 @@ mod tests {
             !admission
                 .reconcile_exposure(
                     MemberExposureClaims::from_claim(Some(vec![write]), true),
-                    &[read.clone()],
+                    std::slice::from_ref(&read),
                 )
                 .await
         );
@@ -20391,7 +20391,7 @@ mod tests {
             !admission
                 .reconcile_exposure(
                     MemberExposureClaims::from_claim(None, false),
-                    &[read.clone()]
+                    std::slice::from_ref(&read)
                 )
                 .await
         );
@@ -20884,7 +20884,7 @@ mod tests {
         let after_first = admission.authority_snapshot();
         assert_eq!(
             after_first.org_grant_exposure.as_deref(),
-            Some(&[read.clone()][..])
+            Some(std::slice::from_ref(&read))
         );
         let first_exposure_gen = after_first.exposure_generation;
         let first_authority_gen = after_first.authority_generation;
