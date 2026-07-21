@@ -6034,6 +6034,7 @@ fn durable_reenrollment_authority_matches(
     conn: &rusqlite::Connection,
     pubkey_hex: &str,
     incoming_enrollment_id: &str,
+    allow_verified: bool,
 ) -> rusqlite::Result<bool> {
     let roster = conn
         .query_row(
@@ -6044,7 +6045,7 @@ fn durable_reenrollment_authority_matches(
         )
         .optional()?;
     Ok(roster.is_some_and(|(provenance, enrollment_id)| {
-        matches!(provenance.as_str(), "local_pending" | "local_verified")
+        (provenance == "local_pending" || (allow_verified && provenance == "local_verified"))
             && enrollment_id.as_deref() == Some(incoming_enrollment_id)
     }))
 }
@@ -6058,7 +6059,7 @@ fn reconcile_authoritative_supersession_tx(
     reenrolled_after_tombstone: bool,
 ) -> rusqlite::Result<RdvSupersessionDisposition> {
     if reenrolled_after_tombstone
-        && !durable_reenrollment_authority_matches(tx, pubkey_hex, enrollment_id)?
+        && !durable_reenrollment_authority_matches(tx, pubkey_hex, enrollment_id, true)?
     {
         return Err(counter_error(
             "sticky re-enrollment lineage changed after trust-reset preflight",
@@ -6073,8 +6074,12 @@ fn reconcile_authoritative_supersession_tx(
                 current.as_ref(),
                 generation,
                 enrollment_id,
-            ) && !durable_reenrollment_authority_matches(tx, pubkey_hex, enrollment_id)?
-            {
+            ) && !durable_reenrollment_authority_matches(
+                tx,
+                pubkey_hex,
+                enrollment_id,
+                reenrolled_after_tombstone,
+            )? {
                 // The preflight and this IMMEDIATE transaction are separate. A
                 // concurrent lineage advance can change the tuple between them,
                 // so commit revalidates that every reset-requiring advance still
