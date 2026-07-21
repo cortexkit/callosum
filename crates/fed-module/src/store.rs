@@ -6543,6 +6543,7 @@ pub enum FaultPoint {
 #[derive(Default)]
 pub struct FaultHooks {
     registry: Mutex<std::collections::HashSet<FaultPoint>>,
+    repeated: Mutex<std::collections::HashMap<FaultPoint, usize>>,
     callbacks: Mutex<std::collections::HashMap<FaultPoint, Box<dyn FnOnce() + Send + 'static>>>,
 }
 
@@ -6555,10 +6556,24 @@ impl FaultHooks {
             .insert(point);
     }
 
+    pub fn arm_times(&self, point: FaultPoint, times: usize) {
+        if times == 0 {
+            return;
+        }
+        self.repeated
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(point, times);
+    }
+
     pub fn clear(&self) {
         self.registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.repeated
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.callbacks
             .lock()
@@ -6586,10 +6601,26 @@ impl FaultHooks {
             callback();
             return true;
         }
-        self.registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&point)
+        let repeated = {
+            let mut repeated = self
+                .repeated
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(remaining) = repeated.get_mut(&point) else {
+                return self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&point);
+            };
+            *remaining -= 1;
+            let exhausted = *remaining == 0;
+            if exhausted {
+                repeated.remove(&point);
+            }
+            true
+        };
+        repeated
     }
 
     pub fn check(&self, point: FaultPoint) {

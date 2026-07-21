@@ -3895,6 +3895,13 @@ fn exposure_intersection(left: &[ExposeEntry], right: &[ExposeEntry]) -> Vec<Exp
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExposureCasOutcome {
+    Won,
+    Lost,
+    Exhausted,
+}
+
 fn install_exposure_record_locked(state: &mut PeerAdmissionState, record: DurableExposureRecord) {
     state.org_grant_exposure = record.org_grant_exposure.map(Arc::from);
     state.exposure_provenance = record.exposure_provenance;
@@ -4386,11 +4393,15 @@ impl PeerAdmission {
         // Retry transient durable errors without releasing per-peer
         // serialization. A failed accepted narrowing remains latched, so it
         // cannot re-enable a withdrawn capability.
-        let mut cas_won = false;
+        let mut cas_outcome = ExposureCasOutcome::Exhausted;
         for attempt in 0..3 {
             match store.exposure_compare_and_swap(peer, cas_base, &record) {
-                Ok(won) => {
-                    cas_won = won;
+                Ok(true) => {
+                    cas_outcome = ExposureCasOutcome::Won;
+                    break;
+                }
+                Ok(false) => {
+                    cas_outcome = ExposureCasOutcome::Lost;
                     break;
                 }
                 Err(error) => {
@@ -4405,10 +4416,16 @@ impl PeerAdmission {
                 }
             }
         }
-        if !cas_won {
-            // A lost CAS must restore the entire durable snapshot, not just the
-            // effective set. This read is intentionally outside the authority
-            // lock, as is the subsequent short installation section.
+        if cas_outcome == ExposureCasOutcome::Exhausted {
+            // The accepted D∩T narrowing remains the only safe authority when
+            // no CAS attempt reached a durable decision. Reinstalling the old
+            // readable row here would re-enable D\T capabilities.
+            return false;
+        }
+        if cas_outcome == ExposureCasOutcome::Lost {
+            // A genuine CAS miss must restore the complete durable winner, not
+            // just the effective set. This read is intentionally outside the
+            // authority lock, as is the subsequent short installation section.
             let winning = match store.exposure_record(peer) {
                 Ok(Some(record)) => record,
                 Ok(None) => DurableExposureRecord {
@@ -4419,9 +4436,24 @@ impl PeerAdmission {
                 },
                 Err(error) => {
                     log::error!(
-                        "exposure CAS rollback read failed for {}; retaining fail-closed latch: {error}",
+                        "exposure CAS winner read failed for {}; authority is indeterminate: {error}",
                         peer.fingerprint()
                     );
+                    let changed = {
+                        let mut state = self.state.lock().expect("peer admission lock poisoned");
+                        let current = state.latch_owner == Some(token)
+                            && state.authority_generation == phase2_authority;
+                        if current {
+                            let was_indeterminate = state.exposure_indeterminate;
+                            let _ = mark_exposure_indeterminate_locked(&mut state);
+                            !was_indeterminate
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.changed.notify_waiters();
+                    }
                     return false;
                 }
             };
@@ -19842,6 +19874,30 @@ mod tests {
                 .org_grant_exposure,
             None
         );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn exposure_reconcile_cas_exhaustion_retains_accepted_narrowing() {
+        let (root, store, admission, peer) = exposure_test_authority();
+        let read = exposure_entry("mod", "read");
+        let write = exposure_entry("mod", "write");
+        let static_expose = vec![read];
+        store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
+
+        assert!(
+            !admission
+                .reconcile_exposure(
+                    MemberExposureClaims::from_claim(Some(vec![write]), true),
+                    &static_expose,
+                )
+                .await
+        );
+
+        let snapshot = admission.authority_snapshot();
+        assert_eq!(snapshot.org_grant_exposure.as_deref(), Some(&[][..]));
+        assert!(!snapshot.exposure_indeterminate);
+        assert!(store.exposure_record(peer).unwrap().is_none());
         std::fs::remove_dir_all(root).ok();
     }
 
