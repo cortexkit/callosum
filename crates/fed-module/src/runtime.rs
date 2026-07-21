@@ -1805,6 +1805,7 @@ impl RendezvousRuntime {
             supersession_generation,
             supersession_generation.map(|_| row.enrollment_id.as_str()),
             authoritative_server_seq,
+            row.reenrolled_after_tombstone,
         )?;
         if let Some(reconciliation) = reconciliation {
             self.apply_supersession_reconciliation(reconciliation);
@@ -1936,6 +1937,7 @@ impl RendezvousRuntime {
                                     candidates,
                                     *generation,
                                     generation.map(|_| row.enrollment_id.as_str()),
+                                    row.reenrolled_after_tombstone,
                                 )
                             })
                             .collect::<Vec<_>>(),

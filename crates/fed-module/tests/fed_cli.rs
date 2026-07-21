@@ -366,7 +366,14 @@ fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     store
-        .rdv_apply_authoritative_registry_row(peer, &[], Some(1), Some("first-enrollment"), 1)
+        .rdv_apply_authoritative_registry_row(
+            peer,
+            &[],
+            Some(1),
+            Some("first-enrollment"),
+            1,
+            false,
+        )
         .unwrap();
     assert!(store.roster_entry(peer).unwrap().is_none());
     drop(store);
@@ -432,7 +439,7 @@ fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     store
-        .rdv_apply_authoritative_registry_row(peer, &[], Some(1), Some("enrollment-a"), 1)
+        .rdv_apply_authoritative_registry_row(peer, &[], Some(1), Some("enrollment-a"), 1, false)
         .unwrap();
     drop(store);
 
@@ -449,7 +456,7 @@ fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
     let code = opened.lines().next().unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     store
-        .rdv_apply_authoritative_registry_row(peer, &[], Some(2), Some("enrollment-b"), 2)
+        .rdv_apply_authoritative_registry_row(peer, &[], Some(2), Some("enrollment-b"), 2, false)
         .unwrap();
     drop(store);
 

@@ -671,8 +671,13 @@ pub enum RdvReenrollmentResetRequirement {
 }
 
 /// One verified registry row supplied to an atomic snapshot persistence call.
-pub type RdvAuthoritativeRegistryRow<'a> =
-    (PublicKey, &'a [Candidate], Option<u64>, Option<&'a str>);
+pub type RdvAuthoritativeRegistryRow<'a> = (
+    PublicKey,
+    &'a [Candidate],
+    Option<u64>,
+    Option<&'a str>,
+    bool,
+);
 
 struct TombstonePredicateRow {
     history_exists: bool,
@@ -2417,21 +2422,31 @@ impl FedStore {
         }
         let prepared = rows
             .iter()
-            .map(|(pubkey, candidates, generation, enrollment_id)| {
-                let candidate_row = prepare_candidate_row(*pubkey, candidates)?;
-                if generation.is_some() && enrollment_id.is_none_or(str::is_empty) {
-                    return Err(StoreError::Backend(
-                        "authoritative supersession row has no enrollment_id".into(),
-                    ));
-                }
-                Ok((*pubkey, candidate_row, *generation, *enrollment_id))
-            })
+            .map(
+                |(pubkey, candidates, generation, enrollment_id, reenrolled_after_tombstone)| {
+                    let candidate_row = prepare_candidate_row(*pubkey, candidates)?;
+                    validate_authoritative_reenrollment_shape(
+                        *generation,
+                        *enrollment_id,
+                        *reenrolled_after_tombstone,
+                    )?;
+                    Ok((
+                        *pubkey,
+                        candidate_row,
+                        *generation,
+                        *enrollment_id,
+                        *reenrolled_after_tombstone,
+                    ))
+                },
+            )
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_write_transaction(self, |tx| {
             purge_candidates_absent_from(tx, &present)?;
             let mut reconciliations = Vec::new();
-            for (pubkey, candidate_row, generation, enrollment_id) in &prepared {
+            for (pubkey, candidate_row, generation, enrollment_id, reenrolled_after_tombstone) in
+                &prepared
+            {
                 replace_candidate_row(tx, candidate_row)?;
                 if let Some(generation) = generation {
                     let Some(enrollment_id) = enrollment_id else {
@@ -2445,6 +2460,7 @@ impl FedStore {
                         *generation,
                         enrollment_id,
                         authoritative_server_seq,
+                        *reenrolled_after_tombstone,
                     )?;
                     reconciliations.push(RdvSupersessionReconciliation {
                         pubkey: *pubkey,
@@ -2465,6 +2481,7 @@ impl FedStore {
         supersession_generation: Option<u64>,
         enrollment_id: Option<&str>,
         authoritative_server_seq: u64,
+        reenrolled_after_tombstone: bool,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         if self.fault_hooks.fail(FaultPoint::RdvApplyAuthoritativeRow) {
@@ -2473,11 +2490,11 @@ impl FedStore {
             ));
         }
         let candidate_row = prepare_candidate_row(peer, candidates)?;
-        if supersession_generation.is_some() && enrollment_id.is_none_or(str::is_empty) {
-            return Err(StoreError::Backend(
-                "authoritative supersession row has no enrollment_id".into(),
-            ));
-        }
+        validate_authoritative_reenrollment_shape(
+            supersession_generation,
+            enrollment_id,
+            reenrolled_after_tombstone,
+        )?;
         with_write_transaction(self, |tx| {
             replace_candidate_row(tx, &candidate_row)?;
             let Some(generation) = supersession_generation else {
@@ -2494,6 +2511,7 @@ impl FedStore {
                 generation,
                 enrollment_id,
                 authoritative_server_seq,
+                reenrolled_after_tombstone,
             )?;
             Ok(Some(RdvSupersessionReconciliation {
                 pubkey: peer,
@@ -2856,23 +2874,30 @@ impl FedStore {
                 }
                 ValidatedTombstoneHistory::Empty | ValidatedTombstoneHistory::Legacy { .. } => None,
             };
+            let current = supersession_tuple_conn(conn, &pubkey_hex)?;
             let roster = roster_entry_conn(conn, &pubkey_hex)?;
+            let sticky_artifact_is_current =
+                current
+                    .as_ref()
+                    .is_none_or(|(stored_generation, stored_enrollment_id)| {
+                        supersession_generation > *stored_generation
+                            || (supersession_generation == *stored_generation
+                                && stored_enrollment_id.as_deref()
+                                    == Some(reenrollment_enrollment_id))
+                    });
             let sticky_requires_reset = reenrolled_after_tombstone
+                && sticky_artifact_is_current
                 && roster.as_ref().is_none_or(|entry| {
                     entry.reenrollment_enrollment_id.as_deref() != Some(reenrollment_enrollment_id)
                 });
             let history_requires_reset = if let Some(maximum) = maximum {
-                if supersession_generation <= maximum {
-                    false
-                } else {
-                    let current = supersession_tuple_conn(conn, &pubkey_hex)?;
-                    reenrollment_reset_required(
+                supersession_generation > maximum
+                    && reenrollment_reset_required(
                         maximum,
                         current.as_ref(),
                         supersession_generation,
                         reenrollment_enrollment_id,
                     )
-                }
             } else {
                 false
             };
@@ -5987,7 +6012,25 @@ fn reenrollment_reset_required(
     stored_enrollment_id != incoming_enrollment_id
 }
 
-fn durable_reenrollment_reset_matches(
+fn validate_authoritative_reenrollment_shape(
+    generation: Option<u64>,
+    enrollment_id: Option<&str>,
+    reenrolled_after_tombstone: bool,
+) -> Result<(), StoreError> {
+    if generation.is_some() && enrollment_id.is_none_or(str::is_empty) {
+        return Err(StoreError::Backend(
+            "authoritative supersession row has no enrollment_id".into(),
+        ));
+    }
+    if reenrolled_after_tombstone && generation.is_none() {
+        return Err(StoreError::Backend(
+            "sticky re-enrollment row has no supersession generation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn durable_reenrollment_authority_matches(
     conn: &rusqlite::Connection,
     pubkey_hex: &str,
     incoming_enrollment_id: &str,
@@ -6001,7 +6044,8 @@ fn durable_reenrollment_reset_matches(
         )
         .optional()?;
     Ok(roster.is_some_and(|(provenance, enrollment_id)| {
-        provenance == "local_pending" && enrollment_id.as_deref() == Some(incoming_enrollment_id)
+        matches!(provenance.as_str(), "local_pending" | "local_verified")
+            && enrollment_id.as_deref() == Some(incoming_enrollment_id)
     }))
 }
 
@@ -6011,7 +6055,15 @@ fn reconcile_authoritative_supersession_tx(
     generation: u64,
     enrollment_id: &str,
     server_seq: u64,
+    reenrolled_after_tombstone: bool,
 ) -> rusqlite::Result<RdvSupersessionDisposition> {
+    if reenrolled_after_tombstone
+        && !durable_reenrollment_authority_matches(tx, pubkey_hex, enrollment_id)?
+    {
+        return Err(counter_error(
+            "sticky re-enrollment lineage changed after trust-reset preflight",
+        ));
+    }
     let history = tombstone_summary_conn(tx, pubkey_hex, false)?;
     if let ValidatedTombstoneHistory::Generational { max_generation, .. } = &history {
         if generation > *max_generation {
@@ -6021,7 +6073,7 @@ fn reconcile_authoritative_supersession_tx(
                 current.as_ref(),
                 generation,
                 enrollment_id,
-            ) && !durable_reenrollment_reset_matches(tx, pubkey_hex, enrollment_id)?
+            ) && !durable_reenrollment_authority_matches(tx, pubkey_hex, enrollment_id)?
             {
                 // The preflight and this IMMEDIATE transaction are separate. A
                 // concurrent lineage advance can change the tuple between them,
@@ -8270,6 +8322,7 @@ mod tests {
                     Some(generation),
                     Some(enrollment),
                     1,
+                    false,
                 )
                 .unwrap()
                 .unwrap()
@@ -8445,7 +8498,14 @@ mod tests {
         ));
         assert!(matches!(
             store
-                .rdv_apply_authoritative_registry_row(peer, &[], Some(5), Some("replacement"), 2,)
+                .rdv_apply_authoritative_registry_row(
+                    peer,
+                    &[],
+                    Some(5),
+                    Some("replacement"),
+                    2,
+                    false,
+                )
                 .unwrap()
                 .unwrap()
                 .disposition,
@@ -8749,7 +8809,14 @@ mod tests {
             "the authoritative upsert rejects equal-generation enrollment conflicts"
         );
         let conflict = store
-            .rdv_apply_authoritative_registry_row(same_lineage, &[], Some(5), Some("conflict"), 11)
+            .rdv_apply_authoritative_registry_row(
+                same_lineage,
+                &[],
+                Some(5),
+                Some("conflict"),
+                11,
+                false,
+            )
             .unwrap_err();
         assert!(conflict
             .to_string()
@@ -8869,7 +8936,14 @@ mod tests {
             .rdv_record_supersession(peer, 7, "enrollment-b", 11)
             .unwrap();
         let error = store
-            .rdv_apply_authoritative_registry_row(peer, &[], Some(8), Some("enrollment-a"), 12)
+            .rdv_apply_authoritative_registry_row(
+                peer,
+                &[],
+                Some(8),
+                Some("enrollment-a"),
+                12,
+                false,
+            )
             .unwrap_err();
         assert!(error
             .to_string()
@@ -8931,12 +9005,13 @@ mod tests {
             .unwrap();
         let valid_candidates = vec![rdv_candidate("192.0.2.40:7841", 1, 1_000)];
         let rows = vec![
-            (invalid, &[][..], Some(3), Some("invalid-new")),
+            (invalid, &[][..], Some(3), Some("invalid-new"), false),
             (
                 valid,
                 valid_candidates.as_slice(),
                 Some(3),
                 Some("valid-new"),
+                false,
             ),
         ];
         let commits_before = store.durable_transaction_commit_count();
@@ -9003,7 +9078,7 @@ mod tests {
             .unwrap();
 
         let newer_result = store
-            .rdv_apply_authoritative_registry_row(newer, &[], Some(4), Some("incoming"), 10)
+            .rdv_apply_authoritative_registry_row(newer, &[], Some(4), Some("incoming"), 10, false)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -9016,7 +9091,14 @@ mod tests {
         assert!(store.rdv_is_tombstoned(newer).unwrap());
 
         let legacy_result = store
-            .rdv_apply_authoritative_registry_row(legacy, &[], Some(99), Some("incoming"), 11)
+            .rdv_apply_authoritative_registry_row(
+                legacy,
+                &[],
+                Some(99),
+                Some("incoming"),
+                11,
+                false,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -9029,7 +9111,14 @@ mod tests {
         assert!(store.rdv_is_tombstoned(legacy).unwrap());
 
         let retained_result = store
-            .rdv_apply_authoritative_registry_row(retained, &[], Some(6), Some("stale-lineage"), 21)
+            .rdv_apply_authoritative_registry_row(
+                retained,
+                &[],
+                Some(6),
+                Some("stale-lineage"),
+                21,
+                false,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -9091,7 +9180,14 @@ mod tests {
 
         let modern = DeviceKeypair::generate().unwrap().public();
         store
-            .rdv_apply_authoritative_registry_row(modern, &[], Some(1), Some("first-enrollment"), 1)
+            .rdv_apply_authoritative_registry_row(
+                modern,
+                &[],
+                Some(1),
+                Some("first-enrollment"),
+                1,
+                false,
+            )
             .unwrap();
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &modern.to_hex(), 400).unwrap();
@@ -9109,13 +9205,27 @@ mod tests {
 
         let stale = DeviceKeypair::generate().unwrap().public();
         store
-            .rdv_apply_authoritative_registry_row(stale, &[], Some(1), Some("enrollment-a"), 1)
+            .rdv_apply_authoritative_registry_row(
+                stale,
+                &[],
+                Some(1),
+                Some("enrollment-a"),
+                1,
+                false,
+            )
             .unwrap();
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &stale.to_hex(), 500).unwrap();
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         store
-            .rdv_apply_authoritative_registry_row(stale, &[], Some(2), Some("enrollment-b"), 2)
+            .rdv_apply_authoritative_registry_row(
+                stale,
+                &[],
+                Some(2),
+                Some("enrollment-b"),
+                2,
+                false,
+            )
             .unwrap();
         drop(store);
         assert_eq!(
@@ -9163,7 +9273,14 @@ mod tests {
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         let modern = DeviceKeypair::generate().unwrap().public();
         store
-            .rdv_apply_authoritative_registry_row(modern, &[], Some(1), Some("first-enrollment"), 1)
+            .rdv_apply_authoritative_registry_row(
+                modern,
+                &[],
+                Some(1),
+                Some("first-enrollment"),
+                1,
+                false,
+            )
             .unwrap();
         assert!(store.roster_entry(modern).unwrap().is_none());
         drop(store);
@@ -9194,7 +9311,14 @@ mod tests {
 
         let moved = DeviceKeypair::generate().unwrap().public();
         store
-            .rdv_apply_authoritative_registry_row(moved, &[], Some(1), Some("enrollment-a"), 1)
+            .rdv_apply_authoritative_registry_row(
+                moved,
+                &[],
+                Some(1),
+                Some("enrollment-a"),
+                1,
+                false,
+            )
             .unwrap();
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &moved.to_hex(), 1_000).unwrap();
@@ -9203,7 +9327,14 @@ mod tests {
             .unwrap();
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         store
-            .rdv_apply_authoritative_registry_row(moved, &[], Some(2), Some("enrollment-b"), 2)
+            .rdv_apply_authoritative_registry_row(
+                moved,
+                &[],
+                Some(2),
+                Some("enrollment-b"),
+                2,
+                false,
+            )
             .unwrap();
         drop(store);
         assert!(!roster_cli_compare_and_grant(
