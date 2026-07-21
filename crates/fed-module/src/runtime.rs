@@ -4344,6 +4344,7 @@ impl PeerAdmission {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_for_peer_with_reconnect_authority_and_local(
         store: Arc<FedStore>,
         peer: PublicKey,
