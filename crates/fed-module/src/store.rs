@@ -2833,13 +2833,16 @@ impl FedStore {
     }
 
     /// Determine whether trust must be durably reset before an authoritative
-    /// row may advance the supersession watermark. Tombstone corruption is a
-    /// peer-local result that the authoritative transaction revalidates.
+    /// row may advance the supersession watermark. The sticky worker signal is
+    /// independent of local tombstone delivery: an offline recipient may see
+    /// the replacement lineage before its queued tombstone. Tombstone corruption
+    /// is a peer-local result that the authoritative transaction revalidates.
     pub fn rdv_reenrollment_reset_requirement(
         &self,
         pubkey: PublicKey,
         supersession_generation: u64,
         reenrollment_enrollment_id: &str,
+        reenrolled_after_tombstone: bool,
     ) -> Result<RdvReenrollmentResetRequirement, StoreError> {
         self.store.with_conn(|conn| {
             let pubkey_hex = pubkey.to_hex();
@@ -2848,27 +2851,36 @@ impl FedStore {
                 ValidatedTombstoneHistory::ValidationFailed(reason) => {
                     return Ok(RdvReenrollmentResetRequirement::ValidationFailed { reason });
                 }
-                ValidatedTombstoneHistory::Generational { max_generation, .. } => max_generation,
-                ValidatedTombstoneHistory::Empty | ValidatedTombstoneHistory::Legacy { .. } => {
-                    return Ok(RdvReenrollmentResetRequirement::NotRequired);
+                ValidatedTombstoneHistory::Generational { max_generation, .. } => {
+                    Some(max_generation)
                 }
+                ValidatedTombstoneHistory::Empty | ValidatedTombstoneHistory::Legacy { .. } => None,
             };
-            if supersession_generation <= maximum {
-                return Ok(RdvReenrollmentResetRequirement::NotRequired);
-            }
-            let current = supersession_tuple_conn(conn, &pubkey_hex)?;
-            Ok(
-                if reenrollment_reset_required(
-                    maximum,
-                    current.as_ref(),
-                    supersession_generation,
-                    reenrollment_enrollment_id,
-                ) {
-                    RdvReenrollmentResetRequirement::Required
+            let roster = roster_entry_conn(conn, &pubkey_hex)?;
+            let sticky_requires_reset = reenrolled_after_tombstone
+                && roster.as_ref().is_none_or(|entry| {
+                    entry.reenrollment_enrollment_id.as_deref() != Some(reenrollment_enrollment_id)
+                });
+            let history_requires_reset = if let Some(maximum) = maximum {
+                if supersession_generation <= maximum {
+                    false
                 } else {
-                    RdvReenrollmentResetRequirement::NotRequired
-                },
-            )
+                    let current = supersession_tuple_conn(conn, &pubkey_hex)?;
+                    reenrollment_reset_required(
+                        maximum,
+                        current.as_ref(),
+                        supersession_generation,
+                        reenrollment_enrollment_id,
+                    )
+                }
+            } else {
+                false
+            };
+            Ok(if sticky_requires_reset || history_requires_reset {
+                RdvReenrollmentResetRequirement::Required
+            } else {
+                RdvReenrollmentResetRequirement::NotRequired
+            })
         })
     }
 
@@ -8296,19 +8308,19 @@ mod tests {
         );
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(legacy_peer, 100, "legacy-new")
+                .rdv_reenrollment_reset_requirement(legacy_peer, 100, "legacy-new", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired
         );
         assert!(matches!(
             store
-                .rdv_reenrollment_reset_requirement(malformed, 9, "malformed-new")
+                .rdv_reenrollment_reset_requirement(malformed, 9, "malformed-new", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::ValidationFailed { .. }
         ));
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(empty, 8, "empty-new")
+                .rdv_reenrollment_reset_requirement(empty, 8, "empty-new", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired
         );
@@ -8427,7 +8439,7 @@ mod tests {
         );
         assert!(matches!(
             store
-                .rdv_reenrollment_reset_requirement(peer, 5, "replacement")
+                .rdv_reenrollment_reset_requirement(peer, 5, "replacement", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::ValidationFailed { .. }
         ));
@@ -8474,7 +8486,7 @@ mod tests {
         );
         assert!(matches!(
             store
-                .rdv_reenrollment_reset_requirement(peer, 6, "replacement")
+                .rdv_reenrollment_reset_requirement(peer, 6, "replacement", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::ValidationFailed { .. }
         ));
@@ -8496,7 +8508,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store
-                .rdv_reenrollment_reset_requirement(impossible, 4, "replacement")
+                .rdv_reenrollment_reset_requirement(impossible, 4, "replacement", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::ValidationFailed { .. }
         ));
@@ -8602,7 +8614,7 @@ mod tests {
         assert!(!store.rdv_is_tombstoned(peer).unwrap());
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(peer, 10_002, "replacement")
+                .rdv_reenrollment_reset_requirement(peer, 10_002, "replacement", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired
         );
@@ -8710,28 +8722,28 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(same_lineage, 6, "enrollment-a")
+                .rdv_reenrollment_reset_requirement(same_lineage, 6, "enrollment-a", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired,
             "a candidate-generation advance in the durable lineage preserves trust"
         );
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(same_lineage, 6, "enrollment-b")
+                .rdv_reenrollment_reset_requirement(same_lineage, 6, "enrollment-b", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::Required,
             "a genuinely new enrollment lineage requires a trust reset"
         );
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(same_lineage, 4, "older-lineage")
+                .rdv_reenrollment_reset_requirement(same_lineage, 4, "older-lineage", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired,
             "a stale row must not downgrade current trust"
         );
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(same_lineage, 5, "conflict")
+                .rdv_reenrollment_reset_requirement(same_lineage, 5, "conflict", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired,
             "the authoritative upsert rejects equal-generation enrollment conflicts"
@@ -8757,7 +8769,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(missing, 5, "enrollment-a")
+                .rdv_reenrollment_reset_requirement(missing, 5, "enrollment-a", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::Required,
             "an absent durable lineage fails closed"
@@ -8784,7 +8796,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(corrupt, 6, "enrollment-a")
+                .rdv_reenrollment_reset_requirement(corrupt, 6, "enrollment-a", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::Required,
             "an empty durable lineage fails closed"
@@ -8799,7 +8811,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(guarded, 6, "enrollment-a")
+                .rdv_reenrollment_reset_requirement(guarded, 6, "enrollment-a", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::Required,
             "same-lineage trust is preserved only after the stored watermark clears the tombstone"
@@ -8811,7 +8823,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(legacy, 99, "enrollment-a")
+                .rdv_reenrollment_reset_requirement(legacy, 99, "enrollment-a", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired,
             "legacy tombstones remain permanent bans rather than resettable lineages"
@@ -8820,7 +8832,7 @@ mod tests {
         let empty = DeviceKeypair::generate().unwrap().public();
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(empty, 99, "enrollment-a")
+                .rdv_reenrollment_reset_requirement(empty, 99, "enrollment-a", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired,
             "an empty tombstone history preserves the ordinary live path"
@@ -8846,7 +8858,7 @@ mod tests {
         store.roster_commit(peer, verified).unwrap();
         assert_eq!(
             store
-                .rdv_reenrollment_reset_requirement(peer, 6, "enrollment-a")
+                .rdv_reenrollment_reset_requirement(peer, 6, "enrollment-a", false)
                 .unwrap(),
             RdvReenrollmentResetRequirement::NotRequired
         );

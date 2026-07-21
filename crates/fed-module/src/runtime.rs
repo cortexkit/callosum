@@ -1710,7 +1710,16 @@ impl RendezvousRuntime {
         pubkey: PublicKey,
         supersession_generation: Option<u64>,
         enrollment_id: &str,
+        reenrolled_after_tombstone: bool,
     ) -> Result<bool, StoreError> {
+        if reenrolled_after_tombstone
+            && (supersession_generation.is_none() || enrollment_id.is_empty())
+        {
+            return Err(StoreError::Backend(
+                "sticky re-enrollment row requires enrollment_id and supersession generation"
+                    .into(),
+            ));
+        }
         let Some(generation) = supersession_generation else {
             return Ok(true);
         };
@@ -1718,6 +1727,7 @@ impl RendezvousRuntime {
             pubkey,
             generation,
             enrollment_id,
+            reenrolled_after_tombstone,
         )? {
             RdvReenrollmentResetRequirement::NotRequired => Ok(true),
             RdvReenrollmentResetRequirement::ValidationFailed { reason } => {
@@ -1767,11 +1777,21 @@ impl RendezvousRuntime {
                     "could not validate authoritative registry row for {}: {error}",
                     pubkey.fingerprint()
                 );
+                if row.reenrolled_after_tombstone {
+                    return Err(StoreError::Backend(format!(
+                        "sticky re-enrollment row has invalid supersession generation: {error}"
+                    )));
+                }
                 return Ok(());
             }
         };
         let reset_ready = self
-            .prepare_reenrollment_reset(pubkey, supersession_generation, &row.enrollment_id)
+            .prepare_reenrollment_reset(
+                pubkey,
+                supersession_generation,
+                &row.enrollment_id,
+                row.reenrolled_after_tombstone,
+            )
             .await?;
         if !reset_ready {
             return Err(StoreError::Backend(format!(
@@ -1874,7 +1894,12 @@ impl RendezvousRuntime {
                         continue;
                     }
                     match self
-                        .prepare_reenrollment_reset(*pubkey, *generation, &row.enrollment_id)
+                        .prepare_reenrollment_reset(
+                            *pubkey,
+                            *generation,
+                            &row.enrollment_id,
+                            row.reenrolled_after_tombstone,
+                        )
                         .await
                     {
                         Ok(true) => {}
