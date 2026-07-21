@@ -354,6 +354,37 @@ impl NoiseSession {
         Ok(ciphertext)
     }
 
+    /// Encrypt one plaintext chunk directly into a reusable prefixed outer record.
+    ///
+    /// The first four bytes are reserved for the little-endian ciphertext length,
+    /// allowing the caller to write the complete record without copying the
+    /// ciphertext into a second allocation.
+    pub fn encrypt_outer_record_into(
+        &mut self,
+        plaintext: &[u8],
+        record: &mut Vec<u8>,
+    ) -> Result<(), TransportError> {
+        debug_assert!(plaintext.len() <= MAX_PLAINTEXT);
+        if self.messages_sent >= NONCE_HARD_LIMIT {
+            return Err(TransportError::NonceExhausted);
+        }
+
+        record.resize(4 + plaintext.len() + NOISE_TAG_LEN, 0);
+        match self.transport.write_message(plaintext, &mut record[4..]) {
+            Ok(ciphertext_len) => {
+                debug_assert!(ciphertext_len <= MAX_NOISE_MESSAGE);
+                record[..4].copy_from_slice(&(ciphertext_len as u32).to_le_bytes());
+                record.truncate(4 + ciphertext_len);
+                self.messages_sent += 1;
+                Ok(())
+            }
+            Err(error) => {
+                record.clear();
+                Err(TransportError::noise(error))
+            }
+        }
+    }
+
     /// Decrypt one outer-record payload. A failure is terminal for the
     /// session (nonce desync is unrecoverable by design).
     pub fn decrypt_message(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
@@ -569,10 +600,24 @@ pub(crate) async fn write_outer_record<W: AsyncWrite + Unpin>(
     let mut record = Vec::with_capacity(4 + payload.len());
     record.extend_from_slice(&len.to_le_bytes());
     record.extend_from_slice(payload);
-    writer
-        .write_all(&record)
-        .await
-        .map_err(TransportError::io)?;
+    write_preframed_outer_record(writer, &record).await
+}
+
+/// Write a complete length-prefixed outer record in one operation.
+///
+/// Keeping the prefix and ciphertext in one `write_all` avoids the Nagle plus
+/// delayed-ACK stall caused by handing TCP a separate four-byte segment.
+pub(crate) async fn write_preframed_outer_record<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    record: &[u8],
+) -> Result<(), TransportError> {
+    debug_assert!(record.len() >= 4);
+    debug_assert!(record.len() <= 4 + MAX_NOISE_MESSAGE);
+    debug_assert_eq!(
+        u32::from_le_bytes(record[..4].try_into().expect("outer record prefix")) as usize,
+        record.len() - 4
+    );
+    writer.write_all(record).await.map_err(TransportError::io)?;
     writer.flush().await.map_err(TransportError::io)?;
     Ok(())
 }
@@ -918,6 +963,41 @@ mod tests {
         let mut buf = Vec::new();
         init.recv_chunk(&mut a, &mut buf).await.unwrap();
         assert_eq!(buf, b"hello from bob");
+    }
+
+    #[tokio::test]
+    async fn reusable_prefixed_records_match_legacy_wire_bytes_and_nonce_accounting() {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (init, resp, _a, _b) = establish(&alice, &bob, vec![alice.public()]).await;
+        let mut sender = init.expect("initiator side");
+        let mut receiver = resp.expect("responder side");
+        let mut record = Vec::with_capacity(4 + MAX_NOISE_MESSAGE);
+        let original_capacity = record.capacity();
+        let original_ptr = record.as_ptr();
+
+        for (index, plaintext_len) in [0, 1, 31, MAX_PLAINTEXT].into_iter().enumerate() {
+            let plaintext = (0..plaintext_len)
+                .map(|offset| (offset % 251) as u8)
+                .collect::<Vec<_>>();
+            sender
+                .encrypt_outer_record_into(&plaintext, &mut record)
+                .unwrap();
+
+            let ciphertext_len = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
+            assert_eq!(ciphertext_len, plaintext_len + NOISE_TAG_LEN);
+            assert_eq!(record.len(), 4 + ciphertext_len);
+            assert_eq!(record.capacity(), original_capacity);
+            assert_eq!(record.as_ptr(), original_ptr);
+
+            let mut legacy_wire = Vec::new();
+            write_outer_record(&mut legacy_wire, &record[4..])
+                .await
+                .unwrap();
+            assert_eq!(record, legacy_wire);
+            assert_eq!(sender.messages_sent(), (index + 1) as u64);
+            assert_eq!(receiver.decrypt_message(&record[4..]).unwrap(), plaintext);
+        }
     }
 
     #[tokio::test]

@@ -32,8 +32,8 @@ use crate::{
         FrameAssembler, FrameError,
     },
     transport::{
-        read_outer_record, write_outer_record, NoiseSession, OuterRecordReadState, TransportError,
-        MAX_PLAINTEXT,
+        read_outer_record, write_outer_record, write_preframed_outer_record, NoiseSession,
+        OuterRecordReadState, TransportError, MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
     },
 };
 // Only the debug-assert header check and the tests parse headers; gating the
@@ -379,6 +379,7 @@ pub struct SessionDriver<S> {
     record_reader: OuterRecordReadState,
     plaintext_scratch: Vec<u8>,
     frame_scratch: Vec<u8>,
+    outbound_record_scratch: Vec<u8>,
 }
 
 /// Channel capacities: outbound commands and inbound events. Bounded so a
@@ -489,6 +490,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 record_reader: OuterRecordReadState::new(),
                 plaintext_scratch: Vec::new(),
                 frame_scratch: Vec::new(),
+                outbound_record_scratch: Vec::with_capacity(4 + MAX_NOISE_MESSAGE),
             },
             SessionHandle { tx: cmd_tx, fence },
             evt_rx,
@@ -723,8 +725,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         for chunk in FrameChunkPlan::new(header_json.len(), body.len()) {
             if let Some(piece) = chunk.single_piece() {
                 let plaintext = &segments[piece.segment][piece.start..piece.end];
-                let ciphertext = self.noise.encrypt_message(plaintext)?;
-                write_outer_record(&mut self.stream, &ciphertext).await?;
+                self.noise
+                    .encrypt_outer_record_into(plaintext, &mut self.outbound_record_scratch)?;
+                write_preframed_outer_record(&mut self.stream, &self.outbound_record_scratch)
+                    .await?;
                 continue;
             }
 
@@ -734,16 +738,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     .extend_from_slice(&segments[piece.segment][piece.start..piece.end]);
             }
             debug_assert_eq!(self.frame_scratch.len(), chunk.len);
-            let ciphertext = self.noise.encrypt_message(&self.frame_scratch)?;
-            write_outer_record(&mut self.stream, &ciphertext).await?;
+            self.noise.encrypt_outer_record_into(
+                &self.frame_scratch,
+                &mut self.outbound_record_scratch,
+            )?;
+            write_preframed_outer_record(&mut self.stream, &self.outbound_record_scratch).await?;
         }
         Ok(())
     }
 
     async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
         for chunk in bytes.chunks(MAX_PLAINTEXT) {
-            let ciphertext = self.noise.encrypt_message(chunk)?;
-            write_outer_record(&mut self.stream, &ciphertext).await?;
+            self.noise
+                .encrypt_outer_record_into(chunk, &mut self.outbound_record_scratch)?;
+            write_preframed_outer_record(&mut self.stream, &self.outbound_record_scratch).await?;
         }
         Ok(())
     }
@@ -1422,11 +1430,25 @@ mod tests {
         let chunks = planned_frame_chunks(&header, &body);
         assert_eq!(chunks.len(), 3);
         let mut wire = Vec::new();
-        for chunk in chunks {
-            let ciphertext = bob_noise.encrypt_message(&chunk).unwrap();
-            wire.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
-            wire.extend_from_slice(&ciphertext);
+        let mut legacy_wire = Vec::new();
+        let starting_messages = bob_noise.messages_sent();
+        let mut outbound_record = Vec::with_capacity(4 + MAX_NOISE_MESSAGE);
+        let outbound_ptr = outbound_record.as_ptr();
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            bob_noise
+                .encrypt_outer_record_into(&chunk, &mut outbound_record)
+                .unwrap();
+            write_outer_record(&mut legacy_wire, &outbound_record[4..])
+                .await
+                .unwrap();
+            wire.extend_from_slice(&outbound_record);
+            assert_eq!(outbound_record.as_ptr(), outbound_ptr);
+            assert_eq!(
+                bob_noise.messages_sent(),
+                starting_messages + (index + 1) as u64
+            );
         }
+        assert_eq!(wire, legacy_wire);
 
         let mut reader = wire.as_slice();
         let mut record_reader = OuterRecordReadState::new();
