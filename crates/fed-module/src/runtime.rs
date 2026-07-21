@@ -66,6 +66,7 @@ use fed_core::{
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use subc_client_rs::{serve_with_handle, ModuleHandle};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -8958,6 +8959,8 @@ impl ProviderSet {
             mutating_lane: Arc::clone(&self.mutating_lane),
             deadline_ms: self.default_deadline_ms,
             provider_generation: authority_generation,
+            #[cfg(test)]
+            metadata_parse_count: AtomicU64::new(0),
         };
 
         let (handle, serve_future) =
@@ -9172,6 +9175,187 @@ fn module_hash(module: &RemoteModule) -> u64 {
     hasher.finish()
 }
 
+// Decode only the routing field while `IgnoredAny` validates and discards every
+// other value. The custom visitor also preserves serde_json::Value's last-key-wins
+// behavior without constructing an owned tree for arguments.
+#[derive(Default)]
+struct OriginCallMetadata {
+    call_name: Option<String>,
+    #[cfg(test)]
+    ignored_top_level_values: usize,
+    #[cfg(test)]
+    owned_name_bytes: usize,
+}
+
+struct OriginCallMetadataSeed<'a> {
+    name_field: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for OriginCallMetadataSeed<'_> {
+    type Value = OriginCallMetadata;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OriginCallMetadataVisitor {
+            name_field: self.name_field,
+        })
+    }
+}
+
+struct OriginCallMetadataVisitor<'a> {
+    name_field: &'a str,
+}
+
+impl<'de> Visitor<'de> for OriginCallMetadataVisitor<'_> {
+    type Value = OriginCallMetadata;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object containing outbound call metadata")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut metadata = OriginCallMetadata::default();
+        while let Some(is_name_field) = map.next_key_seed(OriginCallFieldSeed {
+            name_field: self.name_field,
+        })? {
+            if is_name_field {
+                metadata.call_name = map.next_value_seed(OriginCallNameSeed)?;
+                #[cfg(test)]
+                {
+                    metadata.owned_name_bytes = metadata.call_name.as_ref().map_or(0, String::len);
+                }
+            } else {
+                map.next_value::<IgnoredAny>()?;
+                #[cfg(test)]
+                {
+                    metadata.ignored_top_level_values += 1;
+                }
+            }
+        }
+        Ok(metadata)
+    }
+}
+
+struct OriginCallFieldSeed<'a> {
+    name_field: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for OriginCallFieldSeed<'_> {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_identifier(OriginCallFieldVisitor {
+            name_field: self.name_field,
+        })
+    }
+}
+
+struct OriginCallFieldVisitor<'a> {
+    name_field: &'a str,
+}
+
+impl Visitor<'_> for OriginCallFieldVisitor<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object member name")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(value == self.name_field)
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(value == self.name_field)
+    }
+}
+
+struct OriginCallNameSeed;
+
+impl<'de> DeserializeSeed<'de> for OriginCallNameSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OriginCallNameVisitor)
+    }
+}
+
+struct OriginCallNameVisitor;
+
+impl<'de> Visitor<'de> for OriginCallNameVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+fn parse_origin_call_metadata(body: &[u8], name_field: &str) -> OriginCallMetadata {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let parsed = OriginCallMetadataSeed { name_field }
+        .deserialize(&mut deserializer)
+        .and_then(|metadata| {
+            deserializer.end()?;
+            Ok(metadata)
+        });
+    parsed.unwrap_or_default()
+}
+
 /// The ModuleHandler for one re-export provider: a local consumer's request
 /// on `fed:<fp>:<module>` becomes an outbound `call` (§8.1).
 struct ReexportHandler {
@@ -9194,6 +9378,8 @@ struct ReexportHandler {
     mutating_lane: Arc<Mutex<()>>,
     deadline_ms: u64,
     provider_generation: u64,
+    #[cfg(test)]
+    metadata_parse_count: AtomicU64,
 }
 
 impl ReexportHandler {
@@ -9302,14 +9488,7 @@ impl ReexportHandler {
             if let Some(admission) = mutation.as_mut() {
                 admission.guard.commit_failed();
             }
-            return subc_client_rs::HandlerOutcome::Error {
-                code: "fed_body_too_large".to_string(),
-                message: format!(
-                    "call body ({} bytes) exceeds the peer's advertised cap ({})",
-                    body.len(),
-                    facts.peer_max_body
-                ),
-            };
+            return Self::body_too_large(body.len(), facts.peer_max_body);
         }
         if mutating && !facts.peer_effects_v1 {
             if let Some(admission) = mutation.as_mut() {
@@ -9507,13 +9686,27 @@ impl ReexportHandler {
                 code: "fed_partition".to_string(),
                 message: "re-export provider generation was force-cancelled during drain".to_string(),
             },
-            outcome = self.handle_request_with_provider(
-                cancellation,
-                surface_kind,
-                body,
-                Some(permit.provider_generation),
-                Some(facts),
-            ) => outcome,
+            outcome = async {
+                if body.len() as u64 > facts.peer_max_body {
+                    return Self::body_too_large(body.len(), facts.peer_max_body);
+                }
+                self.handle_request_with_provider(
+                    cancellation,
+                    surface_kind,
+                    body,
+                    Some(permit.provider_generation),
+                    Some(facts),
+                ).await
+            } => outcome,
+        }
+    }
+
+    fn body_too_large(body_len: usize, peer_max_body: u64) -> subc_client_rs::HandlerOutcome {
+        subc_client_rs::HandlerOutcome::Error {
+            code: "fed_body_too_large".to_string(),
+            message: format!(
+                "call body ({body_len} bytes) exceeds the peer's advertised cap ({peer_max_body})"
+            ),
         }
     }
 
@@ -9522,18 +9715,13 @@ impl ReexportHandler {
         surface_kind: CallSurfaceKind,
         body: &[u8],
     ) -> (Option<String>, bool) {
+        #[cfg(test)]
+        self.metadata_parse_count.fetch_add(1, Ordering::Relaxed);
         let name_field = match surface_kind {
             CallSurfaceKind::Tool => "name",
             CallSurfaceKind::Management => "method",
         };
-        let call_name = serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get(name_field)
-                    .and_then(|name| name.as_str())
-                    .map(str::to_string)
-            });
+        let call_name = parse_origin_call_metadata(body, name_field).call_name;
         let mutating = match surface_kind {
             CallSurfaceKind::Tool => call_name
                 .as_ref()
@@ -10936,6 +11124,7 @@ mod tests {
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
                 provider_generation: 0,
+                metadata_parse_count: AtomicU64::new(0),
             })
         }
 
@@ -10972,6 +11161,7 @@ mod tests {
                 mutating_lane: Arc::clone(&self.lane),
                 deadline_ms,
                 provider_generation: 0,
+                metadata_parse_count: AtomicU64::new(0),
             })
         }
 
@@ -13324,6 +13514,7 @@ mod tests {
             mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
             deadline_ms: 5_000,
             provider_generation: 0,
+            metadata_parse_count: AtomicU64::new(0),
         });
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
@@ -15175,6 +15366,232 @@ mod tests {
             "fresh activation is allowed only after old-generation quiescence"
         );
         assert!(harness.admission.retire_provider(old_generation));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn origin_call_metadata_preserves_legacy_name_and_mutability_classification() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let tool_handler = harness.handler(true, 300_000);
+        let management_handler = harness.management_handler(true, 300_000);
+        let cases = [
+            (
+                CallSurfaceKind::Tool,
+                br#"{"name":"mutate","arguments":{"nested":[1,2,3]}}"#.as_slice(),
+                Some("mutate"),
+                true,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"{"name":"pure","arguments":null}"#.as_slice(),
+                Some("pure"),
+                false,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"{"arguments":{"name":"mutate"}}"#.as_slice(),
+                None,
+                false,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"{"name":42,"arguments":[]}"#.as_slice(),
+                None,
+                false,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"{"name":"pure","name":"mutate"}"#.as_slice(),
+                Some("mutate"),
+                true,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"{"name":"mutate","name":{"nested":"not a string"}}"#.as_slice(),
+                None,
+                false,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"{"na\u006de":"mu\u0074ate"}"#.as_slice(),
+                Some("mutate"),
+                true,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"{"name":"mutate","arguments":[}"#.as_slice(),
+                None,
+                false,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"{"name":"mutate"} trailing"#.as_slice(),
+                None,
+                false,
+            ),
+            (
+                CallSurfaceKind::Tool,
+                br#"["mutate"]"#.as_slice(),
+                None,
+                false,
+            ),
+            (
+                CallSurfaceKind::Management,
+                br#"{"method":"usage.reset","arguments":{}}"#.as_slice(),
+                Some("usage.reset"),
+                true,
+            ),
+            (
+                CallSurfaceKind::Management,
+                br#"{"method":"usage.get"}"#.as_slice(),
+                Some("usage.get"),
+                false,
+            ),
+            (
+                CallSurfaceKind::Management,
+                br#"{"name":"usage.reset"}"#.as_slice(),
+                None,
+                false,
+            ),
+        ];
+
+        for (surface, body, expected_name, expected_mutating) in cases {
+            let name_field = match surface {
+                CallSurfaceKind::Tool => "name",
+                CallSurfaceKind::Management => "method",
+            };
+            let legacy_name = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get(name_field)
+                        .and_then(|name| name.as_str())
+                        .map(str::to_string)
+                });
+            let handler = match surface {
+                CallSurfaceKind::Tool => &tool_handler,
+                CallSurfaceKind::Management => &management_handler,
+            };
+            let actual = handler.origin_call_mutability(surface, body);
+            assert_eq!(legacy_name.as_deref(), expected_name, "legacy case changed");
+            assert_eq!(actual.0, legacy_name, "name parity failed for {body:?}");
+            assert_eq!(
+                actual.1, expected_mutating,
+                "mutability parity failed for {body:?}"
+            );
+        }
+        harness.cleanup();
+    }
+
+    #[test]
+    fn origin_call_metadata_skips_multi_megabyte_arguments_without_owning_tree() {
+        use serde::de::{
+            value::{BorrowedStrDeserializer, Error as ValueError},
+            Error as _, IntoDeserializer,
+        };
+
+        let mut body = br#"{"name":"mutate","arguments":{"blob":""#.to_vec();
+        body.extend(std::iter::repeat_n(b'x', 4 * 1024 * 1024));
+        body.extend_from_slice(br#""}}"#);
+        let metadata = parse_origin_call_metadata(&body, "name");
+        assert_eq!(metadata.call_name.as_deref(), Some("mutate"));
+        assert_eq!(metadata.owned_name_bytes, "mutate".len());
+        assert_eq!(metadata.ignored_top_level_values, 1);
+
+        struct IgnoredOnly;
+
+        impl<'de> Deserializer<'de> for IgnoredOnly {
+            type Error = ValueError;
+
+            fn deserialize_any<V>(self, _visitor: V) -> Result<V::Value, Self::Error>
+            where
+                V: Visitor<'de>,
+            {
+                Err(ValueError::custom(
+                    "unknown argument was deserialized instead of ignored",
+                ))
+            }
+
+            fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+            where
+                V: Visitor<'de>,
+            {
+                visitor.visit_unit()
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier
+            }
+        }
+
+        struct MetadataProbeMap {
+            next: usize,
+        }
+
+        impl<'de> MapAccess<'de> for MetadataProbeMap {
+            type Error = ValueError;
+
+            fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+            where
+                K: DeserializeSeed<'de>,
+            {
+                let key = match self.next {
+                    0 => "name",
+                    1 => "arguments",
+                    _ => return Ok(None),
+                };
+                seed.deserialize(BorrowedStrDeserializer::new(key))
+                    .map(Some)
+            }
+
+            fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+            where
+                V: DeserializeSeed<'de>,
+            {
+                match self.next {
+                    0 => {
+                        self.next += 1;
+                        seed.deserialize("mutate".into_deserializer())
+                    }
+                    1 => {
+                        self.next += 1;
+                        seed.deserialize(IgnoredOnly)
+                    }
+                    _ => unreachable!("value requested without a key"),
+                }
+            }
+        }
+
+        let probed = OriginCallMetadataVisitor { name_field: "name" }
+            .visit_map(MetadataProbeMap { next: 0 })
+            .expect("unknown argument must use IgnoredAny");
+        assert_eq!(probed.call_name.as_deref(), Some("mutate"));
+        assert_eq!(probed.ignored_top_level_values, 1);
+    }
+
+    #[tokio::test]
+    async fn over_cap_origin_body_is_rejected_before_metadata_decode() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.provider_handler(300_000);
+        let before = handler.metadata_parse_count.load(Ordering::Relaxed);
+        let body = vec![b'x'; DEFAULT_MAX_BODY_BYTES as usize + 1];
+
+        let outcome = handler
+            .handle_provider_request(CancellationToken::new(), CallSurfaceKind::Tool, body)
+            .await;
+
+        assert!(matches!(
+            outcome,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. }
+                if code == "fed_body_too_large"
+        ));
+        assert_eq!(
+            handler.metadata_parse_count.load(Ordering::Relaxed),
+            before,
+            "over-cap request reached metadata decoding"
+        );
         harness.cleanup();
     }
 
