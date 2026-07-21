@@ -2291,8 +2291,8 @@ impl RendezvousRuntime {
         })
     }
 
-    /// Poll durable roster state for CLI writes. Connect offers call the same
-    /// refresh path immediately, while this cadence covers a quiet WAN.
+    /// Poll all durable roster state for CLI writes while the WAN is quiet.
+    /// Connect offers use a separate primary-key lookup for their sender.
     pub fn spawn_roster_poller(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
@@ -2307,39 +2307,56 @@ impl RendezvousRuntime {
         })
     }
 
-    /// Re-read CLI-written roster rows. This is also used on every connect
-    /// offer, so a daemon observes a pairing without a restart.
+    async fn reconcile_refreshed_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
+        let current = self.shared.roster.entry(pubkey);
+        if current
+            .as_ref()
+            .is_some_and(|current| current.roster_version >= entry.roster_version)
+        {
+            return;
+        }
+        self.shared.roster.publish(pubkey, entry.clone());
+        let target = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+        if let Some((admission, control)) = target {
+            if entry.effective_verified() {
+                admission.publish_roster_entry(entry.clone());
+                self.router.confirm_roster_grant(pubkey);
+            } else {
+                admission.publish_roster_downgrade(entry.clone());
+                self.router.publish_roster_refusal(pubkey);
+            }
+            control.try_send(PeerControl::RosterChanged(entry.clone()));
+        }
+        self.reconcile_exposure_for_roster(pubkey, &entry).await;
+    }
+
+    /// Re-read one CLI-written roster row before deciding a sender's offer.
+    pub(crate) async fn refresh_roster_entry_from_store(&self, pubkey: PublicKey) {
+        match self.shared.store.roster_entry(pubkey) {
+            Ok(Some(entry)) => self.reconcile_refreshed_roster_entry(pubkey, entry).await,
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!(
+                    "roster refresh failed for peer {}: {error}; retaining current fail-closed authority",
+                    pubkey.fingerprint()
+                );
+            }
+        }
+    }
+
+    /// Re-read all CLI-written roster rows for the periodic quiet-WAN fallback.
     pub async fn refresh_roster_from_store(&self) {
         let Ok(entries) = self.shared.store.roster_entries() else {
             log::warn!("roster refresh failed; retaining current fail-closed authority");
             return;
         };
         for (pubkey, entry) in entries {
-            let current = self.shared.roster.entry(pubkey);
-            if current
-                .as_ref()
-                .is_some_and(|current| current.roster_version >= entry.roster_version)
-            {
-                continue;
-            }
-            self.shared.roster.publish(pubkey, entry.clone());
-            let target = self
-                .peers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&pubkey)
-                .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
-            if let Some((admission, control)) = target {
-                if entry.effective_verified() {
-                    admission.publish_roster_entry(entry.clone());
-                    self.router.confirm_roster_grant(pubkey);
-                } else {
-                    admission.publish_roster_downgrade(entry.clone());
-                    self.router.publish_roster_refusal(pubkey);
-                }
-                control.try_send(PeerControl::RosterChanged(entry.clone()));
-            }
-            self.reconcile_exposure_for_roster(pubkey, &entry).await;
+            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
         }
     }
 
