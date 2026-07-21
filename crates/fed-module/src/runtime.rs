@@ -139,6 +139,14 @@ const FED_SUSPENDED_BYE: &str = fed_core::rdv::FED_SUSPENDED_TERMINAL;
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
 const EFFECT_STATUS_RATE_BURST: f64 = 32.0;
+const STARTUP_BUFFER_OVERFLOW_BYE: &str = "fed_startup_buffer_overflow";
+
+// Startup recovery must keep reading the ordered transport so effect-status
+// results cannot be trapped behind ordinary frames. These explicit memory-policy
+// limits allow a legitimate short recovery burst while preventing one peer from
+// retaining an OOM-sized queue before admission can apply its execution limit.
+const STARTUP_BUFFER_EVENT_LIMIT: usize = 1_024;
+const STARTUP_BUFFER_SESSION_BYTE_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// Process-wide ceiling on catalog snapshots being DOM-parsed at once, across
 /// ALL peers. The per-peer `catalog_processing` lock already serializes one
@@ -8655,6 +8663,82 @@ async fn send_bye_frame(
     let _ = noise.send_all(stream, &frame).await;
 }
 
+#[derive(Clone, Copy)]
+struct StartupBufferPolicy {
+    event_limit: usize,
+    session_byte_limit: u64,
+}
+
+impl Default for StartupBufferPolicy {
+    fn default() -> Self {
+        Self {
+            event_limit: STARTUP_BUFFER_EVENT_LIMIT,
+            session_byte_limit: STARTUP_BUFFER_SESSION_BYTE_LIMIT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupBufferOverflow {
+    EventCount,
+    SessionBytes,
+}
+
+struct StartupEventQueue {
+    events: VecDeque<SessionEvent>,
+    retained_body_bytes: u64,
+    policy: StartupBufferPolicy,
+}
+
+impl StartupEventQueue {
+    fn new() -> Self {
+        Self::with_policy(StartupBufferPolicy::default())
+    }
+
+    fn with_policy(policy: StartupBufferPolicy) -> Self {
+        Self {
+            events: VecDeque::new(),
+            retained_body_bytes: 0,
+            policy,
+        }
+    }
+
+    fn event_body_bytes(event: &SessionEvent) -> u64 {
+        match event {
+            SessionEvent::Frame(frame) => u64::try_from(frame.body.len()).unwrap_or(u64::MAX),
+            SessionEvent::Watermark(_) | SessionEvent::Closed(_) => 0,
+        }
+    }
+
+    fn try_push(&mut self, event: SessionEvent) -> Result<(), StartupBufferOverflow> {
+        if self.events.len() >= self.policy.event_limit {
+            return Err(StartupBufferOverflow::EventCount);
+        }
+        let body_bytes = Self::event_body_bytes(&event);
+        let retained_body_bytes = self
+            .retained_body_bytes
+            .checked_add(body_bytes)
+            .filter(|total| *total <= self.policy.session_byte_limit)
+            .ok_or(StartupBufferOverflow::SessionBytes)?;
+        self.events.push_back(event);
+        self.retained_body_bytes = retained_body_bytes;
+        Ok(())
+    }
+
+    fn pop_front(&mut self) -> Option<SessionEvent> {
+        let event = self.events.pop_front()?;
+        self.retained_body_bytes = self
+            .retained_body_bytes
+            .saturating_sub(Self::event_body_bytes(&event));
+        Some(event)
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.retained_body_bytes = 0;
+    }
+}
+
 /// One established, negotiated session's composition state.
 struct StartupBarrier {
     done: oneshot::Receiver<()>,
@@ -8888,7 +8972,7 @@ impl PeerSession {
             fwd_out_tx,
         ));
 
-        let mut buffered_events = VecDeque::new();
+        let mut buffered_events = StartupEventQueue::new();
         if let Some(barrier) = startup_barrier {
             if let Some(reason) = self
                 .wait_for_startup_barrier(&mut events, &mut buffered_events, barrier, &catalog_rx)
@@ -9046,7 +9130,7 @@ impl PeerSession {
     async fn wait_for_startup_barrier(
         &self,
         events: &mut mpsc::Receiver<SessionEvent>,
-        buffered_events: &mut VecDeque<SessionEvent>,
+        buffered_events: &mut StartupEventQueue,
         mut barrier: StartupBarrier,
         catalog_rx: &watch::Receiver<CatalogWatchValue>,
     ) -> Option<CloseReason> {
@@ -9056,7 +9140,13 @@ impl PeerSession {
                 event = events.recv() => match event {
                     Some(SessionEvent::Frame(frame)) => {
                         if let Some(frame) = self.route_startup_frame(frame, &barrier.pending_status).await {
-                            buffered_events.push_back(SessionEvent::Frame(frame));
+                            if let Err(overflow) = buffered_events.try_push(SessionEvent::Frame(frame)) {
+                                return Some(self.startup_buffer_overflow(
+                                    buffered_events,
+                                    &barrier.pending_status,
+                                    overflow,
+                                ).await);
+                            }
                             #[cfg(test)]
                             if let Some(buffered) = self.startup_buffered.as_ref() {
                                 buffered.notify_waiters();
@@ -9064,7 +9154,13 @@ impl PeerSession {
                         }
                     }
                     Some(SessionEvent::Watermark(watermark)) => {
-                        buffered_events.push_back(SessionEvent::Watermark(watermark));
+                        if let Err(overflow) = buffered_events.try_push(SessionEvent::Watermark(watermark)) {
+                            return Some(self.startup_buffer_overflow(
+                                buffered_events,
+                                &barrier.pending_status,
+                                overflow,
+                            ).await);
+                        }
                     }
                     Some(SessionEvent::Closed(reason)) => {
                         barrier.pending_status.lock().await.clear();
@@ -9085,6 +9181,24 @@ impl PeerSession {
                     return Some(self.shutdown_close_reason(catalog_rx).await);
                 }
             }
+        }
+    }
+
+    async fn startup_buffer_overflow(
+        &self,
+        buffered_events: &mut StartupEventQueue,
+        pending_status: &PendingStatusQueries,
+        overflow: StartupBufferOverflow,
+    ) -> CloseReason {
+        buffered_events.clear();
+        pending_status.lock().await.clear();
+        log::warn!(
+            "startup recovery buffer overflow for {} ({overflow:?}); closing fail-closed",
+            self.peer().name
+        );
+        let _ = self.handle.bye(STARTUP_BUFFER_OVERFLOW_BYE).await;
+        CloseReason::LocalBye {
+            code: STARTUP_BUFFER_OVERFLOW_BYE.to_string(),
         }
     }
 
