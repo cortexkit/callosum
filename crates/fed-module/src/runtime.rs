@@ -77,6 +77,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use crate::store::ExposureProvenance;
+use crate::store::RosterRetryCommit;
 
 use crate::{
     admission::{
@@ -824,13 +825,21 @@ struct TransientTombstoneState {
     generations: BTreeMap<u64, BTreeSet<String>>,
 }
 
+#[derive(Clone)]
+struct RosterRetryRequest {
+    desired: RosterEntry,
+    expected_predecessor: Option<RosterEntry>,
+}
+
 struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<(BoxedSessionStream, NoiseSession)>>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
     tombstone_retries: StdMutex<HashSet<PublicKey>>,
-    roster_retries: StdMutex<HashSet<PublicKey>>,
+    /// The map key is the active retry owner; queued requests are later failed
+    /// foreground transitions that must run after that owner releases the key.
+    roster_retries: StdMutex<HashMap<PublicKey, VecDeque<RosterRetryRequest>>>,
     store: Arc<FedStore>,
 }
 
@@ -843,7 +852,7 @@ impl AcceptRouter {
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
                 tombstone_retries: StdMutex::new(HashSet::new()),
-                roster_retries: StdMutex::new(HashSet::new()),
+                roster_retries: StdMutex::new(HashMap::new()),
                 store,
             }),
         }
@@ -1013,15 +1022,38 @@ impl AcceptRouter {
         safe
     }
 
-    fn begin_roster_retry(&self, pubkey: PublicKey) -> bool {
-        self.inner
+    fn enqueue_roster_retry(&self, pubkey: PublicKey, request: RosterRetryRequest) -> bool {
+        let mut retries = self
+            .inner
             .roster_retries
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(pubkey)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match retries.entry(pubkey) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(VecDeque::new());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().push_back(request);
+                false
+            }
+        }
     }
 
-    fn finish_roster_retry(&self, pubkey: PublicKey) {
+    fn next_roster_retry(&self, pubkey: PublicKey) -> Option<RosterRetryRequest> {
+        let mut retries = self
+            .inner
+            .roster_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = retries.get_mut(&pubkey).and_then(VecDeque::pop_front);
+        if next.is_none() {
+            retries.remove(&pubkey);
+        }
+        next
+    }
+
+    fn finish_roster_retries(&self, pubkey: PublicKey) {
         self.inner
             .roster_retries
             .lock()
@@ -1791,12 +1823,15 @@ impl RendezvousRuntime {
     /// Reconcile one durable roster projection. Downgrades publish the
     /// fail-closed in-memory authority before committing; grants commit first.
     pub async fn apply_roster_change(&self, pubkey: PublicKey, mut new_entry: RosterEntry) -> bool {
-        let current = self
-            .shared
-            .store
-            .roster_entry(pubkey)
+        // A retry may write only if this exact durable predecessor is still
+        // current. Keep the full row identity, not only membership_epoch, because
+        // entries can share an epoch while differing in provenance, and a
+        // re-enrollment may legitimately reset trust to Local(Pending).
+        let durable_predecessor = self.shared.store.roster_entry(pubkey);
+        let current = durable_predecessor
+            .as_ref()
             .ok()
-            .flatten()
+            .and_then(Clone::clone)
             .or_else(|| self.shared.roster.entry(pubkey));
         if let Some(current) = current {
             if new_entry.roster_version <= current.roster_version {
@@ -1822,14 +1857,6 @@ impl RendezvousRuntime {
             }
         }
 
-        // Co-commit the roster transition and the durable exposure projection
-        // in ONE transaction (spec §6 atomicity). The exposure record is
-        // carried forward unchanged; this guarantees a crash can never leave
-        // roster membership and exposure inconsistent (e.g. a verified
-        // OrgGrant(Member) row with no fed_exposure row, which a naive
-        // restart would widen to the static fallback). The subsequent
-        // reconcile updates the exposure if the authority-asserted claim
-        // changes it; on restart the reload reconstructs both from durable.
         let committed = match self
             .shared
             .store
@@ -1855,7 +1882,17 @@ impl RendezvousRuntime {
                     "could not persist roster change for {}; refusal remains active: {error}",
                     pubkey.fingerprint()
                 );
-                self.spawn_roster_retry(pubkey, new_entry.clone());
+                match durable_predecessor {
+                    Ok(expected_predecessor) => self.spawn_roster_retry(
+                        pubkey,
+                        new_entry.clone(),
+                        expected_predecessor,
+                    ),
+                    Err(predecessor_error) => log::error!(
+                        "could not capture a safe roster retry predecessor for {}: {predecessor_error}",
+                        pubkey.fingerprint()
+                    ),
+                }
                 false
             }
         };
@@ -1939,53 +1976,99 @@ impl RendezvousRuntime {
         let _ = self.reconcile_exposure(pubkey, claims).await;
     }
 
-    fn spawn_roster_retry(&self, pubkey: PublicKey, entry: RosterEntry) {
-        if !self.router.begin_roster_retry(pubkey) {
+    fn spawn_roster_retry(
+        &self,
+        pubkey: PublicKey,
+        entry: RosterEntry,
+        expected_predecessor: Option<RosterEntry>,
+    ) {
+        let initial = RosterRetryRequest {
+            desired: entry,
+            expected_predecessor,
+        };
+        if !self.router.enqueue_roster_retry(pubkey, initial.clone()) {
             return;
         }
-        let store = Arc::clone(&self.shared.store);
-        let roster = Arc::clone(&self.shared.roster);
-        let peers = Arc::clone(&self.peers);
-        let router = self.router.clone();
-        let target = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
-        let shutdown = self.shared.shutdown.clone();
+        let runtime = self.clone();
         tokio::spawn(async move {
-            let mut backoff = TOMBSTONE_RETRY_INITIAL;
+            let mut request = initial;
             loop {
-                tokio::select! {
-                    () = sleep(backoff) => {}
-                    () = shutdown.cancelled() => {
-                        router.finish_roster_retry(pubkey);
-                        return;
-                    }
-                }
-                match store.roster_commit(pubkey, entry.clone()) {
-                    Ok(committed) => {
-                        roster.publish(pubkey, committed.clone());
-                        if committed.effective_verified() {
-                            router.confirm_roster_grant(pubkey);
-                            if let Some((admission, control)) = target.as_ref() {
-                                admission.publish_roster_entry(committed.clone());
-                                control.try_send(PeerControl::RosterChanged(committed));
-                            }
-                        } else if let Some((admission, control)) = target.as_ref() {
-                            admission.publish_roster_downgrade(committed.clone());
-                            control.try_send(PeerControl::RosterChanged(committed));
+                let mut backoff = TOMBSTONE_RETRY_INITIAL;
+                let outcome = loop {
+                    tokio::select! {
+                        () = sleep(backoff) => {}
+                        () = runtime.shared.shutdown.cancelled() => {
+                            runtime.router.finish_roster_retries(pubkey);
+                            return;
                         }
-                        reconcile_tombstone_inner(&store, &peers, &router, pubkey);
-                        router.finish_roster_retry(pubkey);
-                        return;
                     }
-                    Err(error) => {
-                        log::error!("roster retry for {} failed: {error}", pubkey.fingerprint());
-                        backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
+                    match runtime.shared.store.roster_commit_retry_with_exposure(
+                        pubkey,
+                        request.desired.clone(),
+                        request.expected_predecessor.as_ref(),
+                    ) {
+                        Ok(outcome) => break outcome,
+                        Err(error) => {
+                            log::error!(
+                                "roster retry for {} failed: {error}",
+                                pubkey.fingerprint()
+                            );
+                            backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
+                        }
+                    }
+                };
+
+                let previous_predecessor = request.expected_predecessor.clone();
+                let applied = match outcome {
+                    RosterRetryCommit::Applied { entry, .. } => {
+                        let downgrade = !entry.effective_verified();
+                        runtime.shared.roster.publish(pubkey, entry.clone());
+                        let target = runtime
+                            .peers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&pubkey)
+                            .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+                        if let Some((admission, control)) = target {
+                            if downgrade {
+                                runtime.router.publish_roster_refusal(pubkey);
+                                admission.publish_roster_downgrade(entry.clone());
+                            } else {
+                                admission.publish_roster_entry(entry.clone());
+                                runtime.router.confirm_roster_grant(pubkey);
+                            }
+                            control.try_send(PeerControl::RosterChanged(entry.clone()));
+                        } else if downgrade {
+                            runtime.router.publish_roster_refusal(pubkey);
+                        } else {
+                            runtime.router.confirm_roster_grant(pubkey);
+                        }
+                        runtime.reconcile_exposure_for_roster(pubkey, &entry).await;
+                        reconcile_tombstone_inner(
+                            &runtime.shared.store,
+                            &runtime.peers,
+                            &runtime.router,
+                            pubkey,
+                        );
+                        Some(entry)
+                    }
+                    RosterRetryCommit::Superseded => None,
+                };
+
+                let Some(mut next) = runtime.router.next_roster_retry(pubkey) else {
+                    return;
+                };
+                // A later failed foreground transition may have observed the same
+                // predecessor while this retry owned the per-peer key. If this
+                // retry applied, advance only that directly-blocked request onto
+                // the committed row; any unrelated intervening commit still makes
+                // its exact-predecessor CAS fail.
+                if next.expected_predecessor == previous_predecessor {
+                    if let Some(applied) = applied {
+                        next.expected_predecessor = Some(applied);
                     }
                 }
+                request = next;
             }
         });
     }
@@ -14719,6 +14802,224 @@ mod tests {
         assert_eq!(observed_rx.recv().unwrap(), Some(false));
         shared.shutdown.cancel();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn advance_one_roster_retry() {
+        // Let a newly spawned retry arm its sleep before moving paused time.
+        tokio::task::yield_now().await;
+        tokio::time::advance(TOMBSTONE_RETRY_INITIAL).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn seed_org_member(shared: &Arc<Shared>, peer: PublicKey, epoch: u64) -> RosterEntry {
+        let entry = shared
+            .store
+            .roster_commit_with_exposure(peer, test_org_member_entry(epoch, 100))
+            .unwrap()
+            .0;
+        shared.roster.publish(peer, entry.clone());
+        entry
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_roster_retry_cannot_rollback_newer_dissolution_or_publish_side_effects() {
+        let (root, shared) = catalog_test_shared("roster-retry-superseded", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router.clone());
+        let peer = DeviceKeypair::generate().unwrap().public();
+        seed_org_member(&shared, peer, 1);
+        let mut peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+
+        shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 2,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 3,
+                        reason: EpochPushReason::OrgDissolved,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        let dissolved = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert!(matches!(
+            dissolved.provenance,
+            Provenance::OrgGrant(OrgMembership::Dissolved)
+        ));
+        while peer_runtime.control_rx.try_recv().is_ok() {}
+
+        let exposure = DurableExposureRecord {
+            org_grant_exposure: Some(Vec::new()),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 7,
+            authority_generation: 11,
+        };
+        shared
+            .store
+            .exposure_record_set_for_test(peer, &exposure)
+            .unwrap();
+        shared
+            .store
+            .rdv_record_supersession(peer, 2, "replacement", 9)
+            .unwrap();
+        router.publish_tombstone(peer, Some(1), "old-enrollment");
+
+        advance_one_roster_retry().await;
+
+        assert_eq!(
+            shared.store.roster_entry(peer).unwrap(),
+            Some(dissolved.clone())
+        );
+        assert_eq!(shared.roster.entry(peer), Some(dissolved.clone()));
+        let admission_entry = runtime
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .unwrap()
+            .admission
+            .roster_entry();
+        assert_eq!(admission_entry, Some(dissolved));
+        assert_eq!(shared.store.exposure_record(peer).unwrap(), Some(exposure));
+        assert!(router.transiently_tombstoned(peer));
+        assert!(matches!(
+            peer_runtime.control_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(router.inner.roster_retries.lock().unwrap().is_empty());
+
+        assert_eq!(
+            runtime
+                .ingest_org_grant(
+                    peer,
+                    "org".into(),
+                    "account".into(),
+                    3,
+                    "grant-3".into(),
+                    200,
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn roster_retry_recovers_when_predecessor_is_unchanged() {
+        let (root, shared) = catalog_test_shared("roster-retry-liveness", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router.clone());
+        let peer = DeviceKeypair::generate().unwrap().public();
+        seed_org_member(&shared, peer, 1);
+
+        shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 2,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+        advance_one_roster_retry().await;
+
+        let recovered = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(recovered.membership_epoch, Some(2));
+        assert!(matches!(
+            recovered.provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        ));
+        assert_eq!(shared.roster.entry(peer), Some(recovered));
+        assert!(router.inner.roster_retries.lock().unwrap().is_empty());
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn newer_failed_roster_transition_runs_after_active_retry() {
+        let (root, shared) = catalog_test_shared("roster-retry-follow-up", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router.clone());
+        let peer = DeviceKeypair::generate().unwrap().public();
+        seed_org_member(&shared, peer, 1);
+
+        let store_for_hook = Arc::clone(&shared.store);
+        shared
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::RosterCommit, move || {
+                store_for_hook.fault_hooks().arm(FaultPoint::RosterCommit)
+            });
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 2,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 3,
+                        reason: EpochPushReason::OrgDissolved,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Refused
+        );
+
+        advance_one_roster_retry().await;
+        advance_one_roster_retry().await;
+
+        let recovered = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(recovered.membership_epoch, Some(3));
+        assert!(matches!(
+            recovered.provenance,
+            Provenance::OrgGrant(OrgMembership::Dissolved)
+        ));
+        assert_eq!(shared.roster.entry(peer), Some(recovered));
+        assert!(router.inner.roster_retries.lock().unwrap().is_empty());
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
