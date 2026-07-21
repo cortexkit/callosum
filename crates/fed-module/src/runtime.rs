@@ -8257,30 +8257,34 @@ impl PeerSession {
         frame: FedFrame,
         pending_status: &PendingStatusQueries,
     ) -> Option<FedFrame> {
-        if let FedHeader::EffectStatusResult {
-            effect,
-            status,
-            k,
-            body_omitted,
-            ledger_complete,
-            ledger_epoch,
-        } = &frame.header
-        {
-            if let Some(answer) = StatusQueryAnswer::from_wire(
-                *status,
-                *k,
-                *body_omitted,
-                *ledger_complete,
-                ledger_epoch.clone(),
-                frame.body.clone(),
-            ) {
-                if let Some(reply) = pending_status.lock().await.remove(effect) {
-                    let _ = reply.send(answer);
+        match frame {
+            FedFrame {
+                header:
+                    FedHeader::EffectStatusResult {
+                        effect,
+                        status,
+                        k,
+                        body_omitted,
+                        ledger_complete,
+                        ledger_epoch,
+                    },
+                body,
+            } => {
+                if let Some(answer) = StatusQueryAnswer::from_wire(
+                    status,
+                    k,
+                    body_omitted,
+                    ledger_complete,
+                    ledger_epoch,
+                    body,
+                ) {
+                    if let Some(reply) = pending_status.lock().await.remove(&effect) {
+                        let _ = reply.send(answer);
+                    }
                 }
+                None
             }
-            None
-        } else {
-            Some(frame)
+            frame => Some(frame),
         }
     }
 
