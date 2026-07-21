@@ -9259,6 +9259,11 @@ impl PeerSession {
             self.peer().name
         );
         let _ = self.handle.bye(STARTUP_BUFFER_OVERFLOW_BYE).await;
+        // A recovery query can begin after the first clear. Fence transport writes,
+        // then clear again: pre-fence waiters are woken by the clear, while any
+        // post-fence query removes itself immediately when its send is refused.
+        self.handle.fence();
+        pending_status.lock().await.clear();
         CloseReason::LocalBye {
             code: STARTUP_BUFFER_OVERFLOW_BYE.to_string(),
         }
@@ -13343,6 +13348,7 @@ mod tests {
             session_byte_limit: 1024,
         };
         let aggregate = Arc::clone(&session.shared.startup_buffer_budget);
+        let recovery_handle = session.handle.clone();
         let session_task = tokio::spawn(session.run(events));
 
         harness
@@ -13371,6 +13377,13 @@ mod tests {
             CloseReason::LocalBye { code } if code == STARTUP_BUFFER_OVERFLOW_BYE
         ));
         assert!(pending.lock().await.is_empty());
+        assert!(recovery_handle
+            .set_watermark(EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 100,
+            })
+            .await
+            .is_err());
         assert!(timeout(Duration::from_secs(1), pending_rx)
             .await
             .unwrap()
