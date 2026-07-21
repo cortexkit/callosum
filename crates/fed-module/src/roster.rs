@@ -120,6 +120,166 @@ pub fn org_session_grace_expired(entry: &RosterEntry, now_ms: u64) -> bool {
     }
 }
 
+/// A versioned process-wide authority for the local account/org membership.
+///
+/// This is intentionally separate from [`RosterAuthority`]: roster entries for
+/// remote transport keys remain remote authorities, while an epoch push for the
+/// local device must be consumed by every remote session without copying the
+/// self row into those sessions. The admission barrier lets callers hold one
+/// short-lived lock across a predicate check and its admission state update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalMembershipSnapshot {
+    pub entry: Option<RosterEntry>,
+    pub generation: u64,
+    pub allows_new: bool,
+    pub hard_fenced: bool,
+}
+
+#[derive(Debug)]
+pub struct LocalMembershipAuthority {
+    state: Mutex<LocalMembershipState>,
+    admission_barrier: Mutex<()>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LocalMembershipState {
+    entry: Option<RosterEntry>,
+    generation: u64,
+    allows_new: bool,
+    hard_fenced: bool,
+}
+
+fn local_membership_equal(left: &RosterEntry, right: &RosterEntry) -> bool {
+    left.provenance == right.provenance
+        && left.device_epoch == right.device_epoch
+        && left.org == right.org
+        && left.account == right.account
+        && left.membership_epoch == right.membership_epoch
+        && left.grant_ref == right.grant_ref
+        && left.session_assertion_anchor_ms == right.session_assertion_anchor_ms
+        && left.reenrollment_enrollment_id == right.reenrollment_enrollment_id
+        && left.resync_required == right.resync_required
+}
+
+impl LocalMembershipAuthority {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LocalMembershipState {
+                entry: None,
+                generation: 0,
+                allows_new: true,
+                hard_fenced: false,
+            }),
+            admission_barrier: Mutex::new(()),
+        })
+    }
+
+    /// Hold the short synchronous barrier used by admission boundaries. No I/O
+    /// or await may occur while this guard is held.
+    pub(crate) fn admission_barrier(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.admission_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn snapshot(&self) -> LocalMembershipSnapshot {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        LocalMembershipSnapshot {
+            entry: state.entry.clone(),
+            generation: state.generation,
+            allows_new: state.allows_new,
+            hard_fenced: state.hard_fenced,
+        }
+    }
+
+    pub(crate) fn snapshot_with_barrier(&self) -> LocalMembershipSnapshot {
+        let _barrier = self.admission_barrier();
+        self.snapshot()
+    }
+
+    pub fn allows_new(&self) -> bool {
+        self.snapshot_with_barrier().allows_new
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.snapshot().generation
+    }
+
+    pub fn valid_for(&self, generation: u64) -> bool {
+        let snapshot = self.snapshot_with_barrier();
+        snapshot.allows_new && snapshot.generation == generation
+    }
+
+    /// Latch a local downgrade before its durable roster write. Equal
+    /// re-deliveries do not consume another generation, but still restore the
+    /// refusal if a caller is reconciling a partially initialized authority.
+    pub(crate) fn latch_downgrade(&self, entry: RosterEntry, hard_fenced: bool) -> Option<u64> {
+        let _barrier = self.admission_barrier();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.entry.as_ref().is_some_and(|current| {
+            entry.roster_version < current.roster_version
+                || entry.membership_epoch < current.membership_epoch
+        }) {
+            return None;
+        }
+        let changed = state
+            .entry
+            .as_ref()
+            .is_none_or(|current| !local_membership_equal(current, &entry))
+            || state.allows_new
+            || (hard_fenced && !state.hard_fenced);
+        if changed {
+            state.generation = state.generation.checked_add(1)?;
+        }
+        state.entry = Some(entry);
+        state.allows_new = false;
+        state.hard_fenced |= hard_fenced;
+        Some(state.generation)
+    }
+
+    /// Publish a durable or startup row after the storage boundary. A hard
+    /// fence is retained until a separate authority reset, so a durable device
+    /// tombstone cannot be cleared by an ordinary member row.
+    pub(crate) fn publish_entry(&self, entry: RosterEntry) -> Option<u64> {
+        let _barrier = self.admission_barrier();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.entry.as_ref().is_some_and(|current| {
+            entry.roster_version < current.roster_version
+                || entry.membership_epoch < current.membership_epoch
+        }) {
+            return Some(state.generation);
+        }
+        let allows_new = entry.effective_verified() && !state.hard_fenced;
+        let hard_fenced = state.hard_fenced
+            || matches!(
+                entry.provenance,
+                Provenance::OrgGrant(OrgMembership::Tombstoned)
+            );
+        let changed = state
+            .entry
+            .as_ref()
+            .is_none_or(|current| !local_membership_equal(current, &entry))
+            || state.allows_new != allows_new
+            || state.hard_fenced != hard_fenced;
+        if changed {
+            state.generation = state.generation.checked_add(1)?;
+        }
+        state.entry = Some(entry);
+        state.allows_new = allows_new;
+        state.hard_fenced = hard_fenced;
+        Some(state.generation)
+    }
+}
+
 /// Process-local projection of the durable roster.  It deliberately stores the
 /// complete entry, not only a bool, so future epoch and membership consumers
 /// can use the same version-fenced authority.
@@ -303,6 +463,41 @@ mod tests {
         let entry = RosterEntry::local(LocalTrust::Verified, 1);
         assert!(org_session_admission_fresh(&entry, u64::MAX));
         assert!(!org_session_grace_expired(&entry, u64::MAX));
+    }
+
+    #[test]
+    fn local_membership_generation_fences_equal_replay_and_allows_dissolution_replacement() {
+        let authority = LocalMembershipAuthority::new();
+        let dissolved = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Dissolved),
+            roster_version: 1,
+            device_epoch: 1,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(3),
+            grant_ref: Some("epoch-push:3".into()),
+            session_assertion_anchor_ms: None,
+            reenrollment_enrollment_id: None,
+            resync_required: false,
+        };
+        let first = authority.latch_downgrade(dissolved.clone(), false).unwrap();
+        assert!(!authority.valid_for(first));
+        let replay = authority.publish_entry(dissolved.clone()).unwrap();
+        assert_eq!(replay, first);
+        assert!(!authority.allows_new());
+
+        let member = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 2,
+            membership_epoch: Some(4),
+            grant_ref: Some("grant-4".into()),
+            session_assertion_anchor_ms: Some(10),
+            ..dissolved
+        };
+        let replaced = authority.publish_entry(member).unwrap();
+        assert!(replaced > first);
+        assert!(authority.allows_new());
+        assert!(authority.valid_for(replaced));
     }
 
     #[test]

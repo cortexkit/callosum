@@ -1359,9 +1359,9 @@ mod tests {
         profile::Profile,
         rdv::{
             parse_client_message, AccountSigningKeyPair, CandidateKind, CandidateProvenance,
-            ConnectOffer, DeviceJoined, EpochPush, HelloChallenge, LocalTombstoneRecord,
-            RawSignedEnvelope, RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot,
-            RelayGrant, SignedEnvelope, Tombstone,
+            ConnectOffer, DeviceJoined, EpochPush, EpochPushClaims, EpochPushReason,
+            HelloChallenge, LocalTombstoneRecord, RawSignedEnvelope, RegistryChange, RegistryDelta,
+            RegistryRow, RegistrySnapshot, RelayGrant, SignedEnvelope, Tombstone,
         },
     };
     use futures_util::{Sink, SinkExt};
@@ -1374,7 +1374,7 @@ mod tests {
 
     use crate::{
         roster::{OrgMembership, Provenance, RosterEntry},
-        runtime::{build_runtimes_with_control, HealthState},
+        runtime::{build_runtimes_with_control, EpochPushDisposition, HealthState},
         store::{
             rdv_cli_upsert_pairing_window, roster_cli_compare_and_grant, FaultPoint, FedStore,
         },
@@ -1485,6 +1485,7 @@ mod tests {
             profile,
             store,
             roster: crate::roster::RosterAuthority::new(),
+            local_membership: crate::roster::LocalMembershipAuthority::new(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: crate::runtime::new_catalog_watch(),
             active_peers: Default::default(),
@@ -1813,11 +1814,17 @@ mod tests {
 
         let (observed_tx, observed_rx) = std::sync::mpsc::channel();
         let roster = Arc::clone(&shared.roster);
+        let local_membership = Arc::clone(&shared.local_membership);
         shared
             .store
             .fault_hooks()
             .arm_callback(FaultPoint::RosterCommit, move || {
-                observed_tx.send(roster.effective_verified(peer)).unwrap();
+                observed_tx
+                    .send((
+                        roster.effective_verified(peer),
+                        local_membership.allows_new(),
+                    ))
+                    .unwrap();
             });
 
         let account_key = AccountSigningKeyPair::from_seed("epoch-push-test", [7u8; 32]);
@@ -1842,9 +1849,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(
-            !observed_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
-            "the control-handler commit hook must observe the latch already published"
+        assert_eq!(
+            observed_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (false, false),
+            "the control-handler commit hook must observe both local latches already published"
         );
         timeout(Duration::from_secs(2), async {
             loop {
@@ -1859,6 +1867,124 @@ mod tests {
         })
         .await
         .expect("durable retry did not preserve the handler latch");
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn local_epoch_push_latches_shared_gate_without_tombstoning_remote_authority() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("local-membership-authority", Some((peer, true)));
+        assert!(shared.local_membership.allows_new());
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(true));
+
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    shared.keypair.public(),
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 7,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(!shared.local_membership.allows_new());
+        let generation = shared.local_membership.generation();
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    shared.keypair.public(),
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 7,
+                        reason: EpochPushReason::Revoked,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Idempotent
+        );
+        assert_eq!(shared.local_membership.generation(), generation);
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(false));
+        assert!(runtime.effective_verified(peer).unwrap());
+        assert!(!shared
+            .store
+            .rdv_is_tombstoned(peer)
+            .expect("remote tombstone lookup"));
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    shared.keypair.public(),
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 8,
+                        reason: EpochPushReason::Compromised,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(shared.local_membership.snapshot().hard_fenced);
+        assert!(!shared
+            .store
+            .rdv_is_tombstoned(peer)
+            .expect("remote tombstone lookup after local compromise"));
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(shared.keypair.public())
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Tombstoned)
+        ));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn local_dissolution_can_be_replaced_by_newer_member_epoch() {
+        let (root, shared, runtime) = test_runtime("local-dissolution-replacement");
+        let local = shared.keypair.public();
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    local,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 3,
+                        reason: EpochPushReason::OrgDissolved,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(!shared.local_membership.allows_new());
+        assert_eq!(
+            runtime
+                .ingest_org_grant(
+                    local,
+                    "org".into(),
+                    "account".into(),
+                    4,
+                    "grant-4".into(),
+                    unix_now_ms(),
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(shared.local_membership.allows_new());
+        assert!(matches!(
+            shared.local_membership.snapshot().entry.unwrap().provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        ));
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }
