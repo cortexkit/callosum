@@ -2242,19 +2242,29 @@ impl RendezvousRuntime {
     /// Mark all org grants fail-closed until the next push or bundle freshness
     /// confirmation after a control-WS reconnect.
     pub async fn mark_org_resync_required(&self) {
-        if let Err(error) = self.shared.store.roster_mark_resync_required() {
-            log::error!("could not persist org roster resync mark: {error}");
-            return;
+        let entries = match self.shared.store.roster_mark_resync_required() {
+            Ok(entries) => entries,
+            Err(error) => {
+                log::error!("could not persist org roster resync mark: {error}");
+                return;
+            }
+        };
+        for (pubkey, entry) in entries {
+            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
         }
-        self.refresh_roster_from_store().await;
     }
 
     pub async fn confirm_bundle_freshness(&self) {
-        if let Err(error) = self.shared.store.roster_confirm_bundle_freshness() {
-            log::error!("could not clear org roster resync mark: {error}");
-            return;
+        let entries = match self.shared.store.roster_confirm_bundle_freshness() {
+            Ok(entries) => entries,
+            Err(error) => {
+                log::error!("could not clear org roster resync mark: {error}");
+                return;
+            }
+        };
+        for (pubkey, entry) in entries {
+            self.reconcile_refreshed_roster_entry(pubkey, entry).await;
         }
-        self.refresh_roster_from_store().await;
     }
 
     /// Sweep manually anchored assertion clocks. Downgrade publication remains
