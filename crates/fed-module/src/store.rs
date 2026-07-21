@@ -6601,26 +6601,28 @@ impl FaultHooks {
             callback();
             return true;
         }
-        let repeated = {
+        let fired_repeated = {
             let mut repeated = self
                 .repeated
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(remaining) = repeated.get_mut(&point) else {
-                return self
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&point);
-            };
-            *remaining -= 1;
-            let exhausted = *remaining == 0;
-            if exhausted {
-                repeated.remove(&point);
+            if let Some(remaining) = repeated.get_mut(&point) {
+                *remaining -= 1;
+                let exhausted = *remaining == 0;
+                if exhausted {
+                    repeated.remove(&point);
+                }
+                true
+            } else {
+                false
             }
-            true
         };
-        repeated
+        fired_repeated
+            || self
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&point)
     }
 
     pub fn check(&self, point: FaultPoint) {
