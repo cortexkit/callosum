@@ -985,13 +985,16 @@ pub fn rdv_cli_pairing_ceremony(
     .map_err(|error| StoreError::Backend(format!("read pairing ceremony: {error}")))
 }
 
-/// Commit a pairing grant only if the durable roster still matches both
-/// coordinates pinned when the ceremony opened. `None` is a real enrollment
-/// coordinate and compares equal only to SQL NULL.
+/// Commit a pairing grant only if the durable roster and current rendezvous
+/// lineage still match the coordinates pinned when the ceremony opened. `None`
+/// is a real enrollment coordinate and compares equal only to an absent
+/// supersession row.
 ///
-/// Genuine first pairing is the sole absent-row case: a ceremony that pinned
-/// `(None, 0)` may insert the initial verified row. Once a roster row exists,
-/// every grant is an exact-version, null-safe conditional update.
+/// A first pairing has no roster row and pins version zero. Modern workers have
+/// already published an enrollment coordinate by then, while legacy workers
+/// have not; both forms may insert the initial verified row only while that
+/// nullable coordinate remains current. Once a roster row exists, every grant
+/// is an exact-version, null-safe conditional update.
 pub fn roster_cli_compare_and_grant(
     path: &Path,
     peer_pubkey_hex: &str,
@@ -1024,6 +1027,18 @@ pub fn roster_cli_compare_and_grant(
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin conditional roster grant: {error}")))?;
+    let current_enrollment_id: Option<String> = transaction
+        .query_row(
+            "SELECT reenrollment_enrollment_id FROM rdv_supersession
+             WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| {
+            StoreError::Backend(format!("read conditional roster lineage: {error}"))
+        })?;
+    let lineage_matches = current_enrollment_id.as_deref() == expected_enrollment_id;
     let row_present = transaction
         .query_row(
             "SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1",
@@ -1033,7 +1048,9 @@ pub fn roster_cli_compare_and_grant(
         .optional()
         .map_err(|error| StoreError::Backend(format!("read conditional roster grant: {error}")))?
         .is_some();
-    let changed = if row_present {
+    let changed = if !lineage_matches {
+        0
+    } else if row_present {
         transaction
             .execute(
                 "UPDATE roster SET provenance = 'local_verified', roster_version = ?1
@@ -1048,7 +1065,7 @@ pub fn roster_cli_compare_and_grant(
                 ],
             )
             .map_err(|error| StoreError::Backend(format!("conditional roster grant: {error}")))?
-    } else if expected_enrollment_id.is_none() && expected_roster_version == 0 {
+    } else if expected_roster_version == 0 {
         transaction
             .execute(
                 "INSERT INTO roster
@@ -1057,8 +1074,8 @@ pub fn roster_cli_compare_and_grant(
                      session_assertion_anchor_ms, reenrollment_enrollment_id,
                      resync_required)
                  VALUES (?1, 'local_verified', ?2, 0,
-                         NULL, NULL, NULL, NULL, NULL, NULL, 0)",
-                rusqlite::params![peer_pubkey_hex, next_version],
+                         NULL, NULL, NULL, NULL, NULL, ?3, 0)",
+                rusqlite::params![peer_pubkey_hex, next_version, expected_enrollment_id],
             )
             .map_err(|error| StoreError::Backend(format!("initial roster grant: {error}")))?
     } else {
@@ -8580,6 +8597,116 @@ mod tests {
             "clearance must use the retained greater watermark, not the incoming generation"
         );
         assert!(!store.rdv_is_tombstoned(retained).unwrap());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cli_pairing_grant_handles_modern_legacy_moved_and_present_coordinates() {
+        let dir = temp_dir("cli-pairing-grant-coordinates");
+        let path = dir.join("store.db");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let modern = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_apply_authoritative_registry_row(modern, &[], Some(1), Some("first-enrollment"), 1)
+            .unwrap();
+        assert!(store.roster_entry(modern).unwrap().is_none());
+        drop(store);
+
+        rdv_cli_begin_pairing_ceremony(&path, &modern.to_hex(), 1_000).unwrap();
+        let ceremony = rdv_cli_pairing_ceremony(&path, &modern.to_hex())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ceremony.expected_roster_version, 0);
+        assert_eq!(
+            ceremony.expected_enrollment_id.as_deref(),
+            Some("first-enrollment")
+        );
+        assert!(roster_cli_compare_and_grant(
+            &path,
+            &modern.to_hex(),
+            ceremony.expected_enrollment_id.as_deref(),
+            ceremony.expected_roster_version,
+        )
+        .unwrap());
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let modern_grant = store.roster_entry(modern).unwrap().unwrap();
+        assert_eq!(modern_grant.roster_version, 1);
+        assert_eq!(
+            modern_grant.reenrollment_enrollment_id.as_deref(),
+            Some("first-enrollment")
+        );
+
+        let moved = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_apply_authoritative_registry_row(moved, &[], Some(1), Some("enrollment-a"), 1)
+            .unwrap();
+        drop(store);
+        rdv_cli_begin_pairing_ceremony(&path, &moved.to_hex(), 1_000).unwrap();
+        let stale = rdv_cli_pairing_ceremony(&path, &moved.to_hex())
+            .unwrap()
+            .unwrap();
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        store
+            .rdv_apply_authoritative_registry_row(moved, &[], Some(2), Some("enrollment-b"), 2)
+            .unwrap();
+        drop(store);
+        assert!(!roster_cli_compare_and_grant(
+            &path,
+            &moved.to_hex(),
+            stale.expected_enrollment_id.as_deref(),
+            stale.expected_roster_version,
+        )
+        .unwrap());
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert!(store.roster_entry(moved).unwrap().is_none());
+
+        let legacy = DeviceKeypair::generate().unwrap().public();
+        drop(store);
+        rdv_cli_begin_pairing_ceremony(&path, &legacy.to_hex(), 1_000).unwrap();
+        let legacy_ceremony = rdv_cli_pairing_ceremony(&path, &legacy.to_hex())
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_ceremony.expected_enrollment_id, None);
+        assert!(roster_cli_compare_and_grant(
+            &path,
+            &legacy.to_hex(),
+            None,
+            legacy_ceremony.expected_roster_version,
+        )
+        .unwrap());
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let legacy_grant = store.roster_entry(legacy).unwrap().unwrap();
+        assert_eq!(legacy_grant.roster_version, 1);
+        assert_eq!(legacy_grant.reenrollment_enrollment_id, None);
+
+        let present = DeviceKeypair::generate().unwrap().public();
+        let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
+        pending.reenrollment_enrollment_id = Some("present-enrollment".into());
+        store.roster_commit(present, pending).unwrap();
+        store
+            .rdv_record_supersession(present, 1, "present-enrollment", 1)
+            .unwrap();
+        drop(store);
+        rdv_cli_begin_pairing_ceremony(&path, &present.to_hex(), 1_000).unwrap();
+        let present_ceremony = rdv_cli_pairing_ceremony(&path, &present.to_hex())
+            .unwrap()
+            .unwrap();
+        assert!(roster_cli_compare_and_grant(
+            &path,
+            &present.to_hex(),
+            present_ceremony.expected_enrollment_id.as_deref(),
+            present_ceremony.expected_roster_version,
+        )
+        .unwrap());
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let present_grant = store.roster_entry(present).unwrap().unwrap();
+        assert_eq!(
+            present_grant.provenance,
+            Provenance::Local(LocalTrust::Verified)
+        );
+        assert_eq!(present_grant.roster_version, 2);
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();

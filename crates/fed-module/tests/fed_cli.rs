@@ -15,7 +15,7 @@ use fed_core::rdv::{
     LocalTombstoneRecord, RegistrySnapshot, SignedEnvelope, SignedPayload,
 };
 use fed_module::rdv_control::load_credential;
-use fed_module::roster::{LocalTrust, RosterEntry};
+use fed_module::roster::{LocalTrust, Provenance, RosterEntry};
 use fed_module::store::FedStore;
 
 // The operator CLI is now the same binary subc supervises: `ck-callosum <cmd>` with
@@ -288,6 +288,133 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
     assert!(first_pairing.effective_verified());
     assert_eq!(first_pairing.roster_version, 1);
     assert!(first_pairing.reenrollment_enrollment_id.is_none());
+}
+
+#[test]
+fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
+    let temp = TempDir::new("modern-first-contact");
+    let local_key = temp.path.join("local.key");
+    let profile_path = temp.path.join("profile.json");
+    let store_path = temp.path.join("store.db");
+    let (_local_pub, _) = keygen(&local_key);
+    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer_pub,
+    ]);
+    initialize_store(&store_path);
+    let peer = PublicKey::from_hex(&peer_pub).unwrap();
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    store
+        .rdv_apply_authoritative_registry_row(peer, &[], Some(1), Some("first-enrollment"), 1)
+        .unwrap();
+    assert!(store.roster_entry(peer).unwrap().is_none());
+    drop(store);
+
+    let opened = stdout(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    let code = opened.lines().next().unwrap();
+    let confirmed = run(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        code,
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    assert!(
+        confirmed.status.success(),
+        "modern first-contact confirmation failed: {}",
+        String::from_utf8_lossy(&confirmed.stderr)
+    );
+
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let granted = store.roster_entry(peer).unwrap().unwrap();
+    assert_eq!(granted.provenance, Provenance::Local(LocalTrust::Verified));
+    assert_eq!(granted.roster_version, 1);
+    assert_eq!(
+        granted.reenrollment_enrollment_id.as_deref(),
+        Some("first-enrollment")
+    );
+}
+
+#[test]
+fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
+    let temp = TempDir::new("first-contact-moved-lineage");
+    let local_key = temp.path.join("local.key");
+    let profile_path = temp.path.join("profile.json");
+    let store_path = temp.path.join("store.db");
+    let (_local_pub, _) = keygen(&local_key);
+    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &peer_pub,
+    ]);
+    initialize_store(&store_path);
+    let peer = PublicKey::from_hex(&peer_pub).unwrap();
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    store
+        .rdv_apply_authoritative_registry_row(peer, &[], Some(1), Some("enrollment-a"), 1)
+        .unwrap();
+    drop(store);
+
+    let opened = stdout(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    let code = opened.lines().next().unwrap();
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    store
+        .rdv_apply_authoritative_registry_row(peer, &[], Some(2), Some("enrollment-b"), 2)
+        .unwrap();
+    drop(store);
+
+    let stale = run(&[
+        "pair",
+        profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        code,
+        "--store",
+        store_path.to_str().unwrap(),
+    ]);
+    assert_eq!(stale.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    assert!(store.roster_entry(peer).unwrap().is_none());
 }
 
 #[test]
