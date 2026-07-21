@@ -1335,6 +1335,10 @@ pub struct FedStore {
     durable_transaction_commits: AtomicUsize,
     #[cfg(test)]
     compaction_body_reads: AtomicUsize,
+    #[cfg(test)]
+    roster_entries_reads: AtomicUsize,
+    #[cfg(test)]
+    roster_entry_reads: AtomicUsize,
 }
 
 /// In-memory face of a block-reserved counter.
@@ -1440,6 +1444,10 @@ impl FedStore {
             durable_transaction_commits: AtomicUsize::new(0),
             #[cfg(test)]
             compaction_body_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            roster_entries_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            roster_entry_reads: AtomicUsize::new(0),
         })
     }
 
@@ -1458,6 +1466,8 @@ impl FedStore {
     /// barrier.  The full entry is returned so runtime publication cannot lose
     /// provenance or version information.
     pub fn roster_entries(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+        #[cfg(test)]
+        self.roster_entries_reads.fetch_add(1, Ordering::SeqCst);
         self.store.with_conn(|conn| {
             let mut statement = conn.prepare(
                 "SELECT peer_pubkey_hex, provenance, roster_version, device_epoch,
@@ -1512,6 +1522,8 @@ impl FedStore {
 
     /// Load one peer's current roster projection.
     pub fn roster_entry(&self, peer: PublicKey) -> Result<Option<RosterEntry>, StoreError> {
+        #[cfg(test)]
+        self.roster_entry_reads.fetch_add(1, Ordering::SeqCst);
         let peer_hex = peer.to_hex();
         self.store
             .with_conn(|conn| roster_entry_conn(conn, &peer_hex))
@@ -1521,6 +1533,14 @@ impl FedStore {
     /// need to know that every update is a versioned commit.
     pub fn roster_get(&self, peer: PublicKey) -> Result<Option<RosterEntry>, StoreError> {
         self.roster_entry(peer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn roster_read_counts(&self) -> (usize, usize) {
+        (
+            self.roster_entries_reads.load(Ordering::SeqCst),
+            self.roster_entry_reads.load(Ordering::SeqCst),
+        )
     }
 
     pub fn roster_list(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {

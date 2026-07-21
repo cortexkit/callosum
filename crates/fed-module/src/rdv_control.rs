@@ -887,7 +887,7 @@ where
             let pubkey = PublicKey::from_hex(&offer.from).map_err(|e| {
                 ControlError::Protocol(format!("connect_offer.from is not a public key: {e}"))
             })?;
-            runtime.refresh_roster_from_store().await;
+            runtime.refresh_roster_entry_from_store(pubkey).await;
             let verified = runtime.effective_verified(pubkey) == Some(true);
             let window_open = if verified {
                 true
@@ -1287,7 +1287,9 @@ mod tests {
     use crate::{
         roster::{OrgMembership, Provenance, RosterEntry},
         runtime::{build_runtimes_with_control, HealthState},
-        store::{rdv_cli_upsert_pairing_window, FaultPoint, FedStore},
+        store::{
+            rdv_cli_upsert_pairing_window, roster_cli_compare_and_grant, FaultPoint, FedStore,
+        },
         subc::{CatalogClient, ConsumerDispatchShared},
     };
 
@@ -1738,6 +1740,84 @@ mod tests {
         assert_eq!(sent_connect_accept(&sink).candidates, self_candidates);
         assert_eq!(runtime.live_candidate_application_count(), 1);
         assert_eq!(shared.health.snapshot()["unverified_offers_dropped"], 0);
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn connect_offer_refreshes_only_sender_and_reconciles_cli_authority_changes() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("offer-targeted-roster", Some((peer, false)));
+        let pending = shared
+            .store
+            .roster_commit(
+                peer,
+                RosterEntry::local(crate::roster::LocalTrust::Pending, 0),
+            )
+            .unwrap();
+        assert_eq!(pending.roster_version, 1);
+        assert!(roster_cli_compare_and_grant(
+            &root.join("store.db"),
+            &peer.to_hex(),
+            None,
+            pending.roster_version,
+        )
+        .unwrap());
+
+        let account_key = AccountSigningKeyPair::from_seed("offer-targeted-roster", [19u8; 32]);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+        let reads_before_grant = shared.store.roster_read_counts();
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(connect_offer(peer, Vec::new())).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            shared.store.roster_read_counts(),
+            (reads_before_grant.0, reads_before_grant.1 + 1),
+            "an offer must use one indexed sender lookup and no full-roster scan"
+        );
+        assert_eq!(runtime.effective_verified(peer), Some(true));
+        assert_eq!(
+            sent_connect_accept(&sink).offer_nonce,
+            "00112233445566778899aabbccddeeff"
+        );
+
+        let mut downgraded = pending;
+        downgraded.provenance = Provenance::Local(crate::roster::LocalTrust::Pending);
+        shared.store.roster_commit(peer, downgraded).unwrap();
+        sink.sent.clear();
+        let reads_before_downgrade = shared.store.roster_read_counts();
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(connect_offer(peer, Vec::new())).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            shared.store.roster_read_counts(),
+            (reads_before_downgrade.0, reads_before_downgrade.1 + 1),
+            "a sender downgrade must also reconcile through one indexed lookup"
+        );
+        assert_eq!(runtime.effective_verified(peer), Some(false));
+        assert!(
+            sink.sent.is_empty(),
+            "the downgraded sender must not be accepted"
+        );
+
         shared.shutdown.cancel();
         let _ = std::fs::remove_dir_all(root);
     }
