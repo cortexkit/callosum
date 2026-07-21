@@ -1823,6 +1823,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn org_resync_bulk_publishes_returned_rows_without_full_roster_reload() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("resync-bulk-publication", Some((peer, false)));
+        let before = shared
+            .store
+            .roster_commit(
+                peer,
+                RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Member),
+                    roster_version: 0,
+                    device_epoch: 1,
+                    org: Some("org".into()),
+                    account: Some("account".into()),
+                    membership_epoch: Some(1),
+                    grant_ref: Some("grant".into()),
+                    session_assertion_anchor_ms: Some(unix_now_ms()),
+                    reenrollment_enrollment_id: None,
+                    resync_required: false,
+                },
+            )
+            .unwrap();
+        let reads_before = shared.store.roster_read_counts();
+
+        runtime.mark_org_resync_required().await;
+
+        let marked = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert!(marked.resync_required);
+        assert_eq!(marked.roster_version, before.roster_version + 1);
+        assert_eq!(shared.roster.entry(peer), Some(marked.clone()));
+        assert_eq!(shared.store.roster_read_counts().0, reads_before.0);
+
+        runtime.confirm_bundle_freshness().await;
+
+        let cleared = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert!(!cleared.resync_required);
+        assert_eq!(cleared.roster_version, marked.roster_version + 1);
+        assert_eq!(shared.roster.entry(peer), Some(cleared));
+        assert_eq!(shared.store.roster_read_counts().0, reads_before.0);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
     async fn verified_static_peer_bypasses_pairing_window() {
         let peer = DeviceKeypair::generate().unwrap().public();
         let (root, shared, runtime) = test_runtime_with_peer("offer-verified", Some((peer, true)));

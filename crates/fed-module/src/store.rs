@@ -1953,17 +1953,8 @@ impl FedStore {
 
     /// Mark every org-grant identity as requiring a freshness confirmation
     /// after a control-WS reconnect. The durable mark survives process loss.
-    pub fn roster_mark_resync_required(&self) -> Result<usize, StoreError> {
-        let entries = self.roster_entries()?;
-        let mut changed = 0;
-        for (peer, mut entry) in entries {
-            if matches!(entry.provenance, Provenance::OrgGrant(_)) && !entry.resync_required {
-                entry.resync_required = true;
-                self.roster_commit(peer, entry)?;
-                changed += 1;
-            }
-        }
-        Ok(changed)
+    pub fn roster_mark_resync_required(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+        self.roster_set_resync_required_bulk(true)
     }
 
     /// Clear one subject's reconnect mark after an accepted epoch push.
@@ -1980,17 +1971,78 @@ impl FedStore {
     }
 
     /// Clear reconnect resync marks after a bundle-freshness confirmation.
-    pub fn roster_confirm_bundle_freshness(&self) -> Result<usize, StoreError> {
-        let entries = self.roster_entries()?;
-        let mut changed = 0;
-        for (peer, mut entry) in entries {
-            if matches!(entry.provenance, Provenance::OrgGrant(_)) && entry.resync_required {
-                entry.resync_required = false;
-                self.roster_commit(peer, entry)?;
-                changed += 1;
+    pub fn roster_confirm_bundle_freshness(
+        &self,
+    ) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+        self.roster_set_resync_required_bulk(false)
+    }
+
+    /// Change every qualifying org-grant resync marker in one durable commit.
+    /// Returned entries are the exact committed projections used for publication.
+    fn roster_set_resync_required_bulk(
+        &self,
+        required: bool,
+    ) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+        let changed = with_conditional_write_transaction(self, |tx| {
+            let mut statement = tx.prepare(
+                "SELECT peer_pubkey_hex FROM roster
+                 WHERE provenance IN ('org_member', 'org_suspended', 'org_dissolved', 'org_tombstoned')
+                   AND resync_required != ?1
+                 ORDER BY peer_pubkey_hex ASC",
+            )?;
+            let peer_hexes = statement
+                .query_map(rusqlite::params![i64::from(required)], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            drop(statement);
+            if peer_hexes.is_empty() {
+                return Ok(None);
             }
-        }
-        Ok(changed)
+
+            let mut entries = Vec::with_capacity(peer_hexes.len());
+            for peer_hex in peer_hexes {
+                let mut entry = roster_entry_conn(tx, &peer_hex)?.ok_or_else(|| {
+                    counter_error("bulk roster resync candidate disappeared inside transaction")
+                })?;
+                entry.roster_version = entry
+                    .roster_version
+                    .checked_add(1)
+                    .ok_or_else(|| counter_error("roster_version overflow"))?;
+                entry.resync_required = required;
+                let changed = tx.execute(
+                    "UPDATE roster
+                        SET roster_version = ?2, resync_required = ?3
+                      WHERE peer_pubkey_hex = ?1 AND resync_required != ?3",
+                    rusqlite::params![
+                        peer_hex,
+                        i64::try_from(entry.roster_version).map_err(|_| {
+                            counter_error("roster_version exceeds SQLite INTEGER")
+                        })?,
+                        i64::from(required),
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(counter_error(
+                        "bulk roster resync update did not change exactly one row",
+                    ));
+                }
+                let peer = PublicKey::from_hex(&peer_hex).map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(StoreError::Backend(format!(
+                        "roster peer key {peer_hex}: {error}"
+                    ))))
+                })?;
+                entries.push((peer, entry));
+            }
+
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self
+                .fault_hooks
+                .fail(FaultPoint::BeforeRosterResyncBulkCommit)
+            {
+                return Err(fault_error(FaultPoint::BeforeRosterResyncBulkCommit));
+            }
+            Ok(Some(entries))
+        })?;
+        Ok(changed.unwrap_or_default())
     }
 
     /// Return org-grant rows whose established-session grace has expired.
@@ -5179,6 +5231,28 @@ where
     })
 }
 
+/// Run one immediate transaction only when the operation finds durable work.
+/// The empty path rolls back so an idempotent bulk transition does not fsync.
+fn with_conditional_write_transaction<T, F>(store: &FedStore, f: F) -> Result<Option<T>, StoreError>
+where
+    F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<Option<T>>,
+{
+    store.store.with_conn(|conn| {
+        let transaction =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let Some(value) = f(&transaction)? else {
+            transaction.rollback()?;
+            return Ok(None);
+        };
+        transaction.commit()?;
+        #[cfg(test)]
+        store
+            .durable_transaction_commits
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(Some(value))
+    })
+}
+
 fn decimal_sql_value(value: u64, name: &str) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::Backend(format!("{name} exceeds SQLite INTEGER")))
 }
@@ -6193,6 +6267,7 @@ pub enum FaultPoint {
     RdvApplyAuthoritativeSnapshot,
     RdvApplyAuthoritativeRow,
     RosterCommit,
+    BeforeRosterResyncBulkCommit,
     ExposureCas,
     ExposureAfterLatch,
     ExposureAfterCommitBeforePublish,
@@ -9982,6 +10057,173 @@ mod tests {
                 .unwrap(),
             RosterRetryCommit::Applied { entry, .. } if entry.roster_version == 1
         ));
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn roster_resync_bulk_transitions_are_atomic_single_commit_and_idempotent() {
+        let dir = temp_dir("roster-resync-bulk");
+        let descriptor = descriptor(&dir);
+        let org_entry = |membership, version, resync_required| RosterEntry {
+            provenance: Provenance::OrgGrant(membership),
+            roster_version: version,
+            device_epoch: 7,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(11),
+            grant_ref: Some("grant".into()),
+            session_assertion_anchor_ms: Some(100),
+            reenrollment_enrollment_id: Some("enrollment".into()),
+            resync_required,
+        };
+        let member = DeviceKeypair::generate().unwrap().public();
+        let suspended = DeviceKeypair::generate().unwrap().public();
+        let already_marked = DeviceKeypair::generate().unwrap().public();
+        let local = DeviceKeypair::generate().unwrap().public();
+
+        let store = FedStore::open(&descriptor).unwrap();
+        let member_before = store
+            .roster_commit(member, org_entry(OrgMembership::Member, 4, false))
+            .unwrap();
+        let suspended_before = store
+            .roster_commit(suspended, org_entry(OrgMembership::Suspended, 7, false))
+            .unwrap();
+        let marked_before = store
+            .roster_commit(already_marked, org_entry(OrgMembership::Dissolved, 9, true))
+            .unwrap();
+        let local_before = store
+            .roster_commit(local, RosterEntry::local(LocalTrust::Verified, 3))
+            .unwrap();
+        let exposure = DurableExposureRecord {
+            org_grant_exposure: Some(Vec::new()),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 2,
+            authority_generation: 3,
+        };
+        store
+            .exposure_record_set_for_test(member, &exposure)
+            .unwrap();
+
+        store
+            .fault_hooks()
+            .arm(FaultPoint::BeforeRosterResyncBulkCommit);
+        assert!(store.roster_mark_resync_required().is_err());
+        drop(store);
+
+        // A failure after every row update but before commit leaves no partial marks.
+        let store = FedStore::open(&descriptor).unwrap();
+        assert_eq!(
+            store.roster_entry(member).unwrap(),
+            Some(member_before.clone())
+        );
+        assert_eq!(
+            store.roster_entry(suspended).unwrap(),
+            Some(suspended_before.clone())
+        );
+        assert_eq!(
+            store.roster_entry(already_marked).unwrap(),
+            Some(marked_before.clone())
+        );
+        assert_eq!(
+            store.roster_entry(local).unwrap(),
+            Some(local_before.clone())
+        );
+
+        let commits_before = store.durable_transaction_commit_count();
+        let marked = store.roster_mark_resync_required().unwrap();
+        assert_eq!(store.durable_transaction_commit_count(), commits_before + 1);
+        assert_eq!(marked.len(), 2);
+        for (peer, before) in [(member, &member_before), (suspended, &suspended_before)] {
+            let returned = marked
+                .iter()
+                .find(|(candidate, _)| *candidate == peer)
+                .map(|(_, entry)| entry)
+                .expect("every qualifying org row must be returned");
+            assert!(returned.resync_required);
+            assert_eq!(returned.roster_version, before.roster_version + 1);
+            assert_eq!(store.roster_entry(peer).unwrap().as_ref(), Some(returned));
+        }
+        assert_eq!(
+            store.roster_entry(already_marked).unwrap(),
+            Some(marked_before.clone())
+        );
+        assert_eq!(
+            store.roster_entry(local).unwrap(),
+            Some(local_before.clone())
+        );
+        assert_eq!(
+            store.exposure_record(member).unwrap(),
+            Some(exposure.clone())
+        );
+
+        let commits_after_mark = store.durable_transaction_commit_count();
+        assert!(store.roster_mark_resync_required().unwrap().is_empty());
+        assert_eq!(store.durable_transaction_commit_count(), commits_after_mark);
+        drop(store);
+
+        // A committed mark survives process loss for every changed peer.
+        let store = FedStore::open(&descriptor).unwrap();
+        let member_marked = store.roster_entry(member).unwrap().unwrap();
+        let suspended_marked = store.roster_entry(suspended).unwrap().unwrap();
+        assert!(member_marked.resync_required);
+        assert!(suspended_marked.resync_required);
+        assert!(
+            store
+                .roster_entry(already_marked)
+                .unwrap()
+                .unwrap()
+                .resync_required
+        );
+
+        let commits_before_clear = store.durable_transaction_commit_count();
+        let cleared = store.roster_confirm_bundle_freshness().unwrap();
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            commits_before_clear + 1
+        );
+        assert_eq!(cleared.len(), 3);
+        for (peer, marked_version) in [
+            (member, member_marked.roster_version),
+            (suspended, suspended_marked.roster_version),
+            (already_marked, marked_before.roster_version),
+        ] {
+            let returned = cleared
+                .iter()
+                .find(|(candidate, _)| *candidate == peer)
+                .map(|(_, entry)| entry)
+                .expect("every marked org row must be returned by the bulk clear");
+            assert!(!returned.resync_required);
+            assert_eq!(returned.roster_version, marked_version + 1);
+            assert_eq!(store.roster_entry(peer).unwrap().as_ref(), Some(returned));
+        }
+        assert_eq!(store.roster_entry(local).unwrap(), Some(local_before));
+        assert_eq!(store.exposure_record(member).unwrap(), Some(exposure));
+
+        let commits_after_clear = store.durable_transaction_commit_count();
+        assert!(store.roster_confirm_bundle_freshness().unwrap().is_empty());
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            commits_after_clear
+        );
+        drop(store);
+
+        let store = FedStore::open(&descriptor).unwrap();
+        assert!(!store.roster_entry(member).unwrap().unwrap().resync_required);
+        assert!(
+            !store
+                .roster_entry(suspended)
+                .unwrap()
+                .unwrap()
+                .resync_required
+        );
+        assert!(
+            !store
+                .roster_entry(already_marked)
+                .unwrap()
+                .unwrap()
+                .resync_required
+        );
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
