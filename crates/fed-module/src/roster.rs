@@ -7,6 +7,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use fed_core::{
     identity::PublicKey,
     rdv::{ASSERTION_GRACE_MS, ASSERTION_TTL_MS},
@@ -135,10 +138,19 @@ pub struct LocalMembershipSnapshot {
     pub hard_fenced: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalMembershipGate {
+    pub(crate) generation: u64,
+    pub(crate) allows_new: bool,
+    pub(crate) hard_fenced: bool,
+}
+
 #[derive(Debug)]
 pub struct LocalMembershipAuthority {
     state: Mutex<LocalMembershipState>,
     admission_barrier: Mutex<()>,
+    #[cfg(test)]
+    full_snapshot_count: AtomicUsize,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +183,8 @@ impl LocalMembershipAuthority {
                 hard_fenced: false,
             }),
             admission_barrier: Mutex::new(()),
+            #[cfg(test)]
+            full_snapshot_count: AtomicUsize::new(0),
         })
     }
 
@@ -183,6 +197,8 @@ impl LocalMembershipAuthority {
     }
 
     pub fn snapshot(&self) -> LocalMembershipSnapshot {
+        #[cfg(test)]
+        self.full_snapshot_count.fetch_add(1, Ordering::Relaxed);
         let state = self
             .state
             .lock()
@@ -195,22 +211,45 @@ impl LocalMembershipAuthority {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn snapshot_with_barrier(&self) -> LocalMembershipSnapshot {
         let _barrier = self.admission_barrier();
         self.snapshot()
     }
 
+    pub(crate) fn gate(&self) -> LocalMembershipGate {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        LocalMembershipGate {
+            generation: state.generation,
+            allows_new: state.allows_new,
+            hard_fenced: state.hard_fenced,
+        }
+    }
+
+    pub(crate) fn gate_with_barrier(&self) -> LocalMembershipGate {
+        let _barrier = self.admission_barrier();
+        self.gate()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_snapshot_count(&self) -> usize {
+        self.full_snapshot_count.load(Ordering::Relaxed)
+    }
+
     pub fn allows_new(&self) -> bool {
-        self.snapshot_with_barrier().allows_new
+        self.gate_with_barrier().allows_new
     }
 
     pub fn generation(&self) -> u64 {
-        self.snapshot().generation
+        self.gate().generation
     }
 
     pub fn valid_for(&self, generation: u64) -> bool {
-        let snapshot = self.snapshot_with_barrier();
-        snapshot.allows_new && snapshot.generation == generation
+        let gate = self.gate_with_barrier();
+        gate.allows_new && gate.generation == generation
     }
 
     /// Latch a local downgrade before its durable roster write. Equal
@@ -498,6 +537,39 @@ mod tests {
         assert!(replaced > first);
         assert!(authority.allows_new());
         assert!(authority.valid_for(replaced));
+    }
+
+    #[test]
+    fn local_membership_gate_matches_full_snapshot_without_cloning_entry() {
+        let authority = LocalMembershipAuthority::new();
+        let member = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 2,
+            device_epoch: 1,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(4),
+            grant_ref: Some("grant-4".into()),
+            session_assertion_anchor_ms: Some(10),
+            reenrollment_enrollment_id: Some("enrollment-4".into()),
+            resync_required: false,
+        };
+        authority.publish_entry(member.clone()).unwrap();
+
+        let count_before_gate = authority.full_snapshot_count();
+        let gate = authority.gate();
+        assert_eq!(authority.full_snapshot_count(), count_before_gate);
+
+        let full = authority.snapshot();
+        assert_eq!(full.entry, Some(member));
+        assert_eq!(authority.full_snapshot_count(), count_before_gate + 1);
+        assert_eq!(gate.generation, full.generation);
+        assert_eq!(gate.allows_new, full.allows_new);
+        assert_eq!(gate.hard_fenced, full.hard_fenced);
+
+        let barrier_gate = authority.gate_with_barrier();
+        assert_eq!(barrier_gate, gate);
+        assert_eq!(authority.full_snapshot_count(), count_before_gate + 1);
     }
 
     #[test]
