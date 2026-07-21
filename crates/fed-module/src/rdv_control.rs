@@ -1496,6 +1496,7 @@ mod tests {
             health: Arc::new(HealthState::default()),
             shutdown: CancellationToken::new(),
             catalog_parse_permits: crate::runtime::new_catalog_parse_permits(),
+            startup_buffer_budget: crate::runtime::new_startup_buffer_budget(),
         });
         let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
         if let Some((public_key, verified)) = peer {

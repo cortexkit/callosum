@@ -292,6 +292,7 @@ async fn run_module() -> Result<(), String> {
         health: Arc::clone(&health),
         shutdown: shutdown.clone(),
         catalog_parse_permits: fed_module::runtime::new_catalog_parse_permits(),
+        startup_buffer_budget: fed_module::runtime::new_startup_buffer_budget(),
     });
 
     seed_catalog_hub(&shared).await?;

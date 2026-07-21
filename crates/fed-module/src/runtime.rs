@@ -147,6 +147,7 @@ const STARTUP_BUFFER_OVERFLOW_BYE: &str = "fed_startup_buffer_overflow";
 // retaining an OOM-sized queue before admission can apply its execution limit.
 const STARTUP_BUFFER_EVENT_LIMIT: usize = 1_024;
 const STARTUP_BUFFER_SESSION_BYTE_LIMIT: u64 = 256 * 1024 * 1024;
+const STARTUP_BUFFER_PROCESS_BYTE_LIMIT: u64 = 1024 * 1024 * 1024;
 
 /// Process-wide ceiling on catalog snapshots being DOM-parsed at once, across
 /// ALL peers. The per-peer `catalog_processing` lock already serializes one
@@ -162,6 +163,10 @@ const CATALOG_PARSE_CONCURRENCY: usize = 8;
 /// Build the per-daemon catalog-parse concurrency limiter shared across peers.
 pub fn new_catalog_parse_permits() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(CATALOG_PARSE_CONCURRENCY))
+}
+
+pub fn new_startup_buffer_budget() -> Arc<StartupBufferBudget> {
+    Arc::new(StartupBufferBudget::new(STARTUP_BUFFER_PROCESS_BYTE_LIMIT))
 }
 
 const CATALOG_SEED_ATTEMPTS: usize = 3;
@@ -207,6 +212,9 @@ pub struct Shared {
     /// Process-wide catalog-parse concurrency limiter (bounds peak parse memory
     /// across all peers; see CATALOG_PARSE_CONCURRENCY).
     pub catalog_parse_permits: Arc<Semaphore>,
+    /// Aggregate retained frame-body budget for every session waiting on startup
+    /// recovery. Per-session limits alone do not bound simultaneous reconnects.
+    pub startup_buffer_budget: Arc<StartupBufferBudget>,
 }
 
 impl Shared {
@@ -8663,6 +8671,46 @@ async fn send_bye_frame(
     let _ = noise.send_all(stream, &frame).await;
 }
 
+pub struct StartupBufferBudget {
+    retained_body_bytes: AtomicU64,
+    byte_limit: u64,
+}
+
+impl StartupBufferBudget {
+    fn new(byte_limit: u64) -> Self {
+        Self {
+            retained_body_bytes: AtomicU64::new(0),
+            byte_limit,
+        }
+    }
+
+    fn try_reserve(&self, body_bytes: u64) -> bool {
+        self.retained_body_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current
+                    .checked_add(body_bytes)
+                    .filter(|total| *total <= self.byte_limit)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, body_bytes: u64) {
+        if body_bytes == 0 {
+            return;
+        }
+        self.retained_body_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_sub(body_bytes)
+            })
+            .expect("startup buffer aggregate accounting underflow");
+    }
+
+    #[cfg(test)]
+    fn retained_body_bytes(&self) -> u64 {
+        self.retained_body_bytes.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StartupBufferPolicy {
     event_limit: usize,
@@ -8682,24 +8730,27 @@ impl Default for StartupBufferPolicy {
 enum StartupBufferOverflow {
     EventCount,
     SessionBytes,
+    ProcessBytes,
 }
 
 struct StartupEventQueue {
     events: VecDeque<SessionEvent>,
     retained_body_bytes: u64,
     policy: StartupBufferPolicy,
+    aggregate: Arc<StartupBufferBudget>,
 }
 
 impl StartupEventQueue {
-    fn new() -> Self {
-        Self::with_policy(StartupBufferPolicy::default())
+    fn new(aggregate: Arc<StartupBufferBudget>) -> Self {
+        Self::with_policy(StartupBufferPolicy::default(), aggregate)
     }
 
-    fn with_policy(policy: StartupBufferPolicy) -> Self {
+    fn with_policy(policy: StartupBufferPolicy, aggregate: Arc<StartupBufferBudget>) -> Self {
         Self {
             events: VecDeque::new(),
             retained_body_bytes: 0,
             policy,
+            aggregate,
         }
     }
 
@@ -8720,6 +8771,9 @@ impl StartupEventQueue {
             .checked_add(body_bytes)
             .filter(|total| *total <= self.policy.session_byte_limit)
             .ok_or(StartupBufferOverflow::SessionBytes)?;
+        if !self.aggregate.try_reserve(body_bytes) {
+            return Err(StartupBufferOverflow::ProcessBytes);
+        }
         self.events.push_back(event);
         self.retained_body_bytes = retained_body_bytes;
         Ok(())
@@ -8727,15 +8781,22 @@ impl StartupEventQueue {
 
     fn pop_front(&mut self) -> Option<SessionEvent> {
         let event = self.events.pop_front()?;
-        self.retained_body_bytes = self
-            .retained_body_bytes
-            .saturating_sub(Self::event_body_bytes(&event));
+        let body_bytes = Self::event_body_bytes(&event);
+        self.retained_body_bytes = self.retained_body_bytes.saturating_sub(body_bytes);
+        self.aggregate.release(body_bytes);
         Some(event)
     }
 
     fn clear(&mut self) {
         self.events.clear();
-        self.retained_body_bytes = 0;
+        let retained_body_bytes = std::mem::take(&mut self.retained_body_bytes);
+        self.aggregate.release(retained_body_bytes);
+    }
+}
+
+impl Drop for StartupEventQueue {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -8972,7 +9033,8 @@ impl PeerSession {
             fwd_out_tx,
         ));
 
-        let mut buffered_events = StartupEventQueue::new();
+        let mut buffered_events =
+            StartupEventQueue::new(Arc::clone(&self.shared.startup_buffer_budget));
         if let Some(barrier) = startup_barrier {
             if let Some(reason) = self
                 .wait_for_startup_barrier(&mut events, &mut buffered_events, barrier, &catalog_rx)
@@ -11391,6 +11453,7 @@ mod tests {
                 health,
                 shutdown: CancellationToken::new(),
                 catalog_parse_permits: new_catalog_parse_permits(),
+                startup_buffer_budget: new_startup_buffer_budget(),
             }),
         )
     }
@@ -12291,6 +12354,7 @@ mod tests {
                 health: Arc::clone(&self.health),
                 shutdown: CancellationToken::new(),
                 catalog_parse_permits: new_catalog_parse_permits(),
+                startup_buffer_budget: new_startup_buffer_budget(),
             });
             let (_accepted_tx, accepted_rx) = mpsc::channel(1);
             let (_control_tx, control_rx) = mpsc::channel(1);
@@ -13227,6 +13291,7 @@ mod tests {
             health,
             shutdown: shutdown.clone(),
             catalog_parse_permits: new_catalog_parse_permits(),
+            startup_buffer_budget: new_startup_buffer_budget(),
         });
         let router = AcceptRouter::new(Arc::clone(&store));
         let control = RendezvousRuntime::new(shared, router.clone());
@@ -14924,6 +14989,7 @@ mod tests {
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
             catalog_parse_permits: new_catalog_parse_permits(),
+            startup_buffer_budget: new_startup_buffer_budget(),
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
@@ -15279,6 +15345,7 @@ mod tests {
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
             catalog_parse_permits: new_catalog_parse_permits(),
+            startup_buffer_budget: new_startup_buffer_budget(),
         });
         let (_accepted_tx, accepted_rx) = mpsc::channel(1);
         let (_control_tx, control_rx) = mpsc::channel(1);
@@ -15454,6 +15521,7 @@ mod tests {
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
             catalog_parse_permits: new_catalog_parse_permits(),
+            startup_buffer_budget: new_startup_buffer_budget(),
         });
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
@@ -20572,6 +20640,7 @@ mod tests {
             health: Arc::new(HealthState::default()),
             shutdown: CancellationToken::new(),
             catalog_parse_permits: new_catalog_parse_permits(),
+            startup_buffer_budget: new_startup_buffer_budget(),
         });
         let (runtimes, _, _) = build_runtimes_with_control(shared);
         let restarted = Arc::clone(&runtimes[0].admission);
