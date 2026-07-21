@@ -3750,6 +3750,7 @@ struct ProviderGeneration {
 pub(crate) struct AuthoritySnapshot {
     pub effective_verified: bool,
     pub org_grant_exposure: Option<Arc<[ExposeEntry]>>,
+    pub exposure_indeterminate: bool,
     pub session_generation: u64,
     pub authority_generation: u64,
     pub exposure_provenance: ExposureProvenance,
@@ -3774,6 +3775,9 @@ struct PeerAdmissionState {
     /// Optional compiled org authority. `None` means the static profile is
     /// still authoritative; `Some([])` is an explicit deny-all grant.
     org_grant_exposure: Option<Arc<[ExposeEntry]>>,
+    /// A durable exposure read failed, so `None` must not be interpreted as the
+    /// valid static fallback until the stored authority is readable again.
+    exposure_indeterminate: bool,
     exposure_provenance: ExposureProvenance,
     /// An authority change prevents calls that captured the previous snapshot
     /// from reaching dispatch. The generation value lets the final
@@ -3844,6 +3848,37 @@ fn install_exposure_record_locked(state: &mut PeerAdmissionState, record: Durabl
     state.exposure_provenance = record.exposure_provenance;
     state.exposure_generation = record.exposure_generation;
     state.authority_generation = record.authority_generation;
+    state.exposure_indeterminate = false;
+}
+
+fn mark_exposure_indeterminate_locked(state: &mut PeerAdmissionState) -> bool {
+    state.exposure_indeterminate = true;
+    state.latch_owner = None;
+    let Some(next_authority) = state.authority_generation.checked_add(1) else {
+        return false;
+    };
+    state.authority_generation = next_authority;
+    true
+}
+
+fn install_recovered_exposure_record_locked(
+    state: &mut PeerAdmissionState,
+    record: DurableExposureRecord,
+) -> bool {
+    let Some(next_authority) = state
+        .authority_generation
+        .max(record.authority_generation)
+        .checked_add(1)
+    else {
+        return false;
+    };
+    state.org_grant_exposure = record.org_grant_exposure.map(Arc::from);
+    state.exposure_provenance = record.exposure_provenance;
+    state.exposure_generation = record.exposure_generation;
+    state.authority_generation = next_authority;
+    state.exposure_indeterminate = false;
+    state.latch_owner = None;
+    true
 }
 
 impl PeerAdmission {
@@ -3861,6 +3896,7 @@ impl PeerAdmission {
                 session: None,
                 session_generation: 0,
                 org_grant_exposure: None,
+                exposure_indeterminate: false,
                 exposure_provenance: ExposureProvenance::Local,
                 authority_generation: 0,
                 exposure_generation: 0,
@@ -3943,12 +3979,19 @@ impl PeerAdmission {
                 // D0 with exposure_generation = 0 as the CAS base.
             }
             Err(error) => {
-                // A store read failure at restart is fail-closed: leave the
-                // initial state (None / Local / 0 / 0). The peer will not
-                // serve any org-grant capability until a reconcile succeeds.
+                let state = authority_mut
+                    .state
+                    .get_mut()
+                    .expect("new authority lock is not poisoned");
+                if !mark_exposure_indeterminate_locked(state) {
+                    log::error!(
+                        "exposure authority generation exhausted while latching restart failure for {}",
+                        peer.fingerprint()
+                    );
+                }
                 log::error!(
                     "restart reload of durable exposure failed for {}; \
-                     serving fail-closed initial state: {error}",
+                     exposure remains indeterminate and denied until recovery: {error}",
                     peer.fingerprint()
                 );
             }
@@ -3992,6 +4035,7 @@ impl PeerAdmission {
         AuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             org_grant_exposure: state.org_grant_exposure.clone(),
+            exposure_indeterminate: state.exposure_indeterminate,
             session_generation: state
                 .session
                 .as_ref()
@@ -4570,6 +4614,8 @@ impl PeerAdmission {
         });
         if state.tombstoned
             || state.membership_latched
+            || state.exposure_indeterminate
+            || snapshot.exposure_indeterminate
             || state.tombstone_token.is_cancelled()
             || !session_valid
             || state.authority_generation != snapshot.authority_generation
@@ -4645,7 +4691,7 @@ impl PeerAdmission {
     }
 
     fn new_session_allowed_locked(&self, state: &PeerAdmissionState, now_ms: u64) -> bool {
-        if state.tombstoned || state.membership_latched {
+        if state.tombstoned || state.membership_latched || state.exposure_indeterminate {
             return false;
         }
         let Some(entry) = state.roster_entry.as_ref() else {
@@ -5335,6 +5381,7 @@ impl PeerAdmission {
         let snapshot = AuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             org_grant_exposure: state.org_grant_exposure.clone(),
+            exposure_indeterminate: state.exposure_indeterminate,
             session_generation: session.generation,
             authority_generation: state.authority_generation,
             exposure_provenance: state.exposure_provenance,
@@ -5343,6 +5390,7 @@ impl PeerAdmission {
         (state.authority_generation == authority_generation
             && !state.tombstoned
             && !state.membership_latched
+            && !state.exposure_indeterminate
             && session.generation == generation
             && !session.fence.is_cancelled()
             && !state.tombstone_token.is_cancelled())
@@ -5645,6 +5693,7 @@ impl InboundAdmissionPermit {
         let admitted = state.authority_generation == self.snapshot.authority_generation
             && !state.tombstoned
             && !state.membership_latched
+            && !state.exposure_indeterminate
             && state.session.as_ref().is_some_and(|session| {
                 session.generation == self.generation
                     && session.generation == self.snapshot.session_generation
@@ -8340,10 +8389,10 @@ impl PeerSession {
 
         // A newly established peer reads the retained value explicitly because
         // watch::Receiver::changed does not report values published before subscribe.
-        let mut last_sent_generation: Option<u64> = None;
+        let mut last_sent_catalog: Option<(u64, u64)> = None;
         let initial_catalog = catalog_rx.borrow_and_update().clone();
         if let Some(reason) = self
-            .handle_catalog_value(initial_catalog, &mut last_sent_generation)
+            .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
             .await
         {
             retention.close_reachable_time();
@@ -8416,20 +8465,23 @@ impl PeerSession {
                         }
                     };
                     if let Some(reason) = self
-                        .handle_catalog_value(catalog, &mut last_sent_generation)
+                        .handle_catalog_value(catalog, &mut last_sent_catalog)
                         .await
                     {
                         close_reason = reason;
                         break;
                     }
                 }
+                () = self.link.admission.changed.notified() => {
+                    let catalog = { catalog_rx.borrow().clone() };
+                    if let Some(Ok(catalog)) = catalog {
+                        self.send_snapshot(&catalog, &mut last_sent_catalog).await;
+                    }
+                }
                 _ = prune_tick.tick() => {
                     let catalog = { catalog_rx.borrow().clone() };
-                    match catalog {
-                        Some(Ok(catalog)) if last_sent_generation != Some(catalog.generation) => {
-                            self.send_snapshot(&catalog, &mut last_sent_generation).await;
-                        }
-                        Some(Ok(_)) | Some(Err(_)) | None => {}
+                    if let Some(Ok(catalog)) = catalog {
+                        self.send_snapshot(&catalog, &mut last_sent_catalog).await;
                     }
                     retention.prune_due();
                 }
@@ -8611,11 +8663,11 @@ impl PeerSession {
     async fn handle_catalog_value(
         &self,
         catalog: CatalogWatchValue,
-        last_sent_generation: &mut Option<u64>,
+        last_sent_catalog: &mut Option<(u64, u64)>,
     ) -> Option<CloseReason> {
         match catalog {
             Some(Ok(local)) => {
-                self.send_snapshot(&local, last_sent_generation).await;
+                self.send_snapshot(&local, last_sent_catalog).await;
                 None
             }
             Some(Err(terminal)) => {
@@ -8651,16 +8703,16 @@ impl PeerSession {
     /// Build and send the peer-filtered snapshot for a new daemon generation.
     /// The wire generation remains independently minted per peer. Failed sends
     /// deliberately leave the daemon generation stale so the prune tick retries.
-    async fn send_snapshot(&self, local: &LocalCatalog, last_sent_generation: &mut Option<u64>) {
-        if *last_sent_generation == Some(local.generation) {
+    async fn send_snapshot(&self, local: &LocalCatalog, last_sent_catalog: &mut Option<(u64, u64)>) {
+        let authority = self.link.admission.authority_snapshot();
+        let catalog_key = (local.generation, authority.authority_generation);
+        if *last_sent_catalog == Some(catalog_key) {
             return;
         }
-
-        let authority = self.link.admission.authority_snapshot();
         let body_value = build_snapshot_with_exposure(
             &local.modules,
             self.peer(),
-            authority.effective_verified,
+            authority.effective_verified && !authority.exposure_indeterminate,
             authority.org_grant_exposure.as_deref(),
             self.negotiated.peer_supports_mgmt(),
         );
@@ -8686,7 +8738,7 @@ impl PeerSession {
             })
             .await
         {
-            *last_sent_generation = Some(local.generation);
+            *last_sent_catalog = Some(catalog_key);
         }
     }
 
@@ -11960,6 +12012,7 @@ mod tests {
             authority_snapshot: AuthoritySnapshot {
                 effective_verified: true,
                 org_grant_exposure: None,
+                exposure_indeterminate: false,
                 session_generation: 1,
                 authority_generation: 0,
                 exposure_provenance: ExposureProvenance::Local,

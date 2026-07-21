@@ -260,6 +260,7 @@ fn assert_crash(
     let observation_snapshot = AuthoritySnapshot {
         effective_verified: true,
         org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
+        exposure_indeterminate: false,
         session_generation: 0,
         authority_generation: 0,
         exposure_provenance: ExposureProvenance::OrgGrant,
@@ -538,6 +539,7 @@ async fn run_vector(vector: &TransitionVector) {
             let request_snapshot = AuthoritySnapshot {
                 effective_verified: true,
                 org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
+                exposure_indeterminate: false,
                 session_generation: 0,
                 authority_generation: 0,
                 exposure_provenance: ExposureProvenance::OrgGrant,

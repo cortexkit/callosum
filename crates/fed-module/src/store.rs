@@ -1733,6 +1733,12 @@ impl FedStore {
         &self,
         peer: PublicKey,
     ) -> Result<Option<DurableExposureRecord>, StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::ExposureRead) {
+            return Err(StoreError::Backend(
+                "fault hook rejected exposure read".to_string(),
+            ));
+        }
         let peer_hex = peer.to_hex();
         self.store
             .with_conn(|conn| exposure_record_conn(conn, &peer_hex))
@@ -6527,6 +6533,7 @@ pub enum FaultPoint {
     RdvApplyAuthoritativeRow,
     RosterCommit,
     BeforeRosterResyncBulkCommit,
+    ExposureRead,
     ExposureCas,
     ExposureAfterLatch,
     ExposureAfterCommitBeforePublish,

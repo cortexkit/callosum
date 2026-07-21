@@ -475,6 +475,7 @@ mod tests {
             authority_snapshot: AuthoritySnapshot {
                 effective_verified: true,
                 org_grant_exposure: None,
+                exposure_indeterminate: false,
                 session_generation: 1,
                 authority_generation: 0,
                 exposure_provenance: crate::store::ExposureProvenance::Local,
