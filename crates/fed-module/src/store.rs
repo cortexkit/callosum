@@ -584,6 +584,17 @@ pub enum RosterRetryCommit {
     Superseded,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RosterCasCommit {
+    Applied {
+        entry: RosterEntry,
+        exposure: DurableExposureRecord,
+    },
+    Superseded {
+        current: Option<RosterEntry>,
+    },
+}
+
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
 /// initial `allowed` append and set by [`FedStore::settle_audit`] when the
 /// effect settles; refusals append with the refusal code as decision and an
@@ -1971,17 +1982,15 @@ impl FedStore {
         })
     }
 
-    /// Retry a failed roster transition only while its exact durable predecessor
-    /// is still current. The full decoded entry is compared, including version,
-    /// membership epoch, provenance, and grant identity. Any intervening roster
-    /// commit makes the retry a terminal no-op, including a provenance change at
-    /// the same membership epoch.
-    pub fn roster_commit_retry_with_exposure(
+    /// Commit only while the complete durable predecessor still matches.
+    /// A mismatch returns the transaction-observed winner so a caller that
+    /// published a fail-closed speculative latch can restore every authority surface.
+    pub fn roster_commit_if_current_with_exposure(
         &self,
         peer: PublicKey,
         mut desired: RosterEntry,
         expected_predecessor: Option<&RosterEntry>,
-    ) -> Result<RosterRetryCommit, StoreError> {
+    ) -> Result<RosterCasCommit, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         if self.fault_hooks.fail(FaultPoint::RosterCommit) {
             return Err(StoreError::Backend(
@@ -1992,7 +2001,7 @@ impl FedStore {
         with_write_transaction(self, |tx| {
             let current = roster_entry_conn(tx, &peer_hex)?;
             if current.as_ref() != expected_predecessor {
-                return Ok(RosterRetryCommit::Superseded);
+                return Ok(RosterCasCommit::Superseded { current });
             }
             desired.roster_version = expected_predecessor.map_or(Ok(1), |predecessor| {
                 predecessor
@@ -2002,11 +2011,30 @@ impl FedStore {
             })?;
             write_roster_entry_conn(tx, &peer_hex, &desired)?;
             let exposure = carry_forward_exposure_conn(tx, &peer_hex)?;
-            Ok(RosterRetryCommit::Applied {
+            Ok(RosterCasCommit::Applied {
                 entry: desired.clone(),
                 exposure,
             })
         })
+    }
+
+    /// Retry a failed roster transition only while its exact durable predecessor
+    /// is still current. The full decoded entry is compared, including version,
+    /// membership epoch, provenance, and grant identity. Any intervening roster
+    /// commit makes the retry a terminal no-op, including a provenance change at
+    /// the same membership epoch.
+    pub fn roster_commit_retry_with_exposure(
+        &self,
+        peer: PublicKey,
+        desired: RosterEntry,
+        expected_predecessor: Option<&RosterEntry>,
+    ) -> Result<RosterRetryCommit, StoreError> {
+        match self.roster_commit_if_current_with_exposure(peer, desired, expected_predecessor)? {
+            RosterCasCommit::Applied { entry, exposure } => {
+                Ok(RosterRetryCommit::Applied { entry, exposure })
+            }
+            RosterCasCommit::Superseded { .. } => Ok(RosterRetryCommit::Superseded),
+        }
     }
 
     /// Conditionally grant local trust to the enrollment ceremony that was
@@ -10411,9 +10439,11 @@ mod tests {
         stale.membership_epoch = Some(3);
         assert_eq!(
             store
-                .roster_commit_retry_with_exposure(peer, stale.clone(), Some(&predecessor))
+                .roster_commit_if_current_with_exposure(peer, stale.clone(), Some(&predecessor),)
                 .unwrap(),
-            RosterRetryCommit::Superseded
+            RosterCasCommit::Superseded {
+                current: Some(committed.clone())
+            }
         );
         let mut wrong_identity = committed.clone();
         wrong_identity.grant_ref = Some("different-same-version-grant".into());

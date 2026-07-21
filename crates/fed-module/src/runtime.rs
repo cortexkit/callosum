@@ -77,7 +77,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use crate::store::ExposureProvenance;
-use crate::store::RosterRetryCommit;
+use crate::store::{RosterCasCommit, RosterRetryCommit};
 
 use crate::{
     admission::{
@@ -798,6 +798,8 @@ pub struct RendezvousRuntime {
     #[cfg(test)]
     after_roster_downgrade: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
+    before_grace_cas: Arc<StdMutex<Option<TestStageWait>>>,
+    #[cfg(test)]
     live_candidate_applications: Arc<AtomicU64>,
 }
 
@@ -1206,6 +1208,8 @@ impl RendezvousRuntime {
             #[cfg(test)]
             after_roster_downgrade: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            before_grace_cas: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             live_candidate_applications: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -1267,6 +1271,32 @@ impl RendezvousRuntime {
             .take();
         if let Some(hook) = hook {
             hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_before_grace_cas_wait(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        *self
+            .before_grace_cas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestStageWait { entered, release });
+    }
+
+    #[cfg(test)]
+    async fn wait_before_grace_cas(&self) {
+        let wait = self
+            .before_grace_cas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
         }
     }
 
@@ -2398,9 +2428,121 @@ impl RendezvousRuntime {
         Ok(())
     }
 
-    /// Sweep manually anchored assertion clocks. Downgrade publication remains
-    /// synchronous inside apply_roster_change; only the periodic trigger is
-    /// asynchronous.
+    fn publish_grace_refusal_latch(&self, pubkey: PublicKey, entry: &RosterEntry) {
+        self.shared.roster.publish(pubkey, entry.clone());
+        self.router.publish_roster_refusal(pubkey);
+        let target = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&pubkey)
+            .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+        if let Some((admission, control)) = target {
+            admission.publish_roster_downgrade(entry.clone());
+            control.try_send(PeerControl::RosterChanged(entry.clone()));
+        }
+    }
+
+    async fn reconcile_grace_cas_outcome(
+        &self,
+        pubkey: PublicKey,
+        outcome: RosterCasCommit,
+    ) -> bool {
+        match outcome {
+            RosterCasCommit::Applied { entry, .. } => {
+                self.publish_durable_roster_entry(pubkey, entry).await;
+                reconcile_tombstone_inner(&self.shared.store, &self.peers, &self.router, pubkey);
+                true
+            }
+            RosterCasCommit::Superseded {
+                current: Some(winner),
+            } => {
+                self.reconcile_refreshed_roster_entry(pubkey, winner).await;
+                reconcile_tombstone_inner(&self.shared.store, &self.peers, &self.router, pubkey);
+                false
+            }
+            RosterCasCommit::Superseded { current: None } => {
+                log::error!(
+                    "assertion grace CAS for {} lost to a deleted roster row; refusal remains latched",
+                    pubkey.fingerprint()
+                );
+                false
+            }
+        }
+    }
+
+    fn spawn_grace_cas_retry(
+        &self,
+        pubkey: PublicKey,
+        suspended: RosterEntry,
+        expected_predecessor: RosterEntry,
+    ) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut backoff = TOMBSTONE_RETRY_INITIAL;
+            loop {
+                tokio::select! {
+                    () = sleep(backoff) => {}
+                    () = runtime.shared.shutdown.cancelled() => return,
+                }
+                match runtime.shared.store.roster_commit_if_current_with_exposure(
+                    pubkey,
+                    suspended.clone(),
+                    Some(&expected_predecessor),
+                ) {
+                    Ok(outcome) => {
+                        runtime.reconcile_grace_cas_outcome(pubkey, outcome).await;
+                        return;
+                    }
+                    Err(error) => {
+                        log::error!(
+                            "assertion grace CAS retry for {} failed: {error}",
+                            pubkey.fingerprint()
+                        );
+                        backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
+                    }
+                }
+            }
+        });
+    }
+
+    async fn apply_grace_suspension(&self, pubkey: PublicKey, predecessor: RosterEntry) -> bool {
+        let mut suspended = predecessor.clone();
+        suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
+        let Some(next_version) = predecessor.roster_version.checked_add(1) else {
+            self.publish_grace_refusal_latch(pubkey, &suspended);
+            log::error!(
+                "assertion grace suspension for {} exhausted roster_version; refusal remains latched",
+                pubkey.fingerprint()
+            );
+            return false;
+        };
+        suspended.roster_version = next_version;
+
+        // The expiry downgrade closes every in-memory admission surface before
+        // durable I/O. A failed write or lost CAS therefore cannot leave an
+        // expired member authorized while the result is reconciled.
+        self.publish_grace_refusal_latch(pubkey, &suspended);
+        match self.shared.store.roster_commit_if_current_with_exposure(
+            pubkey,
+            suspended.clone(),
+            Some(&predecessor),
+        ) {
+            Ok(outcome) => self.reconcile_grace_cas_outcome(pubkey, outcome).await,
+            Err(error) => {
+                log::error!(
+                    "assertion grace CAS for {} failed; refusal remains latched: {error}",
+                    pubkey.fingerprint()
+                );
+                self.spawn_grace_cas_retry(pubkey, suspended, predecessor);
+                false
+            }
+        }
+    }
+
+    /// Sweep roster entries whose assertion grace has expired. Each downgrade
+    /// first publishes a fail-closed in-memory latch, then commits only while the
+    /// complete observed Member row is still the durable predecessor.
     pub async fn sweep_assertion_grace(&self, now_ms: u64) {
         let Ok(expired) = self.shared.store.roster_grace_expired(now_ms) else {
             log::error!("assertion grace sweep could not read roster");
@@ -2413,9 +2555,9 @@ impl RendezvousRuntime {
             ) {
                 continue;
             }
-            let mut suspended = current;
-            suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
-            let _ = self.apply_roster_change(pubkey, suspended).await;
+            #[cfg(test)]
+            self.wait_before_grace_cas().await;
+            let _ = self.apply_grace_suspension(pubkey, current).await;
         }
     }
 
@@ -2448,14 +2590,7 @@ impl RendezvousRuntime {
         })
     }
 
-    async fn reconcile_refreshed_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
-        let current = self.shared.roster.entry(pubkey);
-        if current
-            .as_ref()
-            .is_some_and(|current| current.roster_version >= entry.roster_version)
-        {
-            return;
-        }
+    async fn publish_durable_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
         self.shared.roster.publish(pubkey, entry.clone());
         let target = self
             .peers
@@ -2463,17 +2598,33 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get(&pubkey)
             .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
-        if let Some((admission, control)) = target {
-            if entry.effective_verified() {
+        if entry.effective_verified() {
+            self.router.confirm_roster_grant(pubkey);
+            if let Some((admission, control)) = target {
                 admission.publish_roster_entry(entry.clone());
-                self.router.confirm_roster_grant(pubkey);
-            } else {
-                admission.publish_roster_downgrade(entry.clone());
-                self.router.publish_roster_refusal(pubkey);
+                control.try_send(PeerControl::RosterChanged(entry.clone()));
             }
-            control.try_send(PeerControl::RosterChanged(entry.clone()));
+        } else {
+            self.router.publish_roster_refusal(pubkey);
+            if let Some((admission, control)) = target {
+                admission.publish_roster_downgrade(entry.clone());
+                control.try_send(PeerControl::RosterChanged(entry.clone()));
+            }
         }
         self.reconcile_exposure_for_roster(pubkey, &entry).await;
+    }
+
+    async fn reconcile_refreshed_roster_entry(&self, pubkey: PublicKey, entry: RosterEntry) {
+        let current = self.shared.roster.entry(pubkey);
+        if current.as_ref().is_some_and(|current| {
+            current.roster_version > entry.roster_version || current == &entry
+        }) {
+            return;
+        }
+        // Equal versions normally represent the same commit. A grace CAS can
+        // instead leave an equal-version speculative Suspended latch; the exact
+        // durable winner must replace it on every admission surface.
+        self.publish_durable_roster_entry(pubkey, entry).await;
     }
 
     /// Re-read one CLI-written roster row before deciding a sender's offer.
@@ -17601,6 +17752,250 @@ mod tests {
                 .provenance,
             Provenance::OrgGrant(OrgMembership::Member)
         ));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn grace_sweep_cas_does_not_rollback_newer_epoch_push() {
+        let (root, shared) = catalog_test_shared("grace-cas-epoch-push", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = seed_org_member(&shared, peer, 1);
+        let peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        let now = predecessor.session_assertion_anchor_ms.unwrap()
+            + fed_core::rdv::ASSERTION_TTL_MS
+            + fed_core::rdv::ASSERTION_GRACE_MS
+            + 1;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        runtime.set_before_grace_cas_wait(entered_tx, release_rx);
+        let sweep_runtime = runtime.clone();
+        let sweep = tokio::spawn(async move { sweep_runtime.sweep_assertion_grace(now).await });
+        entered_rx.await.unwrap();
+
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 2,
+                        reason: EpochPushReason::OrgDissolved,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        release_tx.send(()).unwrap();
+        sweep.await.unwrap();
+
+        let winner = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            winner.provenance,
+            Provenance::OrgGrant(OrgMembership::Dissolved)
+        );
+        assert_eq!(winner.membership_epoch, Some(2));
+        assert_eq!(
+            winner.session_assertion_anchor_ms,
+            predecessor.session_assertion_anchor_ms
+        );
+        assert_eq!(winner.roster_version, predecessor.roster_version + 1);
+        assert_eq!(shared.roster.entry(peer), Some(winner.clone()));
+        assert_eq!(peer_runtime.admission.roster_entry(), Some(winner));
+        assert_eq!(runtime.effective_verified(peer), Some(false));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn grace_sweep_cas_does_not_suspend_a_concurrent_assertion_refresh() {
+        let (root, shared) = catalog_test_shared("grace-cas-refresh", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = seed_org_member(&shared, peer, 1);
+        let peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        let now = predecessor.session_assertion_anchor_ms.unwrap()
+            + fed_core::rdv::ASSERTION_TTL_MS
+            + fed_core::rdv::ASSERTION_GRACE_MS
+            + 1;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        runtime.set_before_grace_cas_wait(entered_tx, release_rx);
+        let sweep_runtime = runtime.clone();
+        let sweep = tokio::spawn(async move { sweep_runtime.sweep_assertion_grace(now).await });
+        entered_rx.await.unwrap();
+
+        assert!(runtime.record_assertion_refresh(peer, now).await);
+        release_tx.send(()).unwrap();
+        sweep.await.unwrap();
+
+        let winner = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            winner.provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        );
+        assert_eq!(winner.membership_epoch, Some(1));
+        assert_eq!(winner.session_assertion_anchor_ms, Some(now));
+        assert_eq!(winner.roster_version, predecessor.roster_version + 1);
+        assert_eq!(shared.roster.entry(peer), Some(winner.clone()));
+        assert_eq!(peer_runtime.admission.roster_entry(), Some(winner));
+        assert_eq!(runtime.effective_verified(peer), Some(true));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn grace_suspension_wins_before_a_revalidated_newer_epoch_push() {
+        let (root, shared) = catalog_test_shared("grace-cas-wins-first", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = seed_org_member(&shared, peer, 1);
+        let peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        let now = predecessor.session_assertion_anchor_ms.unwrap()
+            + fed_core::rdv::ASSERTION_TTL_MS
+            + fed_core::rdv::ASSERTION_GRACE_MS
+            + 1;
+
+        runtime.sweep_assertion_grace(now).await;
+        let suspended = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            suspended.provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        );
+        assert_eq!(suspended.membership_epoch, Some(1));
+        assert_eq!(
+            suspended.session_assertion_anchor_ms,
+            predecessor.session_assertion_anchor_ms
+        );
+        assert_eq!(suspended.roster_version, predecessor.roster_version + 1);
+        assert_eq!(runtime.effective_verified(peer), Some(false));
+
+        assert_eq!(
+            runtime
+                .apply_epoch_push(
+                    peer,
+                    EpochPushClaims {
+                        org: "org".into(),
+                        account: "account".into(),
+                        new_epoch: 2,
+                        reason: EpochPushReason::OrgDissolved,
+                    },
+                )
+                .await,
+            EpochPushDisposition::Applied
+        );
+        let winner = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            winner.provenance,
+            Provenance::OrgGrant(OrgMembership::Dissolved)
+        );
+        assert_eq!(winner.membership_epoch, Some(2));
+        assert_eq!(
+            winner.session_assertion_anchor_ms,
+            predecessor.session_assertion_anchor_ms
+        );
+        assert_eq!(winner.roster_version, predecessor.roster_version + 2);
+        assert_eq!(shared.roster.entry(peer), Some(winner.clone()));
+        assert_eq!(peer_runtime.admission.roster_entry(), Some(winner));
+        assert_eq!(runtime.effective_verified(peer), Some(false));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn grace_cas_loss_replaces_an_equal_version_speculative_latch() {
+        let (root, shared) = catalog_test_shared("grace-cas-equal-version", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = seed_org_member(&shared, peer, 1);
+        let peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        let refreshed_anchor = predecessor.session_assertion_anchor_ms.unwrap() + 1;
+        assert!(
+            runtime
+                .record_assertion_refresh(peer, refreshed_anchor)
+                .await
+        );
+        let winner = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(winner.roster_version, predecessor.roster_version + 1);
+
+        assert!(
+            !runtime
+                .apply_grace_suspension(peer, predecessor.clone())
+                .await
+        );
+
+        assert_eq!(
+            winner.provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        );
+        assert_eq!(winner.membership_epoch, Some(1));
+        assert_eq!(winner.session_assertion_anchor_ms, Some(refreshed_anchor));
+        assert_eq!(winner.roster_version, predecessor.roster_version + 1);
+        assert_eq!(shared.roster.entry(peer), Some(winner.clone()));
+        assert_eq!(peer_runtime.admission.roster_entry(), Some(winner));
+        assert_eq!(runtime.effective_verified(peer), Some(true));
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grace_cas_retry_keeps_the_latch_and_original_predecessor() {
+        let (root, shared) = catalog_test_shared("grace-cas-retry", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let predecessor = seed_org_member(&shared, peer, 1);
+        let peer_runtime =
+            runtime.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+        shared.store.fault_hooks().arm(FaultPoint::RosterCommit);
+
+        assert!(
+            !runtime
+                .apply_grace_suspension(peer, predecessor.clone())
+                .await
+        );
+        assert_eq!(
+            shared.store.roster_entry(peer).unwrap(),
+            Some(predecessor.clone())
+        );
+        let latched = shared.roster.entry(peer).unwrap();
+        assert_eq!(
+            latched.provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        );
+        assert_eq!(latched.membership_epoch, Some(1));
+        assert_eq!(
+            latched.session_assertion_anchor_ms,
+            predecessor.session_assertion_anchor_ms
+        );
+        assert_eq!(latched.roster_version, predecessor.roster_version + 1);
+        assert_eq!(runtime.effective_verified(peer), Some(false));
+
+        advance_one_roster_retry().await;
+        let committed = shared.store.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            committed.provenance,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        );
+        assert_eq!(committed.membership_epoch, Some(1));
+        assert_eq!(
+            committed.session_assertion_anchor_ms,
+            predecessor.session_assertion_anchor_ms
+        );
+        assert_eq!(committed.roster_version, predecessor.roster_version + 1);
+        assert_eq!(shared.roster.entry(peer), Some(committed.clone()));
+        assert_eq!(peer_runtime.admission.roster_entry(), Some(committed));
+        assert_eq!(runtime.effective_verified(peer), Some(false));
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }
