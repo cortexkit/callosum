@@ -8957,6 +8957,67 @@ mod tests {
     }
 
     #[test]
+    fn sticky_empty_history_commit_revalidates_durable_roster_lineage() {
+        let dir = temp_dir("rdv-sticky-empty-history-revalidation");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        assert!(store.rdv_tombstones(peer).unwrap().is_empty());
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(peer, 5, "enrollment-a", true)
+                .unwrap(),
+            RdvReenrollmentResetRequirement::Required
+        );
+
+        let mut pending = RosterEntry::local(LocalTrust::Pending, 2);
+        pending.reenrollment_enrollment_id = Some("enrollment-a".into());
+        store.roster_commit(peer, pending).unwrap();
+        assert_eq!(
+            store
+                .rdv_reenrollment_reset_requirement(peer, 5, "enrollment-a", true)
+                .unwrap(),
+            RdvReenrollmentResetRequirement::NotRequired
+        );
+
+        // A different reset wins after preflight but before the authoritative
+        // transaction. The transaction must roll back its candidate write too.
+        let mut competing = RosterEntry::local(LocalTrust::Pending, 3);
+        competing.reenrollment_enrollment_id = Some("enrollment-b".into());
+        store.roster_commit(peer, competing).unwrap();
+        let candidates = vec![rdv_candidate("192.0.2.93:7841", 1, 1_000)];
+        let error = store
+            .rdv_apply_authoritative_registry_row(
+                peer,
+                &candidates,
+                Some(5),
+                Some("enrollment-a"),
+                10,
+                true,
+            )
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("sticky re-enrollment lineage changed after trust-reset preflight"));
+        assert!(store.rdv_candidates(peer).unwrap().is_empty());
+        assert!(store.rdv_supersession_for(peer).unwrap().is_none());
+        assert_eq!(
+            store
+                .roster_entry(peer)
+                .unwrap()
+                .unwrap()
+                .reenrollment_enrollment_id
+                .as_deref(),
+            Some("enrollment-b")
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn clear_tombstone_is_versioned_and_append_only() {
         let dir = temp_dir("rdv-clear-tombstone");
         let store = FedStore::open(&descriptor(&dir)).unwrap();

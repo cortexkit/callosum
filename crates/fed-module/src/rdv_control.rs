@@ -3267,6 +3267,241 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_before_backlog_tombstone_resets_empty_history_before_signaling_and_restart() {
+        let (root, shared, runtime, peer) = loop {
+            let peer = DeviceKeypair::generate().unwrap().public();
+            let tag = format!("t1-snapshot-before-backlog-{}", peer.fingerprint());
+            let (root, shared, runtime) = test_runtime_with_peer(&tag, Some((peer, true)));
+            if lower_pubkey_initiates(shared.keypair.public(), peer) {
+                break (root, shared, runtime, peer);
+            }
+            shared.shutdown.cancel();
+            drop(runtime);
+            drop(shared);
+            std::fs::remove_dir_all(root).ok();
+        };
+        shared
+            .store
+            .roster_commit(
+                peer,
+                RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+            )
+            .unwrap();
+        assert!(shared.store.rdv_tombstones(peer).unwrap().is_empty());
+
+        let pending_before_publication = Arc::new(AtomicBool::new(false));
+        runtime.set_before_candidate_refresh_hook({
+            let store = Arc::clone(&shared.store);
+            let observed = Arc::clone(&pending_before_publication);
+            move || {
+                let roster = store.roster_entry(peer).unwrap().unwrap();
+                assert_eq!(
+                    roster.provenance,
+                    Provenance::Local(crate::roster::LocalTrust::Pending)
+                );
+                assert_eq!(
+                    roster.reenrollment_enrollment_id.as_deref(),
+                    Some("replacement-enrollment")
+                );
+                observed.store(true, Ordering::SeqCst);
+            }
+        });
+        let candidates = vec![registry_candidate(
+            CandidateKind::Public,
+            Some("203.0.113.91:7841"),
+            1,
+        )];
+        let mut row = registry_row(peer, candidates.clone());
+        row.reenrolled_after_tombstone = true;
+        row.enrollment_id = "replacement-enrollment".into();
+        row.supersession_generation = Some(DecimalString::from(5));
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new();
+
+        handle_signed_payload(
+            &mut sink,
+            &shared,
+            &runtime,
+            &mut state,
+            SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![row],
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(pending_before_publication.load(Ordering::SeqCst));
+        assert_eq!(runtime.effective_verified(peer), Some(false));
+        assert_eq!(shared.store.rdv_candidates(peer).unwrap(), candidates);
+        assert_eq!(
+            shared
+                .store
+                .rdv_supersession_for(peer)
+                .unwrap()
+                .unwrap()
+                .superseded_through_generation,
+            5
+        );
+        assert!(sink.sent.iter().any(|message| {
+            let Message::Text(text) = message else {
+                return false;
+            };
+            matches!(
+                parse_client_message(text.as_bytes()),
+                Ok(ClientMessage::ConnectRequest(_))
+            )
+        }));
+
+        deliver_payload(
+            &runtime,
+            &shared,
+            &mut state,
+            &mut sink,
+            SignedPayload::Tombstone(Tombstone {
+                server_seq: DecimalString::from(2),
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: "revoked-enrollment".into(),
+                generation: DecimalString::from(1),
+                supersession_generation: Some(DecimalString::from(3)),
+                issued_at_ms: DecimalString::from(1),
+            }),
+        )
+        .await;
+        assert!(!shared.store.rdv_is_tombstoned(peer).unwrap());
+        assert!(!shared
+            .store
+            .roster_entry(peer)
+            .unwrap()
+            .unwrap()
+            .effective_verified());
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        let reopened = FedStore::open(&StorageDescriptor {
+            module_id: "fed-rdv-control-test".into(),
+            storage_namespace: "restart-check".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: root.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        let restarted_roster = reopened.roster_entry(peer).unwrap().unwrap();
+        assert_eq!(
+            restarted_roster.provenance,
+            Provenance::Local(crate::roster::LocalTrust::Pending)
+        );
+        assert_eq!(
+            restarted_roster.reenrollment_enrollment_id.as_deref(),
+            Some("replacement-enrollment")
+        );
+        assert!(!reopened.rdv_is_tombstoned(peer).unwrap());
+        drop(reopened);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn malformed_sticky_rows_publish_no_candidates_or_signaling() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("t1-malformed-sticky", Some((peer, true)));
+        shared
+            .store
+            .roster_commit(
+                peer,
+                RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+            )
+            .unwrap();
+        let candidates = vec![registry_candidate(
+            CandidateKind::Public,
+            Some("203.0.113.92:7841"),
+            1,
+        )];
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new();
+
+        let mut missing_generation = registry_row(peer, candidates.clone());
+        missing_generation.reenrolled_after_tombstone = true;
+        missing_generation.enrollment_id = "replacement-enrollment".into();
+        missing_generation.supersession_generation = None;
+        let snapshot_error = handle_signed_payload(
+            &mut sink,
+            &shared,
+            &runtime,
+            &mut state,
+            SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![missing_generation],
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            snapshot_error,
+            ControlError::RegistrySnapshotNotDurable
+        ));
+
+        let mut invalid_generation = registry_row(peer, candidates.clone());
+        invalid_generation.reenrolled_after_tombstone = true;
+        invalid_generation.enrollment_id = "replacement-enrollment".into();
+        invalid_generation.supersession_generation =
+            Some(DecimalString::new("18446744073709551616").unwrap());
+        let delta_error = handle_signed_payload(
+            &mut sink,
+            &shared,
+            &runtime,
+            &mut state,
+            SignedPayload::RegistryDelta(RegistryDelta {
+                server_seq: DecimalString::from(2),
+                device: invalid_generation,
+                change: RegistryChange::Updated,
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(delta_error, ControlError::RegistryDeltaNotDurable));
+
+        let mut empty_enrollment = registry_row(peer, candidates);
+        empty_enrollment.reenrolled_after_tombstone = true;
+        empty_enrollment.enrollment_id.clear();
+        let delta_error = handle_signed_payload(
+            &mut sink,
+            &shared,
+            &runtime,
+            &mut state,
+            SignedPayload::RegistryDelta(RegistryDelta {
+                server_seq: DecimalString::from(3),
+                device: empty_enrollment,
+                change: RegistryChange::Updated,
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(delta_error, ControlError::RegistryDeltaNotDurable));
+
+        assert!(sink.sent.is_empty());
+        assert!(shared.store.rdv_candidates(peer).unwrap().is_empty());
+        assert!(shared.store.rdv_supersession_for(peer).unwrap().is_none());
+        assert!(shared
+            .store
+            .roster_entry(peer)
+            .unwrap()
+            .unwrap()
+            .effective_verified());
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
     async fn authoritative_reenrollment_resets_trust_before_supersession_and_survives_revoke() {
         let peer = DeviceKeypair::generate().unwrap().public();
         let (root, shared, runtime) =
@@ -3302,9 +3537,11 @@ mod tests {
         assert!(!shared.store.rdv_is_tombstoned(peer).unwrap());
         assert_eq!(runtime.effective_verified(peer), Some(false));
 
-        let mut verified = pending;
-        verified.provenance = Provenance::Local(crate::roster::LocalTrust::Verified);
-        shared.store.roster_commit(peer, verified).unwrap();
+        let ceremony_version = pending.roster_version;
+        assert!(shared
+            .store
+            .roster_compare_and_grant(peer, "new-enrollment", ceremony_version, pending.clone(),)
+            .unwrap());
         runtime.refresh_roster_from_store().await;
         assert_eq!(runtime.effective_verified(peer), Some(true));
 
@@ -3394,6 +3631,7 @@ mod tests {
         let mut row = registry_row(peer, Vec::new());
         row.enrollment_id = "new-enrollment".into();
         row.supersession_generation = Some(DecimalString::from(5));
+        row.reenrolled_after_tombstone = true;
         let task_runtime = Arc::clone(&runtime);
         let crashed =
             tokio::spawn(async move { task_runtime.apply_registry_row(&row, 10).await }).await;
