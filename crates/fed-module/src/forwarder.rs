@@ -1568,65 +1568,115 @@ impl<D: LocalDispatch> Forwarder<D> {
             match outcome {
                 TerminalChoice::Dispatched(outcome) => {
                     drop(execution_permit.take());
-                    append_allowed_audit(&store, &peer_fingerprint, &effect, &module, &call_name);
-                    let dispatch_frame = dispatch_outcome_to_frame(&effect, &module, outcome, true);
-                    let (frame, outcome_code, should_settle) = match dispatch_frame {
-                        DispatchFrame::Terminal {
-                            frame,
-                            outcome_code,
-                        } => {
-                            let (frame, outcome_code) =
-                                cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
-                            (frame, outcome_code, true)
+                    // Audit fsyncs and ledger settlement block the calling thread. Keep the
+                    // allowed audit, owner removal, settle/abandon, and settled audit in one
+                    // blocking unit so cancellation cannot split a durable write from its
+                    // paired in-memory authority step; only the fault hook and send stay async.
+                    let settlement_store = Arc::clone(&store);
+                    let settlement_admission = Arc::clone(&admission);
+                    let settlement_state = Arc::clone(&state);
+                    let settlement_effect = effect.clone();
+                    let settlement_peer_fingerprint = peer_fingerprint.clone();
+                    let settlement_module = module.clone();
+                    let settlement_call_name = call_name.clone();
+                    let settlement_call_meta = call_meta.clone();
+                    let settlement = tokio::task::spawn_blocking(move || {
+                        append_allowed_audit(
+                            &settlement_store,
+                            &settlement_peer_fingerprint,
+                            &settlement_effect,
+                            &settlement_module,
+                            &settlement_call_name,
+                        );
+                        let dispatch_frame = dispatch_outcome_to_frame(
+                            &settlement_effect,
+                            &settlement_module,
+                            outcome,
+                            true,
+                        );
+                        let (frame, outcome_code, should_settle) = match dispatch_frame {
+                            DispatchFrame::Terminal {
+                                frame,
+                                outcome_code,
+                            } => {
+                                let (frame, outcome_code) = cap_compliant_terminal(
+                                    frame,
+                                    outcome_code,
+                                    peer_max_body_bytes,
+                                );
+                                (frame, outcome_code, true)
+                            }
+                            DispatchFrame::Ambiguous => {
+                                let (frame, outcome_code) = control_terminal(
+                                    &settlement_effect,
+                                    FED_DISPATCH_AMBIGUOUS,
+                                    "local dispatch outcome is unknown",
+                                );
+                                (frame, outcome_code, false)
+                            }
+                        };
+                        let settled = settlement_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove_owner(&settlement_effect, EffectClass::Ledgered)
+                            && should_settle;
+                        if settled {
+                            if let Err(error) = settlement_admission.settle(
+                                &settlement_peer_fingerprint,
+                                &settlement_call_meta,
+                                frame.kind,
+                                &frame.body,
+                            ) {
+                                settlement_admission.abandon_admitted(
+                                    &settlement_peer_fingerprint,
+                                    &settlement_effect,
+                                );
+                                log::error!(
+                                    "forwarder settle failed for {}:{}: {error}",
+                                    settlement_effect.incarnation,
+                                    settlement_effect.seq
+                                );
+                                return None;
+                            }
+                        } else {
+                            settlement_admission
+                                .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect);
                         }
-                        DispatchFrame::Ambiguous => {
-                            let (frame, outcome_code) = control_terminal(
-                                &effect,
-                                FED_DISPATCH_AMBIGUOUS,
-                                "local dispatch outcome is unknown",
+
+                        if settled {
+                            append_settled_audit(
+                                &settlement_store,
+                                &settlement_peer_fingerprint,
+                                &settlement_effect,
+                                &settlement_module,
+                                &settlement_call_name,
+                                outcome_code,
+                                started.elapsed().as_millis() as u64,
                             );
-                            (frame, outcome_code, false)
                         }
-                    };
-                    let settled = state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove_owner(&effect, EffectClass::Ledgered)
-                        && should_settle;
-                    if settled {
-                        if let Err(error) =
-                            admission.settle(&peer_fingerprint, &call_meta, frame.kind, &frame.body)
-                        {
-                            admission.abandon_admitted(&peer_fingerprint, &effect);
+                        Some((frame, settled))
+                    })
+                    .await;
+
+                    match settlement {
+                        Ok(Some(completion)) => {
+                            #[cfg(any(test, feature = "fault-hooks"))]
+                            if completion.1 {
+                                store
+                                    .fault_hooks()
+                                    .check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
+                            }
+                            let _ = out.send(completion.0).await;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
                             log::error!(
-                                "forwarder settle failed for {}:{}: {error}",
+                                "ledgered terminal completion task failed for {}:{}: {error}",
                                 effect.incarnation,
                                 effect.seq
                             );
-                            return;
                         }
-                    } else {
-                        admission.abandon_admitted(&peer_fingerprint, &effect);
                     }
-                    #[cfg(any(test, feature = "fault-hooks"))]
-                    if settled {
-                        store
-                            .fault_hooks()
-                            .check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
-                    }
-
-                    if settled {
-                        append_settled_audit(
-                            &store,
-                            &peer_fingerprint,
-                            &effect,
-                            &module,
-                            &call_name,
-                            outcome_code,
-                            started.elapsed().as_millis() as u64,
-                        );
-                    }
-                    let _ = out.send(frame).await;
                 }
                 TerminalChoice::Deadline | TerminalChoice::Cancelled | TerminalChoice::Shutdown => {
                     let (frame, _outcome_code) = match outcome {
@@ -3251,6 +3301,15 @@ mod tests {
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
         assert_eq!(rx.recv().await.unwrap().kind, "response");
+        // The terminal is delivered only after the blocking unit completes its
+        // allowed audit, ledger settlement, and settled audit.
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: b"result".to_vec(),
+            }
+        );
         assert_eq!(
             audit_decisions(&dir, &effect(1)),
             vec!["allowed", "settled"]
