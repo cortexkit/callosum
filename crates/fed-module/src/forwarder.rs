@@ -2980,7 +2980,10 @@ mod tests {
             "federation-layer dispatch failures must not write a terminal outcome"
         );
         assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
-        assert_eq!(store.verify_audit_chain().unwrap(), None);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            crate::store::AuditChainState::Intact
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3252,7 +3255,10 @@ mod tests {
             audit_decisions(&dir, &effect(1)),
             vec!["allowed", "settled"]
         );
-        assert_eq!(store.verify_audit_chain().unwrap(), None);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            crate::store::AuditChainState::Intact
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3281,7 +3287,10 @@ mod tests {
         assert_eq!(records[1].0, "settled");
         assert_eq!(records[1].1.as_deref(), Some("response"));
         assert!(records[1].2.is_some());
-        assert_eq!(store.verify_audit_chain().unwrap(), None);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            crate::store::AuditChainState::Intact
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3305,7 +3314,10 @@ mod tests {
         assert_eq!(frame.body, b"result");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.audit_len().unwrap(), 0);
-        assert_eq!(store.verify_audit_chain().unwrap(), None);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            crate::store::AuditChainState::Empty
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

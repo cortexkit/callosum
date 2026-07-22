@@ -579,6 +579,19 @@ const MIGRATIONS: &[Migration] = &[
                   AND outcome_body IS NOT NULL;
         ",
     },
+    Migration {
+        version: 25,
+        statements: "
+            CREATE TABLE fed_audit_checkpoint (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                sealed_row_id INTEGER NOT NULL,
+                sealed_row_hash BLOB NOT NULL,
+                sealed_at_unix_ms INTEGER NOT NULL,
+                pruned_rows INTEGER NOT NULL
+            );
+            CREATE INDEX fed_audit_ts ON fed_audit (ts_unix_ms, row_id);
+        ",
+    },
 ];
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
@@ -633,6 +646,17 @@ pub struct AuditEvent {
     pub decision: String,
     pub outcome: Option<String>,
     pub duration_ms: Option<u64>,
+}
+
+/// Result of checking the retained serving-audit chain and its optional seal.
+/// A checkpoint seals rows removed by retention pruning; when no retained row
+/// remains, the seal cannot be checked in-band and is reported honestly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditChainState {
+    Intact,
+    CheckpointOnly,
+    BrokenAt { row_id: i64 },
+    Empty,
 }
 
 /// Row for a device-join event received by the control session and stored for
@@ -3254,19 +3278,10 @@ impl FedStore {
 
     /// Append an audit row, chaining its hash to the previous row's.
     pub fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
-        self.store.with_conn(|conn| {
-            let prev_hash: String = conn
-                .query_row(
-                    "SELECT row_hash FROM fed_audit ORDER BY row_id DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(GENESIS_HASH.to_string()),
-                    other => Err(other),
-                })?;
+        with_audit_write_transaction(self, |transaction| {
+            let prev_hash = audit_predecessor_hash(transaction)?;
             let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
-            conn.execute(
+            transaction.execute(
                 "INSERT INTO fed_audit
                  (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
                   decision, outcome, duration_ms, prev_hash, row_hash, hash_version)
@@ -3296,16 +3311,7 @@ impl FedStore {
             return Ok(());
         }
         with_write_transaction(self, |transaction| {
-            let mut prev_hash: String = transaction
-                .query_row(
-                    "SELECT row_hash FROM fed_audit ORDER BY row_id DESC LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .or_else(|error| match error {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(GENESIS_HASH.to_string()),
-                    other => Err(other),
-                })?;
+            let mut prev_hash = audit_predecessor_hash(transaction)?;
             for event in events {
                 let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
                 transaction.execute(
@@ -3338,43 +3344,63 @@ impl FedStore {
         })
     }
 
-    /// Verify the whole audit chain. Returns the first broken row_id, or None
-    /// when the chain is intact. (Tamper-evidence is the §5.6 property; this
-    /// is the checker tests and future tooling call.)
-    pub fn verify_audit_chain(&self) -> Result<Option<i64>, StoreError> {
+    /// Verify the retained audit chain from one consistent checkpoint snapshot.
+    /// Retention prunes an old prefix; the checkpoint seals that prefix so the
+    /// first retained row can still be verified against its predecessor.
+    pub fn verify_audit_chain(&self) -> Result<AuditChainState, StoreError> {
         self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
-                        tool, decision, outcome, duration_ms, prev_hash, row_hash, hash_version
-                 FROM fed_audit ORDER BY row_id ASC",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut expected_prev = GENESIS_HASH.to_string();
-            while let Some(row) = rows.next()? {
-                let row_id: i64 = row.get(0)?;
-                let event = AuditEvent {
-                    ts_unix_ms: row.get::<_, i64>(1)? as u64,
-                    peer_fingerprint: row.get(2)?,
-                    incarnation: row.get(3)?,
-                    seq: row.get::<_, i64>(4)? as u64,
-                    module: row.get(5)?,
-                    tool: row.get(6)?,
-                    decision: row.get(7)?,
-                    outcome: row.get(8)?,
-                    duration_ms: row.get::<_, Option<i64>>(9)?.map(|d| d as u64),
-                };
-                let prev_hash: String = row.get(10)?;
-                let row_hash: String = row.get(11)?;
-                let hash_version: i64 = row.get(12)?;
-                if !matches!(hash_version, LEGACY_AUDIT_HASH_VERSION | AUDIT_HASH_VERSION)
-                    || prev_hash != expected_prev
-                    || row_hash != hash_row(&prev_hash, &event, hash_version)
-                {
-                    return Ok(Some(row_id));
-                }
-                expected_prev = row_hash;
+            // The store mutex serializes this connection today; the explicit
+            // deferred transaction keeps the seal and retained-row walk on one
+            // snapshot if the store later grows additional connections.
+            let transaction =
+                rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let checkpoint: Option<(i64, String)> = transaction
+                .query_row(
+                    "SELECT sealed_row_id, sealed_row_hash
+                     FROM fed_audit_checkpoint WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?)),
+                )
+                .optional()?;
+
+            let orphan_row_id = if let Some((sealed_row_id, _)) = checkpoint.as_ref() {
+                transaction
+                    .query_row(
+                        "SELECT row_id FROM fed_audit
+                         WHERE row_id <= ?1 ORDER BY row_id ASC LIMIT 1",
+                        rusqlite::params![sealed_row_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+
+            let mut broken_at = orphan_row_id;
+            let mut saw_retained_row = false;
+            if broken_at.is_none() {
+                let (saw_rows, first_broken) = verify_audit_rows(
+                    &transaction,
+                    checkpoint.as_ref().map(|(sealed_row_id, _)| *sealed_row_id),
+                    checkpoint
+                        .as_ref()
+                        .map(|(_, sealed_row_hash)| sealed_row_hash.clone())
+                        .unwrap_or_else(|| GENESIS_HASH.to_string()),
+                )?;
+                saw_retained_row = saw_rows;
+                broken_at = first_broken;
             }
-            Ok(None)
+
+            let state = match broken_at {
+                Some(row_id) => AuditChainState::BrokenAt { row_id },
+                None if checkpoint.is_some() && !saw_retained_row => {
+                    AuditChainState::CheckpointOnly
+                }
+                None if checkpoint.is_none() && !saw_retained_row => AuditChainState::Empty,
+                None => AuditChainState::Intact,
+            };
+            transaction.commit()?;
+            Ok(state)
         })
     }
 
@@ -5787,6 +5813,111 @@ fn load_reserved(store: &SqliteStore, name: &str) -> Result<u64, StoreError> {
     })
 }
 
+/// Checkpoint hashes are stored as blobs, while accepting text from manually
+/// created databases so a legacy or operator-created seal remains readable.
+fn audit_checkpoint_hash(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<String> {
+    match row.get_ref(column)? {
+        rusqlite::types::ValueRef::Blob(hash) | rusqlite::types::ValueRef::Text(hash) => {
+            Ok(String::from_utf8_lossy(hash).into_owned())
+        }
+        value => Err(rusqlite::Error::InvalidColumnType(
+            column,
+            "sealed_row_hash".to_string(),
+            value.data_type(),
+        )),
+    }
+}
+
+/// Read the predecessor while the append transaction owns the serialized write
+/// lock. A full prune leaves no row, so the seal becomes the next chain root.
+fn audit_predecessor_hash(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<String> {
+    let newest_row: Option<String> = transaction
+        .query_row(
+            "SELECT row_hash FROM fed_audit ORDER BY row_id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(row_hash) = newest_row {
+        return Ok(row_hash);
+    }
+
+    let checkpoint_hash: Option<String> = transaction
+        .query_row(
+            "SELECT sealed_row_hash FROM fed_audit_checkpoint WHERE id = 1",
+            [],
+            |row| audit_checkpoint_hash(row, 0),
+        )
+        .optional()?;
+    Ok(checkpoint_hash.unwrap_or_else(|| GENESIS_HASH.to_string()))
+}
+
+fn verify_audit_rows(
+    transaction: &rusqlite::Transaction<'_>,
+    sealed_row_id: Option<i64>,
+    mut expected_prev: String,
+) -> rusqlite::Result<(bool, Option<i64>)> {
+    let query = if sealed_row_id.is_some() {
+        "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
+                tool, decision, outcome, duration_ms, prev_hash, row_hash, hash_version
+         FROM fed_audit WHERE row_id > ?1 ORDER BY row_id ASC"
+    } else {
+        "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
+                tool, decision, outcome, duration_ms, prev_hash, row_hash, hash_version
+         FROM fed_audit ORDER BY row_id ASC"
+    };
+    let mut statement = transaction.prepare(query)?;
+    let mut rows = if let Some(sealed_row_id) = sealed_row_id {
+        statement.query(rusqlite::params![sealed_row_id])?
+    } else {
+        statement.query([])?
+    };
+    let mut saw_row = false;
+    let mut broken_at = None;
+    while let Some(row) = rows.next()? {
+        saw_row = true;
+        let row_id: i64 = row.get(0)?;
+        let event = AuditEvent {
+            ts_unix_ms: row.get::<_, i64>(1)? as u64,
+            peer_fingerprint: row.get(2)?,
+            incarnation: row.get(3)?,
+            seq: row.get::<_, i64>(4)? as u64,
+            module: row.get(5)?,
+            tool: row.get(6)?,
+            decision: row.get(7)?,
+            outcome: row.get(8)?,
+            duration_ms: row
+                .get::<_, Option<i64>>(9)?
+                .map(|duration| duration as u64),
+        };
+        let prev_hash: String = row.get(10)?;
+        let row_hash: String = row.get(11)?;
+        let hash_version: i64 = row.get(12)?;
+        if !matches!(hash_version, LEGACY_AUDIT_HASH_VERSION | AUDIT_HASH_VERSION)
+            || prev_hash != expected_prev
+            || row_hash != hash_row(&prev_hash, &event, hash_version)
+        {
+            broken_at = Some(row_id);
+            break;
+        }
+        expected_prev = row_hash;
+    }
+    Ok((saw_row, broken_at))
+}
+
+fn with_audit_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
+where
+    F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+{
+    store.store.with_conn(|conn| {
+        let transaction =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let value = f(&transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    })
+}
+
 fn with_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
@@ -7042,7 +7173,7 @@ mod tests {
         dir
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct StoredAuditRow {
         row_id: i64,
         ts_unix_ms: i64,
@@ -7319,7 +7450,10 @@ mod tests {
         let sequential_rows = stored_audit_rows(&sequential_dir);
         assert_eq!(batch_rows, sequential_rows);
         assert_eq!(batch_rows[1].prev_hash, batch_rows[0].row_hash);
-        assert_eq!(batch_store.verify_audit_chain().unwrap(), None);
+        assert_eq!(
+            batch_store.verify_audit_chain().unwrap(),
+            AuditChainState::Intact
+        );
 
         drop(batch_store);
         drop(sequential_store);
@@ -7348,7 +7482,11 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.audit_len().unwrap(), 5);
-        assert_eq!(store.verify_audit_chain().unwrap(), None, "chain intact");
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::Intact,
+            "chain intact"
+        );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -7389,11 +7527,256 @@ mod tests {
         let store = FedStore::open(&desc).unwrap();
         assert_eq!(
             store.verify_audit_chain().unwrap(),
-            Some(2),
+            AuditChainState::BrokenAt { row_id: 2 },
             "verifier must pinpoint the tampered row"
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn audit_checkpoint_verifies_retained_suffix_and_rejects_corrupt_seal() {
+        let dir = temp_dir("audit-checkpoint-verify");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        for seq in 0..5 {
+            store
+                .append_audit(&AuditEvent {
+                    ts_unix_ms: 1_700_000_000_000 + seq,
+                    peer_fingerprint: "fp".to_string(),
+                    incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+                    seq,
+                    module: "m".to_string(),
+                    tool: "t".to_string(),
+                    decision: "allowed".to_string(),
+                    outcome: None,
+                    duration_ms: None,
+                })
+                .unwrap();
+        }
+        let sealed = stored_audit_rows(&dir)[1].clone();
+        let first_retained = stored_audit_rows(&dir)[2].row_id;
+        store
+            .store
+            .with_conn(|connection| {
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    connection,
+                    TransactionBehavior::Immediate,
+                )?;
+                transaction.execute(
+                    "DELETE FROM fed_audit WHERE row_id <= ?1",
+                    rusqlite::params![sealed.row_id],
+                )?;
+                transaction.execute(
+                    "INSERT INTO fed_audit_checkpoint
+                     (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        sealed.row_id,
+                        sealed.row_hash.as_bytes(),
+                        1_700_000_100_000_i64,
+                        2_i64
+                    ],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        // A seal is the only predecessor available after its prefix is pruned;
+        // corrupting it must fail at the first retained row.
+        store
+            .store
+            .with_conn(|connection| {
+                connection.execute(
+                    "UPDATE fed_audit_checkpoint SET sealed_row_hash = ?1 WHERE id = 1",
+                    rusqlite::params![b"corrupt-seal".as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::BrokenAt {
+                row_id: first_retained
+            }
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_checkpoint_anchors_partial_and_full_prune_appends() {
+        let dir = temp_dir("audit-checkpoint-append");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        for seq in 0..4 {
+            store
+                .append_audit(&AuditEvent {
+                    ts_unix_ms: 1_700_000_000_000 + seq,
+                    peer_fingerprint: "fp".to_string(),
+                    incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+                    seq,
+                    module: "m".to_string(),
+                    tool: "t".to_string(),
+                    decision: "allowed".to_string(),
+                    outcome: None,
+                    duration_ms: None,
+                })
+                .unwrap();
+        }
+
+        let sealed = stored_audit_rows(&dir)[1].clone();
+        store
+            .store
+            .with_conn(|connection| {
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    connection,
+                    TransactionBehavior::Immediate,
+                )?;
+                transaction.execute(
+                    "DELETE FROM fed_audit WHERE row_id <= ?1",
+                    rusqlite::params![sealed.row_id],
+                )?;
+                transaction.execute(
+                    "INSERT INTO fed_audit_checkpoint
+                     (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        sealed.row_id,
+                        sealed.row_hash.as_bytes(),
+                        1_700_000_100_000_i64,
+                        2_i64
+                    ],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .unwrap();
+
+        store
+            .append_audit(&AuditEvent {
+                ts_unix_ms: 1_700_000_000_010,
+                peer_fingerprint: "fp".to_string(),
+                incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+                seq: 4,
+                module: "m".to_string(),
+                tool: "t".to_string(),
+                decision: "allowed".to_string(),
+                outcome: None,
+                duration_ms: None,
+            })
+            .unwrap();
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        let newest = stored_audit_rows(&dir).last().unwrap().clone();
+        store
+            .store
+            .with_conn(|connection| {
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    connection,
+                    TransactionBehavior::Immediate,
+                )?;
+                transaction.execute("DELETE FROM fed_audit", [])?;
+                transaction.execute(
+                    "INSERT OR REPLACE INTO fed_audit_checkpoint
+                     (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        newest.row_id,
+                        newest.row_hash.as_bytes(),
+                        1_700_000_100_001_i64,
+                        5_i64
+                    ],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::CheckpointOnly
+        );
+
+        store
+            .append_audit(&AuditEvent {
+                ts_unix_ms: 1_700_000_000_011,
+                peer_fingerprint: "fp".to_string(),
+                incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+                seq: 5,
+                module: "m".to_string(),
+                tool: "t".to_string(),
+                decision: "allowed".to_string(),
+                outcome: None,
+                duration_ms: None,
+            })
+            .unwrap();
+        let (prev_hash, sealed_hash): (String, Vec<u8>) = store
+            .store
+            .with_conn(|connection| {
+                connection.query_row(
+                    "SELECT audit.prev_hash, checkpoint.sealed_row_hash
+                     FROM fed_audit AS audit
+                     CROSS JOIN fed_audit_checkpoint AS checkpoint
+                     ORDER BY audit.row_id DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(prev_hash.as_bytes(), sealed_hash.as_slice());
+        assert_ne!(prev_hash, GENESIS_HASH);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_chain_reports_empty_without_checkpoint_and_checkpoint_only() {
+        let dir = temp_dir("audit-checkpoint-empty");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Empty);
+
+        let event = AuditEvent {
+            ts_unix_ms: 1,
+            peer_fingerprint: "fp".to_string(),
+            incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+            seq: 1,
+            module: "m".to_string(),
+            tool: "t".to_string(),
+            decision: "allowed".to_string(),
+            outcome: None,
+            duration_ms: None,
+        };
+        store.append_audit(&event).unwrap();
+        let row = stored_audit_rows(&dir).pop().unwrap();
+        store
+            .store
+            .with_conn(|connection| {
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    connection,
+                    TransactionBehavior::Immediate,
+                )?;
+                transaction.execute("DELETE FROM fed_audit", [])?;
+                transaction.execute(
+                    "INSERT INTO fed_audit_checkpoint
+                     (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    rusqlite::params![row.row_id, row.row_hash.as_bytes(), 2_i64, 1_i64],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::CheckpointOnly
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -7421,7 +7804,10 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(store.verify_audit_chain().unwrap(), Some(1));
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::BrokenAt { row_id: 1 }
+        );
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -7477,7 +7863,7 @@ mod tests {
         }
 
         let store = FedStore::open(&desc).unwrap();
-        assert_eq!(store.verify_audit_chain().unwrap(), None);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
