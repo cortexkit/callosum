@@ -150,6 +150,12 @@ const SEND_LOG_COMPACTION_CANDIDATES_QUERY: &str =
       ORDER BY seq ASC
       LIMIT ?5";
 
+const SEND_LOG_RECORDED_BODY_BYTES_QUERY: &str = "SELECT COALESCE(SUM(LENGTH(outcome_body)), 0)
+       FROM send_log INDEXED BY send_log_recorded_body
+      WHERE peer_fp = ?1
+        AND state = 'recorded'
+        AND outcome_body IS NOT NULL";
+
 const SEND_LOG_HAS_RECORDED_FOR_EPOCH_QUERY: &str = "SELECT 1 FROM send_log
       WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2 AND state = 'recorded'
       LIMIT 1";
@@ -562,6 +568,15 @@ const MIGRATIONS: &[Migration] = &[
                   AND outcome_body IS NOT NULL
                   AND settled_ms IS NOT NULL
                   AND peer_ledger_epoch IS NOT NULL;
+        ",
+    },
+    Migration {
+        version: 24,
+        statements: "
+            CREATE INDEX send_log_recorded_body
+                ON send_log (peer_fp)
+                WHERE state = 'recorded'
+                  AND outcome_body IS NOT NULL;
         ",
     },
 ];
@@ -3512,11 +3527,7 @@ impl FedStore {
     ) -> Result<SendLogCapacitySnapshot, StoreError> {
         self.store.with_conn(|conn| {
             let recorded_body_bytes = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(outcome_body)), 0)
-                   FROM send_log
-                  WHERE peer_fp = ?1
-                    AND state = 'recorded'
-                    AND outcome_body IS NOT NULL",
+                SEND_LOG_RECORDED_BODY_BYTES_QUERY,
                 rusqlite::params![peer_fp],
                 |row| nonnegative_i64(row.get(0)?, "send-log recorded body bytes"),
             )?;
@@ -7462,6 +7473,115 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn send_log_capacity_snapshot_uses_recorded_body_index() {
+        let dir = temp_dir("send-log-capacity-plan");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let plans = store
+            .store
+            .with_conn(|conn| {
+                let explain = format!("EXPLAIN QUERY PLAN {SEND_LOG_RECORDED_BODY_BYTES_QUERY}");
+                let mut statement = conn.prepare(&explain)?;
+                let plans = statement
+                    .query_map(rusqlite::params!["peer-plan"], |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(plans)
+            })
+            .unwrap();
+
+        assert!(
+            plans.iter().any(|plan| {
+                plan.contains("SEARCH send_log USING INDEX send_log_recorded_body")
+            }),
+            "capacity reconstruction must seek the recorded-body partial index: {plans:?}"
+        );
+        assert!(
+            plans
+                .iter()
+                .all(|plan| !plan.contains("send_log_unsettled") && !plan.contains("SCAN send_log")),
+            "capacity reconstruction must not scan lifetime recorded history: {plans:?}"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn send_log_capacity_snapshot_sums_only_present_recorded_bodies() {
+        let dir = temp_dir("send-log-capacity-value");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effects = std::array::from_fn::<_, 7, _>(|index| EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: index as u64 + 1,
+        });
+        for effect in &effects[..6] {
+            store
+                .send_log_intent(
+                    "peer-capacity",
+                    "peer-incarnation",
+                    "peer-epoch",
+                    effect,
+                    "remote",
+                    "mutate",
+                )
+                .unwrap();
+        }
+        store
+            .send_log_intent(
+                "other-peer",
+                "peer-incarnation",
+                "peer-epoch",
+                &effects[6],
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        store
+            .send_log_settle(&effects[0], "response", b"abc")
+            .unwrap();
+        store
+            .send_log_settle(&effects[1], "response", b"12345")
+            .unwrap();
+        store
+            .send_log_settle(&effects[2], "response", b"compacted")
+            .unwrap();
+        store
+            .send_log_settle(&effects[3], "response", b"also-compacted")
+            .unwrap();
+        store.seed_legacy_sent(&effects[5]).unwrap();
+        store
+            .send_log_settle(&effects[6], "response", b"other-peer-body")
+            .unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE send_log
+                     SET outcome_body = NULL, body_compacted = 1
+                     WHERE incarnation = ?1 AND seq IN (?2, ?3)",
+                    rusqlite::params![
+                        effects[2].incarnation,
+                        effects[2].seq as i64,
+                        effects[3].seq as i64
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let snapshot = store.send_log_capacity_snapshot("peer-capacity").unwrap();
+        assert_eq!(snapshot.recorded_body_bytes, 8);
+        assert_eq!(
+            snapshot.unsettled_effects,
+            vec![effects[4].clone(), effects[5].clone()]
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
