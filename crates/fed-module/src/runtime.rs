@@ -14488,7 +14488,6 @@ mod tests {
             .unwrap();
         let (barrier_tx, barrier_rx) = oneshot::channel();
         let barrier_opener = tokio::spawn(async move {
-            let _event_tx = event_tx;
             let answer = status_rx
                 .await
                 .expect("matching recovery result must reach its pending query");
@@ -14501,6 +14500,9 @@ mod tests {
             ));
             barrier_tx.send(()).unwrap();
         });
+        // The sender must outlive the barrier wait: dropping it inside the
+        // opener races the closed event channel against barrier.done in the
+        // unbiased select, letting the wait observe a spurious shutdown close.
         let catalog_rx = session.shared.catalog_tx.subscribe();
 
         let reason = session
