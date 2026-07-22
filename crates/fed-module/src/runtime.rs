@@ -3744,6 +3744,12 @@ struct TestStageWait {
     release: oneshot::Receiver<()>,
 }
 
+#[cfg(test)]
+struct TestRelayGrantAttempt {
+    entered: oneshot::Sender<()>,
+    result: oneshot::Receiver<Option<RawConnection>>,
+}
+
 #[derive(Clone)]
 struct PeerLinkHandle {
     state: Arc<StdMutex<PeerLinkState>>,
@@ -7214,6 +7220,8 @@ struct ConnectionManager {
     before_hello: StdMutex<Option<TestStageWait>>,
     #[cfg(test)]
     before_recovery: StdMutex<Option<TestStageWait>>,
+    #[cfg(test)]
+    relay_grant_attempt: StdMutex<Option<TestRelayGrantAttempt>>,
 }
 
 fn link_has_live_session_without_manager_owner(
@@ -7245,6 +7253,8 @@ impl ConnectionManager {
             before_hello: StdMutex::new(None),
             #[cfg(test)]
             before_recovery: StdMutex::new(None),
+            #[cfg(test)]
+            relay_grant_attempt: StdMutex::new(None),
         }
     }
 
@@ -7294,6 +7304,30 @@ impl ConnectionManager {
             let _ = wait.entered.send(());
             let _ = wait.release.await;
         }
+    }
+
+    #[cfg(test)]
+    fn set_relay_grant_attempt(
+        &self,
+        entered: oneshot::Sender<()>,
+        result: oneshot::Receiver<Option<RawConnection>>,
+    ) {
+        *self
+            .relay_grant_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestRelayGrantAttempt { entered, result });
+    }
+
+    #[cfg(test)]
+    async fn take_test_relay_grant_attempt(&self) -> Option<Option<RawConnection>> {
+        let attempt = self
+            .relay_grant_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        let _ = attempt.entered.send(());
+        Some(attempt.result.await.unwrap_or(None))
     }
 
     async fn run(mut self) {
@@ -8061,6 +8095,10 @@ impl ConnectionManager {
         local_attempt_id: Option<String>,
         source: CandidateSource,
     ) -> Option<RawConnection> {
+        #[cfg(test)]
+        if let Some(result) = self.take_test_relay_grant_attempt().await {
+            return result;
+        }
         Self::relay_ticket_to_raw(
             &self.runtime.shared.keypair,
             self.peer().public_key,
@@ -8679,21 +8717,47 @@ impl ConnectionManager {
                 if !self.runtime.admission.new_session_allowed() {
                     return;
                 }
+                if dormant
+                    .as_ref()
+                    .is_some_and(|state| Instant::now() >= state.deadline)
+                {
+                    let _ = dormant.take();
+                    self.partition_dormant("dormant reconnect grace elapsed")
+                        .await;
+                    return;
+                }
                 if let Some(dormant_state) = dormant.take() {
-                    match self
-                        .relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
-                        .await
-                    {
-                        Some(raw) => {
-                            match self.prepare_and_promote_dormant(dormant_state, raw).await {
-                                DormantTransition::Promoted(session) => {
-                                    self.install_active_session(active, session)
+                    let deadline_wait = dormant_state
+                        .deadline
+                        .saturating_duration_since(Instant::now());
+                    let shutdown = self.runtime.shared.shutdown.clone();
+                    // The control arm has already won run_dormant_turn's select,
+                    // so carry the hard grace deadline into relay redemption.
+                    tokio::select! {
+                        raw = self.relay_grant_to_raw(
+                            *ticket,
+                            None,
+                            CandidateSource::LiveOffer,
+                        ) => {
+                            match raw {
+                                Some(raw) => {
+                                    match self.prepare_and_promote_dormant(dormant_state, raw).await {
+                                        DormantTransition::Promoted(session) => {
+                                            self.install_active_session(active, session)
+                                        }
+                                        DormantTransition::Remain(state) => *dormant = Some(state),
+                                        DormantTransition::Cleared | DormantTransition::Shutdown => {}
+                                    }
                                 }
-                                DormantTransition::Remain(state) => *dormant = Some(state),
-                                DormantTransition::Cleared | DormantTransition::Shutdown => {}
+                                None => *dormant = Some(dormant_state),
                             }
                         }
-                        None => *dormant = Some(dormant_state),
+                        () = sleep(deadline_wait) => {
+                            self.partition_dormant("dormant reconnect grace elapsed").await;
+                        }
+                        () = shutdown.cancelled() => {
+                            self.link.teardown_reachable_close().await;
+                        }
                     }
                     return;
                 }
@@ -16161,6 +16225,255 @@ mod tests {
             }
             harness.cleanup();
         }
+    }
+
+    fn dormant_relay_test_manager(
+        label: &str,
+    ) -> (PathBuf, Arc<Shared>, ConnectionManager, DeviceKeypair) {
+        let (root, shared) = catalog_test_shared(label, Vec::new());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let peer = Arc::new(peer_for_tombstone_test(peer_key.public()));
+        let admission = PeerAdmission::new_for_peer(
+            Arc::clone(&shared.health),
+            peer.name.clone(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let manager = ConnectionManager::new(PeerRuntime {
+            shared: Arc::clone(&shared),
+            peer,
+            origin: PeerOrigin::StaticProfile,
+            admission,
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        });
+        (root, shared, manager, peer_key)
+    }
+
+    fn dormant_relay_state(manager: &ConnectionManager, deadline: Instant) -> DormantPeerState {
+        manager
+            .runtime
+            .shared
+            .health
+            .set_dormant(&manager.peer().name, deadline);
+        DormantPeerState {
+            since: Instant::now(),
+            deadline,
+            negotiated: negotiated_for_incarnation(INC_B),
+            demand_gate: manager.link.enter_dormant(deadline, 1),
+        }
+    }
+
+    fn dormant_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
+        RelayGrantTicket {
+            account_id: "test-account".to_string(),
+            relay_base_url: "ws://127.0.0.1:1".to_string(),
+            allow_insecure_relay: true,
+            grant: fed_core::rdv::RelayGrant {
+                server_seq: DecimalString::from(1),
+                pipe_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
+                relay_url: "ws://127.0.0.1:1/v1/pipe/01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
+                pipe_token: "test-token".to_string(),
+                side: fed_core::rdv::PipeSide::B,
+                peer: peer.to_hex(),
+                issued_at_ms: DecimalString::from(1),
+                expires_at_ms: DecimalString::from(60_001),
+            },
+        }
+    }
+
+    fn peer_link_is(link: &PeerLink, expected: &str) -> bool {
+        matches!(
+            (
+                &*link
+                    .session
+                    .state
+                    .lock()
+                    .expect("peer link session slot poisoned"),
+                expected
+            ),
+            (PeerLinkState::Down, "down")
+                | (PeerLinkState::Dormant(_), "dormant")
+                | (PeerLinkState::Active(_), "active")
+        )
+    }
+
+    async fn relay_target_raw_connection(
+        manager: &ConnectionManager,
+        peer_key: DeviceKeypair,
+    ) -> (RawConnection, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let local_key = Arc::clone(&manager.runtime.shared.keypair);
+        let local_public = local_key.public();
+        let peer_public = peer_key.public();
+        let peer_params = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
+        let peer_task = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut noise = initiate(&mut stream, &peer_key, local_public)
+                .await
+                .unwrap();
+            let negotiated = exchange_hello(&mut stream, &mut noise, &peer_params)
+                .await
+                .unwrap();
+            let session = close_task_from_driver(Box::new(stream), noise, negotiated, peer_params);
+            let _ = session.await;
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let noise = respond(&mut stream, &local_key, &[peer_public])
+            .await
+            .unwrap();
+        (
+            RawConnection {
+                stream: Box::new(stream),
+                noise,
+                local_attempt_id: None,
+                source: CandidateSource::LiveOffer,
+                carrier: CarrierKind::RelayWs,
+            },
+            peer_task,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dormant_relay_grant_cannot_overrun_the_grace_deadline() {
+        let (root, shared, mut manager, peer_key) =
+            dormant_relay_test_manager("dormant-relay-deadline");
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let dormant = dormant_relay_state(&manager, deadline);
+        let retained_link = Arc::clone(&manager.link);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        manager.set_relay_grant_attempt(entered_tx, result_rx);
+        let ticket = dormant_relay_ticket(peer_key.public());
+        let transition = tokio::spawn(async move {
+            manager
+                .apply_control_to_dormant(PeerControl::RelayGrant(Box::new(ticket)), dormant)
+                .await
+        });
+
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("dormant relay attempt did not start")
+            .unwrap();
+        let transition = timeout(Duration::from_secs(2), transition)
+            .await
+            .expect("unredeemed relay grant overran the dormant deadline")
+            .unwrap();
+        assert!(matches!(transition, DormantTransition::Cleared));
+        assert!(
+            result_tx.send(None).is_err(),
+            "relay attempt was not cancelled"
+        );
+        assert!(peer_link_is(&retained_link, "down"));
+        assert_eq!(
+            shared.health.snapshot()["peers"]["tombstone-test-peer"]["tunnel"],
+            "closed:dormant_grace_elapsed"
+        );
+
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn expired_dormant_relay_grant_partitions_before_dialing() {
+        let (root, shared, mut manager, peer_key) =
+            dormant_relay_test_manager("expired-dormant-relay-grant");
+        let deadline = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let dormant = dormant_relay_state(&manager, deadline);
+        let (entered_tx, mut entered_rx) = oneshot::channel();
+        let (_result_tx, result_rx) = oneshot::channel();
+        manager.set_relay_grant_attempt(entered_tx, result_rx);
+
+        let transition = timeout(
+            Duration::from_secs(1),
+            manager.apply_control_to_dormant(
+                PeerControl::RelayGrant(Box::new(dormant_relay_ticket(peer_key.public()))),
+                dormant,
+            ),
+        )
+        .await
+        .expect("expired dormant relay grant did not partition promptly");
+        assert!(matches!(transition, DormantTransition::Cleared));
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "expired grant started a dial"
+        );
+        assert!(peer_link_is(&manager.link, "down"));
+
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_dormant_relay_grant_within_grace_restores_dormant() {
+        let (root, shared, mut manager, peer_key) =
+            dormant_relay_test_manager("failed-dormant-relay-grant");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let dormant = dormant_relay_state(&manager, deadline);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        manager.set_relay_grant_attempt(entered_tx, result_rx);
+        assert!(result_tx.send(None).is_ok());
+
+        let transition = manager
+            .apply_control_to_dormant(
+                PeerControl::RelayGrant(Box::new(dormant_relay_ticket(peer_key.public()))),
+                dormant,
+            )
+            .await;
+        entered_rx.await.unwrap();
+        let DormantTransition::Remain(restored) = transition else {
+            panic!("in-grace relay failure did not restore dormant state");
+        };
+        assert_eq!(restored.deadline, deadline);
+        assert!(peer_link_is(&manager.link, "dormant"));
+
+        manager.partition_dormant("test cleanup").await;
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dormant_relay_grant_within_grace_still_promotes() {
+        let (root, shared, mut manager, peer_key) =
+            dormant_relay_test_manager("successful-dormant-relay-grant");
+        let peer_public = peer_key.public();
+        let (raw, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let dormant = dormant_relay_state(&manager, deadline);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        manager.set_relay_grant_attempt(entered_tx, result_rx);
+        assert!(result_tx.send(Some(raw)).is_ok());
+
+        let transition = timeout(
+            Duration::from_secs(2),
+            manager.apply_control_to_dormant(
+                PeerControl::RelayGrant(Box::new(dormant_relay_ticket(peer_public))),
+                dormant,
+            ),
+        )
+        .await
+        .expect("in-grace dormant relay reconnect did not finish");
+        entered_rx.await.unwrap();
+        let DormantTransition::Promoted(active) = transition else {
+            panic!("in-grace dormant relay reconnect did not promote");
+        };
+        assert!(peer_link_is(&manager.link, "active"));
+        assert_eq!(manager.link.session.install_count(), 1);
+
+        active.task.abort();
+        let _ = active.task.await;
+        manager.link.teardown_reachable_close().await;
+        peer_task.abort();
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
