@@ -334,7 +334,7 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 - Per-call `corr` on that route is allocated locally; the (effect ↔ route corr) mapping is serving-side state, never on the wire.
 - `deadline_ms` ∈ [1, 3 600 000] (1 h max — an unbounded deadline pins serving-side state; violation of the range is a §5.0 header-schema violation). It is enforced serving-side from receipt.
 - **Terminal-winner rule (normative, race-free):** per effect, the serving fed-module processes settlement events on one serialized path (monotonic clock); the FIRST of {loopback terminal frame arrives, deadline expires, cancel-abort, partition/shutdown} wins and produces the single terminal `call_frame`. Everything after the winner — including a loopback terminal that arrives one tick after a `fed_deadline` was emitted — is dropped for that effect (plus a loopback CANCEL for the abandoned corr when the winner was not the module's own terminal). Two implementations observing the same event order MUST emit the same terminal.
-- Audit (design §5.6): every inbound call appends a local audit record — timestamp, peer fingerprint, effect, module, tool name, decision (`allowed` | refusal code), terminal outcome code, duration — hash-chained (each row carries the previous row's hash) in the fed-module's managed store. Arguments and result bodies are never recorded (I3/I4).
+- Audit (design §5.6): every inbound call appends a local audit record — timestamp, peer fingerprint, effect, module, tool name, decision (`allowed` | refusal code), terminal outcome code, duration — hash-chained (each row carries the previous row's hash) in the fed-module's managed store. Arguments and result bodies are never recorded (I3/I4). Retention (r6.2): the audit log is bounded, not append-forever — rows older than `audit_retention_ms` (and, under storage pressure, beyond `audit_max_rows`) are pruned oldest-first in bounded batches; each prune atomically advances a checkpoint seal (the pruned prefix's terminal row id + hash) that becomes the chain's verification root, so tampering with any RETAINED row remains detectable. The seal itself is only as trustworthy as the local store (an attacker with store write access can re-seal — the audit log is local evidence, not a remote-attestation surface). Pruning is fail-open: it never blocks or fails an append, a call, or an admission.
 
 ### 8.5 call_frame
 
@@ -577,6 +577,8 @@ Top-level fields:
 |---|---|---|---|
 | `device_key_path` | string | required | JSON key file `{private_key_hex, public_key_hex}`; MUST be mode `0600` and the private key never leaves it |
 | `listen_addr` | string | absent | omit on a dial-only node |
+| `audit_retention_ms` | integer | `2592000000` (30 d) | minimum `3600000` (1 h); age window for local serving-audit rows — older rows are pruned in bounded batches behind a chain checkpoint that keeps the retained audit log tamper-verifiable |
+| `audit_max_rows` | integer | `500000` | minimum `1000`; local serving-audit row target — a storage-safety backstop allowed to prune rows still inside the age window under pressure |
 | `peers` | array<peer> | `[]` | zero or more pinned peers |
 
 Per-peer fields:
@@ -587,7 +589,7 @@ Per-peer fields:
 | `public_key_hex` | string | required | 64 hex chars, decodes to 32 bytes, MUST identify a non-small-order X25519 public key |
 | `address` | string | absent | omit if that peer dials us |
 | `expose` | array<object> | `[]` | each entry is `{module, tool}` or `{module, operation}`; exactly ONE axis per entry; duplicate `(module, axis, name)` entries are invalid; absent/empty = deny-all |
-| `verified` | bool | `false` when absent | **Compatibility exception:** if `expose` is non-empty and `verified` is absent, loaders MUST treat the peer as `verified: true` and WARN so hand-written phase-1/phase-2 profiles remain routable until the field is written explicitly |
+| `verified` | bool | `false` when absent | **Fail-loud rule (r6.2, supersedes the phase-2 compatibility exception):** a peer with a non-empty `expose` list and no explicit `verified` field is a LOAD ERROR (the exposure would be dead weight at best and a silent trust promotion at worst); loaders MUST reject the profile, never default the field in either direction |
 | `bind_identity` | object | required | `project_root`, `harness`, and `session` are all required, non-empty strings; stamped onto every call that peer makes here (§8.4) |
 | `max_body_bytes` | integer | `16777216` | range `[4096, 4294967295]` |
 | `max_in_flight` | integer | `64` | range `[1, 4096]` |
