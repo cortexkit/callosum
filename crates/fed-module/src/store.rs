@@ -659,6 +659,24 @@ pub enum AuditChainState {
     Empty,
 }
 
+/// Outcome of one bounded retention-prune batch against `fed_audit`.
+///
+/// Retention prunes the oldest audit rows in bounded batches; the checkpoint
+/// seals the pruned prefix so the chain stays verifiable. Each batch runs in a
+/// single immediate transaction that co-commits the row deletion with the
+/// checkpoint advance, so a crash leaves either both effects or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditPruneOutcome {
+    /// Rows removed by this batch (never more than `batch_rows`).
+    pub deleted_rows: u64,
+    /// The `row_id` the checkpoint was sealed to (the batch boundary row), or
+    /// `None` when the batch was a no-op that did not touch the checkpoint.
+    pub sealed_row_id: Option<i64>,
+    /// True when no rows remain at or below the logical prune target after this
+    /// batch — the caller can stop draining this target until it recomputes.
+    pub target_exhausted: bool,
+}
+
 /// Row for a device-join event received by the control session and stored for
 /// later CLI or daemon acknowledgement handling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3413,6 +3431,267 @@ impl FedStore {
         })
     }
 
+    /// Run ONE bounded retention-prune batch against `fed_audit`.
+    ///
+    /// Retention prunes the oldest audit rows in bounded batches; the
+    /// checkpoint seals the pruned prefix so the retained suffix stays a
+    /// verifiable hash chain. This is the store-level primitive the retention
+    /// worker calls; it is fail-open by construction (a plain store method
+    /// returning `Result`, never joined to a ledger or append transaction).
+    ///
+    /// One immediate transaction computes two *logical* prune targets, combines
+    /// them, then deletes only the oldest `batch_rows` rows at or below that
+    /// target — never the whole target in one `DELETE`:
+    ///
+    /// - `K_age` (age target): the greatest existing row strictly below the
+    ///   earliest within-window row (`ts_unix_ms >= cutoff`). A within-window
+    ///   row is never age-eligible; over-retaining an older-`ts` row that lands
+    ///   after a within-window row by position is safe.
+    /// - `K_cap` (size target): when the table exceeds `max_rows`, the oldest
+    ///   existing row such that pruning `<= K_cap` would leave `low_water` rows.
+    ///   Under cap pressure this MAY prune rows still inside the age window —
+    ///   bounding disk wins over holding the full window.
+    /// - `K_target = max(K_age, K_cap)` (NULL-tolerant: a mixed NULL/non-NULL
+    ///   pair selects the non-NULL; both NULL is a no-op).
+    /// - `K_batch` = the greatest existing `row_id` among the oldest `batch_rows`
+    ///   rows with `row_id <= K_target`. The `DELETE` is bounded to `<=
+    ///   batch_rows` by construction.
+    ///
+    /// The boundary row's `row_hash` is read BEFORE the delete (the boundary
+    /// row itself is removed), then the delete and the checkpoint UPSERT
+    /// co-commit. A stale/duplicate batch whose boundary is not strictly past
+    /// the current seal is a no-op (monotonic-seal guard). Zero rows deleted
+    /// skips the UPSERT entirely.
+    pub fn fed_audit_prune_batch(
+        &self,
+        cutoff_unix_ms: i64,
+        max_rows: u64,
+        low_water: u64,
+        batch_rows: u64,
+    ) -> Result<AuditPruneOutcome, StoreError> {
+        // A zero batch size cannot make progress and would loop forever in a
+        // self-rescheduling worker, so reject it loudly rather than no-op.
+        // debug_assert catches it in tests; the Err guards release builds.
+        debug_assert!(
+            batch_rows > 0,
+            "fed_audit_prune_batch: batch_rows must be > 0"
+        );
+        if batch_rows == 0 {
+            return Err(StoreError::Backend(
+                "fed_audit_prune_batch: batch_rows must be > 0".to_string(),
+            ));
+        }
+        let batch_rows_i64 = decimal_sql_value(batch_rows, "batch_rows")?;
+        let max_rows_i64 = decimal_sql_value(max_rows, "max_rows")?;
+        let low_water_i64 = decimal_sql_value(low_water, "low_water")?;
+
+        with_audit_write_transaction(self, |transaction| {
+            // --- K_age: greatest existing row strictly below the earliest
+            // within-window row. The COALESCE shape covers every case:
+            //   empty table            -> no row -> None
+            //   all within window      -> min_in = first row -> row_id < first empty -> None
+            //   none within window     -> min_in NULL -> row_id < MAX+1 -> newest row
+            //   gap before min_in      -> DESC LIMIT 1 picks the greatest existing
+            //                            row below the gap, never the hole.
+            let k_age: Option<i64> = transaction
+                .query_row(
+                    "WITH w AS (SELECT MIN(row_id) AS min_in
+                                   FROM fed_audit
+                                  WHERE ts_unix_ms >= ?1)
+                     SELECT row_id
+                       FROM fed_audit
+                      WHERE row_id < COALESCE((SELECT min_in FROM w),
+                                              (SELECT MAX(row_id) FROM fed_audit) + 1)
+                      ORDER BY row_id DESC
+                      LIMIT 1",
+                    rusqlite::params![cutoff_unix_ms],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            // --- K_cap: when the table exceeds max_rows, the oldest existing
+            // row such that pruning <= K_cap leaves low_water rows. The OFFSET
+            // is (count - low_water - 1), which is >= 0 only when count >
+            // low_water; when the table is at/below low_water there is no cap
+            // target. COUNT is read inside this same transaction.
+            let count: i64 =
+                transaction.query_row("SELECT COUNT(*) FROM fed_audit", [], |row| row.get(0))?;
+            let k_cap: Option<i64> = if count > max_rows_i64 && count > low_water_i64 {
+                let offset = count - low_water_i64 - 1;
+                transaction
+                    .query_row(
+                        "SELECT row_id FROM fed_audit
+                          ORDER BY row_id ASC
+                          LIMIT 1 OFFSET ?1",
+                        rusqlite::params![offset],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+
+            // --- K_target = NULL-tolerant max. Both NULL -> no work, without
+            // touching the checkpoint.
+            let Some(k_target) = null_tolerant_max(k_age, k_cap) else {
+                return Ok(AuditPruneOutcome {
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    target_exhausted: true,
+                });
+            };
+
+            // --- K_batch: greatest existing row_id among the oldest batch_rows
+            // rows with row_id <= K_target. NULL means no eligible rows remain
+            // (e.g. a stale target under a concurrent/duplicate pruner) -> no-op.
+            // Termination is exhaustion of existing rows <= K_target, NOT literal
+            // equality with K_target, so a vanished target row is handled safely.
+            let k_batch: Option<i64> = transaction
+                .query_row(
+                    "SELECT MAX(row_id) FROM (
+                        SELECT row_id FROM fed_audit
+                         WHERE row_id <= ?1
+                         ORDER BY row_id ASC
+                         LIMIT ?2
+                     )",
+                    rusqlite::params![k_target, batch_rows_i64],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(k_batch) = k_batch else {
+                return Ok(AuditPruneOutcome {
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    target_exhausted: true,
+                });
+            };
+
+            // --- Monotonic-seal guard: a checkpoint already sealed at or past
+            // this batch's boundary means this is a stale duplicate (a racing
+            // pruner already advanced the seal). No-op without deleting.
+            let current_seal: Option<i64> = transaction
+                .query_row(
+                    "SELECT sealed_row_id FROM fed_audit_checkpoint WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current_seal.is_some_and(|sealed| sealed >= k_batch) {
+                return Ok(AuditPruneOutcome {
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    target_exhausted: true,
+                });
+            }
+
+            // --- Read the boundary row's hash BEFORE the delete: the boundary
+            // row itself is deleted, so its hash must be captured now to seal
+            // the checkpoint. K_batch is a real existing row by construction.
+            let k_batch_hash: String = transaction.query_row(
+                "SELECT row_hash FROM fed_audit WHERE row_id = ?1",
+                rusqlite::params![k_batch],
+                |row| row.get(0),
+            )?;
+
+            // --- Bounded delete: <= batch_rows rows by construction.
+            let deleted = transaction.execute(
+                "DELETE FROM fed_audit WHERE row_id <= ?1",
+                rusqlite::params![k_batch],
+            )? as u64;
+
+            // Skip the checkpoint UPSERT entirely when nothing was deleted (a
+            // guard: advancing the seal without a real boundary row would
+            // anchor the chain to a non-existent predecessor).
+            if deleted == 0 {
+                return Ok(AuditPruneOutcome {
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    target_exhausted: true,
+                });
+            }
+
+            // Crash-atomicity fault hook: arming this point between the DELETE
+            // and the UPSERT makes the transaction fail, so rollback leaves the
+            // rows and checkpoint exactly as before — the co-commit invariant.
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self
+                .fault_hooks
+                .fail(FaultPoint::BeforeAuditPruneCheckpointUpsert)
+            {
+                return Err(fault_error(FaultPoint::BeforeAuditPruneCheckpointUpsert));
+            }
+
+            // --- Checkpoint UPSERT (co-commit with the delete). Read the prior
+            // pruned_rows in this same transaction so the cumulative count
+            // advances atomically with the seal (0 when no prior checkpoint).
+            let prior_pruned: i64 = transaction.query_row(
+                "SELECT COALESCE((SELECT pruned_rows FROM fed_audit_checkpoint WHERE id = 1), 0)",
+                [],
+                |row| row.get(0),
+            )?;
+            let new_pruned = prior_pruned.checked_add(deleted as i64).ok_or_else(|| {
+                rusqlite::Error::ToSqlConversionFailure(
+                    "pruned_rows cumulative count overflow".into(),
+                )
+            })?;
+            transaction.execute(
+                "INSERT INTO fed_audit_checkpoint
+                    (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    sealed_row_id = excluded.sealed_row_id,
+                    sealed_row_hash = excluded.sealed_row_hash,
+                    sealed_at_unix_ms = excluded.sealed_at_unix_ms,
+                    pruned_rows = excluded.pruned_rows",
+                rusqlite::params![
+                    k_batch,
+                    k_batch_hash.as_bytes(),
+                    now_unix_ms() as i64,
+                    new_pruned,
+                ],
+            )?;
+
+            // --- target_exhausted: no rows remain at or below K_target after
+            // this batch (computed post-delete in the same transaction).
+            let remaining: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM fed_audit WHERE row_id <= ?1",
+                rusqlite::params![k_target],
+                |row| row.get(0),
+            )?;
+            Ok(AuditPruneOutcome {
+                deleted_rows: deleted,
+                sealed_row_id: Some(k_batch),
+                target_exhausted: remaining == 0,
+            })
+        })
+    }
+
+    /// Cheap indexed existence check: does any existing row sit older-by-position
+    /// than the age boundary (i.e. is there still an age-eligible prefix to
+    /// drain)? This is the self-reschedule predicate a retention worker uses to
+    /// decide whether to keep draining the age target between poll intervals.
+    /// Reuses the `K_age` query shape with `LIMIT 1`.
+    pub fn fed_audit_age_prefix_remains(&self, cutoff_unix_ms: i64) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "WITH w AS (SELECT MIN(row_id) AS min_in
+                                   FROM fed_audit
+                                  WHERE ts_unix_ms >= ?1)
+                     SELECT 1
+                       FROM fed_audit
+                      WHERE row_id < COALESCE((SELECT min_in FROM w),
+                                              (SELECT MAX(row_id) FROM fed_audit) + 1)
+                      LIMIT 1",
+                    rusqlite::params![cutoff_unix_ms],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
+    }
+
     /// Insert the durable origin intent before the first network write.
     ///
     /// The peer identity facts come from the live negotiated session and share
@@ -5852,6 +6131,17 @@ fn audit_predecessor_hash(transaction: &rusqlite::Transaction<'_>) -> rusqlite::
     Ok(checkpoint_hash.unwrap_or_else(|| GENESIS_HASH.to_string()))
 }
 
+/// NULL-tolerant logical max for the prune targets: a mixed NULL/non-NULL
+/// pair selects the non-NULL value (never becomes NULL); both NULL -> None.
+/// This is `max(K_age, K_cap)` where either target may be absent.
+fn null_tolerant_max(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 fn verify_audit_rows(
     transaction: &rusqlite::Transaction<'_>,
     sealed_row_id: Option<i64>,
@@ -7022,6 +7312,7 @@ pub enum FaultPoint {
     AfterLedgerAbandonRowsBeforeCounter,
     BeforeLedgerCommit,
     BeforeAuditBatchCommit,
+    BeforeAuditPruneCheckpointUpsert,
     RdvAppendTombstone,
     AfterRdvTombstoneBeforeSummary,
     RdvApplyAuthoritativeSnapshot,
@@ -13068,5 +13359,487 @@ mod tests {
         );
         drop(legacy);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- T3 Slice 2: bounded-batch prune engine ----
+
+    /// Sentinel for "no cap pressure" in tests: large enough that COUNT never
+    /// exceeds it, while fitting in the i64 SQL bound.
+    const NO_CAP: u64 = i64::MAX as u64;
+
+    fn audit_checkpoint(dir: &std::path::Path) -> Option<(i64, String, i64)> {
+        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        conn.query_row(
+            "SELECT sealed_row_id, sealed_row_hash, pruned_rows
+               FROM fed_audit_checkpoint WHERE id = 1",
+            [],
+            |row| {
+                let hash = audit_checkpoint_hash(row, 1).unwrap();
+                Ok((row.get::<_, i64>(0)?, hash, row.get::<_, i64>(2)?))
+            },
+        )
+        .optional()
+        .unwrap()
+    }
+
+    fn append_audit_rows(store: &FedStore, count: usize, base_ts: u64) {
+        for i in 0..count as u64 {
+            store
+                .append_audit(&AuditEvent {
+                    ts_unix_ms: base_ts + i,
+                    peer_fingerprint: "fp".to_string(),
+                    incarnation: "inc".to_string(),
+                    seq: i,
+                    module: "m".to_string(),
+                    tool: "t".to_string(),
+                    decision: "allowed".to_string(),
+                    outcome: None,
+                    duration_ms: None,
+                })
+                .unwrap();
+        }
+    }
+
+    /// T2 (bounded batch): 5×batch_rows age-eligible rows -> each call deletes
+    /// exactly batch_rows, the seal advances monotonically, the chain is Intact
+    /// after every batch, and target_exhausted flips true only on the last.
+    /// Mutation anchor: a `DELETE WHERE row_id <= K_target` (the unbounded bug)
+    /// would delete everything on the first call.
+    #[test]
+    fn audit_prune_batch_is_bounded_and_advances_the_seal() {
+        let dir = temp_dir("audit-prune-bounded");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        const BATCH: u64 = 4;
+        const MULT: usize = 5;
+        append_audit_rows(&store, BATCH as usize * MULT, 1_000);
+
+        let mut last_seal: Option<i64> = None;
+        let mut batches = 0u64;
+        loop {
+            let outcome = store
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH)
+                .unwrap();
+            if outcome.deleted_rows == 0 {
+                assert!(outcome.target_exhausted, "a no-op must report exhaustion");
+                break;
+            }
+            batches += 1;
+            assert_eq!(
+                outcome.deleted_rows, BATCH,
+                "every draining batch must delete exactly batch_rows"
+            );
+            let sealed = outcome.sealed_row_id.expect("draining batch seals");
+            assert!(
+                last_seal.is_none_or(|prev| sealed > prev),
+                "seal must advance monotonically"
+            );
+            last_seal = Some(sealed);
+            // While retained rows remain the chain is Intact; the final batch
+            // that empties the table leaves only the seal (CheckpointOnly).
+            let state = store.verify_audit_chain().unwrap();
+            assert!(
+                state == AuditChainState::Intact || state == AuditChainState::CheckpointOnly,
+                "chain must stay verifiable after every batch (got {state:?})"
+            );
+            if batches == MULT as u64 {
+                assert!(
+                    outcome.target_exhausted,
+                    "the final draining batch must report target exhaustion"
+                );
+            } else {
+                assert!(
+                    !outcome.target_exhausted,
+                    "an intermediate batch must not report exhaustion"
+                );
+            }
+        }
+        assert_eq!(batches, MULT as u64, "all age-eligible rows drained");
+        assert_eq!(store.audit_len().unwrap(), 0);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::CheckpointOnly,
+            "a full prune leaves only the seal"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// T3 (crash-atomicity): arm the fault between DELETE and UPSERT -> the
+    /// transaction rolls back, so all rows stay intact, the checkpoint is
+    /// unchanged, and the chain is still Intact.
+    /// Mutation anchor: moving the UPSERT out of the transaction would orphan
+    /// the delete (rows gone, seal stale) -> BrokenAt.
+    #[test]
+    fn audit_prune_batch_crash_between_delete_and_upsert_rolls_back() {
+        let dir = temp_dir("audit-prune-crash");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 6, 1_000);
+        assert!(audit_checkpoint(&dir).is_none(), "no checkpoint yet");
+
+        store
+            .fault_hooks
+            .arm(FaultPoint::BeforeAuditPruneCheckpointUpsert);
+        let result = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2);
+        assert!(result.is_err(), "the faulted batch must fail");
+
+        assert_eq!(
+            store.audit_len().unwrap(),
+            6,
+            "rollback must leave all rows intact"
+        );
+        assert!(
+            audit_checkpoint(&dir).is_none(),
+            "rollback must leave no checkpoint"
+        );
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::Intact,
+            "rollback must leave the chain verifiable from genesis"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// T6 (out-of-order ts): a later row_id with an OLDER ts, and an earlier
+    /// row_id inside the retention window. Age pruning must never delete the
+    /// within-window row; it over-retains the newer-positioned older-ts row.
+    /// Mutation anchor: r1's `max(row_id where ts<cutoff)` rule would delete
+    /// the within-window row.
+    #[test]
+    fn audit_prune_age_never_deletes_a_within_window_row() {
+        let dir = temp_dir("audit-prune-out-of-order-ts");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        // row_id 1: ts=500 (older ts, later position is NOT this one).
+        // row_id 2: ts=2000 (within window — must survive age pruning).
+        // row_id 3: ts=100  (older ts, later position — over-retained).
+        store.append_audit(&audit_event(1, 500)).unwrap();
+        store.append_audit(&audit_event(2, 2_000)).unwrap();
+        store.append_audit(&audit_event(3, 100)).unwrap();
+
+        // cutoff=1500: the earliest within-window row is row_id 2 (ts=2000).
+        // K_age = greatest existing row strictly below row_id 2 = row_id 1.
+        // row_id 3 (older ts, later position) is NOT age-eligible.
+        let outcome = store.fed_audit_prune_batch(1_500, NO_CAP, 0, 10).unwrap();
+        assert_eq!(outcome.deleted_rows, 1, "only the age-eligible prefix");
+        assert_eq!(outcome.sealed_row_id, Some(1));
+        assert!(outcome.target_exhausted, "K_age reached in one batch");
+
+        let remaining: Vec<i64> = stored_audit_rows(&dir).iter().map(|r| r.row_id).collect();
+        assert_eq!(remaining, vec![2, 3], "within-window row 2 survives");
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// T9 (large backlog): a big pre-existing chain drains to exhaustion across
+    /// repeated bounded batches, every batch <= batch_rows, no single giant
+    /// DELETE.
+    #[test]
+    fn audit_prune_drains_a_large_backlog_in_bounded_batches() {
+        let dir = temp_dir("audit-prune-large-backlog");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        const BATCH: u64 = 8;
+        const TOTAL: usize = 100;
+        append_audit_rows(&store, TOTAL, 1_000);
+
+        let mut total_deleted = 0u64;
+        let mut max_batch = 0u64;
+        loop {
+            let outcome = store
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH)
+                .unwrap();
+            if outcome.deleted_rows == 0 {
+                break;
+            }
+            assert!(
+                outcome.deleted_rows <= BATCH,
+                "no batch may exceed batch_rows"
+            );
+            max_batch = max_batch.max(outcome.deleted_rows);
+            total_deleted += outcome.deleted_rows;
+            let state = store.verify_audit_chain().unwrap();
+            assert!(
+                state == AuditChainState::Intact || state == AuditChainState::CheckpointOnly,
+                "chain must stay verifiable after every batch (got {state:?})"
+            );
+        }
+        assert_eq!(total_deleted, TOTAL as u64);
+        assert_eq!(max_batch, BATCH);
+        assert_eq!(store.audit_len().unwrap(), 0);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// T10 (gappy row_ids): a prior prune left a gap before the earliest
+    /// within-window row. K_age must be the greatest EXISTING row below the
+    /// gap, and its row_hash read must always find a row.
+    /// Mutation anchor: a `MIN(row_id)-1` rule would name the hole and the
+    /// row_hash read would find nothing.
+    #[test]
+    fn audit_prune_age_boundary_picks_an_existing_row_below_a_gap() {
+        let dir = temp_dir("audit-prune-gappy-ids");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        // Seed rows 1..=3 (old), then manually delete row 2 to open a gap, then
+        // append a within-window row that lands at row_id 4.
+        append_audit_rows(&store, 3, 1_000);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("DELETE FROM fed_audit WHERE row_id = 2", [])?;
+                Ok(())
+            })
+            .unwrap();
+        store.append_audit(&audit_event(4, 2_000)).unwrap();
+
+        // cutoff=1500: earliest within-window row is row_id 4. The greatest
+        // existing row strictly below 4 is row_id 3 (row_id 2 is a hole).
+        let outcome = store.fed_audit_prune_batch(1_500, NO_CAP, 0, 10).unwrap();
+        assert_eq!(outcome.deleted_rows, 2, "rows 1 and 3 pruned");
+        assert_eq!(outcome.sealed_row_id, Some(3), "seal is the real row 3");
+        let remaining: Vec<i64> = stored_audit_rows(&dir).iter().map(|r| r.row_id).collect();
+        assert_eq!(remaining, vec![4], "within-window row survives");
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// T12 (cap into window): max_rows below the within-window count -> cap
+    /// pressure prunes within-window rows, the seal advances, and the chain is
+    /// Intact. Storage-safety wins over holding the age window.
+    #[test]
+    fn audit_prune_cap_pressure_prunes_into_the_age_window() {
+        let dir = temp_dir("audit-prune-cap-into-window");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        // 6 rows, all within the age window (ts >= cutoff).
+        append_audit_rows(&store, 6, 5_000);
+
+        // max_rows=4, low_water=2: count(6) > max_rows, so K_cap = the
+        // (6 - 2)-th oldest row = row_id 4. K_age is None (all within window).
+        // K_target = K_cap = 4, which is inside the window — cap wins.
+        let outcome = store.fed_audit_prune_batch(1_000, 4, 2, 10).unwrap();
+        assert_eq!(outcome.deleted_rows, 4, "cap prunes down to low_water");
+        assert_eq!(outcome.sealed_row_id, Some(4));
+        assert!(outcome.target_exhausted);
+        assert_eq!(store.audit_len().unwrap(), 2);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// T14 (age bounded, cap untripped): cap NOT tripped, a large age prefix ->
+    /// every transaction <= batch_rows, repeated calls exhaust the prefix, and
+    /// the chain is Intact throughout with intermediate seals on real rows.
+    /// This is the r4 blocker regression: feeding K_target directly into one
+    /// DELETE would delete the whole age prefix in one transaction.
+    #[test]
+    fn audit_prune_age_backlog_drains_in_bounded_batches_with_cap_untripped() {
+        let dir = temp_dir("audit-prune-age-bounded");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        const BATCH: u64 = 5;
+        const TOTAL: usize = 40;
+        append_audit_rows(&store, TOTAL, 1_000);
+
+        // max_rows well above TOTAL so the cap never trips; only age drives.
+        let mut total_deleted = 0u64;
+        let mut seals: Vec<i64> = Vec::new();
+        loop {
+            let outcome = store
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH)
+                .unwrap();
+            if outcome.deleted_rows == 0 {
+                break;
+            }
+            assert!(
+                outcome.deleted_rows <= BATCH,
+                "age-driven batch must be bounded"
+            );
+            seals.push(outcome.sealed_row_id.expect("real seal"));
+            total_deleted += outcome.deleted_rows;
+            // Every intermediate seal references a row that existed (just
+            // deleted); verify stays Intact from the seal, or CheckpointOnly
+            // once the table is emptied by the final batch.
+            let state = store.verify_audit_chain().unwrap();
+            assert!(
+                state == AuditChainState::Intact || state == AuditChainState::CheckpointOnly,
+                "chain must stay verifiable throughout (got {state:?})"
+            );
+        }
+        assert_eq!(total_deleted, TOTAL as u64);
+        assert_eq!(seals.len() as u64, TOTAL as u64 / BATCH);
+        // Seals are strictly increasing (monotonic advance).
+        for window in seals.windows(2) {
+            assert!(window[1] > window[0], "seals advance monotonically");
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Monotonic-seal guard: a checkpoint already sealed at or past the computed
+    /// K_batch makes the batch a stale duplicate -> no-op, nothing deleted.
+    #[test]
+    fn audit_prune_skips_a_stale_duplicate_batch_past_the_seal() {
+        let dir = temp_dir("audit-prune-monotonic-seal");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 6, 1_000);
+        // Manually advance the seal to row_id 6 (the newest) — ahead of any
+        // K_batch a fresh prune would compute.
+        let newest = stored_audit_rows(&dir).last().unwrap().clone();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO fed_audit_checkpoint
+                        (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                     VALUES (1, ?1, ?2, ?3, ?4)",
+                    rusqlite::params![newest.row_id, newest.row_hash.as_bytes(), 1_i64, 0_i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+        assert_eq!(outcome.deleted_rows, 0, "stale duplicate is a no-op");
+        assert_eq!(outcome.sealed_row_id, None, "no-op does not touch the seal");
+        assert_eq!(store.audit_len().unwrap(), 6, "nothing deleted");
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Full prune + append chains from the seal: age target covers everything ->
+    /// drain to CheckpointOnly, then append_audit chains from the seal (Slice-1
+    /// behavior stays green).
+    #[test]
+    fn audit_prune_full_then_append_chains_from_the_seal() {
+        let dir = temp_dir("audit-prune-full-then-append");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 3, 1_000);
+
+        loop {
+            let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+            if outcome.deleted_rows == 0 {
+                break;
+            }
+        }
+        assert_eq!(store.audit_len().unwrap(), 0);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::CheckpointOnly
+        );
+
+        store.append_audit(&audit_event(10, 3_000)).unwrap();
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::Intact,
+            "append after a full prune chains from the seal"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// NULL-tolerant max: age-only (cap none) and cap-only (age none) each prune
+    /// correctly. With only one target present, K_target selects the non-NULL.
+    #[test]
+    fn audit_prune_null_tolerant_max_handles_age_only_and_cap_only() {
+        // Age-only: all rows old, cap not tripped -> K_age set, K_cap None.
+        let age_dir = temp_dir("audit-prune-age-only");
+        {
+            let store = FedStore::open(&descriptor(&age_dir)).unwrap();
+            append_audit_rows(&store, 3, 1_000);
+            let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 10).unwrap();
+            assert_eq!(outcome.deleted_rows, 3, "age-only prunes the prefix");
+            assert_eq!(outcome.sealed_row_id, Some(3));
+            assert_eq!(
+                store.verify_audit_chain().unwrap(),
+                AuditChainState::CheckpointOnly
+            );
+        }
+        std::fs::remove_dir_all(age_dir).ok();
+
+        // Cap-only: all rows within the age window, cap tripped -> K_cap set,
+        // K_age None. Cap prunes into the window.
+        let cap_dir = temp_dir("audit-prune-cap-only");
+        {
+            let store = FedStore::open(&descriptor(&cap_dir)).unwrap();
+            append_audit_rows(&store, 5, 5_000);
+            let outcome = store.fed_audit_prune_batch(1_000, 3, 1, 10).unwrap();
+            assert_eq!(outcome.deleted_rows, 4, "cap-only prunes to low_water");
+            assert_eq!(outcome.sealed_row_id, Some(4));
+            assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        }
+        std::fs::remove_dir_all(cap_dir).ok();
+    }
+
+    /// fed_audit_age_prefix_remains: the self-reschedule predicate reports an
+    /// age-eligible prefix while one exists and false once the prefix is drained.
+    #[test]
+    fn audit_age_prefix_remains_predicate_tracks_the_age_prefix() {
+        let dir = temp_dir("audit-prune-age-prefix-remains");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 6, 1_000);
+        // cutoff=2000: rows 1..=6 (ts 1000..1005) are all age-eligible.
+        assert!(
+            store.fed_audit_age_prefix_remains(2_000).unwrap(),
+            "prefix remains before pruning"
+        );
+
+        // Drain two batches of 2.
+        store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+        store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+        assert!(
+            store.fed_audit_age_prefix_remains(2_000).unwrap(),
+            "prefix remains while age-eligible rows exist"
+        );
+
+        // Drain the rest.
+        loop {
+            let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+            if outcome.deleted_rows == 0 {
+                break;
+            }
+        }
+        assert!(
+            !store.fed_audit_age_prefix_remains(2_000).unwrap(),
+            "no prefix remains after exhaustion"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A zero batch_rows is rejected loudly rather than no-op'ing forever. In
+    /// debug builds the debug_assert panics; in release the validated Err
+    /// fires. Both paths reject the bad input.
+    #[test]
+    fn audit_prune_batch_rejects_zero_batch_rows() {
+        let dir = temp_dir("audit-prune-zero-batch");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 2, 1_000);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.fed_audit_prune_batch(2_000, NO_CAP, 0, 0)
+        }));
+        if cfg!(debug_assertions) {
+            assert!(result.is_err(), "debug build must panic on zero batch_rows");
+        } else {
+            let outcome = result.unwrap();
+            assert!(
+                outcome.is_err(),
+                "release build must Err on zero batch_rows"
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn audit_event(seq: u64, ts: u64) -> AuditEvent {
+        AuditEvent {
+            ts_unix_ms: ts,
+            peer_fingerprint: "fp".to_string(),
+            incarnation: "inc".to_string(),
+            seq,
+            module: "m".to_string(),
+            tool: "t".to_string(),
+            decision: "allowed".to_string(),
+            outcome: None,
+            duration_ms: None,
+        }
     }
 }
