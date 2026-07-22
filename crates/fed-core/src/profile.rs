@@ -21,6 +21,13 @@ pub const MIN_LEDGER_BYTES_PER_PEER: u64 = 4096;
 pub const MAX_LEDGER_DISPATCH_MAX_MS: u64 = 7_200_000;
 pub const MIN_RECONNECT_GRACE_MS: u64 = 1_000;
 pub const MAX_RECONNECT_GRACE_MS: u64 = 300_000;
+/// Audit rows are retained for at least one hour unless the operator chooses a
+/// longer forensic window.
+pub const MIN_AUDIT_RETENTION_MS: u64 = 3_600_000;
+/// The minimum audit-row limit is larger than a single bounded prune batch,
+/// allowing the worker to delete a batch while still leaving rows below the
+/// configured maximum.
+pub const MIN_AUDIT_MAX_ROWS: u64 = 1_000;
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_IN_FLIGHT: u64 = 64;
@@ -30,6 +37,8 @@ pub const DEFAULT_LEDGER_RETENTION_GRACE_MS: u64 = 86_400_000;
 pub const DEFAULT_MAX_LEDGER_ROWS_PER_PEER: u64 = 4096;
 pub const DEFAULT_MAX_LEDGER_BYTES_PER_PEER: u64 = 268_435_456;
 pub const DEFAULT_RECONNECT_GRACE_MS: u64 = 90_000;
+pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 2_592_000_000;
+pub const DEFAULT_AUDIT_MAX_ROWS: u64 = 500_000;
 
 /// Identifier rules from fed-wire §7.1, applied to module ids and tool names:
 /// 1–128 bytes of printable ASCII, no `:`, `.`, or whitespace.
@@ -59,6 +68,11 @@ pub struct Profile {
     /// Cloud rendezvous configuration. If absent, only profile-pinned peers and
     /// static addresses are used; no cloud discovery or control WebSocket starts.
     pub rendezvous: Option<RendezvousConfig>,
+    /// Maximum age of an audit row before the background retention worker may
+    /// prune its contiguous prefix.
+    pub audit_retention_ms: u64,
+    /// Audit row count at which the background retention worker begins pruning.
+    pub audit_max_rows: u64,
     pub peers: Vec<Peer>,
 }
 
@@ -560,6 +574,10 @@ struct RawProfile {
     listen_addr: Option<String>,
     #[serde(default)]
     rendezvous: Option<RawRendezvousConfig>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    audit_retention_ms: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    audit_max_rows: Option<u64>,
     #[serde(default)]
     peers: Vec<RawPeer>,
 }
@@ -830,6 +848,21 @@ impl Profile {
             });
         }
 
+        let audit_retention_ms = raw.audit_retention_ms.unwrap_or(DEFAULT_AUDIT_RETENTION_MS);
+        if audit_retention_ms < MIN_AUDIT_RETENTION_MS {
+            return Err(ProfileError::AuditRetentionOutOfRange {
+                value: audit_retention_ms,
+                min: MIN_AUDIT_RETENTION_MS,
+            });
+        }
+        let audit_max_rows = raw.audit_max_rows.unwrap_or(DEFAULT_AUDIT_MAX_ROWS);
+        if audit_max_rows < MIN_AUDIT_MAX_ROWS {
+            return Err(ProfileError::AuditMaxRowsOutOfRange {
+                value: audit_max_rows,
+                min: MIN_AUDIT_MAX_ROWS,
+            });
+        }
+
         let rendezvous = match raw.rendezvous {
             Some(config) => {
                 if !config.account {
@@ -867,6 +900,8 @@ impl Profile {
             device_key_path: PathBuf::from(raw.device_key_path),
             listen_addr: raw.listen_addr,
             rendezvous,
+            audit_retention_ms,
+            audit_max_rows,
             peers,
         })
     }
@@ -882,6 +917,8 @@ impl Profile {
 pub enum ProfileError {
     Parse(String),
     Rendezvous(&'static str),
+    AuditRetentionOutOfRange { value: u64, min: u64 },
+    AuditMaxRowsOutOfRange { value: u64, min: u64 },
     Peer { peer: String, kind: PeerErrorKind },
 }
 
@@ -934,6 +971,13 @@ impl fmt::Display for ProfileError {
         match self {
             Self::Parse(e) => write!(f, "profile parse: {e}"),
             Self::Rendezvous(e) => write!(f, "rendezvous: {e}"),
+            Self::AuditRetentionOutOfRange { value, min } => write!(
+                f,
+                "audit_retention_ms value {value} is below the minimum {min}"
+            ),
+            Self::AuditMaxRowsOutOfRange { value, min } => {
+                write!(f, "audit_max_rows value {value} is below the minimum {min}")
+            }
             Self::Peer { peer, kind } => write!(f, "peer '{peer}': {kind}"),
         }
     }
@@ -1058,6 +1102,8 @@ mod tests {
             DEFAULT_DEADLINE_MS.saturating_mul(2)
         );
         assert_eq!(peer.reconnect_grace_ms, DEFAULT_RECONNECT_GRACE_MS);
+        assert_eq!(profile.audit_retention_ms, DEFAULT_AUDIT_RETENTION_MS);
+        assert_eq!(profile.audit_max_rows, DEFAULT_AUDIT_MAX_ROWS);
         assert!(peer.exposes_tool("stub", "stub_echo", true, None));
         assert!(!peer.exposes_tool("stub", "stub_hidden", true, None));
         assert!(!peer.exposes_tool("aft", "stub_echo", true, None));
@@ -1458,6 +1504,66 @@ mod tests {
         let peer = &profile.peers[0];
         assert!(peer.exposes_tool("m", "x", true, None));
         assert!(peer.exposes_operation("m", "x", true, None));
+    }
+
+    #[test]
+    fn parses_explicit_audit_retention_knobs() {
+        let hex = peer_key_hex();
+        let json = minimal_profile_json(&hex).replace(
+            r#""listen_addr": "0.0.0.0:7841","#,
+            r#""listen_addr": "0.0.0.0:7841",
+              "audit_retention_ms": 7200000,
+              "audit_max_rows": 1200,"#,
+        );
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        assert_eq!(profile.audit_retention_ms, 7_200_000);
+        assert_eq!(profile.audit_max_rows, 1_200);
+    }
+
+    #[test]
+    fn rejects_invalid_or_null_audit_retention_knobs() {
+        let hex = peer_key_hex();
+        for (field, value) in [
+            ("audit_retention_ms", "0"),
+            ("audit_retention_ms", "3599999"),
+            ("audit_retention_ms", "-1"),
+            ("audit_max_rows", "0"),
+            ("audit_max_rows", "999"),
+        ] {
+            let json = minimal_profile_json(&hex).replace(
+                r#""listen_addr": "0.0.0.0:7841","#,
+                &format!(
+                    r#""listen_addr": "0.0.0.0:7841",
+                      "{field}": {value},"#
+                ),
+            );
+            let error = Profile::parse(&json, own_key()).unwrap_err();
+            if value == "-1" {
+                assert!(matches!(error, ProfileError::Parse(_)), "got {error:?}");
+            } else if field == "audit_retention_ms" {
+                assert!(matches!(
+                    error,
+                    ProfileError::AuditRetentionOutOfRange { .. }
+                ));
+            } else {
+                assert!(matches!(error, ProfileError::AuditMaxRowsOutOfRange { .. }));
+            }
+        }
+
+        for field in ["audit_retention_ms", "audit_max_rows"] {
+            let json = minimal_profile_json(&hex).replace(
+                r#""listen_addr": "0.0.0.0:7841","#,
+                &format!(
+                    r#""listen_addr": "0.0.0.0:7841",
+                      "{field}": null,"#
+                ),
+            );
+            let error = Profile::parse(&json, own_key()).unwrap_err();
+            assert!(
+                matches!(error, ProfileError::Parse(ref message) if message.contains("explicit null is not allowed")),
+                "expected explicit null rejection for {field}, got {error:?}"
+            );
+        }
     }
 
     #[test]

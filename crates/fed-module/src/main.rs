@@ -23,7 +23,8 @@ use fed_module::rdv_control::{load_credential, spawn_control_client};
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
-    spawn_catalog_hub, HealthState, RendezvousHealth, RendezvousRuntime, Shared,
+    spawn_audit_retention_task, spawn_catalog_hub, HealthState, RendezvousHealth,
+    RendezvousRuntime, Shared,
 };
 use fed_module::store::{FedStore, SendLogRow};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
@@ -301,6 +302,7 @@ async fn run_module() -> Result<(), String> {
 
     seed_catalog_hub(&shared).await?;
     let catalog_hub_supervisor = spawn_catalog_hub(Arc::clone(&shared));
+    let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
     // The roster replay is the authority barrier: every durable row is
     // published into each in-memory admission before the WAN socket binds.
@@ -363,6 +365,7 @@ async fn run_module() -> Result<(), String> {
     let _ = assertion_grace_sweeper.await;
     let _ = exposure_recovery.await;
     let _ = catalog_hub_supervisor.await;
+    let _ = audit_retention_task.await;
     result
 }
 
