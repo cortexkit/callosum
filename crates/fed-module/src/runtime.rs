@@ -4137,7 +4137,15 @@ pub(crate) struct PeerAdmission {
     compaction_quiescent: Notify,
     /// Admission-side capacity wakeups share the compactor's bounded schedule.
     compaction_capacity: Notify,
+    #[cfg(test)]
+    after_compaction_store: StdMutex<Option<TestCompactionPause>>,
     health: Option<(Arc<HealthState>, String)>,
+}
+
+#[cfg(test)]
+struct TestCompactionPause {
+    entered: oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 fn exposure_entries_equal(left: &[ExposeEntry], right: &[ExposeEntry]) -> bool {
@@ -4257,6 +4265,8 @@ impl PeerAdmission {
             changed: Notify::new(),
             compaction_quiescent: Notify::new(),
             compaction_capacity: Notify::new(),
+            #[cfg(test)]
+            after_compaction_store: StdMutex::new(None),
             health: None,
         })
     }
@@ -6028,6 +6038,35 @@ impl PeerAdmission {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.compaction_epochs.insert(epoch.to_string());
+    }
+
+    #[cfg(test)]
+    fn pause_after_compaction_store(
+        &self,
+        entered: oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .after_compaction_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(TestCompactionPause { entered, release });
+    }
+
+    #[cfg(test)]
+    fn wait_after_compaction_store(&self) {
+        let pause = self
+            .after_compaction_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            pause
+                .release
+                .recv()
+                .expect("compaction test release channel dropped");
+        }
     }
 
     /// Atomically prove an epoch quiescent and prevent a matching new guard from
@@ -8948,43 +8987,92 @@ const ORIGIN_COMPACTION_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const ORIGIN_COMPACTION_BATCH_ROWS: usize = 128;
 const ORIGIN_COMPACTION_MAX_CONSECUTIVE_PASSES: usize = 2;
 
+enum OriginCompactionEpochOutcome {
+    Skipped,
+    Compacted { rows: usize },
+    Failed { error: String },
+}
+
 /// Run one round of fenced origin body compaction for every retained epoch.
 ///
-/// Store I/O executes after `try_begin_compaction` releases the authority mutex;
-/// the returned fence flag, rather than that mutex, prevents a new matching guard.
+/// SQLite discovery and each epoch unit run on the blocking pool. The epoch unit
+/// owns its fence through the durable write and capacity-mirror release, so
+/// cancelling this async task cannot split those two sides of the accounting.
 async fn run_origin_compaction_pass(
-    store: &FedStore,
+    store: &Arc<FedStore>,
     peer_fp: &str,
     admission: &Arc<PeerAdmission>,
 ) -> bool {
-    let epochs = match store.send_log_compaction_epochs(peer_fp) {
-        Ok(epochs) => epochs,
-        Err(error) => {
+    let discovery_store = Arc::clone(store);
+    let discovery_peer_fp = peer_fp.to_string();
+    let epochs = match tokio::task::spawn_blocking(move || {
+        discovery_store
+            .send_log_compaction_epochs(&discovery_peer_fp)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    {
+        Ok(Ok(epochs)) => epochs,
+        Ok(Err(error)) => {
             log::error!("send-log compaction epoch scan failed for {peer_fp}: {error}");
             return false;
         }
+        Err(error) => {
+            log::error!("send-log compaction epoch scan task failed for {peer_fp}: {error}");
+            return false;
+        }
     };
+
     let mut made_progress = false;
     for epoch in epochs {
-        admission.observe_compaction_epoch(&epoch);
-        let Some(fence) = admission.try_begin_compaction(&epoch) else {
-            continue;
-        };
-        let compacted = match store.send_log_compact(peer_fp, &epoch, ORIGIN_COMPACTION_BATCH_ROWS)
-        {
-            Ok(compacted) => compacted,
-            Err(error) => {
+        let unit_store = Arc::clone(store);
+        let unit_peer_fp = peer_fp.to_string();
+        let unit_admission = Arc::clone(admission);
+        let unit_epoch = epoch.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            unit_admission.observe_compaction_epoch(&unit_epoch);
+            let Some(fence) = unit_admission.try_begin_compaction(&unit_epoch) else {
+                return OriginCompactionEpochOutcome::Skipped;
+            };
+            let compacted = match unit_store.send_log_compact(
+                &unit_peer_fp,
+                &unit_epoch,
+                ORIGIN_COMPACTION_BATCH_ROWS,
+            ) {
+                Ok(compacted) => compacted,
+                Err(error) => {
+                    drop(fence);
+                    return OriginCompactionEpochOutcome::Failed {
+                        error: error.to_string(),
+                    };
+                }
+            };
+            #[cfg(test)]
+            unit_admission.wait_after_compaction_store();
+            drop(fence);
+            unit_admission.release_compacted_origin_bodies(compacted.released_body_bytes);
+            OriginCompactionEpochOutcome::Compacted {
+                rows: compacted.rows,
+            }
+        })
+        .await;
+
+        match outcome {
+            Ok(OriginCompactionEpochOutcome::Skipped) => {}
+            Ok(OriginCompactionEpochOutcome::Compacted { rows }) if rows != 0 => {
+                made_progress = true;
+                // Let newly unblocked admissions run before taking another epoch's batch.
+                tokio::task::yield_now().await;
+            }
+            Ok(OriginCompactionEpochOutcome::Compacted { .. }) => {}
+            Ok(OriginCompactionEpochOutcome::Failed { error }) => {
                 log::error!("send-log compaction failed for {peer_fp} epoch {epoch}: {error}");
-                drop(fence);
                 return false;
             }
-        };
-        drop(fence);
-        admission.release_compacted_origin_bodies(compacted.released_body_bytes);
-        if compacted.rows != 0 {
-            made_progress = true;
-            // Let newly unblocked admissions run before taking another epoch's batch.
-            tokio::task::yield_now().await;
+            Err(error) => {
+                log::error!("send-log compaction task failed for {peer_fp} epoch {epoch}: {error}");
+                return false;
+            }
         }
     }
     admission.finish_origin_capacity_compaction_pass();
@@ -20287,6 +20375,24 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    fn origin_recorded_body_bytes(admission: &PeerAdmission) -> u64 {
+        admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .origin_send_log
+            .recorded_body_bytes
+    }
+
+    fn compaction_epoch_active(admission: &PeerAdmission, epoch: &str) -> bool {
+        admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .compaction_active
+            .contains(epoch)
+    }
+
     /// Mutation-test coverage for origin send-log compaction:
     /// - sentinel/watermark row retention: `send_log_compaction_nulls_bounded_old_bodies_and_preserves_row_identity`
     /// - epoch quiescence: `compaction_fence_requires_epoch_specific_guard_quiescence`
@@ -20427,7 +20533,164 @@ mod tests {
                 .unwrap()
                 .body_compacted
         );
+        assert_eq!(
+            origin_recorded_body_bytes(&harness.admission),
+            harness
+                .store
+                .send_log_capacity_snapshot(&harness.peer_fp)
+                .unwrap()
+                .recorded_body_bytes,
+            "a completed pass must release exactly the bytes removed from durable storage"
+        );
+        assert!(!compaction_epoch_active(&harness.admission, &epoch));
         drop(guard);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn aborted_compaction_awaiter_cannot_split_durable_bytes_from_capacity_mirror() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let epoch = harness.negotiated.peer_ledger_epoch.clone();
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 90_004,
+        };
+        let body = vec![0x5a; 4096];
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                &epoch,
+                &effect,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", &body)
+            .unwrap();
+        harness
+            .store
+            .age_send_log_settlement_for_test(&effect, crate::store::BODY_RETENTION_FLOOR_MS + 1)
+            .unwrap();
+        harness
+            .admission
+            .record_origin_terminal(&effect, body.len() as u64);
+        assert_eq!(origin_recorded_body_bytes(&harness.admission), 4096);
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        harness
+            .admission
+            .pause_after_compaction_store(entered_tx, release_rx);
+        let pass_store = Arc::clone(&harness.store);
+        let pass_admission = Arc::clone(&harness.admission);
+        let pass_peer_fp = harness.peer_fp.clone();
+        let pass = tokio::spawn(async move {
+            run_origin_compaction_pass(&pass_store, &pass_peer_fp, &pass_admission).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("blocking compaction unit should reach its post-commit hook")
+            .expect("blocking compaction unit dropped its post-commit hook");
+        assert!(
+            harness
+                .store
+                .send_log_get(&effect)
+                .unwrap()
+                .unwrap()
+                .body_compacted,
+            "the durable compaction commits before the test pauses the blocking unit"
+        );
+        assert_eq!(
+            origin_recorded_body_bytes(&harness.admission),
+            body.len() as u64,
+            "the test must pause before the in-memory capacity release"
+        );
+        assert!(compaction_epoch_active(&harness.admission, &epoch));
+
+        pass.abort();
+        assert!(pass.await.unwrap_err().is_cancelled());
+        release_tx
+            .send(())
+            .expect("blocking compaction unit should still run after awaiter abort");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if origin_recorded_body_bytes(&harness.admission) == 0
+                    && !compaction_epoch_active(&harness.admission, &epoch)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("blocking compaction unit must finish its mirror release and fence cleanup");
+        assert_eq!(
+            origin_recorded_body_bytes(&harness.admission),
+            harness
+                .store
+                .send_log_capacity_snapshot(&harness.peer_fp)
+                .unwrap()
+                .recorded_body_bytes
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn compaction_error_drops_fence_without_releasing_capacity() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let epoch = harness.negotiated.peer_ledger_epoch.clone();
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 90_005,
+        };
+        let body = b"corrupt-digest-body";
+        harness
+            .store
+            .send_log_intent(
+                &harness.peer_fp,
+                "peer-incarnation",
+                &epoch,
+                &effect,
+                "mod",
+                "op",
+            )
+            .unwrap();
+        harness
+            .store
+            .send_log_settle(&effect, "response", body)
+            .unwrap();
+        harness
+            .store
+            .age_send_log_settlement_for_test(&effect, crate::store::BODY_RETENTION_FLOOR_MS + 1)
+            .unwrap();
+        harness
+            .admission
+            .record_origin_terminal(&effect, body.len() as u64);
+        let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+        conn.execute(
+            "UPDATE send_log SET body_digest = ?3 WHERE incarnation = ?1 AND seq = ?2",
+            rusqlite::params![effect.incarnation, effect.seq as i64, vec![0_u8]],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(
+            !run_origin_compaction_pass(&harness.store, &harness.peer_fp, &harness.admission).await
+        );
+        assert!(!compaction_epoch_active(&harness.admission, &epoch));
+        assert_eq!(
+            origin_recorded_body_bytes(&harness.admission),
+            body.len() as u64,
+            "a failed transaction must not release in-memory capacity"
+        );
+        let durable = harness.store.send_log_get(&effect).unwrap().unwrap();
+        assert!(!durable.body_compacted);
+        assert_eq!(durable.outcome_body.as_deref(), Some(body.as_slice()));
         harness.cleanup();
     }
 
