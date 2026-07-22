@@ -659,19 +659,6 @@ pub enum AuditChainState {
     Empty,
 }
 
-// Keep older in-tree callers source-compatible while they migrate to the
-// diagnostic enum: the former `None` meant an intact chain and `Some(id)` a
-// broken row. New callers should match `AuditChainState` directly.
-impl PartialEq<Option<i64>> for AuditChainState {
-    fn eq(&self, other: &Option<i64>) -> bool {
-        match (self, other) {
-            (Self::Intact | Self::Empty, None) => true,
-            (Self::BrokenAt { row_id }, Some(other_row_id)) => row_id == other_row_id,
-            _ => false,
-        }
-    }
-}
-
 /// Row for a device-join event received by the control session and stored for
 /// later CLI or daemon acknowledgement handling.
 #[derive(Debug, Clone, PartialEq, Eq)]
