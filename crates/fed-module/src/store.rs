@@ -4018,6 +4018,23 @@ impl FedStore {
             });
     }
 
+    /// True if this peer has any queued orphan releases awaiting drainage.
+    /// O(log n) existence check over the peer-contiguous range (`LedgerKey`
+    /// orders by `peer_fp` first), not a full scan.
+    pub(crate) fn has_queued_orphan_releases(&self, peer_fp: &str) -> bool {
+        let start = LedgerKey {
+            peer_fp: peer_fp.to_string(),
+            incarnation: String::new(),
+            seq: 0,
+        };
+        self.orphan_releases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .range(start..)
+            .next()
+            .is_some_and(|key| key.peer_fp == peer_fp)
+    }
+
     #[cfg(test)]
     pub(crate) fn queued_orphan_releases(&self, peer_fp: &str) -> usize {
         self.orphan_releases
@@ -10532,6 +10549,25 @@ mod tests {
         ));
         assert_eq!(store.queued_orphan_releases(peer_fp), 0);
         assert_usage_matches_rows(&store, peer_fp);
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn queued_orphan_existence_uses_the_peer_contiguous_range() {
+        let dir = temp_dir("queued-orphan-existence");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
+            seq: 1,
+        };
+
+        assert!(!store.has_queued_orphan_releases("peer-b"));
+        store.abandon_admitted("peer-b", &effect);
+        assert!(store.has_queued_orphan_releases("peer-b"));
+        assert!(!store.has_queued_orphan_releases("peer-a"));
+        assert!(!store.has_queued_orphan_releases("peer-c"));
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
