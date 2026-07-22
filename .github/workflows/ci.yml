@@ -100,27 +100,26 @@ jobs:
         with:
           path: subc-federation
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          version: 11.1.2
-          run_install: false
+          bun-version: latest
 
+      # vitest-pool-workers runs the test suite inside workerd via vitest's
+      # Node runtime, so Node stays required even with bun as the installer.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version-file: subc-federation/.node-version
-          cache: pnpm
-          cache-dependency-path: subc-federation/pnpm-lock.yaml
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: bun install --frozen-lockfile
 
       - name: Typecheck
-        run: pnpm typecheck
+        run: bun run typecheck
 
       - name: Test
-        run: pnpm test
+        run: bun run test
 
       - name: Wrangler deploy dry run
-        run: pnpm -C workers/rendezvous exec wrangler deploy --dry-run
+        run: cd workers/rendezvous && bun x wrangler deploy --dry-run
