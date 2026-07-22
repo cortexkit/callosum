@@ -3985,20 +3985,19 @@ impl FedStore {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
-            if let Some((state, kind, body, reservation)) = exact.as_ref() {
-                let reservation = checked_nonnegative(*reservation, "reservation_bytes")?;
+            let exact_present = exact.is_some();
+            if let Some((state, kind, body, reservation)) = exact {
+                let reservation = checked_nonnegative(reservation, "reservation_bytes")?;
                 if state == "recorded" {
                     if reservation != 0 {
                         return Err(counter_error(
                             "recorded row retains a nonzero reservation_bytes value",
                         ));
                     }
-                    let kind = kind
-                        .clone()
-                        .ok_or_else(|| counter_error("recorded row has NULL outcome_kind"))?;
-                    let body = body
-                        .clone()
-                        .ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
+                    let kind =
+                        kind.ok_or_else(|| counter_error("recorded row has NULL outcome_kind"))?;
+                    let body =
+                        body.ok_or_else(|| counter_error("recorded row has NULL outcome_body"))?;
                     return Ok(LedgerAdmitResult {
                         decision: LedgerAdmitDecision::ReplayRecorded { kind, body },
                         committed: false,
@@ -4020,7 +4019,7 @@ impl FedStore {
                     committed: false,
                 });
             }
-            if exact.is_some()
+            if exact_present
                 || meta
                     .high_water_seq
                     .is_some_and(|high_water| effect.seq <= high_water)
@@ -10522,6 +10521,96 @@ mod tests {
         );
         assert_eq!(acquired.load(Ordering::SeqCst), 1);
         assert_eq!(store.ledger_usage("peer-race").unwrap().reserved_bytes, 10);
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn typed_admission_moves_replayed_body_and_fences_exact_admitted_row() {
+        let dir = temp_dir("typed-admission-owned-row");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-owned-row";
+        let incarnation = "abababab-abab-4bab-8bab-abababababab";
+        let recorded = EffectRef {
+            incarnation: incarnation.to_string(),
+            seq: 1,
+        };
+        let body = (0..4096)
+            .map(|offset| ((offset * 17 + 3) % 251) as u8)
+            .collect::<Vec<_>>();
+        let body_len = body.len() as u64;
+
+        let first = store
+            .ledger_admit_typed(
+                peer,
+                &recorded,
+                body_len,
+                10,
+                body_len,
+                0,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+        assert_eq!(first.decision, LedgerAdmitDecision::Admit);
+        assert!(first.committed);
+        store
+            .ledger_record(peer, &recorded, "response", &body, 0)
+            .unwrap();
+
+        let replay = store
+            .ledger_admit_typed(peer, &recorded, body_len, 0, 0, 0, None, &mut || {
+                panic!("recorded replay must precede quota and slot acquisition")
+            })
+            .unwrap();
+        assert!(!replay.committed);
+        match replay.decision {
+            LedgerAdmitDecision::ReplayRecorded {
+                kind,
+                body: replayed_body,
+            } => {
+                assert_eq!(kind, "response");
+                assert_eq!(
+                    replayed_body, body,
+                    "moving the owned SQLite row must preserve every outcome byte"
+                );
+            }
+            decision => panic!("recorded duplicate returned {decision:?} instead of replay"),
+        }
+
+        let admitted = EffectRef {
+            incarnation: incarnation.to_string(),
+            seq: 2,
+        };
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO dedup_ledger
+                     (peer_fp, incarnation, seq, state, outcome_kind, outcome_body,
+                      admitted_ms, recorded_ms, admitted_reachable_ms, recorded_reachable_ms,
+                      reservation_bytes)
+                     VALUES (?1, ?2, ?3, 'admitted', NULL, NULL, 0, NULL, 0, NULL, 37)",
+                    rusqlite::params![peer, admitted.incarnation, admitted.seq as i64],
+                )?;
+                conn.execute(
+                    "UPDATE ledger_peer_usage
+                     SET row_count = row_count + 1, reserved_bytes = reserved_bytes + 37
+                     WHERE peer_fp = ?1",
+                    rusqlite::params![peer],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let duplicate = store
+            .ledger_admit_typed(peer, &admitted, 37, 0, 0, 0, None, &mut || {
+                panic!("exact admitted duplicate must be fenced before quota and slot acquisition")
+            })
+            .unwrap();
+        assert_eq!(duplicate.decision, LedgerAdmitDecision::Fenced);
+        assert!(!duplicate.committed);
+
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
