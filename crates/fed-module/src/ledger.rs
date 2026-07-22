@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex as StdMutex},
     time::Instant,
 };
@@ -124,6 +125,7 @@ pub struct LedgerRetention {
     peer_fp: String,
     retention_grace_ms: u64,
     reachability: Arc<LedgerReachability>,
+    confirmed_watermarks: StdMutex<HashMap<String, u64>>,
 }
 
 impl LedgerRetention {
@@ -143,6 +145,7 @@ impl LedgerRetention {
             peer_fp,
             retention_grace_ms,
             reachability,
+            confirmed_watermarks: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -151,16 +154,36 @@ impl LedgerRetention {
     }
 
     pub fn note_watermark(&self, watermark: &fed_core::frame::EffectRef) {
-        if let Err(error) = self
+        let has_queued_orphans = self.store.has_queued_orphan_releases(&self.peer_fp);
+        let cached = self
+            .confirmed_watermarks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&watermark.incarnation)
+            .copied();
+        if !has_queued_orphans && cached.is_some_and(|seq| watermark.seq <= seq) {
+            return;
+        }
+
+        match self
             .store
             .ledger_note_confirmed_watermark(&self.peer_fp, watermark)
         {
-            log::error!(
-                "serving ledger watermark update failed for {}:{}: {}",
-                self.peer_fp,
-                watermark.seq,
-                error
-            );
+            Ok(Some(confirmed_seq)) => {
+                self.confirmed_watermarks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(watermark.incarnation.clone(), confirmed_seq);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::error!(
+                    "serving ledger watermark update failed for {}:{}: {}",
+                    self.peer_fp,
+                    watermark.seq,
+                    error
+                );
+            }
         }
     }
 
@@ -551,6 +574,116 @@ mod tests {
             own,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn repeated_equal_watermarks_commit_only_once_per_retention_lifetime() {
+        let (store, dir) = temp_store("watermark-repeat-cache");
+        let peer_fp = "peer-watermark-repeat";
+        let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
+        let watermark = effect(INCARNATION, 5);
+        let commits_before = store.durable_transaction_commit_count();
+
+        for _ in 0..4 {
+            retention.note_watermark(&watermark);
+        }
+
+        assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, INCARNATION)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(5)
+        );
+
+        drop(retention);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn advancing_watermark_still_persists_each_higher_sequence() {
+        let (store, dir) = temp_store("watermark-cache-advance");
+        let peer_fp = "peer-watermark-advance";
+        let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
+        let commits_before = store.durable_transaction_commit_count();
+
+        retention.note_watermark(&effect(INCARNATION, 5));
+        retention.note_watermark(&effect(INCARNATION, 7));
+
+        assert_eq!(store.durable_transaction_commit_count() - commits_before, 2);
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, INCARNATION)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(7)
+        );
+
+        drop(retention);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn regressed_cache_miss_uses_the_authoritative_durable_watermark() {
+        let (store, dir) = temp_store("watermark-cache-regression");
+        let peer_fp = "peer-watermark-regression";
+        store
+            .ledger_note_confirmed_watermark(peer_fp, &effect(INCARNATION, 7))
+            .unwrap();
+        let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
+        let commits_before = store.durable_transaction_commit_count();
+
+        retention.note_watermark(&effect(INCARNATION, 5));
+        retention.note_watermark(&effect(INCARNATION, 6));
+
+        assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, INCARNATION)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            Some(7)
+        );
+
+        drop(retention);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn equal_watermark_still_drains_a_queued_orphan_release() {
+        let (store, dir) = temp_store("watermark-cache-orphan-drain");
+        let peer_fp = "peer-watermark-orphan";
+        let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
+        let watermark = effect(INCARNATION, 5);
+        retention.note_watermark(&watermark);
+
+        let orphan = effect(INCARNATION, 6);
+        store
+            .ledger_admit_reserved(peer_fp, &orphan, 9, 0, None)
+            .unwrap();
+        store.abandon_admitted(peer_fp, &orphan);
+        assert!(store.has_queued_orphan_releases(peer_fp));
+        assert_eq!(store.queued_orphan_releases(peer_fp), 1);
+        assert_eq!(store.ledger_usage(peer_fp).unwrap().reserved_bytes, 9);
+        let commits_before = store.durable_transaction_commit_count();
+
+        retention.note_watermark(&watermark);
+
+        assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
+        assert!(!store.has_queued_orphan_releases(peer_fp));
+        assert_eq!(store.queued_orphan_releases(peer_fp), 0);
+        assert_eq!(store.ledger_usage(peer_fp).unwrap().reserved_bytes, 0);
+
+        drop(retention);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
