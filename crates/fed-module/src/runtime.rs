@@ -36,6 +36,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+
 use cortexkit_store::StoreError;
 use fed_core::{
     catalog::{
@@ -103,8 +106,9 @@ use crate::{
         Provenance, RosterAuthority, RosterEntry,
     },
     store::{
-        DurableExposureRecord, FedStore, LedgerAnswer, RdvReenrollmentResetRequirement,
-        RdvSupersessionDisposition, RdvSupersessionReconciliation, SettlementTransition,
+        CappedLedgerAnswer, CappedLedgerBody, DurableExposureRecord, FedStore,
+        RdvReenrollmentResetRequirement, RdvSupersessionDisposition, RdvSupersessionReconciliation,
+        SettlementTransition,
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
@@ -117,6 +121,8 @@ type BoxedSessionStream = Box<dyn SessionStream>;
 
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
+#[cfg(test)]
+use crate::store::LedgerAnswer;
 
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
@@ -8437,6 +8443,8 @@ impl ConnectionManager {
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
             startup_buffer_policy: StartupBufferPolicy::default(),
             #[cfg(test)]
+            test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
             startup_buffered: None,
             #[cfg(test)]
             snapshot_send_failures: Arc::new(AtomicU64::new(0)),
@@ -9187,6 +9195,8 @@ struct PeerSession {
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
     startup_buffer_policy: StartupBufferPolicy,
+    #[cfg(test)]
+    test_effect_status_lookup_panics: Arc<AtomicBool>,
     #[cfg(test)]
     startup_buffered: Option<Arc<Notify>>,
     #[cfg(test)]
@@ -10008,9 +10018,32 @@ impl PeerSession {
                 let peer_max_body = self.negotiated.peer_max_body_bytes;
                 let handle = self.handle.clone();
                 let limiter = Arc::clone(&self.effect_status_limiter);
+                let fallback_effect = effect.clone();
+                let fallback_peer_fp = peer_fp.clone();
+                let fallback_ledger_epoch = store.ledger_epoch().to_string();
+                #[cfg(test)]
+                let lookup_panics = Arc::clone(&self.test_effect_status_lookup_panics);
                 tokio::spawn(async move {
-                    let (header, body) =
-                        effect_status_answer(&store, &peer_fp, &effect, peer_max_body);
+                    let answer = tokio::task::spawn_blocking(move || {
+                        #[cfg(test)]
+                        if lookup_panics.load(Ordering::SeqCst) {
+                            panic!("forced effect-status lookup failure");
+                        }
+                        effect_status_answer(&store, &peer_fp, &effect, peer_max_body)
+                    })
+                    .await;
+                    let (header, body) = match answer {
+                        Ok(answer) => answer,
+                        Err(error) => {
+                            log::error!(
+                                "effect-status lookup task failed for {}:{} from {}: {error}",
+                                fallback_effect.incarnation,
+                                fallback_effect.seq,
+                                fallback_peer_fp
+                            );
+                            busy_effect_status(&fallback_effect, &fallback_ledger_epoch)
+                        }
+                    };
                     let _ = handle
                         .send(OutboundFrame {
                             header_json: header,
@@ -10058,8 +10091,8 @@ fn effect_status_answer(
     effect: &EffectRef,
     peer_max_body: u64,
 ) -> (Vec<u8>, Vec<u8>) {
-    match store.ledger_lookup(peer_fp, effect) {
-        Ok(LedgerAnswer::Recorded { kind, body }) => {
+    match store.ledger_lookup_capped(peer_fp, effect, peer_max_body) {
+        Ok(CappedLedgerAnswer::Recorded { kind, body }) => {
             let Some(kind) = terminal_kind_from_store(&kind) else {
                 log::error!(
                     "ledger row for {}:{} has invalid recorded kind '{kind}'",
@@ -10068,7 +10101,10 @@ fn effect_status_answer(
                 );
                 return busy_effect_status(effect, store.ledger_epoch());
             };
-            let body_omitted = body.len() as u64 > peer_max_body;
+            let (body_omitted, body) = match body {
+                CappedLedgerBody::Present(body) => (false, body),
+                CappedLedgerBody::Omitted { .. } => (true, Vec::new()),
+            };
             let header = effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
@@ -10078,13 +10114,9 @@ fn effect_status_answer(
                 body_omitted,
                 true,
             );
-            if body_omitted {
-                (header, Vec::new())
-            } else {
-                (header, body)
-            }
+            (header, body)
         }
-        Ok(LedgerAnswer::NotFound { ledger_complete }) => (
+        Ok(CappedLedgerAnswer::NotFound { ledger_complete }) => (
             effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
@@ -10096,7 +10128,7 @@ fn effect_status_answer(
             ),
             Vec::new(),
         ),
-        Ok(LedgerAnswer::Expired) => (
+        Ok(CappedLedgerAnswer::Expired) => (
             effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
@@ -12843,6 +12875,7 @@ mod tests {
                 membership_token: self.admission.membership_token(),
                 effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
                 startup_buffer_policy: StartupBufferPolicy::default(),
+                test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
                 startup_buffered,
                 snapshot_send_failures: Arc::new(AtomicU64::new(0)),
                 snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
@@ -16929,6 +16962,87 @@ mod tests {
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn effect_status_blocking_lookup_preserves_frames_and_releases_join_failure_permit() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let recorded = EffectRef {
+            incarnation: "11111111-1111-4111-8111-111111111111".to_string(),
+            seq: 1,
+        };
+        let body = (0..4096)
+            .map(|offset| ((offset * 19) % 251) as u8)
+            .collect::<Vec<_>>();
+        harness
+            .store
+            .ledger_admit(&harness.peer_fp, &recorded, 0, None)
+            .unwrap();
+        harness
+            .store
+            .ledger_record(&harness.peer_fp, &recorded, "response", &body, 0)
+            .unwrap();
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let limiter = Arc::clone(&session.effect_status_limiter);
+
+        session.on_effect_status(recorded.clone()).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(2)).await;
+        assert_eq!(frame.body, body);
+        assert!(matches!(
+            frame.header,
+            FedHeader::EffectStatusResult {
+                effect,
+                status: EffectStatusKind::Recorded,
+                k: Some(CallFrameKind::Response),
+                body_omitted: false,
+                ledger_complete: true,
+                ..
+            } if effect == recorded
+        ));
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if limiter.lock().await.outstanding == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("successful lookup must release its effect-status permit");
+
+        session
+            .test_effect_status_lookup_panics
+            .store(true, Ordering::SeqCst);
+        let failed = EffectRef {
+            incarnation: recorded.incarnation.clone(),
+            seq: 2,
+        };
+        session.on_effect_status(failed.clone()).await;
+        let frame = harness.next_peer_frame(Duration::from_secs(2)).await;
+        assert!(frame.body.is_empty());
+        assert!(matches!(
+            frame.header,
+            FedHeader::EffectStatusResult {
+                effect,
+                status: EffectStatusKind::Busy,
+                body_omitted: false,
+                ledger_complete: true,
+                ..
+            } if effect == failed
+        ));
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if limiter.lock().await.outstanding == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a failed blocking lookup must release its effect-status permit");
+
+        drop(session);
+        harness.cleanup();
     }
 
     #[test]
