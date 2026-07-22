@@ -1463,7 +1463,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                         unreachable!("non-ledgered calls do not watch the bound")
                     }
                 };
-                append_allowed_audit(&store, &peer_fingerprint, &effect, &module, &call_name);
                 let (frame, outcome_code, should_settle) = match dispatch_frame {
                     DispatchFrame::Terminal {
                         frame,
@@ -1495,15 +1494,43 @@ impl<D: LocalDispatch> Forwarder<D> {
                     pure_dedup.release_ambiguous(&reservation);
                 }
 
-                append_settled_audit(
-                    &store,
-                    &peer_fingerprint,
-                    &effect,
-                    &module,
-                    &call_name,
-                    outcome_code,
-                    started.elapsed().as_millis() as u64,
-                );
+                let audit_events = [
+                    AuditEvent {
+                        ts_unix_ms: now_unix_ms(),
+                        peer_fingerprint: peer_fingerprint.clone(),
+                        incarnation: effect.incarnation.clone(),
+                        seq: effect.seq,
+                        module: module.clone(),
+                        tool: call_name.clone(),
+                        decision: "allowed".to_string(),
+                        outcome: None,
+                        duration_ms: None,
+                    },
+                    AuditEvent {
+                        ts_unix_ms: now_unix_ms(),
+                        peer_fingerprint: peer_fingerprint.clone(),
+                        incarnation: effect.incarnation.clone(),
+                        seq: effect.seq,
+                        module: module.clone(),
+                        tool: call_name.clone(),
+                        decision: "settled".to_string(),
+                        outcome: Some(outcome_code.to_string()),
+                        duration_ms: Some(started.elapsed().as_millis() as u64),
+                    },
+                ];
+                let audit_store = Arc::clone(&store);
+                // Pure-effect ownership is already settled above, and audit is
+                // fail-open observability. No authority accounting follows this
+                // await, so blocking storage cannot create a split state boundary.
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = audit_store.append_audit_batch(&audit_events) {
+                        log::error!("audit append failed: {error}");
+                    }
+                })
+                .await
+                {
+                    log::error!("audit append task failed: {error}");
+                }
                 let _ = out.send(frame).await;
             });
             return;
@@ -2608,6 +2635,28 @@ mod tests {
             .unwrap()
     }
 
+    fn audit_records(
+        dir: &std::path::Path,
+        effect: &EffectRef,
+    ) -> Vec<(String, Option<String>, Option<i64>)> {
+        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT decision, outcome, duration_ms FROM fed_audit
+                 WHERE incarnation = ?1 AND seq = ?2
+                 ORDER BY row_id ASC",
+            )
+            .unwrap();
+        statement
+            .query_map(
+                rusqlite::params![effect.incarnation.as_str(), effect.seq as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
     fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "fed-fwd-{tag}-{}-{}",
@@ -3216,6 +3265,7 @@ mod tests {
         )));
         let (store, dir) = temp_store("allow");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+        let commits_before = store.durable_transaction_commit_count();
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
         let frame = rx.recv().await.unwrap();
@@ -3223,8 +3273,38 @@ mod tests {
         assert_eq!(frame.body, b"result");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
 
-        // Audit: allowed + settled rows, chain intact.
-        assert_eq!(store.audit_len().unwrap(), 2);
+        // Audit remains before terminal delivery, with both rows in one commit.
+        assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
+        let records = audit_records(&dir, &effect(1));
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], ("allowed".to_string(), None, None));
+        assert_eq!(records[1].0, "settled");
+        assert_eq!(records[1].1.as_deref(), Some("response"));
+        assert!(records[1].2.is_some());
+        assert_eq!(store.verify_audit_chain().unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pure_audit_batch_failure_is_fail_open() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"result".to_vec(),
+        )));
+        let (store, dir) = temp_store("pure-audit-fail-open");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+        store.fault_hooks().arm(FaultPoint::BeforeAuditBatchCommit);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("audit failure must not suppress the terminal frame")
+            .expect("forwarder output remains open");
+        assert_eq!(frame.kind, "response");
+        assert_eq!(frame.body, b"result");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.audit_len().unwrap(), 0);
         assert_eq!(store.verify_audit_chain().unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }

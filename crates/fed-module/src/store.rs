@@ -3290,6 +3290,54 @@ impl FedStore {
         })
     }
 
+    /// Append audit rows in order with one durable commit.
+    pub fn append_audit_batch(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        with_write_transaction(self, |transaction| {
+            let mut prev_hash: String = transaction
+                .query_row(
+                    "SELECT row_hash FROM fed_audit ORDER BY row_id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(GENESIS_HASH.to_string()),
+                    other => Err(other),
+                })?;
+            for event in events {
+                let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
+                transaction.execute(
+                    "INSERT INTO fed_audit
+                     (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+                      decision, outcome, duration_ms, prev_hash, row_hash, hash_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    rusqlite::params![
+                        event.ts_unix_ms as i64,
+                        event.peer_fingerprint,
+                        event.incarnation,
+                        event.seq as i64,
+                        event.module,
+                        event.tool,
+                        event.decision,
+                        event.outcome,
+                        event.duration_ms.map(|duration| duration as i64),
+                        prev_hash,
+                        row_hash,
+                        AUDIT_HASH_VERSION,
+                    ],
+                )?;
+                prev_hash = row_hash;
+            }
+            #[cfg(any(test, feature = "fault-hooks"))]
+            if self.fault_hooks.fail(FaultPoint::BeforeAuditBatchCommit) {
+                return Err(fault_error(FaultPoint::BeforeAuditBatchCommit));
+            }
+            Ok(())
+        })
+    }
+
     /// Verify the whole audit chain. Returns the first broken row_id, or None
     /// when the chain is intact. (Tamper-evidence is the §5.6 property; this
     /// is the checker tests and future tooling call.)
@@ -6825,6 +6873,7 @@ pub enum FaultPoint {
     AfterLedgerPruneRowsBeforeCounter,
     AfterLedgerAbandonRowsBeforeCounter,
     BeforeLedgerCommit,
+    BeforeAuditBatchCommit,
     RdvAppendTombstone,
     AfterRdvTombstoneBeforeSummary,
     RdvApplyAuthoritativeSnapshot,
@@ -6974,6 +7023,56 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct StoredAuditRow {
+        row_id: i64,
+        ts_unix_ms: i64,
+        peer_fingerprint: String,
+        incarnation: String,
+        seq: i64,
+        module: String,
+        tool: String,
+        decision: String,
+        outcome: Option<String>,
+        duration_ms: Option<i64>,
+        prev_hash: String,
+        row_hash: String,
+        hash_version: i64,
+    }
+
+    fn stored_audit_rows(dir: &std::path::Path) -> Vec<StoredAuditRow> {
+        let connection = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        let mut statement = connection
+            .prepare(
+                "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq,
+                        module, tool, decision, outcome, duration_ms, prev_hash,
+                        row_hash, hash_version
+                   FROM fed_audit ORDER BY row_id ASC",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok(StoredAuditRow {
+                    row_id: row.get(0)?,
+                    ts_unix_ms: row.get(1)?,
+                    peer_fingerprint: row.get(2)?,
+                    incarnation: row.get(3)?,
+                    seq: row.get(4)?,
+                    module: row.get(5)?,
+                    tool: row.get(6)?,
+                    decision: row.get(7)?,
+                    outcome: row.get(8)?,
+                    duration_ms: row.get(9)?,
+                    prev_hash: row.get(10)?,
+                    row_hash: row.get(11)?,
+                    hash_version: row.get(12)?,
+                })
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
     }
 
     fn rdv_candidate(addr: &str, generation: u64, observed_at_ms: u64) -> Candidate {
@@ -7155,6 +7254,60 @@ mod tests {
         }
         drop(store);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_batch_matches_sequential_chain_and_commits_once() {
+        let batch_dir = temp_dir("audit-batch");
+        let sequential_dir = temp_dir("audit-sequential");
+        let batch_store = FedStore::open(&descriptor(&batch_dir)).unwrap();
+        let sequential_store = FedStore::open(&descriptor(&sequential_dir)).unwrap();
+        let events = [
+            AuditEvent {
+                ts_unix_ms: 1_700_000_000_001,
+                peer_fingerprint: "ae216c2ef5247a3782c135efa279a3e4".to_string(),
+                incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+                seq: 7,
+                module: "stub".to_string(),
+                tool: "stub_echo".to_string(),
+                decision: "allowed".to_string(),
+                outcome: None,
+                duration_ms: None,
+            },
+            AuditEvent {
+                ts_unix_ms: 1_700_000_000_002,
+                peer_fingerprint: "ae216c2ef5247a3782c135efa279a3e4".to_string(),
+                incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+                seq: 7,
+                module: "stub".to_string(),
+                tool: "stub_echo".to_string(),
+                decision: "settled".to_string(),
+                outcome: Some("response".to_string()),
+                duration_ms: Some(42),
+            },
+        ];
+
+        let commits_before = batch_store.durable_transaction_commit_count();
+        batch_store.append_audit_batch(&events).unwrap();
+        assert_eq!(
+            batch_store.durable_transaction_commit_count() - commits_before,
+            1,
+            "two audit rows must share one durable commit"
+        );
+        for event in &events {
+            sequential_store.append_audit(event).unwrap();
+        }
+
+        let batch_rows = stored_audit_rows(&batch_dir);
+        let sequential_rows = stored_audit_rows(&sequential_dir);
+        assert_eq!(batch_rows, sequential_rows);
+        assert_eq!(batch_rows[1].prev_hash, batch_rows[0].row_hash);
+        assert_eq!(batch_store.verify_audit_chain().unwrap(), None);
+
+        drop(batch_store);
+        drop(sequential_store);
+        std::fs::remove_dir_all(batch_dir).ok();
+        std::fs::remove_dir_all(sequential_dir).ok();
     }
 
     #[test]
