@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 #[cfg(test)]
@@ -1596,6 +1596,9 @@ pub struct FedStore {
     generation: Mutex<CounterState>,
     poisoned_epochs: Mutex<BTreeSet<(String, String)>>,
     orphan_releases: Mutex<BTreeSet<LedgerKey>>,
+    /// Optional best-effort callback used to wake the process-global audit
+    /// retention worker after a committed append.
+    audit_prune_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(any(test, feature = "fault-hooks"))]
     fault_hooks: FaultHooks,
     #[cfg(test)]
@@ -1709,6 +1712,7 @@ impl FedStore {
             }),
             poisoned_epochs: Mutex::new(poisoned_epochs),
             orphan_releases: Mutex::new(orphan_releases),
+            audit_prune_wake: Mutex::new(None),
             #[cfg(any(test, feature = "fault-hooks"))]
             fault_hooks: FaultHooks::default(),
             #[cfg(test)]
@@ -3294,9 +3298,35 @@ impl FedStore {
         Ok(minted)
     }
 
+    /// Register the optional process-global wake callback. The callback is
+    /// deliberately separate from the append transaction: a lost signal is
+    /// recovered by the worker's periodic poll, and signaling must never make
+    /// a successful append fail.
+    pub fn register_audit_prune_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        *self
+            .audit_prune_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(wake));
+    }
+
+    fn notify_audit_prune_wake(&self) {
+        let wake = self
+            .audit_prune_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(wake) = wake else {
+            return;
+        };
+        // The database commit has already succeeded. A faulty optional
+        // notifier must remain observational only, never turn that append into
+        // an application-visible error.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+    }
+
     /// Append an audit row, chaining its hash to the previous row's.
     pub fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
-        with_audit_write_transaction(self, |transaction| {
+        let result = with_audit_write_transaction(self, |transaction| {
             let prev_hash = audit_predecessor_hash(transaction)?;
             let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
             transaction.execute(
@@ -3320,7 +3350,11 @@ impl FedStore {
                 ],
             )?;
             Ok(())
-        })
+        });
+        if result.is_ok() {
+            self.notify_audit_prune_wake();
+        }
+        result
     }
 
     /// Append audit rows in order with one durable commit.
@@ -3328,7 +3362,7 @@ impl FedStore {
         if events.is_empty() {
             return Ok(());
         }
-        with_write_transaction(self, |transaction| {
+        let result = with_write_transaction(self, |transaction| {
             let mut prev_hash = audit_predecessor_hash(transaction)?;
             for event in events {
                 let row_hash = hash_row(&prev_hash, event, AUDIT_HASH_VERSION);
@@ -3359,7 +3393,11 @@ impl FedStore {
                 return Err(fault_error(FaultPoint::BeforeAuditBatchCommit));
             }
             Ok(())
-        })
+        });
+        if result.is_ok() {
+            self.notify_audit_prune_wake();
+        }
+        result
     }
 
     /// Verify the retained audit chain from one consistent checkpoint snapshot.

@@ -142,6 +142,17 @@ const EXPOSURE_RECOVERY_IDLE_POLL: Duration = Duration::from_secs(30);
 const INCOMPATIBLE_DAEMON_BYE: &str = "incompatible_daemon";
 const FED_SUSPENDED_BYE: &str = fed_core::rdv::FED_SUSPENDED_TERMINAL;
 
+/// Audit retention: a background worker prunes old audit rows in bounded
+/// batches, so a large backlog never monopolizes the SQLite connection.
+const AUDIT_PRUNE_BATCH_ROWS: u64 = 512;
+/// A 30-second poll is the correctness backstop if an append-to-worker signal
+/// is lost or the process restarts with an existing backlog.
+const AUDIT_PRUNE_POLL_MS: u64 = 30_000;
+/// Eight batches bound one wake to 4096 deleted rows before the worker yields.
+const AUDIT_MAX_BATCHES_PER_WAKE: usize = 8;
+const _: () = assert!(AUDIT_PRUNE_BATCH_ROWS > 0);
+const _: () = assert!(AUDIT_MAX_BATCHES_PER_WAKE > 0);
+
 const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
 const EFFECT_STATUS_RATE_BURST: f64 = 32.0;
@@ -376,6 +387,171 @@ pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AuditRetentionStatus {
+    count: u64,
+    age_prefix_remains: bool,
+}
+
+fn audit_low_water(max_rows: u64) -> u64 {
+    max_rows.saturating_mul(3) / 4
+}
+
+fn audit_cutoff_unix_ms(retention_ms: u64) -> i64 {
+    unix_now_ms()
+        .saturating_sub(retention_ms)
+        .min(i64::MAX as u64) as i64
+}
+
+async fn read_audit_retention_status(
+    store: &Arc<FedStore>,
+    cutoff_unix_ms: i64,
+) -> Result<AuditRetentionStatus, String> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        let count = store.audit_len().map_err(|error| error.to_string())?;
+        let age_prefix_remains = store
+            .fed_audit_age_prefix_remains(cutoff_unix_ms)
+            .map_err(|error| error.to_string())?;
+        Ok(AuditRetentionStatus {
+            count,
+            age_prefix_remains,
+        })
+    })
+    .await
+    .map_err(|error| format!("audit retention status task failed: {error}"))?
+}
+
+async fn run_audit_retention_wake(
+    store: &Arc<FedStore>,
+    retention_ms: u64,
+    max_rows: u64,
+    shutdown: &CancellationToken,
+    max_batches_per_wake: usize,
+) -> bool {
+    assert!(max_batches_per_wake > 0);
+
+    let low_water = audit_low_water(max_rows);
+    let cutoff_unix_ms = audit_cutoff_unix_ms(retention_ms);
+    let status = match read_audit_retention_status(store, cutoff_unix_ms).await {
+        Ok(status) => status,
+        Err(error) => {
+            log::error!("audit retention status read failed: {error}");
+            return false;
+        }
+    };
+    if status.count <= max_rows && !status.age_prefix_remains {
+        return false;
+    }
+
+    let mut hit_batch_ceiling = true;
+    for _ in 0..max_batches_per_wake {
+        if shutdown.is_cancelled() {
+            return false;
+        }
+        let batch_store = Arc::clone(store);
+        let outcome = tokio::task::spawn_blocking(move || {
+            batch_store.fed_audit_prune_batch(
+                cutoff_unix_ms,
+                max_rows,
+                low_water,
+                AUDIT_PRUNE_BATCH_ROWS,
+            )
+        })
+        .await;
+        let outcome = match outcome {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                log::error!("audit retention prune batch failed: {error}");
+                return false;
+            }
+            Err(error) => {
+                log::error!("audit retention prune batch task failed: {error}");
+                return false;
+            }
+        };
+        if outcome.deleted_rows == 0 || outcome.target_exhausted {
+            hit_batch_ceiling = false;
+            break;
+        }
+        // Let appends and other store users run between bounded transactions.
+        tokio::task::yield_now().await;
+    }
+
+    if !hit_batch_ceiling || shutdown.is_cancelled() {
+        return false;
+    }
+
+    // A wake that consumed its full batch budget re-arms only while there is
+    // actual work left. This keeps a large backlog moving without turning an
+    // already-drained table into a spin loop.
+    match read_audit_retention_status(store, cutoff_unix_ms).await {
+        Ok(status) => status.count > low_water || status.age_prefix_remains,
+        Err(error) => {
+            log::error!("audit retention self-reschedule check failed: {error}");
+            false
+        }
+    }
+}
+
+/// Run the single process-global audit retention worker. It is deliberately
+/// parameterized for tests so the real loop can use short poll intervals and a
+/// small wake ceiling without changing production policy.
+async fn run_audit_retention_task(
+    store: Arc<FedStore>,
+    retention_ms: u64,
+    max_rows: u64,
+    shutdown: CancellationToken,
+    wake: Arc<Notify>,
+    poll_interval: Duration,
+    max_batches_per_wake: usize,
+) {
+    assert!(max_batches_per_wake > 0);
+
+    loop {
+        let notified = wake.notified();
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = sleep(poll_interval) => {},
+            () = notified => {},
+        }
+
+        if run_audit_retention_wake(
+            &store,
+            retention_ms,
+            max_rows,
+            &shutdown,
+            max_batches_per_wake,
+        )
+        .await
+        {
+            // Notify coalescing makes this a near-term self-reschedule without
+            // allocating another timer for every bounded batch.
+            wake.notify_one();
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Spawn the one process-global audit retention worker and register its
+/// best-effort append wake with the shared store.
+pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    let wake = Arc::new(Notify::new());
+    let append_wake = Arc::clone(&wake);
+    shared
+        .store
+        .register_audit_prune_wake(move || append_wake.notify_one());
+    tokio::spawn(run_audit_retention_task(
+        Arc::clone(&shared.store),
+        shared.profile.audit_retention_ms,
+        shared.profile.audit_max_rows,
+        shared.shutdown.clone(),
+        wake,
+        Duration::from_millis(AUDIT_PRUNE_POLL_MS),
+        AUDIT_MAX_BATCHES_PER_WAKE,
+    ))
 }
 
 /// Per-peer tunnel state for the health.check domain report (charter:
@@ -11973,6 +12149,7 @@ mod tests {
     use fed_core::{
         frame::{parse_header, FrameAssembler},
         identity::DeviceKeypair,
+        profile::{DEFAULT_AUDIT_MAX_ROWS, DEFAULT_AUDIT_RETENTION_MS},
         rdv::DecimalString,
         session::{exchange_hello, FEATURE_EFFECTS_V1},
         transport::{initiate, respond, NoiseSession, WsCarrier},
@@ -11981,7 +12158,7 @@ mod tests {
 
     use crate::{
         forwarder::{DispatchOutcome, InboundCall, LocalDispatch, OutboundCallFrame},
-        store::LedgerMeta,
+        store::{AuditChainState, AuditEvent, LedgerMeta},
         subc::ScriptedCatalogResult,
     };
 
@@ -13775,6 +13952,210 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn audit_retention_event(seq: u64, ts_unix_ms: u64) -> AuditEvent {
+        AuditEvent {
+            ts_unix_ms,
+            peer_fingerprint: "audit-retention-test-peer".to_string(),
+            incarnation: "audit-retention-test-incarnation".to_string(),
+            seq,
+            module: "test".to_string(),
+            tool: "audit_retention".to_string(),
+            decision: "allowed".to_string(),
+            outcome: None,
+            duration_ms: None,
+        }
+    }
+
+    fn append_audit_retention_rows(store: &FedStore, count: usize, ts_unix_ms: u64) {
+        let events = (0..count as u64)
+            .map(|seq| audit_retention_event(seq, ts_unix_ms + seq))
+            .collect::<Vec<_>>();
+        store.append_audit_batch(&events).unwrap();
+    }
+
+    async fn wait_for_audit_count(store: &FedStore, expected_max: u64) {
+        for _ in 0..200 {
+            if store.audit_len().unwrap() <= expected_max {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!(
+            "audit retention did not reach {expected_max} rows; found {}",
+            store.audit_len().unwrap()
+        );
+    }
+
+    fn spawn_test_audit_retention_worker(
+        store: Arc<FedStore>,
+        retention_ms: u64,
+        max_rows: u64,
+        shutdown: CancellationToken,
+        wake: Arc<Notify>,
+        poll_interval: Duration,
+        max_batches_per_wake: usize,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(run_audit_retention_task(
+            store,
+            retention_ms,
+            max_rows,
+            shutdown,
+            wake,
+            poll_interval,
+            max_batches_per_wake,
+        ))
+    }
+
+    #[tokio::test]
+    async fn audit_retention_worker_failure_is_fail_open_and_recovers() {
+        let root = temp_dir("audit-retention-fail-open");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let wake = Arc::new(Notify::new());
+        let append_wake = Arc::clone(&wake);
+        store.register_audit_prune_wake(move || append_wake.notify_one());
+        append_audit_retention_rows(&store, 1_200, 1);
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed_hook = Arc::clone(&failed);
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeAuditPruneCheckpointUpsert, move || {
+                failed_hook.store(true, AtomicOrdering::SeqCst);
+            });
+
+        let shutdown = CancellationToken::new();
+        let worker = spawn_test_audit_retention_worker(
+            Arc::clone(&store),
+            3_600_000,
+            1_000,
+            shutdown.clone(),
+            wake,
+            Duration::from_secs(60),
+            2,
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if failed.load(AtomicOrdering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fault hook did not fire");
+        assert_eq!(store.audit_len().unwrap(), 1_200);
+
+        // A notifier or prune failure cannot make the next committed append
+        // fail; the append also provides a fresh best-effort worker wake.
+        store
+            .append_audit(&audit_retention_event(2_000, 2_000))
+            .unwrap();
+        wait_for_audit_count(&store, 750).await;
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        shutdown.cancel();
+        worker.await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_retention_worker_converges_across_bounded_wakes() {
+        let root = temp_dir("audit-retention-convergence");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let wake = Arc::new(Notify::new());
+        let append_wake = Arc::clone(&wake);
+        store.register_audit_prune_wake(move || append_wake.notify_one());
+        append_audit_retention_rows(&store, 2_000, 1);
+
+        let shutdown = CancellationToken::new();
+        let worker = spawn_test_audit_retention_worker(
+            Arc::clone(&store),
+            3_600_000,
+            1_000,
+            shutdown.clone(),
+            wake,
+            Duration::from_secs(60),
+            2,
+        );
+        wait_for_audit_count(&store, 750).await;
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        shutdown.cancel();
+        worker.await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_retention_worker_self_reschedules_without_new_appends() {
+        let root = temp_dir("audit-retention-self-reschedule");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, 5_000, 1);
+        let wake = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+        let worker = spawn_test_audit_retention_worker(
+            Arc::clone(&store),
+            3_600_000,
+            1_000,
+            shutdown.clone(),
+            Arc::clone(&wake),
+            Duration::from_secs(60),
+            1,
+        );
+        wake.notify_one();
+        wait_for_audit_count(&store, 750).await;
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        shutdown.cancel();
+        worker.await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_retention_worker_poll_recovers_a_lost_append_signal() {
+        let root = temp_dir("audit-retention-poll-recovery");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, 1_200, 1);
+        let shutdown = CancellationToken::new();
+        let worker = spawn_test_audit_retention_worker(
+            Arc::clone(&store),
+            3_600_000,
+            1_000,
+            shutdown.clone(),
+            Arc::new(Notify::new()),
+            Duration::from_millis(5),
+            2,
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        wait_for_audit_count(&store, 750).await;
+        shutdown.cancel();
+        worker.await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_retention_worker_age_backlog_stays_bounded_and_drains() {
+        let root = temp_dir("audit-retention-age-backlog");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, 2_000, 1);
+        let wake = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+        let worker = spawn_test_audit_retention_worker(
+            Arc::clone(&store),
+            3_600_000,
+            3_000,
+            shutdown.clone(),
+            Arc::clone(&wake),
+            Duration::from_secs(60),
+            1,
+        );
+        wake.notify_one();
+        wait_for_audit_count(&store, 0).await;
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::CheckpointOnly
+        );
+        shutdown.cancel();
+        worker.await.unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     fn peer_for_tombstone_test(public_key: PublicKey) -> Peer {
@@ -22212,6 +22593,8 @@ mod tests {
                 device_key_path: root.join("restart-device.key"),
                 listen_addr: None,
                 rendezvous: None,
+                audit_retention_ms: DEFAULT_AUDIT_RETENTION_MS,
+                audit_max_rows: DEFAULT_AUDIT_MAX_ROWS,
                 peers: vec![profile_peer],
             },
             store: Arc::clone(&store),
