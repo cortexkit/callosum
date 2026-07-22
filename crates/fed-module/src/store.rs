@@ -1406,6 +1406,34 @@ pub enum LedgerAnswer {
     Expired,
 }
 
+/// Recorded body projection for a peer-cap-aware effect lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CappedLedgerBody {
+    Present(Vec<u8>),
+    Omitted { body_len: u64 },
+}
+
+/// Serving-side effect answer that can omit an over-cap recorded body without
+/// materializing the BLOB from SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CappedLedgerAnswer {
+    Recorded {
+        kind: String,
+        body: CappedLedgerBody,
+    },
+    NotFound {
+        ledger_complete: bool,
+    },
+    Expired,
+}
+
+struct CappedLedgerSqlRow {
+    state: String,
+    kind: Option<String>,
+    body_len: Option<i64>,
+    body: Option<Vec<u8>>,
+}
+
 /// Zero-dispatch classification produced inside the admission transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerAdmitDecision {
@@ -4482,6 +4510,141 @@ impl FedStore {
             // that need cross-restart honesty must compare `ledger_epoch()` too:
             // a recreated store has no local evidence for the prior epoch's rows.
             Ok(LedgerAnswer::NotFound {
+                ledger_complete: true,
+            })
+        })
+    }
+
+    /// Query one serving-side ledger effect answer without reading a recorded
+    /// outcome body that exceeds the current peer cap.
+    pub fn ledger_lookup_capped(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        peer_max_body: u64,
+    ) -> Result<CappedLedgerAnswer, StoreError> {
+        let sql_max_body = i64::try_from(peer_max_body).unwrap_or(i64::MAX);
+        self.store.with_conn(|conn| {
+            let row: Option<CappedLedgerSqlRow> = conn
+                .query_row(
+                    "SELECT state, outcome_kind, TYPEOF(outcome_body),
+                            LENGTH(CAST(outcome_body AS BLOB)),
+                            CASE
+                                WHEN LENGTH(CAST(outcome_body AS BLOB)) <= ?4
+                                THEN outcome_body
+                                ELSE NULL
+                            END
+                     FROM dedup_ledger
+                     WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    rusqlite::params![peer_fp, effect.incarnation, effect.seq as i64, sql_max_body],
+                    |row| {
+                        let body_type = row.get::<_, String>(2)?;
+                        let body = match body_type.as_str() {
+                            "null" => None,
+                            "blob" => row.get(4)?,
+                            "integer" => {
+                                return Err(rusqlite::Error::InvalidColumnType(
+                                    2,
+                                    "outcome_body".to_string(),
+                                    rusqlite::types::Type::Integer,
+                                ));
+                            }
+                            "real" => {
+                                return Err(rusqlite::Error::InvalidColumnType(
+                                    2,
+                                    "outcome_body".to_string(),
+                                    rusqlite::types::Type::Real,
+                                ));
+                            }
+                            "text" => {
+                                return Err(rusqlite::Error::InvalidColumnType(
+                                    2,
+                                    "outcome_body".to_string(),
+                                    rusqlite::types::Type::Text,
+                                ));
+                            }
+                            other => {
+                                return Err(counter_error(&format!(
+                                    "unknown SQLite outcome_body type '{other}'"
+                                )));
+                            }
+                        };
+                        Ok(CappedLedgerSqlRow {
+                            state: row.get(0)?,
+                            kind: row.get(1)?,
+                            body_len: row.get(3)?,
+                            body,
+                        })
+                    },
+                )
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            let state = if let Some(CappedLedgerSqlRow {
+                state,
+                kind,
+                body_len,
+                body,
+            }) = row
+            {
+                if state == "recorded" {
+                    let kind = kind.ok_or_else(|| {
+                        rusqlite::Error::InvalidColumnType(
+                            1,
+                            "outcome_kind".to_string(),
+                            rusqlite::types::Type::Null,
+                        )
+                    })?;
+                    let body_len = body_len.ok_or_else(|| {
+                        rusqlite::Error::InvalidColumnType(
+                            2,
+                            "outcome_body".to_string(),
+                            rusqlite::types::Type::Null,
+                        )
+                    })?;
+                    let body_len = nonnegative_i64(body_len, "outcome_body length")?;
+                    let body = if body_len > peer_max_body {
+                        if body.is_some() {
+                            return Err(counter_error(
+                                "capped ledger lookup projected an omitted outcome body",
+                            ));
+                        }
+                        CappedLedgerBody::Omitted { body_len }
+                    } else {
+                        let body = body.ok_or_else(|| {
+                            rusqlite::Error::InvalidColumnType(
+                                2,
+                                "outcome_body".to_string(),
+                                rusqlite::types::Type::Null,
+                            )
+                        })?;
+                        CappedLedgerBody::Present(body)
+                    };
+                    return Ok(CappedLedgerAnswer::Recorded { kind, body });
+                }
+                Some(state)
+            } else {
+                None
+            };
+
+            let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?;
+            if meta
+                .as_ref()
+                .and_then(|meta| meta.expired_floor_seq)
+                .is_some_and(|floor| effect.seq <= floor)
+            {
+                return Ok(CappedLedgerAnswer::Expired);
+            }
+
+            if matches!(state.as_deref(), Some("admitted")) {
+                return Ok(CappedLedgerAnswer::NotFound {
+                    ledger_complete: false,
+                });
+            }
+
+            Ok(CappedLedgerAnswer::NotFound {
                 ledger_complete: true,
             })
         })
@@ -7808,7 +7971,8 @@ mod tests {
         let recorded = effect(1);
         let missing_kind = effect(2);
         let missing_body = effect(3);
-        let admitted = effect(4);
+        let wrong_body_type = effect(4);
+        let admitted = effect(5);
         let body = (0..4096)
             .map(|offset| (offset % 251) as u8)
             .collect::<Vec<_>>();
@@ -7834,6 +7998,17 @@ mod tests {
                      VALUES (?1, ?2, ?3, 'recorded', 'response', NULL, 0, 0, 0, 0)",
                     rusqlite::params!["peer-a", missing_body.incarnation, missing_body.seq as i64],
                 )?;
+                conn.execute(
+                    "INSERT INTO dedup_ledger
+                     (peer_fp, incarnation, seq, state, outcome_kind, outcome_body,
+                      admitted_ms, recorded_ms, admitted_reachable_ms, recorded_reachable_ms)
+                     VALUES (?1, ?2, ?3, 'recorded', 'response', 'not-a-blob', 0, 0, 0, 0)",
+                    rusqlite::params![
+                        "peer-a",
+                        wrong_body_type.incarnation,
+                        wrong_body_type.seq as i64
+                    ],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -7851,13 +8026,33 @@ mod tests {
             (&missing_kind, 1, "outcome_kind"),
             (&missing_body, 2, "outcome_body"),
         ] {
-            let error = store.ledger_lookup("peer-a", malformed).unwrap_err();
+            for error in [
+                store.ledger_lookup("peer-a", malformed).unwrap_err(),
+                store
+                    .ledger_lookup_capped("peer-a", malformed, u64::MAX)
+                    .unwrap_err(),
+            ] {
+                let message = error.to_string();
+                assert!(
+                    message.contains("Invalid column type Null")
+                        && message.contains(&format!("index: {index}"))
+                        && message.contains(&format!("name: {column}")),
+                    "recorded NULL {column} must retain InvalidColumnType semantics: {error:?}"
+                );
+            }
+        }
+        for error in [
+            store.ledger_lookup("peer-a", &wrong_body_type).unwrap_err(),
+            store
+                .ledger_lookup_capped("peer-a", &wrong_body_type, u64::MAX)
+                .unwrap_err(),
+        ] {
             let message = error.to_string();
             assert!(
-                message.contains("Invalid column type Null")
-                    && message.contains(&format!("index: {index}"))
-                    && message.contains(&format!("name: {column}")),
-                "recorded NULL {column} must retain InvalidColumnType semantics: {error:?}"
+                message.contains("Invalid column type Text")
+                    && message.contains("index: 2")
+                    && message.contains("name: outcome_body"),
+                "recorded non-BLOB outcome_body must retain InvalidColumnType semantics: {error:?}"
             );
         }
         assert_eq!(
@@ -7866,6 +8061,56 @@ mod tests {
                 ledger_complete: false,
             },
             "consuming the row must retain admitted-row metadata fallthrough"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn ledger_lookup_capped_omits_over_cap_blob_and_preserves_in_cap_bytes() {
+        let dir = temp_dir("ledger-lookup-capped");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = EffectRef {
+            incarnation: "11111111-1111-4111-8111-111111111111".to_string(),
+            seq: 1,
+        };
+        let body = (0..4096)
+            .map(|offset| ((offset * 17) % 251) as u8)
+            .collect::<Vec<_>>();
+
+        store.ledger_admit("peer-capped", &effect, 0, None).unwrap();
+        store
+            .ledger_record("peer-capped", &effect, "response", &body, 0)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .ledger_lookup_capped("peer-capped", &effect, 1)
+                .unwrap(),
+            CappedLedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: CappedLedgerBody::Omitted { body_len: 4096 },
+            },
+            "an over-cap lookup must return only metadata, never the outcome bytes"
+        );
+        assert_eq!(
+            store
+                .ledger_lookup_capped("peer-capped", &effect, 8192)
+                .unwrap(),
+            CappedLedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body: CappedLedgerBody::Present(body.clone()),
+            },
+            "an in-cap lookup must preserve every outcome byte"
+        );
+        assert_eq!(
+            store.ledger_lookup("peer-capped", &effect).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body,
+            },
+            "the capped and uncapped lookups must agree when the body is in cap"
         );
 
         drop(store);
