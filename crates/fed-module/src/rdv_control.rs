@@ -5,12 +5,12 @@
 //! touch the data-plane SessionDriver or its staleness reaper.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt, fs,
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -30,7 +30,7 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::time::sleep;
+use tokio::time::{sleep, sleep_until, Instant};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{
@@ -54,6 +54,8 @@ const CANDIDATE_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const PENDING_RELAY_TTL: Duration = Duration::from_secs(60);
 const REQUEST_RETRY_TTL: Duration = Duration::from_secs(60);
+const CONNECT_RETRY_PACE: Duration = Duration::from_millis(6_000);
+const MAX_CONNECT_RETRY_PEERS: usize = 50;
 const SERVER_CURSOR_WINDOW: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,10 +88,23 @@ struct DeviceTokenClaims {
     expires_at_ms: DecimalString,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RequestedConnect {
+    sent_at: Instant,
+    seq: u64,
+}
+
 struct SessionState {
     seq: u64,
     local_candidates: Vec<Candidate>,
-    requested: HashMap<PublicKey, Instant>,
+    requested: HashMap<PublicKey, RequestedConnect>,
+    inflight_seq: HashMap<u64, PublicKey>,
+    connect_retries: VecDeque<PublicKey>,
+    connect_retry_set: HashSet<PublicKey>,
+    connect_retry_due: HashMap<PublicKey, Instant>,
+    retry_not_before: Option<Instant>,
+    last_retry_sent_at: Option<Instant>,
+    authoritative_peers: HashSet<PublicKey>,
     server_cursor: ServerCursor,
 }
 
@@ -138,14 +153,144 @@ impl SessionState {
             seq: 0,
             local_candidates: Vec::new(),
             requested: HashMap::new(),
+            inflight_seq: HashMap::new(),
+            connect_retries: VecDeque::new(),
+            connect_retry_set: HashSet::new(),
+            connect_retry_due: HashMap::new(),
+            retry_not_before: None,
+            last_retry_sent_at: None,
+            authoritative_peers: HashSet::new(),
             server_cursor: ServerCursor::default(),
         }
     }
 
+    fn record_connect_request(&mut self, peer: PublicKey, seq: u64) {
+        if let Some(previous) = self.requested.insert(
+            peer,
+            RequestedConnect {
+                sent_at: Instant::now(),
+                seq,
+            },
+        ) {
+            self.inflight_seq.remove(&previous.seq);
+        }
+        self.inflight_seq.insert(seq, peer);
+    }
+
+    fn clear_requested_peer(&mut self, peer: PublicKey) {
+        if let Some(requested) = self.requested.remove(&peer) {
+            self.inflight_seq.remove(&requested.seq);
+        }
+    }
+
+    fn clear_requested_seq(&mut self, seq: u64) -> Option<PublicKey> {
+        let peer = self.inflight_seq.get(&seq).copied()?;
+        if self.requested.get(&peer).map(|request| request.seq) != Some(seq) {
+            self.inflight_seq.remove(&seq);
+            return None;
+        }
+        self.requested.remove(&peer);
+        self.inflight_seq.remove(&seq);
+        Some(peer)
+    }
+
     fn prune_requested(&mut self) {
         let now = Instant::now();
-        self.requested
-            .retain(|_, requested_at| now.duration_since(*requested_at) < REQUEST_RETRY_TTL);
+        let expired = self
+            .requested
+            .iter()
+            .filter_map(|(peer, requested)| {
+                (now.saturating_duration_since(requested.sent_at) >= REQUEST_RETRY_TTL)
+                    .then_some((*peer, requested.seq))
+            })
+            .collect::<Vec<_>>();
+        for (peer, seq) in expired {
+            self.requested.remove(&peer);
+            self.inflight_seq.remove(&seq);
+        }
+    }
+
+    fn replace_authoritative_peers(&mut self, peers: HashSet<PublicKey>) {
+        let removed = self
+            .authoritative_peers
+            .difference(&peers)
+            .copied()
+            .collect::<Vec<_>>();
+        self.authoritative_peers = peers;
+        for peer in removed {
+            self.drop_connect_peer(peer);
+        }
+    }
+
+    fn set_authoritative_peer(&mut self, peer: PublicKey, present: bool) {
+        if present {
+            self.authoritative_peers.insert(peer);
+        } else {
+            self.authoritative_peers.remove(&peer);
+            self.drop_connect_peer(peer);
+        }
+    }
+
+    fn drop_connect_peer(&mut self, peer: PublicKey) {
+        self.clear_requested_peer(peer);
+        if self.connect_retry_set.remove(&peer) {
+            self.connect_retries.retain(|queued| *queued != peer);
+            self.connect_retry_due.remove(&peer);
+            self.recompute_retry_not_before();
+        }
+    }
+
+    fn enqueue_connect_retry(&mut self, peer: PublicKey, due: Instant, front: bool) {
+        if self.connect_retry_set.contains(&peer) {
+            self.connect_retry_due
+                .entry(peer)
+                .and_modify(|existing| *existing = (*existing).min(due));
+            self.recompute_retry_not_before();
+            return;
+        }
+        if self.connect_retry_set.len() >= MAX_CONNECT_RETRY_PEERS {
+            log::warn!(
+                "dropping connect_request retry for {} because the session queue reached its roster bound",
+                peer.fingerprint()
+            );
+            return;
+        }
+        self.connect_retry_set.insert(peer);
+        self.connect_retry_due.insert(peer, due);
+        if front {
+            self.connect_retries.push_front(peer);
+        } else {
+            self.connect_retries.push_back(peer);
+        }
+        self.recompute_retry_not_before();
+    }
+
+    fn pop_connect_retry(&mut self) -> Option<(PublicKey, Instant)> {
+        let peer = self.connect_retries.pop_front()?;
+        self.connect_retry_set.remove(&peer);
+        let due = self
+            .connect_retry_due
+            .remove(&peer)
+            .unwrap_or_else(Instant::now);
+        Some((peer, due))
+    }
+
+    fn recompute_retry_not_before(&mut self) {
+        if self.connect_retries.is_empty() {
+            self.retry_not_before = None;
+            return;
+        }
+        let earliest_due = self
+            .connect_retries
+            .iter()
+            .filter_map(|peer| self.connect_retry_due.get(peer).copied())
+            .min()
+            .unwrap_or_else(Instant::now);
+        let pace_floor = self
+            .last_retry_sent_at
+            .and_then(|sent| sent.checked_add(CONNECT_RETRY_PACE))
+            .unwrap_or(earliest_due);
+        self.retry_not_before = Some(earliest_due.max(pace_floor));
     }
 
     fn next_seq(&mut self) -> Result<DecimalString, ControlError> {
@@ -515,6 +660,75 @@ async fn commit_reconnect_resync(
         })
 }
 
+async fn send_connect_request<W>(
+    ws: &mut W,
+    state: &mut SessionState,
+    peer: PublicKey,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let seq = state.next_seq()?;
+    let seq_number = state.seq;
+    let request = ClientMessage::ConnectRequest(ConnectRequest {
+        seq,
+        to: peer.to_hex(),
+        offer_nonce: mint_offer_nonce(),
+    });
+    state.record_connect_request(peer, seq_number);
+    if let Err(error) = send_client_message(ws, &request).await {
+        state.clear_requested_seq(seq_number);
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn send_next_connect_retry<W>(
+    ws: &mut W,
+    local_pubkey: PublicKey,
+    state: &mut SessionState,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let Some((peer, due)) = state.pop_connect_retry() else {
+        state.retry_not_before = None;
+        return Ok(());
+    };
+    let now = Instant::now();
+    if due > now {
+        state.enqueue_connect_retry(peer, due, false);
+        return Ok(());
+    }
+    if !lower_pubkey_initiates(local_pubkey, peer)
+        || !state.authoritative_peers.contains(&peer)
+        || state.requested.contains_key(&peer)
+    {
+        state.recompute_retry_not_before();
+        if !state.connect_retries.is_empty() {
+            let pace_floor = state
+                .last_retry_sent_at
+                .and_then(|sent| sent.checked_add(CONNECT_RETRY_PACE))
+                .unwrap_or(now);
+            state.retry_not_before = Some(now.max(pace_floor));
+        }
+        return Ok(());
+    }
+
+    if let Err(error) = send_connect_request(ws, state, peer).await {
+        let retry_at = Instant::now()
+            .checked_add(CONNECT_RETRY_PACE)
+            .unwrap_or_else(Instant::now);
+        state.enqueue_connect_retry(peer, retry_at, true);
+        return Err(error);
+    }
+    state.last_retry_sent_at = Some(Instant::now());
+    state.recompute_retry_not_before();
+    Ok(())
+}
+
 async fn run_control_session(
     shared: Arc<Shared>,
     runtime: Arc<RendezvousRuntime>,
@@ -639,6 +853,10 @@ async fn run_control_session(
             _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() || state.server_cursor.legacy => {
                 pending_relay.prune_expired();
                 drain_ack_outbox(&mut ws, &shared, &mut state).await?;
+            }
+            _ = sleep_until(state.retry_not_before.unwrap_or_else(Instant::now)),
+                if state.retry_not_before.is_some() && !state.connect_retries.is_empty() => {
+                send_next_connect_retry(&mut ws, local_pubkey, &mut state).await?;
             }
             message = ws.next() => {
                 let Some(message) = message else { break; };
@@ -782,7 +1000,45 @@ where
                 CursorAction::Drop => return Ok(()),
                 CursorAction::Close => return Err(ControlError::SequenceViolation),
             }
-            if !pending_relay.refusal(&refusal) {
+            if pending_relay.refusal(&refusal) {
+                // Relay-open refusals retain their existing one-shot completion path.
+            } else if refusal.of_type == "connect_request" {
+                let of_seq = match decimal_u64(refusal.of_seq.as_str()) {
+                    Ok(of_seq) => of_seq,
+                    Err(error) => {
+                        log::warn!(
+                            "rendezvous returned an invalid connect_request refusal sequence: {error}"
+                        );
+                        return Ok(());
+                    }
+                };
+                let Some(peer) = state.clear_requested_seq(of_seq) else {
+                    log::debug!("ignoring stale connect_request refusal for cleared seq {of_seq}");
+                    return Ok(());
+                };
+                if refusal.code == "rate_limited" {
+                    let retry_after = refusal
+                        .retry_after_ms
+                        .as_ref()
+                        .and_then(|value| value.parse_u64().ok())
+                        .map(Duration::from_millis)
+                        .unwrap_or(CONNECT_RETRY_PACE)
+                        .max(CONNECT_RETRY_PACE);
+                    let now = Instant::now();
+                    let due = now
+                        .checked_add(retry_after)
+                        .or_else(|| now.checked_add(CONNECT_RETRY_PACE))
+                        .unwrap_or(now);
+                    state.enqueue_connect_retry(peer, due, false);
+                } else {
+                    log::warn!(
+                        "rendezvous refused connect_request seq {} with {}: {}",
+                        refusal.of_seq.as_str(),
+                        refusal.code,
+                        refusal.message
+                    );
+                }
+            } else {
                 log::warn!(
                     "rendezvous refused {} seq {} with {}: {}",
                     refusal.of_type,
@@ -955,6 +1211,13 @@ where
             {
                 return Err(ControlError::RegistrySnapshotNotDurable);
             }
+            let authoritative_peers = snapshot
+                .devices
+                .iter()
+                .filter_map(|row| PublicKey::from_hex(&row.x25519_pubkey_hex).ok())
+                .filter(|peer| *peer != shared.keypair.public())
+                .collect::<HashSet<_>>();
+            state.replace_authoritative_peers(authoritative_peers);
             for row in snapshot.devices {
                 apply_registry_row(
                     ws,
@@ -970,6 +1233,15 @@ where
         }
         SignedPayload::RegistryDelta(delta) => {
             let server_seq = decimal_u64(delta.server_seq.as_str())?;
+            let peer = PublicKey::from_hex(&delta.device.x25519_pubkey_hex).map_err(|error| {
+                ControlError::Protocol(format!("registry row has invalid public key: {error}"))
+            })?;
+            if peer != shared.keypair.public() {
+                state.set_authoritative_peer(
+                    peer,
+                    !matches!(delta.change, fed_core::rdv::RegistryChange::Removed),
+                );
+            }
             apply_registry_row(
                 ws,
                 shared,
@@ -1061,6 +1333,9 @@ where
             if !runtime.apply_tombstone(&record).await {
                 return Err(ControlError::TombstoneNotDurable);
             }
+            if let Ok(peer) = PublicKey::from_hex(&tombstone.x25519_pubkey_hex) {
+                state.set_authoritative_peer(peer, false);
+            }
             let ack = ClientMessage::TombstoneAck(TombstoneAck {
                 seq: state.next_seq()?,
                 x25519_pubkey_hex: tombstone.x25519_pubkey_hex,
@@ -1137,20 +1412,11 @@ where
     }
     state.prune_requested();
     if lower_pubkey_initiates(shared.keypair.public(), pubkey)
+        && state.authoritative_peers.contains(&pubkey)
         && !state.requested.contains_key(&pubkey)
+        && !state.connect_retry_set.contains(&pubkey)
     {
-        let request = ClientMessage::ConnectRequest(ConnectRequest {
-            seq: state.next_seq()?,
-            to: row.x25519_pubkey_hex,
-            offer_nonce: mint_offer_nonce(),
-        });
-        state.requested.insert(pubkey, Instant::now());
-        if let Err(error) = send_client_message(ws, &request).await {
-            // A failed write cannot establish a live request. Clear the marker
-            // so a later registry refresh can drive the peer again.
-            state.requested.remove(&pubkey);
-            return Err(error);
-        }
+        send_connect_request(ws, state, pubkey).await?;
     }
     Ok(())
 }
@@ -1550,11 +1816,29 @@ mod tests {
         sink: &mut RecordingSink,
         payload: Value,
     ) -> Result<(), ControlError> {
-        let wire = ServerMessage::Signed(RawSignedEnvelope {
-            key_id: account_key.key_id().to_string(),
-            sig_hex: account_key.sign_value(&payload).unwrap(),
-            payload,
-        });
+        deliver_server_message(
+            runtime,
+            shared,
+            account_key,
+            state,
+            sink,
+            ServerMessage::Signed(RawSignedEnvelope {
+                key_id: account_key.key_id().to_string(),
+                sig_hex: account_key.sign_value(&payload).unwrap(),
+                payload,
+            }),
+        )
+        .await
+    }
+
+    async fn deliver_server_message(
+        runtime: &Arc<RendezvousRuntime>,
+        shared: &Arc<Shared>,
+        account_key: &AccountSigningKeyPair,
+        state: &mut SessionState,
+        sink: &mut RecordingSink,
+        wire: ServerMessage,
+    ) -> Result<(), ControlError> {
         let bytes = canonical_json(&wire).unwrap().into_bytes();
         let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
         let credential = RendezvousCredential {
@@ -1619,6 +1903,88 @@ mod tests {
             reenrolled_after_tombstone: false,
             enrollment_id: "enrollment-test".to_string(),
             supersession_generation: Some(DecimalString::new("2").unwrap()),
+        }
+    }
+
+    fn initiator_peers(local: PublicKey, count: usize) -> Vec<PublicKey> {
+        let mut peers = Vec::with_capacity(count);
+        let mut seen = HashSet::new();
+        while peers.len() < count {
+            let peer = DeviceKeypair::generate().unwrap().public();
+            if lower_pubkey_initiates(local, peer) && seen.insert(peer) {
+                peers.push(peer);
+            }
+        }
+        peers
+    }
+
+    fn sent_connect_requests(sink: &RecordingSink) -> Vec<ConnectRequest> {
+        sink.sent
+            .iter()
+            .filter_map(|message| {
+                let Message::Text(text) = message else {
+                    return None;
+                };
+                match parse_client_message(text.as_bytes()).unwrap() {
+                    ClientMessage::ConnectRequest(request) => Some(request),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn rate_limited_connect_refusal(server_seq: u64, of_seq: u64, retry_after_ms: u64) -> Refusal {
+        Refusal {
+            server_seq: DecimalString::from(server_seq),
+            of_type: "connect_request".to_string(),
+            of_seq: DecimalString::from(of_seq),
+            code: "rate_limited".to_string(),
+            message: "source rate limit exceeded".to_string(),
+            retry_after_ms: Some(DecimalString::from(retry_after_ms)),
+        }
+    }
+
+    struct FakeConnectServer {
+        source_tokens: usize,
+        offers: HashMap<PublicKey, ConnectOffer>,
+    }
+
+    impl FakeConnectServer {
+        fn with_source_tokens(source_tokens: usize) -> Self {
+            Self {
+                source_tokens,
+                offers: HashMap::new(),
+            }
+        }
+
+        fn handle_request(
+            &mut self,
+            from: PublicKey,
+            request: &ConnectRequest,
+            refusal_server_seq: u64,
+        ) -> Result<(), Box<Refusal>> {
+            if self.source_tokens == 0 {
+                return Err(Box::new(rate_limited_connect_refusal(
+                    refusal_server_seq,
+                    request.seq.parse_u64().unwrap(),
+                    6_000,
+                )));
+            }
+            self.source_tokens -= 1;
+            let target = PublicKey::from_hex(&request.to).unwrap();
+            self.offers.insert(
+                target,
+                ConnectOffer {
+                    server_seq: DecimalString::from(1),
+                    from: from.to_hex(),
+                    candidates: Vec::new(),
+                    offer_nonce: request.offer_nonce.clone(),
+                    snapshot_hash: "00".repeat(32),
+                    issued_at_ms: DecimalString::from(1_000),
+                    expires_at_ms: DecimalString::from(31_000),
+                },
+            );
+            Ok(())
         }
     }
 
@@ -3084,6 +3450,353 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(runtime.peer_count(), 1);
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_eleventh_connect_request_retries_with_fresh_identity_after_pace() {
+        let (root, shared, runtime) = test_runtime("connect-retry-eleventh");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [21; 32]);
+        let local = shared.keypair.public();
+        let peers = initiator_peers(local, 11);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: peers
+                    .iter()
+                    .map(|peer| registry_row(*peer, Vec::new()))
+                    .collect(),
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let initial = sent_connect_requests(&sink);
+        assert_eq!(
+            initial.len(),
+            11,
+            "the snapshot must exercise the 11-into-10 burst"
+        );
+        let mut fake_server = FakeConnectServer::with_source_tokens(10);
+        for request in &initial[..10] {
+            fake_server.handle_request(local, request, 2).unwrap();
+        }
+        let refused = initial.last().unwrap().clone();
+        let refused_seq = refused.seq.parse_u64().unwrap();
+        let refused_peer = PublicKey::from_hex(&refused.to).unwrap();
+        let refusal = fake_server
+            .handle_request(local, &refused, 2)
+            .expect_err("the eleventh request must exhaust the 10-token source bucket");
+
+        deliver_server_message(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            ServerMessage::Refusal(*refusal),
+        )
+        .await
+        .unwrap();
+        assert!(!state.requested.contains_key(&refused_peer));
+        assert!(!state.inflight_seq.contains_key(&refused_seq));
+        assert_eq!(
+            state.connect_retries.iter().copied().collect::<Vec<_>>(),
+            vec![refused_peer]
+        );
+        assert!(state.connect_retry_set.contains(&refused_peer));
+
+        let deadline = state.retry_not_before.unwrap();
+        let retry_task = tokio::spawn(async move {
+            sleep_until(deadline).await;
+            send_next_connect_retry(&mut sink, local, &mut state)
+                .await
+                .unwrap();
+            (state, sink)
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !retry_task.is_finished(),
+            "a refusal must not retry immediately"
+        );
+        tokio::time::advance(Duration::from_millis(5_999)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !retry_task.is_finished(),
+            "the 6-second server delay is authoritative"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let (state, sink) = retry_task.await.unwrap();
+
+        let after_retry = sent_connect_requests(&sink);
+        assert_eq!(after_retry.len(), 12, "one paced retry must be emitted");
+        let retry = after_retry.last().unwrap();
+        assert_eq!(retry.to, refused.to);
+        assert!(retry.seq.parse_u64().unwrap() > refused_seq);
+        assert_ne!(retry.offer_nonce, refused.offer_nonce);
+        assert_eq!(
+            state.requested[&refused_peer].seq,
+            retry.seq.parse_u64().unwrap()
+        );
+        assert_eq!(
+            state.inflight_seq[&retry.seq.parse_u64().unwrap()],
+            refused_peer
+        );
+        assert!(state.connect_retries.is_empty());
+
+        fake_server.source_tokens = 1;
+        fake_server.handle_request(local, retry, 3).unwrap();
+        let offered = fake_server.offers.get(&refused_peer).unwrap();
+        assert_eq!(offered.from, local.to_hex());
+        assert_eq!(offered.offer_nonce, retry.offer_nonce);
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_connect_retry_batch_drains_fifo_without_rebursting() {
+        let (root, shared, runtime) = test_runtime("connect-retry-batch");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [22; 32]);
+        let local = shared.keypair.public();
+        let peers = initiator_peers(local, 5);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: peers
+                    .iter()
+                    .map(|peer| registry_row(*peer, Vec::new()))
+                    .collect(),
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let initial = sent_connect_requests(&sink);
+        assert_eq!(initial.len(), peers.len());
+        for (index, request) in initial.iter().enumerate() {
+            deliver_server_message(
+                &runtime,
+                &shared,
+                &account_key,
+                &mut state,
+                &mut sink,
+                ServerMessage::Refusal(rate_limited_connect_refusal(
+                    index as u64 + 2,
+                    request.seq.parse_u64().unwrap(),
+                    6_000,
+                )),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.connect_retries.len(), peers.len());
+
+        let mut retry_times = Vec::new();
+        for (index, expected_peer) in peers.iter().enumerate() {
+            let deadline = state.retry_not_before.unwrap();
+            tokio::time::advance(deadline.saturating_duration_since(Instant::now())).await;
+            let sent_before = sent_connect_requests(&sink).len();
+            let queued_before = state.connect_retries.len();
+            send_next_connect_retry(&mut sink, local, &mut state)
+                .await
+                .unwrap();
+            retry_times.push(Instant::now());
+            assert_eq!(sent_connect_requests(&sink).len(), sent_before + 1);
+            assert_eq!(state.connect_retries.len(), queued_before - 1);
+            assert_eq!(
+                PublicKey::from_hex(&sent_connect_requests(&sink).last().unwrap().to).unwrap(),
+                *expected_peer,
+                "FIFO retry order must break deterministic tail starvation"
+            );
+            if index + 1 < peers.len() {
+                assert!(state.retry_not_before.is_some());
+            }
+        }
+        assert!(state.connect_retries.is_empty());
+        assert!(state.connect_retry_set.is_empty());
+        assert!(state.retry_not_before.is_none());
+        for times in retry_times.windows(2) {
+            assert!(
+                times[1].duration_since(times[0]) >= CONNECT_RETRY_PACE,
+                "queued retries must never flush in one burst"
+            );
+        }
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_retry_blocks_registry_resend_and_revalidates_before_send() {
+        let (root, shared, runtime) = test_runtime("connect-retry-revalidation");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [24; 32]);
+        let local = shared.keypair.public();
+        let peer = initiator_peers(local, 1)[0];
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![registry_row(peer, Vec::new())],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let refused_seq = sent_connect_requests(&sink)[0].seq.parse_u64().unwrap();
+        deliver_server_message(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            ServerMessage::Refusal(rate_limited_connect_refusal(2, refused_seq, 6_000)),
+        )
+        .await
+        .unwrap();
+
+        let mut offline_row = registry_row(peer, Vec::new());
+        offline_row.online = false;
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistryDelta(RegistryDelta {
+                server_seq: DecimalString::from(3),
+                device: offline_row,
+                change: RegistryChange::Offline,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent_connect_requests(&sink).len(), 1);
+        assert!(state.connect_retry_set.contains(&peer));
+
+        let deadline = state.retry_not_before.unwrap();
+        tokio::time::advance(deadline.saturating_duration_since(Instant::now())).await;
+        send_next_connect_retry(&mut sink, local, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(sent_connect_requests(&sink).len(), 2);
+        assert_eq!(
+            sent_connect_requests(&sink).last().unwrap().to,
+            peer.to_hex()
+        );
+
+        let non_initiator = loop {
+            let candidate = DeviceKeypair::generate().unwrap().public();
+            if !lower_pubkey_initiates(local, candidate) && candidate != local {
+                break candidate;
+            }
+        };
+        state.authoritative_peers.insert(non_initiator);
+        state.enqueue_connect_retry(non_initiator, Instant::now(), false);
+        let deadline = state.retry_not_before.unwrap();
+        tokio::time::advance(deadline.saturating_duration_since(Instant::now())).await;
+        let sent_before = sent_connect_requests(&sink).len();
+        send_next_connect_retry(&mut sink, local, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(sent_connect_requests(&sink).len(), sent_before);
+        assert!(!state.connect_retry_set.contains(&non_initiator));
+
+        let removed_peer = initiator_peers(local, 1)[0];
+        state.authoritative_peers.insert(removed_peer);
+        state.enqueue_connect_retry(removed_peer, Instant::now(), false);
+        state.authoritative_peers.remove(&removed_peer);
+        send_next_connect_retry(&mut sink, local, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(sent_connect_requests(&sink).len(), sent_before);
+        assert!(!state.connect_retry_set.contains(&removed_peer));
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_connect_refusal_cannot_clear_a_newer_request_for_the_peer() {
+        let (root, shared, runtime) = test_runtime("connect-retry-stale-refusal");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [23; 32]);
+        let peer = initiator_peers(shared.keypair.public(), 1)[0];
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![registry_row(peer, Vec::new())],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let old_seq = state.requested[&peer].seq;
+        assert_eq!(state.clear_requested_seq(old_seq), Some(peer));
+        let newer_seq = old_seq + 1;
+        state.seq = newer_seq;
+        state.record_connect_request(peer, newer_seq);
+
+        deliver_server_message(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            ServerMessage::Refusal(rate_limited_connect_refusal(2, old_seq, 6_000)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.requested[&peer].seq, newer_seq);
+        assert_eq!(state.inflight_seq.get(&newer_seq), Some(&peer));
+        assert!(!state.inflight_seq.contains_key(&old_seq));
+        assert!(state.connect_retries.is_empty());
+
+        state.requested.get_mut(&peer).unwrap().sent_at = Instant::now() - REQUEST_RETRY_TTL;
+        state.prune_requested();
+        assert!(!state.requested.contains_key(&peer));
+        assert!(!state.inflight_seq.contains_key(&newer_seq));
 
         shared.shutdown.cancel();
         drop(runtime);
