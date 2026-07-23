@@ -603,3 +603,31 @@ Teardown note: delete drill iptables rules SPECIFICALLY (`iptables -D ...`);
 never flush a chain on this box — `-F INPUT` removes ufw's own ACCEPT rules
 under an INPUT DROP policy and locks out SSH (recovery: cloud test server
 reboot restores ufw's saved ruleset, no login needed).
+
+
+## Fed-cloud A4 signing key provisioning (2026-07-24)
+
+`FED_CLOUD_SIGNING_KEY_HEX` is provisioned on BOTH rendezvous workers
+(prod `subc-rendezvous` @ rdv.cortexkit.io and dev `subc-rendezvous-dev`),
+closing the gap where `GET /v1/device/record` (A4 device-record mint,
+key id `fed-cloud-v1`) would 503 `fed_cloud_key_unavailable` and the
+deploy preflight would refuse the next deploy.
+
+- The secret is the 32-byte Ed25519 SEED (hex), one DISTINCT key per
+  environment (a dev-signed A4 record must never verify against the
+  prod pin). The seeds live only in Cloudflare secret storage — never
+  in the repo, launch scripts, or on-disk rig state.
+- Public keys (for client-side `FedCloudKeyPin` config when the org/A4
+  client plane is wired):
+  - prod  (`fed-cloud-v1`): `e5b00b1bc8f5e255fcce2e021b85b38279bb989ea3702dcd3677488e69e70111`
+  - dev   (`fed-cloud-v1`): `318f9ee190cab47a5b9c70f49e1544cf7784006ec5bccccd3b7e6e892086cb30`
+- Rotation: mint a new seed, `wrangler secret put FED_CLOUD_SIGNING_KEY_HEX`
+  with `FED_CLOUD_SIGNING_KEY_ID` bumped (`fed-cloud-v2`), then update
+  client pins; the verifier rejects any envelope whose `key_id` differs
+  from the pinned id, so rotation is a coordinated pin cut.
+- Deployed-code note: `wrangler secret put` re-deploys the WORKER'S
+  CURRENTLY DEPLOYED bundle with the new secret; it does NOT push local
+  code. The prod worker still runs the phase-3b-era bundle (no
+  `/v1/device/record` route yet — 404 there today, 401-on-missing-auth on
+  dev which has the newer route); the secret sits ready for the next
+  real code deploy.
