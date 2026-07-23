@@ -685,7 +685,7 @@ hibernation + eviction: 3 ms p99 (the DO cold-wake is negligible
 against the ≥5 s budget and the WAN RTT that dominates dialing), so the
 ≥5 s signaling budget holds with wide margin.
 
-### 6.5 Initiator rule (restated from design §5.4, normative here)
+### 6.5 Initiator rule (signaling layer only; normative here)
 
 For any two devices on one account — verified or not — the
 lexicographically lower X25519 pubkey is the sole `connect_request`
@@ -693,6 +693,18 @@ initiator, enforced server-side (§6.1) and client-side. The pairing
 window gates willingness to ANSWER unverified offers, never initiator
 selection. Dial order on accept: lan → public → relay, with the §6.5.1
 candidate hygiene (fed-module slices C/D own enforcement).
+
+Layer boundary (do not conflate with design §5.4 dial permission):
+this rule governs only the cloud SIGNALING message — who may send
+`connect_request` through the AccountDO. It does NOT govern who may
+dial a discovered candidate. Dial permission is reachability-scoped
+(design §5.4 refined): either side may dial a peer's PUBLIC or LAN
+candidate regardless of pubkey order; only RELAY-pipe establishment
+is reserved to the lower-key initiator (a paid resource with exactly
+one opener). Double-win safety on simultaneous direct dials is owned
+by handshake-time single-session arbitration, never by dial-time
+self-restraint. When neither side publishes direct candidates
+(double-NAT), the lower-key side initiates the relay path.
 
 ### 6.5.1 Candidate hygiene (normative address rules)
 
