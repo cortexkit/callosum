@@ -39,6 +39,25 @@ pub enum OrgMembership {
     Tombstoned,
 }
 
+impl OrgMembership {
+    /// Remediation strength of an org-grant state, ordered so a later, weaker
+    /// epoch push can never undo a stronger earlier one. This encodes
+    /// REMEDIATION STRENGTH, not lifecycle order: `Member` is the un-downgraded
+    /// state and sits below every downgrade, while `Dissolved` is terminal and
+    /// the strongest. Epoch pushes advance freshness by epoch and take the
+    /// maximum of the pushed and recorded remediation under this ordering, so a
+    /// weaker revocation may move the epoch forward yet still keep the stronger
+    /// remediation in force.
+    pub fn severity_rank(self) -> u8 {
+        match self {
+            OrgMembership::Member => 0,
+            OrgMembership::Suspended => 1,
+            OrgMembership::Tombstoned => 2,
+            OrgMembership::Dissolved => 3,
+        }
+    }
+}
+
 /// One durable trust projection for a peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterEntry {

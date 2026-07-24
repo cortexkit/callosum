@@ -2662,6 +2662,28 @@ impl RendezvousRuntime {
             .roster
             .entry(pubkey)
             .or_else(|| self.shared.store.roster_entry(pubkey).ok().flatten());
+
+        // An epoch push revokes ORGANIZATION membership. A locally-trusted peer
+        // has no org membership to revoke, so the push — and the severity maximum
+        // below — must leave local trust untouched rather than converting it into
+        // an org downgrade. Acknowledge without effect so the control session is
+        // undisturbed.
+        if matches!(
+            current.as_ref().map(|entry| &entry.provenance),
+            Some(Provenance::Local(_))
+        ) {
+            return EpochPushDisposition::Idempotent;
+        }
+
+        // The pushed reason maps to a remediation. Severity is a monotone
+        // high-water mark (OrgMembership::severity_rank): a later, weaker push may
+        // advance the epoch but must never undo a stronger earlier remediation.
+        let pushed_membership = match claims.reason {
+            EpochPushReason::Revoked => OrgMembership::Suspended,
+            EpochPushReason::Compromised => OrgMembership::Tombstoned,
+            EpochPushReason::OrgDissolved => OrgMembership::Dissolved,
+        };
+
         if let Some(current) = &current {
             if let Some(recorded) = current.membership_epoch {
                 if claims.new_epoch < recorded {
@@ -2674,41 +2696,91 @@ impl RendezvousRuntime {
                     return EpochPushDisposition::Refused;
                 }
                 if claims.new_epoch == recorded {
-                    let local = pubkey == self.shared.keypair.public();
-                    let entry = match self
-                        .shared
-                        .store
-                        .roster_clear_resync_required(pubkey, claims.new_epoch)
-                    {
-                        Ok(Some(entry)) => entry,
-                        Ok(None) if local => (*current).clone(),
-                        Ok(None) => return EpochPushDisposition::Refused,
-                        Err(error) if local => {
-                            log::warn!(
-                                "could not durably clear local roster resync mark for {}; reconciling the equal-epoch authority from the retained row: {error}",
-                                pubkey.fingerprint()
-                            );
-                            (*current).clone()
-                        }
-                        Err(error) => {
-                            log::error!(
-                                "could not durably clear roster resync mark for {}: {error}",
-                                pubkey.fingerprint()
-                            );
-                            return EpochPushDisposition::Refused;
-                        }
+                    // Equal epoch: freshness is unchanged, but the reason may
+                    // differ. A differing reason at the same epoch is
+                    // producer/conflict evidence. Keep the stronger remediation,
+                    // never downgrade, and never surface an error that could
+                    // poison-loop the control session. A strictly stronger pushed
+                    // severity falls through to the write path so the upgrade is
+                    // durably applied; a weaker or equal push is an acknowledged
+                    // no-op.
+                    let recorded_membership = match current.provenance {
+                        Provenance::OrgGrant(membership) => Some(membership),
+                        Provenance::Local(_) => None,
                     };
-                    self.reconcile_refreshed_roster_entry(pubkey, entry).await;
-                    self.shared.roster.mark_fresh(pubkey, freshness_generation);
-                    return EpochPushDisposition::Idempotent;
+                    // Conflict detection applies only once a DOWNGRADE is recorded
+                    // at this epoch. A Member baseline is a grant, not a
+                    // revocation, so it carries no push reason to conflict with:
+                    // an equal-epoch push against a grant is the ordinary
+                    // idempotent resync-clear (a downgrade needs a newer epoch to
+                    // take effect). Two equal-epoch pushes with differing reasons,
+                    // however, are producer/conflict evidence and keep the stronger
+                    // remediation.
+                    let recorded_downgrade =
+                        recorded_membership.filter(|membership| membership.severity_rank() > 0);
+                    let upgrade = recorded_downgrade.is_some_and(|recorded| {
+                        pushed_membership.severity_rank() > recorded.severity_rank()
+                    });
+                    if !upgrade {
+                        if let Some(recorded) = recorded_downgrade {
+                            if recorded != pushed_membership {
+                                log::warn!(
+                                    "equal-epoch push for {} carries {pushed_membership:?} but the recorded remediation {recorded:?} is at least as strong; keeping the stronger remediation",
+                                    pubkey.fingerprint(),
+                                );
+                            }
+                        }
+                        let local = pubkey == self.shared.keypair.public();
+                        let entry = match self
+                            .shared
+                            .store
+                            .roster_clear_resync_required(pubkey, claims.new_epoch)
+                        {
+                            Ok(Some(entry)) => entry,
+                            Ok(None) if local => (*current).clone(),
+                            Ok(None) => return EpochPushDisposition::Refused,
+                            Err(error) if local => {
+                                log::warn!(
+                                    "could not durably clear local roster resync mark for {}; reconciling the equal-epoch authority from the retained row: {error}",
+                                    pubkey.fingerprint()
+                                );
+                                (*current).clone()
+                            }
+                            Err(error) => {
+                                log::error!(
+                                    "could not durably clear roster resync mark for {}: {error}",
+                                    pubkey.fingerprint()
+                                );
+                                return EpochPushDisposition::Refused;
+                            }
+                        };
+                        self.reconcile_refreshed_roster_entry(pubkey, entry).await;
+                        self.shared.roster.mark_fresh(pubkey, freshness_generation);
+                        return EpochPushDisposition::Idempotent;
+                    }
+                    log::warn!(
+                        "equal-epoch push for {} upgrades the recorded remediation {recorded_downgrade:?} to the stronger {pushed_membership:?}; applying the stronger severity",
+                        pubkey.fingerprint(),
+                    );
+                    // Fall through to the write path so the stronger remediation is
+                    // durably applied at the unchanged epoch (and, for compromise,
+                    // the device tombstone is minted).
                 }
             }
         }
 
-        let membership = match claims.reason {
-            EpochPushReason::Revoked => OrgMembership::Suspended,
-            EpochPushReason::Compromised => OrgMembership::Tombstoned,
-            EpochPushReason::OrgDissolved => OrgMembership::Dissolved,
+        // Severity is the maximum of the pushed remediation and the current durable
+        // org membership: epoch governs freshness only, while remediation strength
+        // only ever ratchets upward. Only an org-grant entry carries a membership to
+        // preserve; a Local entry returned above and is never fed into this maximum.
+        let membership = match current.as_ref().and_then(|entry| match entry.provenance {
+            Provenance::OrgGrant(membership) => Some(membership),
+            Provenance::Local(_) => None,
+        }) {
+            Some(recorded) if recorded.severity_rank() > pushed_membership.severity_rank() => {
+                recorded
+            }
+            _ => pushed_membership,
         };
         let entry = RosterEntry {
             provenance: Provenance::OrgGrant(membership),
@@ -18596,6 +18668,242 @@ mod tests {
                 .provenance,
             Provenance::OrgGrant(OrgMembership::Member)
         ));
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn apply_epoch_push_for(
+        runtime: &RendezvousRuntime,
+        peer: PublicKey,
+        account: &str,
+        new_epoch: u64,
+        reason: EpochPushReason,
+    ) -> EpochPushDisposition {
+        runtime
+            .apply_epoch_push(
+                peer,
+                EpochPushClaims {
+                    org: "org".into(),
+                    account: account.into(),
+                    new_epoch,
+                    reason,
+                },
+            )
+            .await
+    }
+
+    fn stored_membership(shared: &Arc<Shared>, peer: PublicKey) -> (Option<u64>, Provenance) {
+        let entry = shared.store.roster_entry(peer).unwrap().unwrap();
+        (entry.membership_epoch, entry.provenance)
+    }
+
+    #[tokio::test]
+    async fn epoch_push_severity_is_a_monotone_high_water_mark() {
+        let (root, shared) = catalog_test_shared("epoch-push-severity", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+
+        // REQUIRED NEGATIVE: compromised@7 then revoked@8. The weaker later push
+        // legitimately advances the epoch (a re-invite inserted a fresh grant row
+        // that was then kicked), but it must NOT downgrade the remediation from
+        // Tombstoned to Suspended. MUTATION CHECK: replacing the severity maximum
+        // in apply_epoch_push with a direct assignment from claims.reason makes
+        // this assertion red (membership becomes Suspended).
+        let downgraded_peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            apply_epoch_push_for(
+                &runtime,
+                downgraded_peer,
+                "acct",
+                7,
+                EpochPushReason::Compromised
+            )
+            .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(shared.store.rdv_is_tombstoned(downgraded_peer).unwrap());
+        assert_eq!(
+            apply_epoch_push_for(
+                &runtime,
+                downgraded_peer,
+                "acct",
+                8,
+                EpochPushReason::Revoked
+            )
+            .await,
+            EpochPushDisposition::Applied
+        );
+        let (epoch, provenance) = stored_membership(&shared, downgraded_peer);
+        assert_eq!(epoch, Some(8), "epoch freshness must still advance");
+        assert!(
+            matches!(provenance, Provenance::OrgGrant(OrgMembership::Tombstoned)),
+            "a weaker later push must not undo the stronger compromise remediation: {provenance:?}"
+        );
+        assert!(
+            shared.store.rdv_is_tombstoned(downgraded_peer).unwrap(),
+            "the hostile device key stays fenced"
+        );
+
+        // Upgrade path: revoked@4 then compromised@5 ratchets up to Tombstoned.
+        let upgraded_peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            apply_epoch_push_for(
+                &runtime,
+                upgraded_peer,
+                "acct-up",
+                4,
+                EpochPushReason::Revoked
+            )
+            .await,
+            EpochPushDisposition::Applied
+        );
+        assert!(matches!(
+            stored_membership(&shared, upgraded_peer).1,
+            Provenance::OrgGrant(OrgMembership::Suspended)
+        ));
+        assert_eq!(
+            apply_epoch_push_for(
+                &runtime,
+                upgraded_peer,
+                "acct-up",
+                5,
+                EpochPushReason::Compromised
+            )
+            .await,
+            EpochPushDisposition::Applied
+        );
+        assert_eq!(
+            stored_membership(&shared, upgraded_peer),
+            (Some(5), Provenance::OrgGrant(OrgMembership::Tombstoned))
+        );
+
+        // Terminal: dissolved@6 stays Dissolved against a later compromised@7 and
+        // revoked@8; nothing downgrades a dissolution.
+        let dissolved_peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            apply_epoch_push_for(
+                &runtime,
+                dissolved_peer,
+                "acct-dis",
+                6,
+                EpochPushReason::OrgDissolved
+            )
+            .await,
+            EpochPushDisposition::Applied
+        );
+        assert_eq!(
+            apply_epoch_push_for(
+                &runtime,
+                dissolved_peer,
+                "acct-dis",
+                7,
+                EpochPushReason::Compromised
+            )
+            .await,
+            EpochPushDisposition::Applied
+        );
+        assert_eq!(
+            apply_epoch_push_for(
+                &runtime,
+                dissolved_peer,
+                "acct-dis",
+                8,
+                EpochPushReason::Revoked
+            )
+            .await,
+            EpochPushDisposition::Applied
+        );
+        assert_eq!(
+            stored_membership(&shared, dissolved_peer),
+            (Some(8), Provenance::OrgGrant(OrgMembership::Dissolved))
+        );
+
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn epoch_push_equal_epoch_conflict_keeps_the_stronger_remediation() {
+        let (root, shared) = catalog_test_shared("epoch-push-equal-epoch", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+
+        // revoked@9 applied, then compromised@9: a differing reason at the same
+        // epoch is producer/conflict evidence. The stronger severity wins, the
+        // disposition is non-error (so the control session cannot poison-loop),
+        // and the epoch is unchanged.
+        let peer = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            apply_epoch_push_for(&runtime, peer, "acct", 9, EpochPushReason::Revoked).await,
+            EpochPushDisposition::Applied
+        );
+        let upgrade =
+            apply_epoch_push_for(&runtime, peer, "acct", 9, EpochPushReason::Compromised).await;
+        assert_ne!(
+            upgrade,
+            EpochPushDisposition::Refused,
+            "an equal-epoch stronger reason must not be refused"
+        );
+        assert_eq!(
+            stored_membership(&shared, peer),
+            (Some(9), Provenance::OrgGrant(OrgMembership::Tombstoned))
+        );
+
+        // A weaker reason at the same epoch is an acknowledged no-op that keeps the
+        // stronger remediation: still non-error, still Tombstoned, still epoch 9.
+        let keep = apply_epoch_push_for(&runtime, peer, "acct", 9, EpochPushReason::Revoked).await;
+        assert_ne!(
+            keep,
+            EpochPushDisposition::Refused,
+            "an equal-epoch weaker reason must not be refused"
+        );
+        assert_eq!(
+            stored_membership(&shared, peer),
+            (Some(9), Provenance::OrgGrant(OrgMembership::Tombstoned))
+        );
+
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn epoch_push_does_not_touch_a_local_trust_entry() {
+        let (root, shared) = catalog_test_shared("epoch-push-local-trust", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+
+        // A locally-verified peer does not belong to the org an epoch push revokes,
+        // so the push (and the severity maximum) must leave local trust untouched
+        // rather than leaking into an org downgrade.
+        let local_peer = DeviceKeypair::generate().unwrap().public();
+        let committed = shared
+            .store
+            .roster_commit_with_exposure(local_peer, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap()
+            .0;
+        shared.roster.publish(local_peer, committed);
+
+        let disposition = apply_epoch_push_for(
+            &runtime,
+            local_peer,
+            "acct",
+            5,
+            EpochPushReason::Compromised,
+        )
+        .await;
+        assert_ne!(
+            disposition,
+            EpochPushDisposition::Refused,
+            "a misdirected epoch push is acknowledged, not refused"
+        );
+        assert!(
+            matches!(
+                stored_membership(&shared, local_peer).1,
+                Provenance::Local(LocalTrust::Verified)
+            ),
+            "local trust must be unaffected by an org epoch push"
+        );
+
         shared.shutdown.cancel();
         let _ = std::fs::remove_dir_all(root);
     }
