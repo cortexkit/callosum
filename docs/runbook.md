@@ -688,3 +688,28 @@ BASE origin only; the client appends the paths.
 Deploy-time flake note: the combined worker suite can fail
 `closes live relay pipes on revoke push` on a 5s budget under parallel
 load. Re-run it isolated before treating it as a real failure.
+
+
+### device_epoch 0 on pre-2026-07-25 devices (expected, not an anomaly)
+
+The A4 device-record layer — the `device_epoch` column, the increment on
+re-enrollment/rotation, and the `GET /v1/device/record` route — all
+landed together in `82f9310` (2026-07-18). The prod worker ran a
+2026-07-16 bundle until the 2026-07-25 redeploy, so any device enrolled
+or rotated before that date did so on a worker with no epoch column at
+all. The migration adds it with `DEFAULT '0'`, so those rows read 0 and
+their signed A4 records honestly report 0.
+
+This is not a supersession gap: `/v1/device/record` returned 404 before
+the redeploy (verified in the deploy smoke), so no A4 record could have
+been minted pre-redeploy, and there is no stale signed record that a
+non-advanced epoch would fail to dominate.
+
+It self-heals: the next live-key rotation re-enroll or `rotate-token`
+reads the durable value and writes prior+1 (0 → 1), and it cannot
+compound because the increment is read-then-write against the row rather
+than derived from `token_version`. Rotating purely to make the number
+look right is unnecessary.
+
+Read `device_epoch` as "re-enrollments observed by epoch-aware code",
+never as a retroactive lifetime count.
