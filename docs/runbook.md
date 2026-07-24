@@ -653,3 +653,38 @@ unit/integration coverage never surfaces them):
    migration the roster is the sole trust authority — later peers go
    through `add-peer` + pairing, or a fresh profile + store wipe on
    disposable rigs.
+
+
+## Prod rendezvous worker redeploy (2026-07-25)
+
+`subc-rendezvous` @ rdv.cortexkit.io redeployed from master `9c29f53`
+(version `1e027237`; prior `c5f5c907` = July-16 code, retained as the
+rollback target via Cloudflare deployment history). This closed a ~9-day
+gap that predated ~60 worker fixes, including the epoch-push replay fix
+that un-wedges device revocation, the pipe-token exact-expiry boundary,
+T1 `supersession_generation` emission, and the stale offer/grant/refusal
+session fences.
+
+Negative-smoke battery (run after every prod deploy — all must hold):
+
+| probe | expect |
+| --- | --- |
+| `GET /healthz` | 200 |
+| `GET /v1/ws` (no upgrade) | 426 |
+| `POST /v1/device/enroll/challenge` (no JWT) | 401 |
+| `POST /v1/device/enroll` (no JWT) | 401 |
+| `POST /v1/device/enroll/challenge` w/ `Bearer fake:<acct>` | 401 (the `fake:` synthesis era stays dead) |
+| `POST /v1/device/rotate-token` (no auth) | 401 |
+| `POST /v1/device/epoch-push` (no auth) | 401 |
+| `GET /v1/pipe/<id>` (no token) | 401 |
+| `GET /v1/debug/pipe/<id>` | 404 (dev-only route, absent in prod) |
+| `GET /v1/device/record` (no auth) | 401 (503 would mean the signing key is missing) |
+
+Route-name trap: enrollment is `/v1/device/enroll{,/challenge}`, NOT
+`/v1/enroll` — a wrong path returns 404 and reads like a missing route
+rather than an auth failure. `ck-callosum enroll --control-url` takes the
+BASE origin only; the client appends the paths.
+
+Deploy-time flake note: the combined worker suite can fail
+`closes live relay pipes on revoke push` on a 5s budget under parallel
+load. Re-run it isolated before treating it as a real failure.
