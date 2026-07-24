@@ -631,3 +631,25 @@ deploy preflight would refuse the next deploy.
   `/v1/device/record` route yet — 404 there today, 401-on-missing-auth on
   dev which has the newer route); the secret sits ready for the next
   real code deploy.
+
+
+## Dev peer provisioning errata (2026-07-25, live pair-today bring-up)
+
+Two version-drift traps in hand-authored dev profiles (both hit standing up
+the prod Mac for the iOS companion; the e2e rigs author these correctly so
+unit/integration coverage never surfaces them):
+
+1. `bind_identity` is REQUIRED on every peer entry since fed-wire §8.4
+   (r6): `{"project_root": "...", "harness": "fed:<peer-fingerprint>",
+   "session": "..."}`. `project_root` must exist on disk. It is the
+   stamped loopback consumer identity for everything that peer calls —
+   local modules may SCOPE what they serve by it (e.g. project-scoped
+   ask stores), so a throwaway dir scopes the peer to an empty project.
+   Choose it deliberately.
+2. The `"verified": true` dev grant is ONE-SHOT and fail-loud: the first
+   serve-mode load migrates it into the durable roster (Local(Verified))
+   and rewrites the profile WITHOUT the field; re-adding it afterward is
+   a hard load error ("no longer accepted"), not a re-migration. After
+   migration the roster is the sole trust authority — later peers go
+   through `add-peer` + pairing, or a fresh profile + store wipe on
+   disposable rigs.
