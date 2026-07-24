@@ -412,8 +412,12 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn health(&self) -> subc_protocol::session::HealthReport {
-        // Health is reported from per-peer tunnel state: failing when every
-        // configured peer is down, degraded when some are.
+        // Health is reported from per-peer tunnel state, classified three ways:
+        // AVAILABLE (established | dormant), NEUTRAL (awaiting_dial), and DOWN
+        // (dialing, closed:<reason>). Failing requires every peer non-available
+        // AND at least one genuinely down; awaiting_dial is neutral because an
+        // accept-only peer parks there forever by design waiting for the remote
+        // to dial, and a Failing self-report risks a reap that drops the listener.
         let (all_down, some_down) = self.state.health.status();
         subc_protocol::session::HealthReport {
             status: if all_down {

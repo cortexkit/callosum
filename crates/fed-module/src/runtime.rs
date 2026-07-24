@@ -855,8 +855,25 @@ impl HealthState {
         })
     }
 
-    /// Overall status: failing when every configured peer tunnel is down,
-    /// degraded when some are, ok when all are up (or none configured).
+    /// Overall status derived from per-peer tunnel state, classified three ways:
+    /// AVAILABLE (`established` | `dormant`), NEUTRAL (`awaiting_dial`), and DOWN
+    /// (everything else: `dialing`, `closed:<reason>`).
+    ///
+    /// - Failing (first bool): every configured peer is non-available AND at
+    ///   least one is genuinely DOWN. Peers parked in `awaiting_dial` are
+    ///   NEUTRAL, not down: an accept-only peer (e.g. a phone that dials in)
+    ///   sits in `awaiting_dial` forever by design while it waits for the remote
+    ///   to dial. Reporting Failing for that idle listener would be a lie —
+    ///   nothing has failed — and a Failing self-report is one policy step from
+    ///   a supervisor reap that would drop the listener mid-connect. Genuine
+    ///   dial failures surface as `dialing` transitions and `closed:<reason>`,
+    ///   which DO count as down, so neutrality here does not mask an unreachable
+    ///   dial-capable peer.
+    /// - Degraded (second bool): any DOWN peer, or any `dormant` peer (dormant
+    ///   is deliberately first-class degraded). `awaiting_dial` peers do not
+    ///   count toward degraded: an idle listener with no failed or dormant
+    ///   tunnels reports Ok, with the per-peer tunnel detail still visible in
+    ///   the metrics snapshot emitted by `snapshot()`.
     pub fn status(&self) -> (bool, bool) {
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
@@ -864,8 +881,16 @@ impl HealthState {
             .values()
             .filter(|p| p.tunnel == "established" || p.tunnel == "dormant")
             .count();
-        let degraded = peers.values().any(|p| p.tunnel != "established");
-        (total > 0 && available == 0, degraded)
+        let down = peers
+            .values()
+            .filter(|p| {
+                p.tunnel != "established" && p.tunnel != "dormant" && p.tunnel != "awaiting_dial"
+            })
+            .count();
+        let dormant = peers.values().any(|p| p.tunnel == "dormant");
+        let all_down = total > 0 && available == 0 && down > 0;
+        let degraded = down > 0 || dormant;
+        (all_down, degraded)
     }
 }
 
@@ -16010,6 +16035,66 @@ mod tests {
         assert_eq!(snapshot["peers"]["peer-a"]["tunnel"], "dormant");
         assert!(snapshot["peers"]["peer-a"]["deadline_unix_ms"].is_u64());
         assert!(snapshot["peers"]["peer-a"].get("carrier").is_none());
+    }
+
+    #[test]
+    fn idle_listener_awaiting_dial_is_ok_not_failing() {
+        // An accept-only peer (e.g. a phone that dials in) parks in
+        // `awaiting_dial` forever by design while it waits for the remote to
+        // dial. That idle steady state is NEUTRAL, not a failure: no dial
+        // attempt has failed (genuine failures surface as `dialing` transitions
+        // and `closed:<reason>`). The module must report Ok, not Failing — a
+        // Failing self-report is one policy step from a supervisor reap that
+        // would drop the listener mid-connect.
+        //
+        // MUTATION CHECK: classifying `awaiting_dial` as DOWN (instead of
+        // NEUTRAL) makes down_count == 1 here, which flips all_down to true and
+        // reports Failing — turning this assertion RED.
+        let health = HealthState::default();
+        health.set("peer-a", "awaiting_dial");
+        assert_eq!(health.status(), (false, false));
+        // The per-peer tunnel detail stays visible to operators via the snapshot.
+        assert_eq!(
+            health.snapshot()["peers"]["peer-a"]["tunnel"],
+            "awaiting_dial"
+        );
+    }
+
+    #[test]
+    fn awaiting_dial_plus_established_is_ok() {
+        // A working tunnel plus a parked listener is a fully healthy module: the
+        // awaiting_dial peer is neutral and does not degrade the verdict. Before
+        // the three-way classification this reported Degraded, because any tunnel
+        // that was not literally "established" counted as degraded.
+        let health = HealthState::default();
+        health.set_established("peer-a", CarrierKind::Tcp);
+        health.set("peer-b", "awaiting_dial");
+        assert_eq!(health.status(), (false, false));
+    }
+
+    #[test]
+    fn closed_peer_still_fails_when_alone() {
+        // A genuine tunnel failure with no working tunnel is still Failing: the
+        // down_count > 0 guard in the Failing verdict is preserved.
+        let health = HealthState::default();
+        health.set("peer-a", "closed:stale");
+        assert_eq!(health.status(), (true, true));
+    }
+
+    #[test]
+    fn closed_plus_awaiting_dial_is_still_failing() {
+        // A closed peer alongside a parked listener is STILL Failing, not
+        // Degraded. Reasoning: available == 0 (the closed peer is DOWN and the
+        // awaiting_dial peer is only NEUTRAL — neither offers a working tunnel)
+        // and down_count > 0 (the closed peer is a real failure). The neutral
+        // parked peer does not rescue the verdict: there is no working tunnel and
+        // a real failure exists, so the module honestly reports Failing.
+        // Neutrality only protects the all-parked idle-listener case, never a
+        // module with an actual down peer.
+        let health = HealthState::default();
+        health.set("peer-a", "closed:stale");
+        health.set("peer-b", "awaiting_dial");
+        assert_eq!(health.status(), (true, true));
     }
 
     #[test]
