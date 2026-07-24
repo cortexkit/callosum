@@ -300,9 +300,40 @@ There is no two-valid-token window (design [#10]).
   DEVICE** (amendment A-C2; was "per account", which cannot support gap
   detection: targeted messages consume account-global numbers other
   devices never see, so every offer/grant/refusal would read as a false
-  gap elsewhere). Scope: `hello_challenge` (pre-auth), RelayDO messages
-  (`relay_ready`, relay challenges), and HTTP-response payloads are
-  OUTSIDE the server_seq domain. Normative rules:
+   gap elsewhere). Scope: `hello_challenge` (pre-auth), RelayDO messages
+   (`relay_ready`, relay challenges), and HTTP-response payloads are
+   OUTSIDE the server_seq domain.
+
+   PARTICIPATING FRAME KINDS (normative, exhaustive). A frame kind either
+   consumes a sequence number from the per-recipient counter or it does
+   not; there is no third category, and a participating frame MUST be
+   cursored by the client even when it discards the contents.
+
+   | frame kind | participates |
+   | --- | --- |
+   | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`) | YES |
+   | `relay_grant` (plain, unsigned) | YES |
+   | `refusal` (plain, unsigned) | YES |
+   | `epoch_push` | NO — see below |
+   | `hello_challenge`, `relay_challenge`, `relay_ready` | NO (connection-scoped handshake frames) |
+
+   Being plain rather than signed does NOT imply exclusion: `relay_grant`
+   and `refusal` are both unsigned and both allocate from the dispatch
+   queue (`sendRefusal` enqueues an intent exactly as a grant does).
+
+   `epoch_push` is the sole dispatched kind that carries NO `server_seq`
+   — its payload is `{type, jws}` and nothing else (§6.4.1). A client that
+   reads the cursor at the envelope level rather than per payload kind
+   will fail on it.
+
+   A client that skips the cursor for a participating kind leaves
+   `expected_next` un-advanced, so the NEXT frame reads as a gap and
+   forces a full registry resync. This degrades worst exactly when it
+   matters least — refusals cluster when the dial ladder is falling
+   through rungs on a poor link, so the spurious resyncs land on a
+   metered, high-latency connection in bursts.
+
+   Normative rules:
   - COUNTER: one durable counter per (account_id, recipient
     x25519_pubkey), surviving reconnects and control-session
     supersession. A new pubkey (including a re-enrollment under a new
