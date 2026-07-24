@@ -685,6 +685,33 @@ hibernation + eviction: 3 ms p99 (the DO cold-wake is negligible
 against the ≥5 s budget and the WAN RTT that dominates dialing), so the
 ≥5 s signaling budget holds with wide margin.
 
+### 6.4.1 `epoch_push` payload (normative)
+
+```json
+{ "type": "epoch_push", "jws": "<compact CKCRED JWS>" }
+```
+
+`jws` is the ONLY field. Unlike `registry_snapshot`, `registry_delta`,
+`tombstone`, `connect_offer`, `connect_accepted`, and `device_joined`,
+an `epoch_push` carries NO `server_seq` — a client that reads the
+sequence cursor at the envelope level will fail on it. Cursor advance is
+per-payload-kind.
+
+The CKCRED JWS is carried verbatim and the worker verifies it against
+the account JWKS before fan-out, so a device MUST NOT attempt signature
+verification (it holds no account JWKS); the signed rendezvous envelope
+is the courier attestation. A device parses the compact JWS payload
+segment for `{typ:"epoch_push", org, account, new_epoch, reason}` where
+`new_epoch` is a decimal string and `reason` is one of `revoked`,
+`compromised`, `org_dissolved`. A `typ` other than `epoch_push`, an
+empty `org`/`account`, or an unrecognized `reason` MUST be refused
+(fail closed), never ignored.
+
+An epoch push is a membership-authority change for the RECEIVING
+device's own org — not a peer registry update. A device with no
+membership in the named org treats it as a logged no-op, and receipt is
+never grounds to widen or reset local trust.
+
 ### 6.5 Initiator rule (signaling layer only; normative here)
 
 For any two devices on one account — verified or not — the
