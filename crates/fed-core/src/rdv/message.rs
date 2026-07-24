@@ -539,7 +539,8 @@ pub fn parse_epoch_push_jws(jws: &str) -> Result<EpochPushClaims, MessageError> 
         typ: String,
         org: String,
         account: String,
-        new_epoch: DecimalString,
+        #[serde(deserialize_with = "deserialize_epoch_push_new_epoch")]
+        new_epoch: u64,
         reason: EpochPushReason,
     }
     let claims: RawClaims = serde_json::from_slice(&bytes).map_err(|error| {
@@ -555,13 +556,104 @@ pub fn parse_epoch_push_jws(jws: &str) -> Result<EpochPushClaims, MessageError> 
             "epoch push org and account must be non-empty".into(),
         ));
     }
-    let new_epoch = claims.new_epoch.parse_u64()?;
     Ok(EpochPushClaims {
         org: claims.org,
         account: claims.account,
-        new_epoch,
+        new_epoch: claims.new_epoch,
         reason: claims.reason,
     })
+}
+
+/// Largest integer a JavaScript producer can represent exactly
+/// (`Number.MAX_SAFE_INTEGER`, 2^53 - 1). A numeric epoch claim above this cannot
+/// have been produced faithfully, so a larger number is untrustworthy and rejected.
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// Deserialize the epoch_push `new_epoch` claim straight to the internal u64.
+///
+/// The credential producer serializes this claim as a JSON number, so the number is
+/// the canonical wire shape and must parse. A canonical decimal string is also
+/// accepted for compatibility with the rest of this vocabulary, which carries
+/// integers as decimal strings, and with older emitters. Both shapes normalize to
+/// the same u64 here, at the parse boundary, so nothing downstream ever sees the
+/// distinction and the float-free discipline holds everywhere past this point.
+///
+/// Tolerating two shapes for this one claim is deliberate, not an oversight. The
+/// claim travels on a revocation message: if the parser refused the shape the
+/// producer actually emits, the revocation would be silently dropped and the device
+/// would keep serving — failing open. Strictness on this particular field would be
+/// unsafe, so the parser accepts the producer's number and the legacy string alike.
+/// This tolerance is scoped to this claim only; every other field keeps its strict
+/// shape.
+///
+/// A JSON number is accepted only when it is a non-negative integer no greater than
+/// [`MAX_SAFE_INTEGER`]. Any float-typed value — fractional, integral-valued, or
+/// exponent form — is out of contract and rejected, as are negative and
+/// out-of-range integers. A string must satisfy the canonical decimal rules (no
+/// leading zeros except "0") before it is parsed to u64.
+fn deserialize_epoch_push_new_epoch<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct NewEpochVisitor;
+
+    impl<'de> de::Visitor<'de> for NewEpochVisitor {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(
+                "a non-negative integer number or a canonical decimal string, within 2^53-1",
+            )
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<u64, E>
+        where
+            E: de::Error,
+        {
+            let decimal = DecimalString::new(value).map_err(de::Error::custom)?;
+            decimal.parse_u64().map_err(de::Error::custom)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<u64, E>
+        where
+            E: de::Error,
+        {
+            if value <= MAX_SAFE_INTEGER {
+                Ok(value)
+            } else {
+                Err(de::Error::custom(format!(
+                    "new_epoch number {value} exceeds the maximum safe integer {MAX_SAFE_INTEGER}"
+                )))
+            }
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<u64, E>
+        where
+            E: de::Error,
+        {
+            if value >= 0 && (value as u64) <= MAX_SAFE_INTEGER {
+                Ok(value as u64)
+            } else {
+                Err(de::Error::custom(format!(
+                    "new_epoch number {value} must be a non-negative integer within {MAX_SAFE_INTEGER}"
+                )))
+            }
+        }
+
+        // A float-typed value is out of contract even when it is integral-valued
+        // (7.0, 1e2): a producer emitting a float cannot be trusted to have rounded
+        // the epoch the same way we would, so reject the whole category outright.
+        fn visit_f64<E>(self, value: f64) -> Result<u64, E>
+        where
+            E: de::Error,
+        {
+            Err(de::Error::custom(format!(
+                "new_epoch must be an integer, got float {value}"
+            )))
+        }
+    }
+
+    deserializer.deserialize_any(NewEpochVisitor)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

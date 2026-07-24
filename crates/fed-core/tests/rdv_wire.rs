@@ -131,6 +131,16 @@ struct DeviceRecordVector {
     ttl_ms: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct EpochPushVector {
+    vector_id: String,
+    case: String,
+    jws_payload: Value,
+    expected: String,
+    #[serde(default)]
+    expected_new_epoch: Option<String>,
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -186,6 +196,26 @@ fn device_record_vectors() -> Vec<DeviceRecordVector> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn epoch_push_vectors() -> Vec<EpochPushVector> {
+    fs::read_to_string(vectors_dir().join("epoch-push-claims.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Wrap a decoded claims object in a well-formed compact JWS for the parser.
+/// `parse_epoch_push_jws` deliberately does not verify the signature (the worker
+/// does, with the live account JWKS), so a dummy signature segment is enough here.
+fn epoch_push_jws(payload: &Value) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let header = URL_SAFE_NO_PAD.encode(b"{}");
+    let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
+    let signature = URL_SAFE_NO_PAD.encode(b"dummy-signature");
+    format!("{header}.{body}.{signature}")
 }
 
 fn parse_pipe_side(raw: &str) -> PipeSide {
@@ -1439,4 +1469,82 @@ fn epoch_push_parser_preserves_claims_and_refuses_unknown_reason() {
         .unwrap(),
     );
     assert!(parse_epoch_push_jws(&format!("e30.{unknown}.sig")).is_err());
+}
+
+#[test]
+fn epoch_push_claim_vectors_pin_number_and_string_shapes() {
+    let vectors = epoch_push_vectors();
+    assert!(
+        !vectors.is_empty(),
+        "epoch-push-claims.jsonl must carry at least one shared fixture"
+    );
+    assert_eq!(
+        vectors.len(),
+        12,
+        "the complete epoch-push-claims fixture set must be present; a truncated file must fail loudly"
+    );
+
+    for vector in vectors {
+        let jws = epoch_push_jws(&vector.jws_payload);
+        match vector.expected.as_str() {
+            "ok" => {
+                let claims = parse_epoch_push_jws(&jws).unwrap_or_else(|error| {
+                    panic!(
+                        "{} ({}) unexpectedly rejected: {error}",
+                        vector.vector_id, vector.case
+                    )
+                });
+                let expected_epoch = vector
+                    .expected_new_epoch
+                    .as_deref()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} ok vector must carry expected_new_epoch",
+                            vector.vector_id
+                        )
+                    })
+                    .parse::<u64>()
+                    .unwrap();
+                assert_eq!(
+                    claims.new_epoch, expected_epoch,
+                    "{} ({}) new_epoch drifted",
+                    vector.vector_id, vector.case
+                );
+            }
+            "reject" => {
+                assert!(
+                    parse_epoch_push_jws(&jws).is_err(),
+                    "{} ({}) must be rejected",
+                    vector.vector_id,
+                    vector.case
+                );
+            }
+            other => panic!("{} has unknown expected result {other}", vector.vector_id),
+        }
+    }
+}
+
+#[test]
+fn epoch_push_number_and_string_forms_produce_identical_claims() {
+    // MUTATION CHECK: reverting deserialize_epoch_push_new_epoch to the old
+    // String-only DecimalString field makes the numeric JWS below fail to parse,
+    // turning this test red. That regression is exactly what this test pins.
+    let from_number = parse_epoch_push_jws(&epoch_push_jws(&json!({
+        "typ": "epoch_push",
+        "org": "org-1",
+        "account": "acct-1",
+        "new_epoch": 7,
+        "reason": "revoked",
+    })))
+    .unwrap();
+    let from_string = parse_epoch_push_jws(&epoch_push_jws(&json!({
+        "typ": "epoch_push",
+        "org": "org-1",
+        "account": "acct-1",
+        "new_epoch": "7",
+        "reason": "revoked",
+    })))
+    .unwrap();
+    assert_eq!(from_number, from_string);
+    assert_eq!(from_number.new_epoch, 7);
 }
