@@ -116,7 +116,10 @@ jobs:
       # vitest-pool-workers runs the test suite inside workerd via vitest's
       # Node runtime, so Node stays required even with bun as the installer.
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        # v4 targets the deprecated Node 20 runtime. Pinned like the token
+        # action above: a0853c2 is v5.0.0, and refs/tags/v5 and refs/tags/v5.0.0
+        # both resolve directly to it.
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version-file: subc-federation/.node-version
 
