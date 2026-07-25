@@ -2925,6 +2925,26 @@ mod tests {
         )
     }
 
+    /// Wait for the dispatch task to finish settling, on a real clock.
+    ///
+    /// `in_flight` is decremented by a spawned task, so a caller that has just
+    /// proven no terminal arrived has proven nothing about whether that task has
+    /// run. Borrowing the negative assertion's window as the settle deadline
+    /// couples two unrelated durations and fails whenever the machine is busy
+    /// enough to delay the task past it.
+    async fn wait_for_in_flight_drain<D: LocalDispatch>(forwarder: &Forwarder<D>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if forwarder.in_flight().await == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the dispatch task must settle and release its in-flight slot");
+    }
+
     async fn wait_for_live_reservation(store: &FedStore, effect: &EffectRef) {
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -5101,7 +5121,16 @@ mod tests {
                 .is_err(),
             "an unreserved orphan cannot produce a durable terminal"
         );
-        assert_eq!(forwarder.in_flight().await, 0);
+        // Poll rather than assert immediately. The timeout above is a negative
+        // assertion -- no terminal may arrive -- and its 150ms is sized for
+        // that. It is NOT a wait for the 40ms dispatch task to finish its
+        // cleanup, though it usually doubles as one: when the window expires the
+        // timeout has proven its own point, but the task may not have been
+        // scheduled to decrement in_flight yet. On a loaded machine that gap is
+        // the difference between a real result and an intermittent failure, so
+        // the settle gets its own generous deadline instead of borrowing one
+        // sized for something else.
+        wait_for_in_flight_drain(&forwarder).await;
         assert_eq!(store.queued_orphan_releases("fp"), 1);
         store
             .ledger_note_confirmed_watermark("fp", &effect)
