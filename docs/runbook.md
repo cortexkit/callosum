@@ -762,8 +762,11 @@ transaction**, so permanent trust cannot outlive the window that authorized it,
 and a stale concurrent ceremony fails instead of double-granting. A manual
 INSERT gets the row right and the invariant wrong.
 
-`roster_cli_commit_verified` in `store.rs` is a bare upsert with no ceremony. It
-has no callers and predates T1's re-pairing rules. Do not reach for it.
+There used to be a `roster_cli_commit_verified` in `store.rs` — a bare upsert to
+`local_verified` with no ceremony, no callers, and a name that reads like the
+sanctioned path. It has been deleted rather than documented, because the next
+person searching for "the API for this" would have found it and had no way to
+know it skipped the window check.
 
 ### Related surfaces that are not bugs
 

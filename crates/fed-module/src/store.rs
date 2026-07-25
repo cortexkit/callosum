@@ -6023,57 +6023,6 @@ pub fn roster_cli_effective_verified(
     Ok(verified)
 }
 
-pub fn roster_cli_commit_verified(path: &Path, peer_pubkey_hex: &str) -> Result<(), StoreError> {
-    let mut conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS roster (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            provenance TEXT NOT NULL,
-            roster_version INTEGER NOT NULL,
-            device_epoch INTEGER NOT NULL,
-            org TEXT NULL,
-            account TEXT NULL,
-             membership_epoch INTEGER NULL,
-            grant_ref TEXT NULL,
-            session_assertion_anchor_ms INTEGER NULL,
-            reenrollment_enrollment_id TEXT NULL,
-            resync_required INTEGER NOT NULL DEFAULT 0
-         )",
-    )
-    .map_err(|error| StoreError::Backend(format!("create roster table: {error}")))?;
-    let transaction = conn
-        .transaction()
-        .map_err(|error| StoreError::Backend(format!("begin roster transaction: {error}")))?;
-    let current: Option<i64> = transaction
-        .query_row(
-            "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
-            rusqlite::params![peer_pubkey_hex],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| StoreError::Backend(format!("read roster version: {error}")))?;
-    let current = current.unwrap_or(0);
-    let next = current
-        .checked_add(1)
-        .ok_or_else(|| StoreError::Backend("roster_version overflow".to_string()))?;
-    transaction
-        .execute(
-            "INSERT INTO roster
-                  (peer_pubkey_hex, provenance, roster_version, device_epoch,
-                   org, account, membership_epoch, grant_ref, session_assertion_anchor_ms,
-                   reenrollment_enrollment_id, resync_required)
-               VALUES (?1, 'local_verified', ?2, 0, NULL, NULL, NULL, NULL, NULL, NULL, 0)
-             ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
-                 provenance = 'local_verified', roster_version = excluded.roster_version",
-            rusqlite::params![peer_pubkey_hex, next],
-        )
-        .map_err(|error| StoreError::Backend(format!("write roster entry: {error}")))?;
-    transaction
-        .commit()
-        .map_err(|error| StoreError::Backend(format!("commit roster entry: {error}")))
-}
-
 fn checked_nonnegative(value: i64, name: &str) -> rusqlite::Result<i64> {
     if value < 0 {
         return Err(counter_error(&format!("{name} is negative")));
