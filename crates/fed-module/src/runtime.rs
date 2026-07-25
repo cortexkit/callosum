@@ -14072,17 +14072,38 @@ mod tests {
         store.append_audit_batch(&events).unwrap();
     }
 
+    /// Wait on the REAL clock while yielding, because neither obvious wait
+    /// works here.
+    ///
+    /// The prune runs through `spawn_blocking` into fsync-bound SQLite
+    /// transactions, so it needs wall-clock milliseconds on a thread this task
+    /// does not drive. A fixed count of `yield_now()` calls is a scheduler
+    /// budget, not a time budget: it can be exhausted in microseconds, which
+    /// passes on an idle machine and fails on a loaded runner.
+    ///
+    /// But `tokio::time` cannot supply the deadline either, because callers use
+    /// `start_paused` for the worker's long poll interval. Under a paused clock
+    /// the runtime auto-advances virtual time whenever it goes idle — and it is
+    /// idle precisely while the blocking prune runs — so a `sleep` or `timeout`
+    /// would expire instantly without the pruner having had any real time.
+    ///
+    /// So the deadline comes from `std::time::Instant`, which no test clock
+    /// virtualizes, and progress comes from yielding, which does not advance
+    /// the paused clock.
     async fn wait_for_audit_count(store: &FedStore, expected_max: u64) {
-        for _ in 0..200 {
+        const DEADLINE: Duration = Duration::from_secs(30);
+        let started = std::time::Instant::now();
+        loop {
             if store.audit_len().unwrap() <= expected_max {
                 return;
             }
+            assert!(
+                started.elapsed() < DEADLINE,
+                "audit retention did not reach {expected_max} rows within {DEADLINE:?}; found {}",
+                store.audit_len().unwrap()
+            );
             tokio::task::yield_now().await;
         }
-        panic!(
-            "audit retention did not reach {expected_max} rows; found {}",
-            store.audit_len().unwrap()
-        );
     }
 
     fn spawn_test_audit_retention_worker(
