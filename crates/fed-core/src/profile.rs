@@ -59,6 +59,20 @@ fn valid_name(s: &str, allow_dot: bool) -> bool {
             .all(|b| (0x21..=0x7e).contains(&b) && b != b':' && (allow_dot || b != b'.'))
 }
 
+/// The `ledger_dispatch_max_ms` a peer gets when it does not set one.
+///
+/// Lives in one place because it has two callers that must never disagree: the
+/// parser, which applies it, and the boot override report, which decides
+/// whether a peer's value is worth warning about. A second copy would be
+/// correct today only by coincidence -- `MAX_DEADLINE_MS * 2` happens to equal
+/// `MAX_LEDGER_DISPATCH_MAX_MS`, so the clamp never binds -- and would start
+/// reporting a spurious override the moment either constant moved.
+pub fn derived_ledger_dispatch_max_ms(default_deadline_ms: u64) -> u64 {
+    default_deadline_ms
+        .saturating_mul(2)
+        .min(MAX_LEDGER_DISPATCH_MAX_MS)
+}
+
 /// One profile knob running at a non-default value, for the boot report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NonDefaultSetting {
@@ -855,9 +869,8 @@ impl Profile {
                 MIN_LEDGER_BYTES_PER_PEER,
                 u64::MAX,
             )?;
-            let default_ledger_dispatch_max_ms = default_deadline_ms
-                .saturating_mul(2)
-                .min(MAX_LEDGER_DISPATCH_MAX_MS);
+            let default_ledger_dispatch_max_ms =
+                derived_ledger_dispatch_max_ms(default_deadline_ms);
             let ledger_dispatch_max_ms = range(
                 "ledger_dispatch_max_ms",
                 peer.ledger_dispatch_max_ms
@@ -1046,7 +1059,10 @@ impl Profile {
             // ledger_dispatch_max_ms has no standalone default: it is derived
             // from default_deadline_ms when absent, so comparing it to a
             // constant would report every profile that tunes the deadline.
-            let derived_dispatch_default = default_deadline_ms.saturating_mul(2);
+            // Shares the parser's derivation rather than restating it -- a
+            // restatement dropped the clamp and was correct only because the
+            // clamp is currently unreachable.
+            let derived_dispatch_default = derived_ledger_dispatch_max_ms(*default_deadline_ms);
             if *ledger_dispatch_max_ms != derived_dispatch_default {
                 out.push(NonDefaultSetting::peer(
                     name,
@@ -2353,10 +2369,41 @@ mod tests {
         assert_eq!(rows.configured, 2_000);
     }
 
-    /// `ledger_dispatch_max_ms` is derived from the deadline rather than from a
-    /// constant, so tuning only the deadline must NOT report it. Without this,
-    /// every deadline change would emit a spurious second warning and train the
-    /// reader to skim the ones that matter.
+    /// Pins the dispatch default's clamp, including past the boundary.
+    ///
+    /// Honest limit on what this proves: at today's constants the clamp NEVER
+    /// binds for a legal profile, because `MAX_DEADLINE_MS * 2` equals
+    /// `MAX_LEDGER_DISPATCH_MAX_MS` exactly and the deadline cannot exceed its
+    /// own maximum. So a copy of this derivation that dropped the clamp -- which
+    /// the first version of the boot report did -- is indistinguishable from the
+    /// real one for every input a profile can express, and no test can currently
+    /// tell them apart. The single shared definition is what removes the
+    /// divergence; this test only fixes the definition's behaviour at and past
+    /// the boundary, so that whichever constant moves first, the two callers
+    /// move together.
+    #[test]
+    fn the_dispatch_default_is_clamped_and_shared() {
+        assert_eq!(derived_ledger_dispatch_max_ms(1_000), 2_000);
+        assert_eq!(
+            derived_ledger_dispatch_max_ms(MAX_DEADLINE_MS),
+            MAX_LEDGER_DISPATCH_MAX_MS,
+            "at today's constants the doubling lands exactly on the clamp"
+        );
+        assert_eq!(
+            derived_ledger_dispatch_max_ms(MAX_LEDGER_DISPATCH_MAX_MS),
+            MAX_LEDGER_DISPATCH_MAX_MS,
+            "the clamp must bind rather than doubling past the maximum"
+        );
+        assert_eq!(
+            derived_ledger_dispatch_max_ms(u64::MAX),
+            MAX_LEDGER_DISPATCH_MAX_MS
+        );
+    }
+
+    /// `ledger_dispatch_max_ms` is compared against its derived default rather
+    /// than a constant, so tuning only the deadline must NOT report it. Without
+    /// this, every deadline change would emit a spurious second warning and
+    /// train the reader to skim the ones that matter.
     #[test]
     fn a_derived_knob_is_not_reported_when_it_follows_its_source() {
         let hex = peer_key_hex();
