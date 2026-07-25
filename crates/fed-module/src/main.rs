@@ -314,6 +314,15 @@ async fn run_module() -> Result<(), String> {
         shared.profile.listen_addr.as_deref(),
     )
     .await?;
+    // Report every knob running off-default. A relaxed knob is otherwise
+    // invisible: the daemon boots, works, and says nothing, so a drill-time
+    // override outlives the drill. Logged at WARN because the interesting case
+    // is not a typo but a stale intention, and a stale intention looks exactly
+    // like a deliberate setting until something contradicts it.
+    for setting in shared.profile.non_default_settings() {
+        log::warn!("profile override in force: {setting}");
+    }
+
     let router = Arc::new(router);
     if let Some(listener) = listener {
         log::info!(

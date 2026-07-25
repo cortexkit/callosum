@@ -59,6 +59,53 @@ fn valid_name(s: &str, allow_dot: bool) -> bool {
             .all(|b| (0x21..=0x7e).contains(&b) && b != b':' && (allow_dot || b != b'.'))
 }
 
+/// One profile knob running at a non-default value, for the boot report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonDefaultSetting {
+    /// `None` for a profile-level knob, the peer name for a per-peer one.
+    pub peer: Option<String>,
+    pub knob: &'static str,
+    pub configured: u64,
+    pub default: u64,
+}
+
+impl NonDefaultSetting {
+    fn profile(knob: &'static str, configured: u64, default: u64) -> Self {
+        Self {
+            peer: None,
+            knob,
+            configured,
+            default,
+        }
+    }
+
+    fn peer(name: &str, knob: &'static str, configured: u64, default: u64) -> Self {
+        Self {
+            peer: Some(name.to_string()),
+            knob,
+            configured,
+            default,
+        }
+    }
+}
+
+impl std::fmt::Display for NonDefaultSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.peer {
+            Some(peer) => write!(
+                f,
+                "peer {peer}: {} = {} (default {})",
+                self.knob, self.configured, self.default
+            ),
+            None => write!(
+                f,
+                "{} = {} (default {})",
+                self.knob, self.configured, self.default
+            ),
+        }
+    }
+}
+
 /// A validated profile: what `fed-module` runs from.
 #[derive(Debug)]
 pub struct Profile {
@@ -910,6 +957,108 @@ impl Profile {
 
     /// Look up a peer by its authenticated static key (the only lookup the
     /// data path is allowed to use — fed-wire I5).
+    /// Every profile knob whose value differs from its built-in default, as
+    /// `(scope, knob, configured, default)`.
+    ///
+    /// Exists because a relaxed knob is invisible: the daemon boots, works, and
+    /// says nothing, so a drill-time override survives the drill. The failure
+    /// mode is not a typo but a *stale intention* — a config comment promising a
+    /// revert reads exactly like the revert, and nothing on the running system
+    /// contradicts it. So the check belongs at boot, against the values actually
+    /// in force, rather than in review against what someone meant.
+    ///
+    /// The per-peer arm destructures `Peer` WITHOUT `..`, which makes this
+    /// exhaustive by construction: adding a knob fails to compile until its
+    /// author decides whether it is reportable. A comment asking the next person
+    /// to remember would be the very thing this function exists to catch.
+    pub fn non_default_settings(&self) -> Vec<NonDefaultSetting> {
+        let mut out = Vec::new();
+        if self.audit_retention_ms != DEFAULT_AUDIT_RETENTION_MS {
+            out.push(NonDefaultSetting::profile(
+                "audit_retention_ms",
+                self.audit_retention_ms,
+                DEFAULT_AUDIT_RETENTION_MS,
+            ));
+        }
+        if self.audit_max_rows != DEFAULT_AUDIT_MAX_ROWS {
+            out.push(NonDefaultSetting::profile(
+                "audit_max_rows",
+                self.audit_max_rows,
+                DEFAULT_AUDIT_MAX_ROWS,
+            ));
+        }
+        for peer in &self.peers {
+            let Peer {
+                name,
+                public_key: _,
+                address: _,
+                expose: _,
+                bind_identity: _,
+                max_body_bytes,
+                max_in_flight,
+                keepalive_interval_ms,
+                default_deadline_ms,
+                ledger_retention_grace_ms,
+                max_ledger_rows_per_peer,
+                max_ledger_bytes_per_peer,
+                ledger_dispatch_max_ms,
+                reconnect_grace_ms,
+            } = peer;
+            let knobs: [(&str, u64, u64); 8] = [
+                ("max_body_bytes", *max_body_bytes, DEFAULT_MAX_BODY_BYTES),
+                ("max_in_flight", *max_in_flight, DEFAULT_MAX_IN_FLIGHT),
+                (
+                    "keepalive_interval_ms",
+                    *keepalive_interval_ms,
+                    DEFAULT_KEEPALIVE_MS,
+                ),
+                (
+                    "default_deadline_ms",
+                    *default_deadline_ms,
+                    DEFAULT_DEADLINE_MS,
+                ),
+                (
+                    "ledger_retention_grace_ms",
+                    *ledger_retention_grace_ms,
+                    DEFAULT_LEDGER_RETENTION_GRACE_MS,
+                ),
+                (
+                    "max_ledger_rows_per_peer",
+                    *max_ledger_rows_per_peer,
+                    DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                ),
+                (
+                    "max_ledger_bytes_per_peer",
+                    *max_ledger_bytes_per_peer,
+                    DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                ),
+                (
+                    "reconnect_grace_ms",
+                    *reconnect_grace_ms,
+                    DEFAULT_RECONNECT_GRACE_MS,
+                ),
+            ];
+            for (knob, configured, default) in knobs {
+                if configured != default {
+                    out.push(NonDefaultSetting::peer(name, knob, configured, default));
+                }
+            }
+            // ledger_dispatch_max_ms has no standalone default: it is derived
+            // from default_deadline_ms when absent, so comparing it to a
+            // constant would report every profile that tunes the deadline.
+            let derived_dispatch_default = default_deadline_ms.saturating_mul(2);
+            if *ledger_dispatch_max_ms != derived_dispatch_default {
+                out.push(NonDefaultSetting::peer(
+                    name,
+                    "ledger_dispatch_max_ms",
+                    *ledger_dispatch_max_ms,
+                    derived_dispatch_default,
+                ));
+            }
+        }
+        out
+    }
+
     pub fn peer_by_key(&self, key: &PublicKey) -> Option<&Peer> {
         self.peers.iter().find(|p| p.public_key == *key)
     }
@@ -2146,5 +2295,86 @@ mod tests {
         }];
         assert!(!peer.exposes_tool("orgonly", "do_thing", false, Some(&org_set)));
         assert!(peer.exposed_modules(false, Some(&org_set)).is_empty());
+    }
+
+    /// A default profile must report nothing: a warning that fires for every
+    /// boot is noise, and noise is how a real override gets ignored.
+    #[test]
+    fn a_default_profile_reports_no_overrides() {
+        let hex = peer_key_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}", "bind_identity": {{ "project_root": "/srv/fed", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        assert_eq!(profile.non_default_settings(), Vec::new());
+    }
+
+    /// The drill scenario that motivated this: a relaxed knob left behind after
+    /// a WAN drill. Both the peer scope and the value must survive into the
+    /// report, since "something is off-default somewhere" is not actionable.
+    #[test]
+    fn a_relaxed_knob_is_reported_with_scope_and_value() {
+        let hex = peer_key_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "audit_max_rows": 2000,
+              "peers": [
+                {{ "name": "box", "public_key_hex": "{hex}", "reconnect_grace_ms": 2000, "bind_identity": {{ "project_root": "/srv/fed", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        let reported = profile.non_default_settings();
+        assert_eq!(reported.len(), 2, "{reported:?}");
+
+        let grace = reported
+            .iter()
+            .find(|s| s.knob == "reconnect_grace_ms")
+            .expect("the relaxed peer knob is reported");
+        assert_eq!(grace.peer.as_deref(), Some("box"));
+        assert_eq!(grace.configured, 2_000);
+        assert_eq!(grace.default, DEFAULT_RECONNECT_GRACE_MS);
+        assert_eq!(
+            grace.to_string(),
+            "peer box: reconnect_grace_ms = 2000 (default 90000)"
+        );
+
+        let rows = reported
+            .iter()
+            .find(|s| s.knob == "audit_max_rows")
+            .expect("the profile-level knob is reported");
+        assert_eq!(rows.peer, None, "a profile knob has no peer scope");
+        assert_eq!(rows.configured, 2_000);
+    }
+
+    /// `ledger_dispatch_max_ms` is derived from the deadline rather than from a
+    /// constant, so tuning only the deadline must NOT report it. Without this,
+    /// every deadline change would emit a spurious second warning and train the
+    /// reader to skim the ones that matter.
+    #[test]
+    fn a_derived_knob_is_not_reported_when_it_follows_its_source() {
+        let hex = peer_key_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}", "default_deadline_ms": 60000, "bind_identity": {{ "project_root": "/srv/fed", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        let reported = profile.non_default_settings();
+        assert_eq!(
+            reported.len(),
+            1,
+            "only the deadline itself should report: {reported:?}"
+        );
+        assert_eq!(reported[0].knob, "default_deadline_ms");
     }
 }
