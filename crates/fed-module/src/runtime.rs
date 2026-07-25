@@ -1837,6 +1837,18 @@ impl RendezvousRuntime {
                 .unwrap_or_else(|| RosterEntry::local(LocalTrust::Pending, 0));
             let _ = self.shared.local_membership.latch_downgrade(entry, true);
             self.publish_local_membership_to_peers(true);
+            // Announce on EVERY boot, not just the one where the tombstone
+            // arrived. An operator restarting a daemon that mysteriously serves
+            // nothing is the likeliest moment for this to be discovered, and it
+            // is exactly the moment the old behaviour said nothing at all.
+            log::error!(
+                "LOCAL DEVICE KEY {} IS TOMBSTONED (enrollment {}): starting with federation \
+                 refused. This key can never be un-fenced. To serve again, mint a NEW key \
+                 (`ck callosum keygen`), enroll it, and repoint device_key_path -- re-enrolling \
+                 this key file will not clear the fence.",
+                self.shared.keypair.public().fingerprint(),
+                record.enrollment_id
+            );
         }
     }
 
@@ -3338,7 +3350,29 @@ impl RendezvousRuntime {
         }
         self.publish_local_membership_to_peers(true);
         match self.shared.store.rdv_append_tombstone(record) {
-            Ok(()) => true,
+            Ok(()) => {
+                // The loudest event this daemon can experience, and until now the
+                // only silent one on this path: the failure arm below logs, while
+                // SUCCESS said nothing. A self-tombstone hard-fences local
+                // membership monotonically (`hard_fenced |= ...`), is durable, and
+                // is replayed on every boot, so the node stops admitting sessions
+                // permanently. No code path clears it -- recovery is re-enrolling a
+                // fresh device key, which is correct for a key reported
+                // compromised but is not something an operator can guess from
+                // silence. Peers simply stop connecting, which reads as a network
+                // fault from both ends.
+                log::error!(
+                    "LOCAL DEVICE KEY {} TOMBSTONED (enrollment {}): this daemon will refuse all \
+                     federation sessions from now on, including after restart. Nothing clears a \
+                     self-tombstone. Recovery is a NEW device key: `ck callosum keygen` to a fresh \
+                     path, `ck callosum enroll --key <that path>`, then point device_key_path at \
+                     it. Re-enrolling the same key file will not help -- enroll loads the existing \
+                     key rather than minting one.",
+                    pubkey.fingerprint(),
+                    record.enrollment_id
+                );
+                true
+            }
             Err(error) => {
                 log::error!(
                     "could not persist local rendezvous tombstone for {}; refusal remains active: {error}",
