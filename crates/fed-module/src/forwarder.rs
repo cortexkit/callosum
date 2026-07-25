@@ -923,6 +923,28 @@ impl<D: LocalDispatch> Forwarder<D> {
         let received_at = Instant::now();
         let effect = call.effect.clone();
 
+        if self.effects_v1 && call.mutating.is_none() {
+            // fed-wire §8.3: on an effects-v1 session `mutating` is REQUIRED on
+            // every call. The field is optional in the header schema because r3
+            // peers never send it, so absence here is not a parse error - it is
+            // a semantic one, and it has to be caught before the field is read.
+            //
+            // This is a fail-OPEN direction: every downstream decision matches
+            // on Some(true), so an omitted field reads as a PURE call and a
+            // mutating request would bypass the durable ledger entirely - no
+            // intent row, no dedup, no exactly-once - while still executing.
+            // Nothing downstream can recover the distinction, because the wire
+            // never carried it.
+            self.refuse(
+                &effect,
+                &call,
+                "fed_bad_call",
+                "effects-v1 calls must carry `mutating`",
+            )
+            .await;
+            return;
+        }
+
         if matches!(call.mutating, Some(true)) && !self.effects_v1 {
             // fed-wire §8.8 scopes `mutating:true` to effects-v1 sessions; on
             // an older session this call shape violates the negotiated feature set.
@@ -3396,6 +3418,55 @@ mod tests {
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             crate::store::AuditChainState::Empty
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// fed-wire §8.3/§10.5: on an `effects-v1` session `mutating` is REQUIRED on
+    /// every call, and an unknown/absent value must produce the typed
+    /// `fed_bad_call` refusal rather than a guess.
+    ///
+    /// The failure mode this guards is ACCEPTANCE, not rejection: the field is
+    /// parsed as optional, and every downstream decision matches on
+    /// `Some(true)`, so an omitted `mutating` reads as a PURE call. A mutating
+    /// request from a buggy or hostile origin would then bypass the durable
+    /// ledger entirely — no intent row, no dedup, no exactly-once — while
+    /// executing against local tools and returning success. Nothing else in the
+    /// pipeline can recover the distinction, because the wire never carried it.
+    #[tokio::test]
+    async fn absent_mutating_on_an_effects_session_is_refused_not_treated_as_pure() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let admission = Arc::new(RingAdmission::new());
+        let (store, dir) = temp_store("absent-mutating");
+        let (tx, mut rx) = mpsc::channel(1);
+        let fwd = Forwarder::new(
+            Arc::clone(&dispatch),
+            admission.clone(),
+            Arc::clone(&store),
+            "fp".to_string(),
+            4,
+            Duration::from_secs(1),
+            true, // effects-v1 negotiated
+            u64::MAX,
+            tx,
+        );
+
+        let mut call = effects_call(1, "stub", "stub_echo", false);
+        call.mutating = None; // the wire omitted it
+        fwd.on_call(peer, call).await;
+
+        let refusal = rx.recv().await.unwrap();
+        assert_eq!(
+            error_code(&refusal),
+            "fed_bad_call",
+            "an effects-v1 call without `mutating` must be refused, not guessed"
+        );
+        assert_eq!(
+            dispatch.calls.load(Ordering::SeqCst),
+            0,
+            "a call refused for a missing `mutating` must never reach local tools"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
