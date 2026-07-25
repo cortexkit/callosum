@@ -1789,3 +1789,51 @@ fn fed_wire_header_vectors_pin_every_field_name() {
         );
     }
 }
+
+/// The composition gate, Rust half: the SAME producer-minted JWS the worker
+/// verifier consumes, driven through the real parser.
+///
+/// Every other epoch-push test in this file builds its own payload, which
+/// proves the parser agrees with my belief about the producer -- and that
+/// belief was wrong in the direction that mattered: the producer emits
+/// new_epoch as a JSON number while fed's worker accepted only a decimal
+/// string, so real revocations died at the edge before this parser ran.
+/// Certifying both ends against one set of bytes is what makes the agreement
+/// real rather than reciprocal description.
+#[test]
+fn producer_signed_epoch_push_parses_with_a_numeric_new_epoch() {
+    let raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/rdv-wire/epoch-push-producer-signed.json"),
+    )
+    .expect("producer-signed epoch push fixture is vendored");
+    let fixture: serde_json::Value = serde_json::from_str(&raw).expect("fixture is valid JSON");
+
+    let jws = fixture["jws"].as_str().expect("fixture carries a jws");
+    let expected = &fixture["expected"];
+
+    // The fixture's own claim about the producer, asserted rather than trusted:
+    // if the raw bytes ever stop carrying a JSON number, the contract changed.
+    let payload: serde_json::Value = serde_json::from_str(
+        fixture["raw_payload_json"]
+            .as_str()
+            .expect("fixture carries the raw payload"),
+    )
+    .expect("raw payload is valid JSON");
+    assert!(
+        payload["new_epoch"].is_number(),
+        "the producer is expected to emit new_epoch as a JSON number"
+    );
+
+    let claims = parse_epoch_push_jws(jws).expect("a producer-minted push must parse");
+    assert_eq!(
+        claims.new_epoch,
+        expected["new_epoch_u64"].as_u64().unwrap()
+    );
+    assert_eq!(claims.org, expected["org"].as_str().unwrap());
+    assert_eq!(claims.account, expected["account"].as_str().unwrap());
+    assert_eq!(
+        format!("{:?}", claims.reason).to_lowercase(),
+        expected["reason"].as_str().unwrap()
+    );
+}
