@@ -1,0 +1,23 @@
+// fed-wire peer-protocol header vectors, generated from the production
+// builders in crates/fed-core/src/session.rs. Every header a peer must
+// parse appears here with its exact field names.
+//
+// The terminal kind of a call_frame and of a recorded effect_status_result
+// is carried under "k". There is no "kind" key anywhere in this protocol.
+// An implementation reading "kind" gets a silent miss on every terminal,
+// takes its fallback path, and no mutation ever settles.
+{"name":"keepalive_bare","note":"keepalive with no watermark","header":{"type":"keepalive"}}
+{"name":"keepalive_watermark","note":"keepalive carrying a confirmed watermark","header":{"confirmed_watermark":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":3},"type":"keepalive"}}
+{"name":"catalog","note":"catalog offer at a generation","header":{"generation":7,"type":"catalog"}}
+{"name":"call_tool_mutating","note":"ledgered tool call: mutating true, tool surface","header":{"confirmed_watermark":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":3},"deadline_ms":300000,"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":42},"module":"aft","mutating":true,"surface":"tool","type":"call"}}
+{"name":"call_management_pure","note":"pure management call","header":{"deadline_ms":30000,"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":43},"module":"alfonso-core","mutating":false,"surface":"management","type":"call"}}
+{"name":"call_frame_response","note":"TERMINAL response: the kind is under k, never kind","header":{"binary":false,"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":42},"k":"response","last":true,"type":"call_frame"}}
+{"name":"call_frame_error","note":"TERMINAL error: the kind is under k, never kind","header":{"binary":false,"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":43},"k":"error","last":true,"type":"call_frame"}}
+{"name":"call_frame_omitted","note":"terminal replay whose body exceeds the negotiated cap","header":{"binary":false,"body_omitted":true,"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":44},"k":"response","last":true,"type":"call_frame"}}
+{"name":"call_cancel","note":"best-effort cancel","header":{"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":42},"type":"call_cancel"}}
+{"name":"effect_status","note":"reconciliation query","header":{"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":42},"type":"effect_status"}}
+{"name":"esr_recorded","note":"recorded: k present iff recorded, same key as call_frame","header":{"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":42},"k":"response","ledger_complete":true,"ledger_epoch":"ep-1","status":"recorded","type":"effect_status_result"}}
+{"name":"esr_recorded_omitted","note":"recorded but body over the current cap","header":{"body_omitted":true,"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":43},"k":"error","ledger_complete":true,"ledger_epoch":"ep-1","status":"recorded","type":"effect_status_result"}}
+{"name":"esr_not_found_incomplete","note":"orphan set: not_found WITHOUT ledger_complete is not proof of non-execution","header":{"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":44},"ledger_complete":false,"ledger_epoch":"ep-1","status":"not_found","type":"effect_status_result"}}
+{"name":"esr_expired","note":"out of retention: never not_found","header":{"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":45},"ledger_complete":true,"ledger_epoch":"ep-1","status":"expired","type":"effect_status_result"}}
+{"name":"esr_busy","note":"query bounds exceeded: retry, never a disposition","header":{"effect":{"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","seq":46},"ledger_complete":true,"ledger_epoch":"ep-1","status":"busy","type":"effect_status_result"}}

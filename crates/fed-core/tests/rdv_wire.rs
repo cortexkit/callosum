@@ -1600,3 +1600,192 @@ fn epoch_push_number_and_string_forms_produce_identical_claims() {
     assert_eq!(from_number, from_string);
     assert_eq!(from_number.new_epoch, 7);
 }
+
+/// Every fed-wire header a peer must parse, asserted byte-exact against vectors
+/// generated from the production builders.
+///
+/// This exists because a third-party client read the terminal kind under `kind`
+/// where the wire writes `k`. Both spellings parse, both are plausible, and the
+/// wrong one fails silently: the reader misses every terminal, takes its
+/// fallback, and no mutation ever settles. Nothing in the repo would have caught
+/// it — every vector was rdv-wire (the cloud plane), and the peer protocol an
+/// external implementation actually has to speak had none at all.
+#[test]
+fn fed_wire_header_vectors_pin_every_field_name() {
+    use fed_core::frame::{CallFrameKind, CallSurface, EffectRef, EffectStatusKind};
+    use fed_core::session::{
+        call_cancel_header, call_frame_header, call_header, catalog_header, effect_status_header,
+        effect_status_result_header, keepalive_header,
+    };
+
+    #[derive(serde::Deserialize)]
+    struct HeaderVector {
+        name: String,
+        #[allow(dead_code)]
+        note: String,
+        header: serde_json::Value,
+    }
+
+    let raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/fed-wire/headers.jsonl"),
+    )
+    .expect("fed-wire header vectors must be present");
+    let vectors: Vec<HeaderVector> = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//") && !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("vector must parse"))
+        .collect();
+    assert_eq!(
+        vectors.len(),
+        15,
+        "vector count is pinned so a truncated file fails loudly"
+    );
+
+    let inc = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+    let watermark = EffectRef {
+        incarnation: inc.to_string(),
+        seq: 3,
+    };
+    let built: std::collections::HashMap<&str, Vec<u8>> = [
+        ("keepalive_bare", keepalive_header(None)),
+        ("keepalive_watermark", keepalive_header(Some(&watermark))),
+        ("catalog", catalog_header(7)),
+        (
+            "call_tool_mutating",
+            call_header(
+                inc,
+                42,
+                "aft",
+                Some(&CallSurface::Tool),
+                Some(true),
+                Some(&watermark),
+                300_000,
+            ),
+        ),
+        (
+            "call_management_pure",
+            call_header(
+                inc,
+                43,
+                "alfonso-core",
+                Some(&CallSurface::Management),
+                Some(false),
+                None,
+                30_000,
+            ),
+        ),
+        (
+            "call_frame_response",
+            call_frame_header(inc, 42, "response", false, true, false),
+        ),
+        (
+            "call_frame_error",
+            call_frame_header(inc, 43, "error", false, true, false),
+        ),
+        (
+            "call_frame_omitted",
+            call_frame_header(inc, 44, "response", false, true, true),
+        ),
+        ("call_cancel", call_cancel_header(inc, 42)),
+        ("effect_status", effect_status_header(inc, 42)),
+        (
+            "esr_recorded",
+            effect_status_result_header(
+                inc,
+                42,
+                "ep-1",
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                false,
+                true,
+            ),
+        ),
+        (
+            "esr_recorded_omitted",
+            effect_status_result_header(
+                inc,
+                43,
+                "ep-1",
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Error),
+                true,
+                true,
+            ),
+        ),
+        (
+            "esr_not_found_incomplete",
+            effect_status_result_header(
+                inc,
+                44,
+                "ep-1",
+                EffectStatusKind::NotFound,
+                None,
+                false,
+                false,
+            ),
+        ),
+        (
+            "esr_expired",
+            effect_status_result_header(
+                inc,
+                45,
+                "ep-1",
+                EffectStatusKind::Expired,
+                None,
+                false,
+                true,
+            ),
+        ),
+        (
+            "esr_busy",
+            effect_status_result_header(inc, 46, "ep-1", EffectStatusKind::Busy, None, false, true),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let mut terminal_kind_vectors = 0;
+    for vector in &vectors {
+        let bytes = built
+            .get(vector.name.as_str())
+            .unwrap_or_else(|| panic!("vector '{}' has no production builder", vector.name));
+        let produced: serde_json::Value =
+            serde_json::from_slice(bytes).expect("built header must be JSON");
+        assert_eq!(
+            produced, vector.header,
+            "header '{}' drifted from its vector",
+            vector.name
+        );
+
+        // The whole reason this file exists: the terminal kind lives under `k`,
+        // and an implementation reading `kind` sees a well-formed header with
+        // its field missing rather than an error.
+        if let Some(object) = vector.header.as_object() {
+            if object.contains_key("k") {
+                terminal_kind_vectors += 1;
+                assert!(
+                    !object.contains_key("kind"),
+                    "header '{}' must not carry a 'kind' key",
+                    vector.name
+                );
+            }
+        }
+    }
+    assert_eq!(
+        terminal_kind_vectors, 5,
+        "the k-bearing headers are pinned: 3 call_frame + 2 recorded effect_status_result"
+    );
+    // Scan the vector lines only. The file's own header comment names the wrong
+    // key in order to warn about it, so scanning the raw text would match that
+    // warning rather than a header.
+    for line in raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//") && !line.trim().is_empty())
+    {
+        assert!(
+            !line.contains("\"kind\""),
+            "no fed-wire header carries a 'kind' key; the terminal kind is always 'k'"
+        );
+    }
+}

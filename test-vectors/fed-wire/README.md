@@ -1,0 +1,29 @@
+# fed-wire test vectors
+
+`headers.jsonl` pins every peer-protocol header a fed-wire implementation must
+parse, with exact field names, generated from the production builders in
+`crates/fed-core/src/session.rs`.
+
+Consumed by `crates/fed-core/tests/rdv_wire.rs`
+(`fed_wire_header_vectors_pin_every_field_name`), which rebuilds each header
+through the production path and asserts byte-equality, so drift in either
+direction fails.
+
+## Why this directory exists
+
+An external client read a terminal frame's kind under `kind` where the wire
+writes `k`. Both spellings are plausible, both parse, and the wrong one fails
+*silently*: the reader misses every terminal, takes its fallback path, and no
+mutation ever settles. It cost three people a night, and nothing here would have
+caught it — every vector in the repo was `rdv-wire`, the cloud plane, while the
+peer protocol an external implementation actually has to speak had none at all.
+
+The lesson generalizes past this one field. A shared type or a shared CI checks
+same-repo consumers; a cross-repo consumer is checked by nothing but a fixture.
+So the fixture has to pin the *names*, not only the shapes.
+
+## Adding a vector
+
+Add the header to `headers.jsonl` and to the `built` map in the consumer, then
+bump the pinned count. The count is asserted deliberately: a truncated or
+partially written file must fail loudly rather than silently testing less.
