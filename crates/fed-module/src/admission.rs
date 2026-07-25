@@ -637,23 +637,44 @@ impl OrgTransportGate {
 
 /// Build the member wire package without accepting a passthrough map.  That
 /// construction is what makes forbidden service/grant fields unrepresentable.
+///
+/// Returns `None` for an entry that is not a live org member with a complete
+/// membership identity. A consumer of these facts decides whether a caller
+/// holds org authority by reading `verified_class`, so emitting `"member"` for
+/// an entry whose org and account are absent would announce a locally-paired
+/// peer as an org member carrying an empty org name — widening an org gate to
+/// a peer that holds no membership at all, and failing open while appearing to
+/// work. Defaulting those fields is safe only once the caller has established
+/// that the session was admitted on the org axis, so the check lives here where
+/// it cannot be forgotten rather than at each call site.
 pub fn member_admission_facts(
     entry: &RosterEntry,
     peer_static: impl Into<String>,
     role: impl Into<String>,
     bundle_version: u64,
-) -> Value {
-    json!({
+) -> Option<Value> {
+    if !matches!(
+        entry.provenance,
+        Provenance::OrgGrant(OrgMembership::Member)
+    ) {
+        return None;
+    }
+    let (org, account, membership_epoch) = (
+        entry.org.clone()?,
+        entry.account.clone()?,
+        entry.membership_epoch?,
+    );
+    Some(json!({
         "schema": ADMISSION_FACTS_SCHEMA,
         "verified_class": "member",
         "peer_static": peer_static.into(),
-        "org": entry.org.clone().unwrap_or_default(),
-        "account": entry.account.clone().unwrap_or_default(),
+        "org": org,
+        "account": account,
         "role": role.into(),
-        "membership_epoch": entry.membership_epoch.unwrap_or_default(),
+        "membership_epoch": membership_epoch,
         "device_epoch": entry.device_epoch,
         "bundle_version": bundle_version,
-    })
+    }))
 }
 
 /// Build the shared-pipe service package.  Per-turn subject/grant data is A3
@@ -716,6 +737,7 @@ pub fn maximal_member_admission_facts() -> Value {
         "r".repeat(ADMISSION_FACTS_MAX_ROLE_BYTES),
         u64::MAX,
     )
+    .expect("the fixture entry is a complete org member by construction")
 }
 
 #[cfg(test)]
@@ -857,9 +879,69 @@ mod tests {
         assert_eq!(result, Err(OrgBindingRefusal::PubkeySeamUnavailable));
     }
 
+    /// A locally-paired peer must not be describable as an org member. The
+    /// builder previously defaulted the absent org and account to empty
+    /// strings, so wiring it to the serving path would have announced any
+    /// locally-paired peer as `verified_class: "member"` with an empty org —
+    /// admitting it to an org gate that reads that field. Each arm below is a
+    /// separate way to arrive at that fact, so a future refactor cannot restore
+    /// the default for one of them unnoticed.
+    #[test]
+    fn member_facts_are_unrepresentable_for_a_non_member() {
+        let local = RosterEntry {
+            provenance: Provenance::Local(crate::roster::LocalTrust::Verified),
+            org: None,
+            account: None,
+            membership_epoch: None,
+            ..roster()
+        };
+        assert!(
+            member_admission_facts(&local, "ab".repeat(32), "owner", 11).is_none(),
+            "a locally-paired peer must not be describable as an org member"
+        );
+
+        for suspended in [
+            OrgMembership::Suspended,
+            OrgMembership::Tombstoned,
+            OrgMembership::Dissolved,
+        ] {
+            let entry = RosterEntry {
+                provenance: Provenance::OrgGrant(suspended),
+                ..roster()
+            };
+            assert!(
+                member_admission_facts(&entry, "ab".repeat(32), "owner", 11).is_none(),
+                "a fenced org membership must not emit member facts: {suspended:?}"
+            );
+        }
+
+        // A Member provenance with an incomplete identity is the subtler case:
+        // the class would be right and the identity blank.
+        for incomplete in [
+            RosterEntry {
+                org: None,
+                ..roster()
+            },
+            RosterEntry {
+                account: None,
+                ..roster()
+            },
+            RosterEntry {
+                membership_epoch: None,
+                ..roster()
+            },
+        ] {
+            assert!(
+                member_admission_facts(&incomplete, "ab".repeat(32), "owner", 11).is_none(),
+                "an incomplete membership identity must not be defaulted into facts"
+            );
+        }
+    }
+
     #[test]
     fn builders_have_exact_security_field_sets() {
-        let member = member_admission_facts(&roster(), "ab".repeat(32), "owner", 11);
+        let member = member_admission_facts(&roster(), "ab".repeat(32), "owner", 11)
+            .expect("the fixture entry is a complete org member");
         let member_keys = member
             .as_object()
             .unwrap()
