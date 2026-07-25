@@ -1610,7 +1610,7 @@ fn epoch_push_claim_vectors_pin_number_and_string_shapes() {
     );
     assert_eq!(
         vectors.len(),
-        12,
+        15,
         "the complete epoch-push-claims fixture set must be present; a truncated file must fail loudly"
     );
 
