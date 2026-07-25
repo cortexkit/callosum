@@ -13490,25 +13490,54 @@ mod tests {
             }
         }
 
+        /// True when no CALL-CARRYING frame arrives within `duration`.
+        ///
+        /// Keepalives are excluded deliberately. The origin harness negotiates a
+        /// 1s keepalive interval, so a session that stays open long enough emits
+        /// one on schedule, and callers asserting "nothing was transmitted" mean
+        /// no effect crossed the wire -- not that the transport went silent. An
+        /// earlier version compared raw frames and failed intermittently for
+        /// exactly that reason: a routine keepalive landing inside the assertion
+        /// window, after a slow preamble pushed the window past the interval.
+        /// Diagnosed by prediction -- a 1ms interval fails every run, 60s fails
+        /// none -- rather than by assuming scheduler starvation.
         async fn no_peer_frame_for(&mut self, duration: Duration) -> bool {
-            if !self.peer_pending.is_empty() {
+            if self
+                .peer_pending
+                .iter()
+                .any(|frame| !matches!(frame.header, FedHeader::Keepalive { .. }))
+            {
                 return false;
             }
-            let mut plaintext = Vec::new();
-            match timeout(
-                duration,
-                self.peer_noise
-                    .recv_chunk(&mut self.peer_stream, &mut plaintext),
-            )
-            .await
-            {
-                Err(_) => true,
-                Ok(Ok(_)) => {
-                    let frames = self.peer_assembler.feed(&plaintext).unwrap();
-                    self.peer_pending.extend(frames);
-                    false
+            let deadline = tokio::time::Instant::now() + duration;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return true;
                 }
-                Ok(Err(_)) => true,
+                let mut plaintext = Vec::new();
+                match timeout(
+                    remaining,
+                    self.peer_noise
+                        .recv_chunk(&mut self.peer_stream, &mut plaintext),
+                )
+                .await
+                {
+                    Err(_) => return true,
+                    Ok(Ok(_)) => {
+                        let frames = self.peer_assembler.feed(&plaintext).unwrap();
+                        let substantive = frames
+                            .iter()
+                            .any(|frame| !matches!(frame.header, FedHeader::Keepalive { .. }));
+                        self.peer_pending.extend(frames);
+                        if substantive {
+                            return false;
+                        }
+                        // A keepalive is not traffic for this assertion's purpose;
+                        // keep waiting out the remaining window.
+                    }
+                    Ok(Err(_)) => return true,
+                }
             }
         }
 
