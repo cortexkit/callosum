@@ -1520,6 +1520,54 @@ fn device_record_fixture_vectors_are_all_consumed_with_field_specific_errors() {
     }
 }
 
+/// rdv-wire §6.4.1 requires a non-empty `org`/`account`, and the bytes on the
+/// wire are the canon: a padded claim is invalid rather than repairable, the
+/// same rule that makes non-NFC strings a refusal instead of a normalization.
+///
+/// This pins a CROSS-IMPLEMENTATION agreement, which is why it is worth a test
+/// rather than reading as obvious. The worker's verifier validates `org.trim()`
+/// and then forwards the JWS VERBATIM for this parser to re-read, so its
+/// emptiness check constrains a trimmed COPY that never travels. Without this
+/// refusal the two ends accept different sets: the worker admits `"  acme  "`
+/// on the strength of `"acme"`, and this parser stores the padded original,
+/// which then fails an org comparison much later and far from the cause.
+#[test]
+fn epoch_push_org_and_account_reject_padding_rather_than_trimming_it() {
+    for (field, org, account) in [
+        ("org", "  acme  ", "acct-1"),
+        ("org", "acme\t", "acct-1"),
+        ("account", "acme", " acct-1"),
+        ("account", "acme", "acct-1\n"),
+    ] {
+        let jws = epoch_push_jws(&json!({
+            "typ": "epoch_push",
+            "org": org,
+            "account": account,
+            "new_epoch": 8,
+            "reason": "revoked",
+        }));
+        let error = parse_epoch_push_jws(&jws)
+            .expect_err("a padded claim must be refused, not silently trimmed");
+        assert!(
+            format!("{error}").contains(field),
+            "the refusal must name the offending field, got: {error}"
+        );
+    }
+
+    // The unpadded form still parses, so the check refuses PADDING rather than
+    // refusing the field.
+    let jws = epoch_push_jws(&json!({
+        "typ": "epoch_push",
+        "org": "acme",
+        "account": "acct-1",
+        "new_epoch": 8,
+        "reason": "revoked",
+    }));
+    let claims = parse_epoch_push_jws(&jws).expect("an unpadded claim must still parse");
+    assert_eq!(claims.org, "acme");
+    assert_eq!(claims.account, "acct-1");
+}
+
 #[test]
 fn epoch_push_parser_preserves_claims_and_refuses_unknown_reason() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};

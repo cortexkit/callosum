@@ -551,10 +551,27 @@ pub fn parse_epoch_push_jws(jws: &str) -> Result<EpochPushClaims, MessageError> 
             "epoch push JWS typ must be epoch_push".into(),
         ));
     }
-    if claims.org.is_empty() || claims.account.is_empty() {
-        return Err(MessageError::Validation(
-            "epoch push org and account must be non-empty".into(),
-        ));
+    // Reject surrounding whitespace rather than trimming it, for the same reason
+    // rdv-wire rejects non-NFC strings instead of normalizing them: the bytes on
+    // the wire are the canon, and an implementation that silently repairs a
+    // claim accepts inputs the spec forbids while looking correct.
+    //
+    // This also closes a divergence with the worker's verifier, which checks
+    // `org.trim()` and then forwards the JWS VERBATIM for this parser to re-read.
+    // Its emptiness check therefore constrains a trimmed COPY that never travels,
+    // so a padded claim passes there and arrives here unexamined. Refusing it
+    // here makes the two implementations accept exactly the same set.
+    for (field, value) in [("org", &claims.org), ("account", &claims.account)] {
+        if value.is_empty() {
+            return Err(MessageError::Validation(format!(
+                "epoch push {field} must be non-empty"
+            )));
+        }
+        if value.trim() != value.as_str() {
+            return Err(MessageError::Validation(format!(
+                "epoch push {field} must not carry leading or trailing whitespace"
+            )));
+        }
     }
     Ok(EpochPushClaims {
         org: claims.org,
