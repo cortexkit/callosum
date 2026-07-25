@@ -1856,12 +1856,24 @@ fn producer_signed_epoch_push_parses_with_a_numeric_new_epoch() {
     );
 
     let claims = parse_epoch_push_jws(jws).expect("a producer-minted push must parse");
+
+    // The quantity under test is pinned HERE, in the test source, not read from
+    // the artifact. The minter derives the fixture's `expected` block from the
+    // same event it signs, so a regenerated fixture is self-consistent by
+    // construction: asserting against its own claim would pass for any value
+    // and the test would certify nothing but internal agreement.
+    assert_eq!(claims.new_epoch, 8, "the pinned producer epoch");
+    assert_eq!(claims.org, "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    assert_eq!(claims.account, "01ARZ3NDEKTSV4RRFFQ69G5FAW");
+
+    // The artifact's own claim must then agree with the pin, so a regenerated
+    // fixture that changed the value fails here rather than silently retargeting
+    // the test.
     assert_eq!(
-        claims.new_epoch,
-        expected["new_epoch_u64"].as_u64().unwrap()
+        expected["new_epoch_u64"].as_u64().unwrap(),
+        8,
+        "regenerating the fixture must not retarget the assertion"
     );
-    assert_eq!(claims.org, expected["org"].as_str().unwrap());
-    assert_eq!(claims.account, expected["account"].as_str().unwrap());
     assert_eq!(
         format!("{:?}", claims.reason).to_lowercase(),
         expected["reason"].as_str().unwrap()

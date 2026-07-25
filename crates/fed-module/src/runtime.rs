@@ -1653,6 +1653,17 @@ impl RendezvousRuntime {
 
     fn add_peer_runtime(&self, peer: Peer, origin: PeerOrigin) -> PeerRuntime {
         let peer = Arc::new(peer);
+        // Seed the health row when the peer is DECLARED, not when it first
+        // reports. Every other insertion happens inside the dial loop, so a peer
+        // that has not reached it yet -- or whose task died before it did -- was
+        // absent from the map entirely, and `status()` then computed over the
+        // peers that happened to report rather than the peers that were
+        // configured. An aggregate derived from survivors reads healthy for the
+        // wrong reason: it is a claim about everything present, when everything
+        // present is not everything expected. `awaiting_dial` is the honest
+        // initial state and is classified NEUTRAL, so seeding it cannot fabricate
+        // a Failing verdict for a peer that has simply not started yet.
+        self.shared.health.set(&peer.name, "awaiting_dial");
         let (accepted_tx, accepted_rx) = mpsc::channel(2);
         let (control_tx, control_rx) = mpsc::channel(16);
         let admission = PeerAdmission::new_for_peer_with_reconnect_authority_and_local(
@@ -16151,6 +16162,55 @@ mod tests {
             health.snapshot()["peers"]["peer-a"]["tunnel"],
             "awaiting_dial"
         );
+    }
+
+    /// A configured peer must appear in the health map from the moment its
+    /// runtime is DECLARED, not from its first report.
+    ///
+    /// Drives the real `add_peer_runtime` rather than poking `HealthState`
+    /// directly: the seeding lives there, so a test that calls `health.set`
+    /// itself would pass with the production call deleted -- it would assert
+    /// that the map stores what you put in it, which was never in doubt.
+    ///
+    /// Before this, the only production insertion was inside the dial loop, so a
+    /// peer whose runtime had not reached it was absent from the map and
+    /// `status()` aggregated over whoever had reported: a vacuous universal,
+    /// "all peers are fine" computed over the peers that showed up.
+    #[tokio::test]
+    async fn health_enumerates_declared_peers_not_reporting_ones() {
+        let (root, shared) = catalog_test_shared("health-declared", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router));
+        let peer_public = DeviceKeypair::generate().unwrap().public();
+
+        // No dial, no report -- only declaration.
+        let _peer_runtime = runtime.add_peer_runtime(
+            peer_for_tombstone_test(peer_public),
+            PeerOrigin::StaticProfile,
+        );
+
+        // MUTATION CHECK: delete the `health.set(...)` seeding in
+        // add_peer_runtime and this row is absent, because nothing else inserts
+        // before the dial loop runs.
+        let snapshot = shared.health.snapshot();
+        let peers = snapshot["peers"].as_object().expect("peers is an object");
+        assert_eq!(
+            peers.len(),
+            1,
+            "a declared peer must be enumerated before it reports"
+        );
+        let (name, entry) = peers.iter().next().expect("the declared peer");
+        assert_eq!(
+            entry["tunnel"], "awaiting_dial",
+            "declared peer {name} must start in the honest waiting state"
+        );
+
+        // The verdict stays honest: a declared-but-unstarted peer is NEUTRAL, so
+        // seeding cannot fabricate a Failing report for a peer that simply has
+        // not started yet. Waiting is not failing.
+        assert_eq!(shared.health.status(), (false, false));
+
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
