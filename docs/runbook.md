@@ -713,3 +713,65 @@ look right is unnecessary.
 
 Read `device_epoch` as "re-enrollments observed by epoch-aware code",
 never as a retroactive lifetime count.
+
+## Re-keying a paired local peer (2026-07-25)
+
+A device that regenerates its identity — an app reinstall clearing the iOS
+Keychain, a wiped store, a fresh keygen — becomes a **different peer**. Editing
+`public_key_hex` in the profile is necessary but not sufficient: the profile is
+not the trust authority, the `roster` table is, and the profile→roster migration
+is a one-shot that has already run. The daemon refuses the new key with:
+
+```
+accepted peer <fp> has no roster authority; refusing connection
+```
+
+and the peer reads `fed_suspended`.
+
+### Do this
+
+```
+# 1. Update public_key_hex for that peer in the profile (expose list unchanged).
+
+# 2. Open a pairing window; prints the verify code for the NEW key.
+ck callosum pair <profile> --peer <name> --window 300 --store <store.db>
+
+# 3. Confirm by typing the code back. A bare yes/no is refused by design.
+ck callosum pair <profile> --peer <name> --window 300 \
+    --confirm-code <code-from-step-2> --store <store.db>
+```
+
+`--store` may be replaced by the `FED_STORE_PATH` environment variable.
+
+No restart is required. The roster poller re-reads durable rows every
+`DEFAULT_KEEPALIVE_MS` (15s) and publishes them into the live authority, so the
+peer starts admitting within about 15 seconds. Other peers are untouched, which
+is the reason to do this rather than wipe and re-migrate.
+
+### Do not hand-write the roster row
+
+A re-key is structurally a first contact: no roster row for the new key, no
+supersession lineage. `roster_cli_compare_and_grant_tx` therefore takes its
+`expected_roster_version == 0` branch and inserts `local_verified` at version 1
+with every org column NULL — which is the same shape a hand-written row would
+have, and that is exactly what makes the shortcut tempting.
+
+The difference is that the ceremony performs the expiry check, the lineage
+compare, the grant, and the ceremony consumption **in one immediate
+transaction**, so permanent trust cannot outlive the window that authorized it,
+and a stale concurrent ceremony fails instead of double-granting. A manual
+INSERT gets the row right and the invariant wrong.
+
+`roster_cli_commit_verified` in `store.rs` is a bare upsert with no ceremony. It
+has no callers and predates T1's re-pairing rules. Do not reach for it.
+
+### Related surfaces that are not bugs
+
+- `ck callosum devices --store` lists re-enrolled-pending peers (the T1
+  re-pair-required set), not all local peers. A locally-verified peer is
+  deliberately absent.
+- The stale roster row for the old key can be left in place. It is keyed by a
+  public key that will never connect again, so it is inert, and it records the
+  lineage.
+- The verify code is derived from both keys, so it changes when the peer re-keys.
+  A cached code from the previous identity will not match.
