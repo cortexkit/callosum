@@ -885,9 +885,11 @@ impl Profile {
                         "rendezvous.device_token_path must be non-empty",
                     ));
                 }
+                let control_url = normalize_control_url(&config.control_url)?;
+                validate_relay_base_url(&config.relay_base_url, config.allow_insecure_relay)?;
                 Some(RendezvousConfig {
                     account: config.account,
-                    control_url: config.control_url,
+                    control_url,
                     relay_base_url: config.relay_base_url,
                     allow_insecure_relay: config.allow_insecure_relay,
                     device_token_path: PathBuf::from(config.device_token_path),
@@ -913,13 +915,108 @@ impl Profile {
     }
 }
 
+/// The only control-plane path the rendezvous worker serves for websocket
+/// upgrades. A profile may omit it (see [`normalize_control_url`]).
+const CONTROL_WS_PATH: &str = "/v1/ws";
+
+/// Split a `ws`/`wss` URL into scheme, authority and remainder, without taking
+/// on a URL-parsing dependency for two fields.
+fn split_ws_url(value: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = value.split_once("://")?;
+    if scheme.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    Some((scheme, authority, path))
+}
+
+/// Accept either spelling of `control_url` and return the dialable form.
+///
+/// The CLI's `--control-url` takes a bare origin and appends paths itself, so
+/// operators reasonably write a bare origin here too — that used to load fine
+/// and then fail every connect with a bare 404 that named neither end. A bare
+/// origin is now normalized; a path that is present but wrong is a load error,
+/// because that is a typo rather than a convention.
+fn normalize_control_url(value: &str) -> Result<String, ProfileError> {
+    let reject = |expected: &'static str| ProfileError::RendezvousField {
+        field: "rendezvous.control_url",
+        value: value.to_string(),
+        expected,
+    };
+    let (scheme, authority, path) =
+        split_ws_url(value).ok_or_else(|| reject("wss://<host>[:<port>][/v1/ws]"))?;
+    if !matches!(scheme, "ws" | "wss") {
+        return Err(reject("a ws:// or wss:// URL"));
+    }
+    if authority.contains('@') {
+        return Err(reject("a URL without userinfo"));
+    }
+    if path.contains('?') || path.contains('#') {
+        return Err(reject("a URL without a query or fragment"));
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == CONTROL_WS_PATH {
+        return Ok(format!("{scheme}://{authority}{CONTROL_WS_PATH}"));
+    }
+    Err(reject("path /v1/ws, or no path at all"))
+}
+
+/// Reject a `relay_base_url` the dialer would refuse per-dial.
+///
+/// Mirrors the relay dialer's own rule exactly (`wss`, or `ws` only when
+/// `allow_insecure_relay` is set) so the two cannot drift; the dialer keeps its
+/// check as defence in depth for grants that arrive at runtime.
+fn validate_relay_base_url(value: &str, allow_insecure: bool) -> Result<(), ProfileError> {
+    let reject = |expected: &'static str| ProfileError::RendezvousField {
+        field: "rendezvous.relay_base_url",
+        value: value.to_string(),
+        expected,
+    };
+    let (scheme, authority, _) =
+        split_ws_url(value).ok_or_else(|| reject("wss://<host>[:<port>]"))?;
+    if authority.contains('@') {
+        return Err(reject("a URL without userinfo"));
+    }
+    match scheme {
+        "wss" => Ok(()),
+        "ws" if allow_insecure => Ok(()),
+        "ws" => Err(reject("wss:// unless allow_insecure_relay is set")),
+        _ => Err(reject("a wss:// URL")),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileError {
     Parse(String),
     Rendezvous(&'static str),
-    AuditRetentionOutOfRange { value: u64, min: u64 },
-    AuditMaxRowsOutOfRange { value: u64, min: u64 },
-    Peer { peer: String, kind: PeerErrorKind },
+    /// A rendezvous field whose shape is wrong. Names the field, what it held,
+    /// and the accepted form: these fields fail far from their definition (a
+    /// bad `control_url` surfaces as a repeating 404 on connect, a bad
+    /// `relay_base_url` as a per-dial grant refusal), so the load-time message
+    /// is the only place the cause is obvious.
+    RendezvousField {
+        field: &'static str,
+        value: String,
+        expected: &'static str,
+    },
+    AuditRetentionOutOfRange {
+        value: u64,
+        min: u64,
+    },
+    AuditMaxRowsOutOfRange {
+        value: u64,
+        min: u64,
+    },
+    Peer {
+        peer: String,
+        kind: PeerErrorKind,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -971,6 +1068,11 @@ impl fmt::Display for ProfileError {
         match self {
             Self::Parse(e) => write!(f, "profile parse: {e}"),
             Self::Rendezvous(e) => write!(f, "rendezvous: {e}"),
+            Self::RendezvousField {
+                field,
+                value,
+                expected,
+            } => write!(f, "{field} is {value:?}, expected {expected}"),
             Self::AuditRetentionOutOfRange { value, min } => write!(
                 f,
                 "audit_retention_ms value {value} is below the minimum {min}"
@@ -1110,6 +1212,114 @@ mod tests {
         assert!(!peer.exposes_operation("stub", "stub_echo", true, None));
         assert_eq!(profile.peer_by_key(&peer.public_key).unwrap().name, "vps");
         assert!(profile.rendezvous.is_none());
+    }
+
+    /// Build a profile whose rendezvous section carries the given field values.
+    fn rendezvous_profile_json(control_url: &str, relay_base_url: &str, insecure: bool) -> String {
+        let hex = peer_key_hex();
+        minimal_profile_json(&hex).replace(
+            r#""listen_addr": "0.0.0.0:7841","#,
+            &format!(
+                r#""listen_addr": "0.0.0.0:7841",
+              "rendezvous": {{
+                "account": true,
+                "control_url": "{control_url}",
+                "relay_base_url": "{relay_base_url}",
+                "allow_insecure_relay": {insecure},
+                "device_token_path": "/tmp/fed.token"
+              }},"#
+            ),
+        )
+    }
+
+    /// A bare origin is the spelling the CLI's --control-url flag takes, so
+    /// operators write it here too. It now loads and dials rather than loading
+    /// and 404ing.
+    #[test]
+    fn control_url_accepts_a_bare_origin_and_appends_the_control_path() {
+        for (input, expected) in [
+            ("wss://rdv.example", "wss://rdv.example/v1/ws"),
+            ("wss://rdv.example/", "wss://rdv.example/v1/ws"),
+            ("wss://rdv.example:8443", "wss://rdv.example:8443/v1/ws"),
+            ("wss://rdv.example/v1/ws", "wss://rdv.example/v1/ws"),
+            ("wss://rdv.example/v1/ws/", "wss://rdv.example/v1/ws"),
+            ("ws://localhost:8787", "ws://localhost:8787/v1/ws"),
+        ] {
+            let json = rendezvous_profile_json(input, "wss://relay.example", true);
+            let profile = Profile::parse(&json, own_key()).unwrap();
+            assert_eq!(
+                profile.rendezvous.as_ref().unwrap().control_url,
+                expected,
+                "input {input}"
+            );
+        }
+    }
+
+    /// A present-but-wrong path is a typo, not a convention, so it must not be
+    /// silently rewritten into the right one.
+    #[test]
+    fn control_url_rejects_a_wrong_path_or_scheme_at_load() {
+        for input in [
+            "wss://rdv.example/v1/wrong",
+            "wss://rdv.example/ws",
+            "https://rdv.example/v1/ws",
+            "rdv.example/v1/ws",
+            "wss://user@rdv.example/v1/ws",
+            "wss://rdv.example/v1/ws?token=1",
+        ] {
+            let json = rendezvous_profile_json(input, "wss://relay.example", true);
+            let error = Profile::parse(&json, own_key()).unwrap_err();
+            match error {
+                ProfileError::RendezvousField {
+                    field, ref value, ..
+                } => {
+                    assert_eq!(field, "rendezvous.control_url", "input {input}");
+                    assert_eq!(value, input);
+                }
+                other => panic!("expected a control_url field error for {input}, got {other:?}"),
+            }
+        }
+    }
+
+    /// An `https://` relay base is the typo that reads as correct and is not:
+    /// the dialer requires `wss`, so a daemon configured this way refused every
+    /// pushed relay grant, once per dial, as a runtime warning far from the
+    /// profile that caused it.
+    #[test]
+    fn relay_base_url_scheme_is_validated_at_load() {
+        let json = rendezvous_profile_json("wss://rdv.example", "https://relay.example", false);
+        match Profile::parse(&json, own_key()).unwrap_err() {
+            ProfileError::RendezvousField { field, value, .. } => {
+                assert_eq!(field, "rendezvous.relay_base_url");
+                assert_eq!(value, "https://relay.example");
+            }
+            other => panic!("expected a relay_base_url field error, got {other:?}"),
+        }
+    }
+
+    /// Mirrors the dialer's rule rather than inventing a stricter one: ws:// is
+    /// legal exactly when allow_insecure_relay is set.
+    #[test]
+    fn insecure_relay_scheme_follows_the_allow_insecure_relay_flag() {
+        let permitted = rendezvous_profile_json("wss://rdv.example", "ws://relay.example", true);
+        assert_eq!(
+            Profile::parse(&permitted, own_key())
+                .unwrap()
+                .rendezvous
+                .as_ref()
+                .unwrap()
+                .relay_base_url,
+            "ws://relay.example"
+        );
+
+        let refused = rendezvous_profile_json("wss://rdv.example", "ws://relay.example", false);
+        assert!(matches!(
+            Profile::parse(&refused, own_key()).unwrap_err(),
+            ProfileError::RendezvousField {
+                field: "rendezvous.relay_base_url",
+                ..
+            }
+        ));
     }
 
     #[test]
