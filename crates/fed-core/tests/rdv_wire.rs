@@ -196,6 +196,32 @@ fn pipe_token_vectors() -> Vec<PipeTokenVector> {
         .collect()
 }
 
+/// The A4 verification key as vendored for every implementation, not as this
+/// one would reconstruct it.
+fn vendored_fed_cloud_pin() -> fed_core::rdv::FedCloudKeyPin {
+    let raw = fs::read_to_string(vectors_dir().join("device-record-key.json"))
+        .expect("the vendored fed-cloud verification key is present");
+    let key: Value = serde_json::from_str(&raw).expect("vendored key is valid JSON");
+    fed_core::rdv::FedCloudKeyPin::new(
+        key["key_id"].as_str().expect("vendored key has a key_id"),
+        key["ed25519_pubkey_hex"]
+            .as_str()
+            .expect("vendored key has a pubkey"),
+    )
+}
+
+/// The vendored key must be the one the fixture signer actually used. Without
+/// this, a stale vendored file would make every device-record vector fail with
+/// a signature error and read as a codec regression rather than a fixture one.
+#[test]
+fn vendored_fed_cloud_key_matches_the_fixture_signer() {
+    let derived =
+        fed_core::rdv::FedCloudSigningKeyPair::from_seed("fed-cloud-test", [0x42; 32]).pin();
+    let vendored = vendored_fed_cloud_pin();
+    assert_eq!(vendored.key_id, derived.key_id);
+    assert_eq!(vendored.ed25519_pubkey_hex, derived.ed25519_pubkey_hex);
+}
+
 fn device_record_vectors() -> Vec<DeviceRecordVector> {
     fs::read_to_string(vectors_dir().join("device-record.jsonl"))
         .unwrap()
@@ -1391,8 +1417,12 @@ fn print_generated_rdv_fixtures() {
 
 #[test]
 fn device_record_fixture_vectors_are_all_consumed_with_field_specific_errors() {
-    let key = fed_core::rdv::FedCloudSigningKeyPair::from_seed("fed-cloud-test", [0x42; 32]);
-    let pin = key.pin();
+    // Read the pin from the VENDORED key rather than re-deriving it from the
+    // seed. Re-deriving reproduces whatever this side believes the key is, so
+    // the vectors would still verify if the two implementations had drifted
+    // apart -- which is the check the vendored file exists to provide, and
+    // which nothing was performing while both sides rebuilt the key locally.
+    let pin = vendored_fed_cloud_pin();
     let vectors = device_record_vectors();
     assert_eq!(
         vectors.len(),
