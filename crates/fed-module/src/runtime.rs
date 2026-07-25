@@ -19083,6 +19083,64 @@ mod tests {
         harness.cleanup();
     }
 
+    /// fed-wire §8.3 makes `mutating` REQUIRED on every call once effects-v1 is
+    /// negotiated, and §10.5 classes a header-schema violation as fail-loud:
+    /// `fed_protocol_violation` and close, never a per-call refusal.
+    ///
+    /// The failure direction is ACCEPTANCE, which is why this is worth a test at
+    /// the session layer rather than trusting the field's type. `mutating` is
+    /// `Option<bool>` because r3 peers legitimately omit it, so absence is a
+    /// SEMANTIC violation that no deserializer can catch. Every downstream
+    /// decision matches on `Some(true)`, so an omitted field reads as a PURE
+    /// call: a mutating request would bypass the durable ledger entirely — no
+    /// intent row, no dedup, no exactly-once — while still executing against
+    /// local tools and returning success. Nothing downstream can recover the
+    /// distinction, because the wire never carried it.
+    ///
+    /// The check must live here rather than in the forwarder: only the session
+    /// owns the handle that can send `bye` and close. A forwarder-layer refusal
+    /// would be the wrong code AND structurally unable to close the session.
+    #[tokio::test]
+    async fn effects_call_without_mutating_sends_protocol_violation_bye() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let session_task = tokio::spawn(session.run(events));
+
+        // Built as raw header JSON rather than through a typed builder: the
+        // point is a wire document with no `mutating` member at all, which a
+        // typed builder cannot express without inventing a value.
+        let header = serde_json::to_vec(&serde_json::json!({
+            "type": "call",
+            "effect": {"incarnation": INC_B, "seq": 1},
+            "module": "stub",
+            "surface": "tool",
+            "deadline_ms": 30_000,
+        }))
+        .unwrap();
+        let frame = encode_frame(&header, &call_body("mutate"));
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frame)
+            .await
+            .unwrap();
+
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(
+            matches!(
+                frame.header,
+                FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
+            ),
+            "an effects-v1 call omitting `mutating` must be a fail-loud protocol \
+             violation, not a call that proceeds as pure: {:?}",
+            frame.header
+        );
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("the protocol violation did not close the peer session")
+            .unwrap();
+        harness.cleanup();
+    }
+
     #[tokio::test]
     async fn class_a_catalog_cap_sends_protocol_violation_bye() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
