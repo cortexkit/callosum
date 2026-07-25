@@ -89,6 +89,12 @@ struct PipeTokenVector {
     name: String,
     relay_secret: String,
     token: String,
+    /// SHA-256 over the token's DECODED bytes, hex-encoded: the value a relay
+    /// PoP transcript carries as `pipe_token_hash`. Pinned because the token
+    /// travels as base64url text, so "hash the token" has two plausible
+    /// readings and only one of them interoperates.
+    #[serde(default)]
+    pipe_token_hash: Option<String>,
     #[serde(default)]
     claims: Option<PipeTokenClaimsFixture>,
     #[serde(default)]
@@ -806,6 +812,8 @@ fn dual_pop_known_answer_vectors_match_expected_bytes() {
 
 #[test]
 fn pipe_token_vectors_cover_accept_and_reject_paths() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
     let mut valid_token = None;
     let mut valid_verify = None;
     let mut valid_secret = None;
@@ -846,6 +854,50 @@ fn pipe_token_vectors_cover_accept_and_reject_paths() {
                 .unwrap();
                 assert_eq!(verified, decoded);
                 assert_eq!(verified.pipe_id, verify.pipe_id);
+
+                // A relay PoP transcript hashes the token's DECODED bytes, not
+                // the base64url text it arrives as. Both readings produce a
+                // well-formed hex digest, so choosing the wrong one stays
+                // invisible until the relay refuses every proof with a generic
+                // authentication failure. Assert through the production
+                // constructor so this pins what the transcript actually
+                // carries, and assert the text reading does NOT match, so an
+                // implementation hashing the wire form fails here rather than
+                // on someone's cellular connection.
+                let expected_hash = vector
+                    .pipe_token_hash
+                    .as_ref()
+                    .expect("valid vector must pin pipe_token_hash");
+                let device = DeviceKeypair::generate().unwrap();
+                let challenge = ChallengeBody {
+                    challenge_id: "challenge".into(),
+                    nonce: "nonce".into(),
+                    server_eph_x25519_pubkey: "server-eph".into(),
+                    expires_at_ms: DecimalString::from(1_700_000_000_000u64),
+                };
+                let decoded_bytes = URL_SAFE_NO_PAD.decode(&vector.token).unwrap();
+                let over_decoded = RelayPopContext::new(
+                    &device,
+                    "account",
+                    &verify.pipe_id,
+                    parse_pipe_side(&verify.side),
+                    &decoded_bytes,
+                    &challenge,
+                );
+                assert_eq!(&over_decoded.pipe_token_hash, expected_hash);
+                let over_wire_text = RelayPopContext::new(
+                    &device,
+                    "account",
+                    &verify.pipe_id,
+                    parse_pipe_side(&verify.side),
+                    vector.token.as_bytes(),
+                    &challenge,
+                );
+                assert_ne!(
+                    &over_wire_text.pipe_token_hash, expected_hash,
+                    "hashing the base64url text must not satisfy the pinned hash"
+                );
+
                 valid_token = Some(vector.token.clone());
                 valid_verify = Some(PipeTokenVerifyFixture {
                     device_x25519_pubkey_hex: verify.device_x25519_pubkey_hex.clone(),
