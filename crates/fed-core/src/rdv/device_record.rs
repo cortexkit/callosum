@@ -324,6 +324,20 @@ pub fn verify_device_record_for_account(
     Ok(record)
 }
 
+/// UNUSED — zero callers repo-wide, and its guard is therefore unreachable by
+/// any test or mutation.
+///
+/// The device binding that actually runs is INLINE in fed-module's
+/// `verify_org_transport_binding`, which compares `record.device_x25519` against
+/// the LIVE SESSION STATIC rather than against a caller-supplied expectation.
+/// That is the stronger check for the org plane: the expectation cannot be
+/// chosen by whoever presents the record.
+///
+/// Kept rather than deleted because it is the natural helper for any consumer
+/// that has an expected device key from another source, and because deleting a
+/// verification helper is the kind of tidy-up that gets reverted under time
+/// pressure with a hand-rolled comparison in its place. But do not read its
+/// existence as coverage: nothing calls it, so nothing tests it.
 pub fn verify_device_record_for_device(
     envelope: &Value,
     fed_cloud_key: &FedCloudKeyPin,
