@@ -15256,6 +15256,186 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    /// Fence each refusal in the PRE-SESSION accept gate individually.
+    ///
+    /// `AcceptRouter::route` runs before any peer session exists, so it is
+    /// upstream of every admission conjunction: a peer refused here never
+    /// reaches the gates that were fenced separately. It had exactly one test,
+    /// covering the malformed-tombstone path, and effect-deletion showed that
+    /// test carrying every other refusal on its back -- neutering the local
+    /// membership gate, the transient tombstone set, or the durable tombstone
+    /// check left the whole workspace green.
+    ///
+    /// The reason one test could not fence them is ordering: the sole existing
+    /// case arrives with a malformed tombstone, so the tombstone check refuses
+    /// first and every later guard is shadowed. Each case here satisfies every
+    /// guard except the one under test, and the RE-ADMIT between cases is what
+    /// proves it -- if some other guard were still refusing, the peer would not
+    /// arrive and the refusal above would have proved nothing.
+    #[tokio::test]
+    async fn accept_router_fences_each_refusal_in_the_pre_session_gate() {
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let peer_public = peer_key.public();
+        let root = temp_dir("accept-router-fences");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        store
+            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+
+        let local_membership = Arc::new(LocalMembershipAuthority::new());
+        local_membership.publish_entry(RosterEntry::local(LocalTrust::Verified, 0));
+        let router = AcceptRouter::new_with_roster(
+            Arc::clone(&store),
+            RosterAuthority::new(),
+            Some(Arc::clone(&local_membership)),
+        );
+        let (accepted_tx, mut accepted_rx) = mpsc::channel(2);
+        router.register(peer_public, accepted_tx);
+
+        // Drive a REAL accepted connection through the production path for each
+        // case, rather than calling the guards directly.
+        async fn admits(
+            router: &AcceptRouter,
+            rx: &mut mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
+            peer_key: &DeviceKeypair,
+        ) -> bool {
+            let peer_public = peer_key.public();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let listener_key = DeviceKeypair::generate().unwrap();
+            let listener_public = listener_key.public();
+            let pins = [peer_public];
+            let accept = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let session = respond(&mut stream, &listener_key, &pins).await.unwrap();
+                router.route(stream, session);
+            };
+            let dial = async {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                let _session = initiate(&mut stream, peer_key, listener_public)
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(accept, dial);
+            timeout(Duration::from_millis(200), rx.recv()).await.is_ok()
+        }
+
+        // Positive control: with every guard satisfied the peer is admitted, so
+        // the refusals below cannot be satisfied by a router that refuses all.
+        assert!(
+            admits(&router, &mut accepted_rx, &peer_key).await,
+            "a verified, untombstoned peer must be admitted, or no refusal below \
+             means anything"
+        );
+
+        // 1. The LOCAL membership gate: this node's own org standing, checked
+        //    before anything about the peer.
+        local_membership.latch_downgrade(
+            RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                roster_version: 9,
+                device_epoch: 1,
+                org: Some("org".into()),
+                account: Some("account".into()),
+                membership_epoch: Some(9),
+                grant_ref: Some("grant-9".into()),
+                session_assertion_anchor_ms: Some(10),
+                reenrollment_enrollment_id: Some("enrollment-9".into()),
+                resync_required: false,
+            },
+            false,
+        );
+        assert!(
+            !admits(&router, &mut accepted_rx, &peer_key).await,
+            "an accepted connection must be refused while this node's own \
+             membership does not admit new work"
+        );
+        // Restore strictly newer on both monotonic axes: an entry carrying
+        // `membership_epoch: None` over `Some(9)` is silently refused as stale.
+        local_membership.publish_entry(RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 10,
+            device_epoch: 1,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(10),
+            grant_ref: Some("grant-10".into()),
+            session_assertion_anchor_ms: Some(10),
+            reenrollment_enrollment_id: Some("enrollment-10".into()),
+            resync_required: false,
+        });
+        assert!(
+            admits(&router, &mut accepted_rx, &peer_key).await,
+            "restoring local membership must re-admit -- otherwise the refusal \
+             above came from some OTHER guard"
+        );
+
+        // 2. The TRANSIENT roster refusal set, an in-memory fence used while a
+        //    durable write is failing.
+        router.publish_roster_refusal(peer_public);
+        assert!(
+            !admits(&router, &mut accepted_rx, &peer_key).await,
+            "an accepted connection must be refused while the peer sits in the \
+             transient roster-refusal set"
+        );
+        router.confirm_roster_grant(peer_public);
+        assert!(
+            admits(&router, &mut accepted_rx, &peer_key).await,
+            "clearing the transient refusal must re-admit"
+        );
+
+        // 3. The TRANSIENT tombstone set: the in-memory fence held while a
+        //    revocation's durable write is still pending. This is the guard the
+        //    pre-existing malformed-tombstone test could never reach, because
+        //    that peer has no roster entry at all and the roster guard refuses
+        //    first -- the shadowing this whole sweep exists to find.
+        router.publish_tombstone_locked(peer_public, Some(5), "enrollment-5");
+        assert!(
+            !admits(&router, &mut accepted_rx, &peer_key).await,
+            "an accepted connection must be refused while a revocation is held in \
+             the transient tombstone set, before its durable write lands"
+        );
+        router.confirm_tombstone_durable(peer_public, Some(5), "enrollment-5");
+        assert!(
+            admits(&router, &mut accepted_rx, &peer_key).await,
+            "clearing the transient tombstone must re-admit"
+        );
+
+        // 4. The DURABLE tombstone, with every other guard satisfied -- unlike
+        //    the malformed-history test, whose peer is refused by the roster
+        //    guard before the tombstone lookup decides anything.
+        store
+            .rdv_append_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: peer_public.to_hex(),
+                enrollment_id: "enrollment-9".to_string(),
+                generation: DecimalString::from(1u64),
+                supersession_generation: Some(DecimalString::from(9u64)),
+                issued_at_ms: DecimalString::from(1u64),
+            })
+            .unwrap();
+        assert!(
+            !admits(&router, &mut accepted_rx, &peer_key).await,
+            "an accepted connection must be refused once the peer is durably \
+             tombstoned"
+        );
+
+        // 5. The ROSTER authority: a peer whose durable entry is no longer
+        //    verified. Runs last because the tombstone above is durable and
+        //    one-way, and this guard refuses independently of it.
+        store
+            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Pending, 1))
+            .unwrap();
+        assert!(
+            !admits(&router, &mut accepted_rx, &peer_key).await,
+            "an accepted connection must be refused once the peer's roster entry \
+             is no longer verified"
+        );
+
+        drop(router);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[tokio::test]
     async fn accept_router_malformed_tombstone_summary_refuses_accepted_connection() {
         let peer_key = DeviceKeypair::generate().unwrap();
