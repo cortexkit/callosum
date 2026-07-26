@@ -236,6 +236,26 @@ impl LocalMembershipAuthority {
         self.snapshot()
     }
 
+    /// The F7 fence is read at roughly twenty production sites, and they SHADOW
+    /// EACH OTHER.
+    ///
+    /// Measured: neutering `allows_new` at any single standalone site leaves the
+    /// whole suite green, while forcing it true here -- collapsing every consumer
+    /// at once -- fails it. So the fence as a whole is covered and no individual
+    /// site is.
+    ///
+    /// That is not redundancy to tidy up. Unlike a repeated recheck across await
+    /// windows, these sites guard DISTINCT CAPABILITIES: the dial loop, accepted
+    /// connections, inbound permits, outbound fact resolution. A node whose own
+    /// org membership has been suspended must lose all of them, and deleting the
+    /// dial-side read leaves it unable to accept while still able to dial out --
+    /// a capability the fence exists to remove, restored silently, with every
+    /// test still passing.
+    ///
+    /// So treat a green suite as evidence about the FAMILY, never about a site
+    /// you are about to remove. The four admission conjunctions that also read
+    /// this are individually fenced (`final_start`, `inbound_permit_*`,
+    /// `current_exact_session`, `pure_facts`); the standalone reads are not.
     pub(crate) fn gate(&self) -> LocalMembershipGate {
         let state = self
             .state
