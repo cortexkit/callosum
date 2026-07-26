@@ -19151,6 +19151,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A compromise tombstone is PERMANENT, and that is a deliberate choice with
+    /// no other marker on it.
+    ///
+    /// `apply_epoch_push` mints the device tombstone with
+    /// `supersession_generation: None`, and under T1 a None generation means
+    /// permanently enforced -- `rdv_is_tombstoned` returns true for it forever,
+    /// because there is no generation at which it could be cleared. Every other
+    /// tombstone fed writes carries a real generation and IS supersedable by
+    /// re-enrollment.
+    ///
+    /// So the `None` is load-bearing: a transport key reported compromised must
+    /// not be un-banned by re-enrolling that same key, which is exactly what the
+    /// supersession path would otherwise permit. Nothing marked that intent --
+    /// mutation-checked, changing it to `Some(new_epoch)` left the whole suite
+    /// green, so a future reader tidying an "inconsistent" None would silently
+    /// make compromised keys recoverable.
+    #[tokio::test]
+    async fn a_compromise_tombstone_is_permanent_not_supersedable() {
+        let (root, shared) = catalog_test_shared("epoch-push-compromise-permanence", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+        let peer = DeviceKeypair::generate().unwrap().public();
+
+        // Control: a revoked push mints no device tombstone at all, so the
+        // assertions below cannot be satisfied by a store that bans everything.
+        assert_eq!(
+            apply_epoch_push_for(&runtime, peer, "acct", 4, EpochPushReason::Revoked).await,
+            EpochPushDisposition::Applied
+        );
+        assert!(
+            !shared.store.rdv_is_tombstoned(peer).unwrap(),
+            "a revoked push suspends org membership without minting a device tombstone"
+        );
+
+        assert_eq!(
+            apply_epoch_push_for(&runtime, peer, "acct", 5, EpochPushReason::Compromised).await,
+            EpochPushDisposition::Applied
+        );
+        assert!(
+            shared.store.rdv_is_tombstoned(peer).unwrap(),
+            "compromise mints the real device tombstone"
+        );
+
+        // The property that matters: no supersession can lift it. A re-enrollment
+        // at a far higher generation clears an ordinary tombstone; this one must
+        // survive, because the key itself is what was reported compromised.
+        shared
+            .store
+            .rdv_record_supersession(peer, 9_999, "re-enrolled-after-compromise", 1)
+            .expect("recording a supersession watermark");
+        assert!(
+            shared.store.rdv_is_tombstoned(peer).unwrap(),
+            "a compromise tombstone must survive re-enrollment at ANY generation -- \
+             it carries no supersession generation precisely so there is no \
+             generation at which it can be cleared"
+        );
+
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn epoch_push_equal_epoch_conflict_keeps_the_stronger_remediation() {
         let (root, shared) = catalog_test_shared("epoch-push-equal-epoch", Vec::new());
