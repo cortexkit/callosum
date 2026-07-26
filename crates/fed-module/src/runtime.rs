@@ -5725,6 +5725,11 @@ impl PeerAdmission {
             session.generation == snapshot.session_generation && !session.fence.is_cancelled()
         });
         if state.tombstoned
+            // Provably implied by `effective_verified_locked` below, which opens
+            // with the same `!membership_latched`. Kept because this list reads as
+            // the admission policy and a reader should not have to unfold a helper
+            // to see that a latched membership refuses -- but it cannot be fenced
+            // by a test, since no input satisfies it while the later term admits.
             || state.membership_latched
             || state.exposure_indeterminate
             || snapshot.exposure_indeterminate
@@ -23938,6 +23943,223 @@ mod tests {
                 .inbound_dispatches,
             0
         );
+        harness.cleanup();
+    }
+
+    /// Fence EVERY term of the final-start conjunction individually.
+    ///
+    /// This is the admission gate: the last point at which a peer's call is
+    /// checked against current authority before it dispatches. It is a ten-term
+    /// conjunction, and COVERAGE OF A CONJUNCTION IS NOT COVERAGE OF ITS TERMS --
+    /// the existing tests reach it through whichever term happens to trip first,
+    /// so every other term is standing behind that one. Effect-deletion proved
+    /// it: replacing ANY of the ten with `false`, one at a time, left the entire
+    /// workspace green. Ten independently deletable terms on the security fence.
+    ///
+    /// The shape that fixes it is one case per term, each flipping ONLY its own
+    /// term with all nine others satisfied, so the guard under test is the one
+    /// that refuses. The restore-and-readmit assertion after each case is what
+    /// proves that: if the rest of the conjunction were not satisfied, the
+    /// readmit would fail and the refusal above it would have proved nothing.
+    #[tokio::test]
+    async fn final_start_fences_each_term_of_the_admission_conjunction() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let snapshot = harness.admission.authority_snapshot();
+
+        let admits = |snapshot: &AuthoritySnapshot| {
+            harness
+                .admission
+                .final_start(
+                    session.peer(),
+                    CallSurfaceKind::Tool,
+                    "remote",
+                    "mutate",
+                    snapshot,
+                )
+                .is_some()
+        };
+
+        // The positive control. Without it every refusal below is satisfied by an
+        // authority that refuses everything.
+        assert!(
+            admits(&snapshot),
+            "the unmodified authority must admit, or no refusal below means anything"
+        );
+
+        // Terms carried on the durable admission state. Each is set, checked, and
+        // restored, with the readmit proving the other nine stayed satisfied.
+        type StateTerm = (
+            &'static str,
+            fn(&mut PeerAdmissionState),
+            fn(&mut PeerAdmissionState),
+        );
+        let state_terms: [StateTerm; 5] = [
+            (
+                "tombstoned",
+                |s| s.tombstoned = true,
+                |s| s.tombstoned = false,
+            ),
+            (
+                "membership_latched",
+                |s| s.membership_latched = true,
+                |s| s.membership_latched = false,
+            ),
+            (
+                "exposure_indeterminate",
+                |s| s.exposure_indeterminate = true,
+                |s| s.exposure_indeterminate = false,
+            ),
+            (
+                "authority_generation drift",
+                |s| s.authority_generation = s.authority_generation.wrapping_add(1),
+                |s| s.authority_generation = s.authority_generation.wrapping_sub(1),
+            ),
+            ("effective_verified", |s| s.roster_entry = None, |_| {}),
+        ];
+
+        for (name, break_term, restore_term) in state_terms {
+            let saved = {
+                let mut state = harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned");
+                let saved = state.roster_entry.clone();
+                break_term(&mut state);
+                saved
+            };
+            assert!(
+                !admits(&snapshot),
+                "final start must refuse when `{name}` alone is unsatisfied"
+            );
+            {
+                let mut state = harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned");
+                restore_term(&mut state);
+                state.roster_entry = saved;
+            }
+            assert!(
+                admits(&snapshot),
+                "restoring `{name}` must readmit -- otherwise the refusal above \
+                 was produced by some OTHER unsatisfied term and proved nothing"
+            );
+        }
+
+        // The snapshot-side indeterminate flag is a separate term from the state
+        // one: a caller holding a snapshot taken during an indeterminate window
+        // must be refused even after the authority itself recovers.
+        let mut stale = snapshot.clone();
+        stale.exposure_indeterminate = true;
+        assert!(
+            !admits(&stale),
+            "final start must refuse a snapshot taken while exposure was indeterminate"
+        );
+
+        // A snapshot whose session generation no longer matches the installed
+        // session: the session-validity term, independent of every flag above.
+        let mut stale = snapshot.clone();
+        stale.session_generation = stale.session_generation.wrapping_add(1);
+        assert!(
+            !admits(&stale),
+            "final start must refuse a snapshot from a superseded session"
+        );
+
+        // The local-membership generation term, which fences a snapshot taken
+        // before a local membership change even when the gate still allows new
+        // sessions.
+        let mut stale = snapshot.clone();
+        stale.local_membership_generation = stale.local_membership_generation.wrapping_add(1);
+        assert!(
+            !admits(&stale),
+            "final start must refuse a snapshot from a superseded local membership generation"
+        );
+
+        // The LOCAL membership gate, which is a different authority from every
+        // term above: those live on this peer's admission state, this one is the
+        // node's own org standing. `latch_downgrade` publishes a non-verified
+        // entry, which clears `allows_new` on the shared authority.
+        //
+        // The snapshot carries the POST-downgrade generation deliberately, so
+        // the generation term is satisfied and `allows_new` is the only term
+        // left to refuse. Without that, this case would be fenced by generation
+        // drift and would prove nothing about the gate itself.
+        let local_membership = Arc::clone(&harness.admission.local_membership);
+        let latched = local_membership
+            .latch_downgrade(
+                RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                    roster_version: 9,
+                    device_epoch: 1,
+                    org: Some("org".into()),
+                    account: Some("account".into()),
+                    membership_epoch: Some(9),
+                    grant_ref: Some("grant-9".into()),
+                    session_assertion_anchor_ms: Some(10),
+                    reenrollment_enrollment_id: Some("enrollment-9".into()),
+                    resync_required: false,
+                },
+                false,
+            )
+            .expect("the local membership downgrade advances a generation");
+        let mut after_downgrade = snapshot.clone();
+        after_downgrade.local_membership_generation = latched;
+        assert!(
+            !admits(&after_downgrade),
+            "final start must refuse once local org membership no longer admits \
+             new work, with a snapshot carrying the CURRENT local generation so \
+             that `allows_new` is the only unsatisfied term"
+        );
+
+        // Restore local membership, both to prove the refusal above was the gate
+        // rather than something incidental, and to leave a satisfied conjunction
+        // for the final case.
+        //
+        // The restore must be strictly NEWER on both monotonic axes. A restore
+        // carrying `membership_epoch: None` is silently refused as stale, because
+        // `None < Some(9)` under Option ordering, and the publish then returns the
+        // unchanged generation rather than an error -- so the gate would stay shut
+        // and the final case below would fail for a reason that has nothing to do
+        // with the tombstone token.
+        let restored_generation = local_membership
+            .publish_entry(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Member),
+                roster_version: 10,
+                device_epoch: 1,
+                org: Some("org".into()),
+                account: Some("account".into()),
+                membership_epoch: Some(10),
+                grant_ref: Some("grant-10".into()),
+                session_assertion_anchor_ms: Some(10),
+                reenrollment_enrollment_id: Some("enrollment-10".into()),
+                resync_required: false,
+            })
+            .expect("restoring local membership advances a generation");
+        let mut restored = snapshot.clone();
+        restored.local_membership_generation = restored_generation;
+
+        // The cancelled-tombstone-token term. Cancellation is one-way, so this
+        // case runs last and carries no readmit.
+        assert!(
+            admits(&restored),
+            "local membership restored, so the conjunction admits again before \
+             the final case"
+        );
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstone_token
+            .cancel();
+        assert!(
+            !admits(&restored),
+            "final start must refuse once the tombstone token is cancelled"
+        );
+
         harness.cleanup();
     }
 
