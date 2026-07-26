@@ -241,6 +241,24 @@ fn epoch_push_vectors() -> Vec<EpochPushVector> {
 /// Wrap a decoded claims object in a well-formed compact JWS for the parser.
 /// `parse_epoch_push_jws` deliberately does not verify the signature (the worker
 /// does, with the live account JWKS), so a dummy signature segment is enough here.
+///
+/// This RECONSTRUCTS the payload rather than slicing the vector's bytes, and that
+/// is load-bearing on a property of serde_json rather than on anything this file
+/// controls: `Value::Number` retains the float discriminant, so `7.0` survives
+/// `str -> Value -> str` as `7.0` and reaches the parser still float-typed.
+///
+/// Foundation and JavaScript both COLLAPSE it -- their writers render an integral
+/// double as `7` -- so the same reconstruction in Swift or TypeScript makes
+/// `ep-reject-float-integral` unreachable, and the test then passes forever over
+/// an input the decoder can never receive. SUBC hit exactly that (subconscious
+/// 3b6c3fbe) and fixed it by slicing the claim bytes verbatim.
+///
+/// Kept as a reconstruction here because it is currently equivalent AND because
+/// the mutation check is what proves it: replacing the parser's `visit_f64`
+/// refusal with `Ok(value as u64)` fails
+/// `epoch_push_claim_vectors_pin_number_and_string_shapes`. If serde_json ever
+/// normalized integral floats, that mutation would start passing -- so the
+/// mutation, not this comment, is the thing that would notice.
 fn epoch_push_jws(payload: &Value) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
