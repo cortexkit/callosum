@@ -231,6 +231,22 @@ pub fn verify_device_record(
             return Err(DeviceRecordError::UnsupportedAlgorithm(alg.to_string()));
         }
     }
+    // DEFENCE IN DEPTH, not the signature check. A record sealed under a
+    // different key fails `BadSignature` below whether or not this fires --
+    // measured, not assumed: deleting this refusal leaves the whole suite green,
+    // including the two vendored wrong-key vectors, because both expect exactly
+    // `BadSignature` and get it from the verification step.
+    //
+    // Kept because rejecting on the ANNOUNCED key id refuses before any
+    // cryptography runs, and because the two conditions are not the same claim:
+    // a mismatched key_id means the record was minted under a key this pin does
+    // not name, which stays true even if the signature happens to verify.
+    //
+    // So do not write a test claiming to fence this -- it would pass identically
+    // with the guard gone. If it ever needs to be load-bearing, the vectors would
+    // have to distinguish WrongKey from BadSignature, which they deliberately do
+    // not: the cross-language contract is that a wrong key is a signature
+    // failure, and JS/Swift verifiers cannot report anything finer.
     if raw.key_id != fed_cloud_key.key_id {
         return Err(DeviceRecordError::WrongKey {
             field: "key_id".to_string(),
