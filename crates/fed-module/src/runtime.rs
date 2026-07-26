@@ -23946,6 +23946,140 @@ mod tests {
         harness.cleanup();
     }
 
+    /// Fence every term of the PURE-FACTS conjunction individually.
+    ///
+    /// Fourth of the sibling conjunctions, and the one on the ORIGIN side: it
+    /// decides whether this daemon's own outbound call may resolve session facts
+    /// at all. Only the session fence was covered -- the other three were reached
+    /// through it by a single quiescence test, so the sweep found 1 of 4.
+    ///
+    /// The gap that matters is the pair the outbound path relies on. A call whose
+    /// facts resolve after our own membership has been suspended, or after the
+    /// peer has been tombstoned, is a request sent under authority that no longer
+    /// holds -- the outbound twin of admitting an inbound call, and unlike the
+    /// inbound gates there is no second checkpoint behind it.
+    #[tokio::test]
+    async fn pure_facts_fences_each_term_of_its_conjunction() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        drop(session);
+
+        let resolves = || harness.admission.pure_facts().is_some();
+
+        // Positive control: without it every refusal below is satisfied by an
+        // authority that resolves nothing.
+        assert!(
+            resolves(),
+            "the unmodified authority must resolve pure facts, or no refusal below \
+             means anything"
+        );
+
+        // The two peer-state flags, each set and restored, with the re-resolve
+        // proving the other three terms stayed satisfied.
+        type StateFlag = (&'static str, fn(&mut PeerAdmissionState, bool));
+        let flags: [StateFlag; 2] = [
+            ("tombstoned", |s, v| s.tombstoned = v),
+            ("membership_latched", |s, v| s.membership_latched = v),
+        ];
+        for (name, set) in flags {
+            set(
+                &mut harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned"),
+                true,
+            );
+            assert!(
+                !resolves(),
+                "pure facts must not resolve when `{name}` alone is unsatisfied"
+            );
+            set(
+                &mut harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned"),
+                false,
+            );
+            assert!(
+                resolves(),
+                "clearing `{name}` must resolve again -- otherwise the refusal above \
+                 came from some OTHER unsatisfied term and proved nothing"
+            );
+        }
+
+        // The local membership gate: this node's own org standing, a different
+        // authority from the peer flags above. This conjunction reads no local
+        // generation, so the downgrade is the only thing under test.
+        harness
+            .admission
+            .local_membership
+            .latch_downgrade(
+                RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                    roster_version: 9,
+                    device_epoch: 1,
+                    org: Some("org".into()),
+                    account: Some("account".into()),
+                    membership_epoch: Some(9),
+                    grant_ref: Some("grant-9".into()),
+                    session_assertion_anchor_ms: Some(10),
+                    reenrollment_enrollment_id: Some("enrollment-9".into()),
+                    resync_required: false,
+                },
+                false,
+            )
+            .expect("the local membership downgrade advances a generation");
+        assert!(
+            !resolves(),
+            "pure facts must not resolve once this node's own membership stops \
+             admitting new work -- an outbound call resolved here would be sent \
+             under authority that no longer holds"
+        );
+
+        // Restore strictly newer on both monotonic axes: an entry carrying
+        // `membership_epoch: None` over `Some(9)` is SILENTLY refused as stale
+        // (`None < Some(_)`) and returns the unchanged generation, which would
+        // leave the gate shut and fail the final case for the wrong reason.
+        harness
+            .admission
+            .local_membership
+            .publish_entry(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Member),
+                roster_version: 10,
+                device_epoch: 1,
+                org: Some("org".into()),
+                account: Some("account".into()),
+                membership_epoch: Some(10),
+                grant_ref: Some("grant-10".into()),
+                session_assertion_anchor_ms: Some(10),
+                reenrollment_enrollment_id: Some("enrollment-10".into()),
+                resync_required: false,
+            })
+            .expect("restoring local membership advances a generation");
+        assert!(resolves(), "restored local membership must resolve again");
+
+        // The session fence is one-way, so it runs last and carries no restore.
+        // This is the one term the existing quiescence test already covered.
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session
+            .as_ref()
+            .expect("the harness installed a session")
+            .fence
+            .cancel();
+        assert!(
+            !resolves(),
+            "a cancelled session fence must stop pure facts resolving"
+        );
+
+        harness.cleanup();
+    }
+
     /// Fence every term of the EXACT-SESSION conjunction individually.
     ///
     /// Third of the three sibling conjunctions found by the same effect-deletion
