@@ -805,6 +805,51 @@ mod tests {
         assembler.feed(bytes).expect("feed")
     }
 
+    /// A zero-length header is refused AS a zero-length header.
+    ///
+    /// Effect-deletion found this guard surviving, and the interesting part is
+    /// what deleting it does NOT do: nothing is admitted. A zero-length header
+    /// yields an empty slice, and the JSON parser refuses it one step later with
+    /// `EOF while parsing a value`. So this is not a hole -- it is a guard whose
+    /// value is the ERROR IDENTITY rather than the refusal.
+    ///
+    /// That identity is consumed: `frame_error_label` in session.rs maps each
+    /// FrameError variant to the close diagnostic a peer receives, so without
+    /// this guard a malformed length prefix would close the session reporting a
+    /// "header schema violation" -- pointing whoever debugs it at the sender's
+    /// JSON rather than at a framing bug. That is the same class of misdirection
+    /// as a phase label naming a state the code never observed.
+    ///
+    /// Tested here rather than left implicit, because the guard reads as
+    /// redundant and the reason it is not lives one file away.
+    #[test]
+    fn zero_length_header_is_refused_as_empty_not_as_bad_json() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&0u32.to_le_bytes());
+        wire.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut assembler = FrameAssembler::new(1024);
+        let error = assembler
+            .feed(&wire)
+            .expect_err("a zero-length header must be refused");
+        assert!(
+            matches!(error, FrameError::EmptyHeader),
+            "a zero-length header must be refused AS EmptyHeader, not as a header \
+             schema violation: the variant is what the peer's close diagnostic \
+             reports, and a framing bug misreported as bad JSON sends the reader \
+             to the wrong layer. Got {error:?}"
+        );
+
+        // Positive control: the assembler still accepts a well-formed frame, so
+        // the refusal above is not satisfied by one that refuses everything.
+        let mut assembler = FrameAssembler::new(1024);
+        let frames = feed_all(
+            &mut assembler,
+            &encode_frame(br#"{"type":"keepalive"}"#, &[]),
+        );
+        assert_eq!(frames.len(), 1);
+    }
+
     /// fed-wire §15 byte-exact keepalive example.
     #[test]
     fn keepalive_wire_example_is_byte_exact() {
