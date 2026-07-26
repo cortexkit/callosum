@@ -1070,9 +1070,29 @@ fn spawn_enroll_server(
             serde_json::to_vec(&challenge).unwrap(),
             serde_json::to_vec(&enrollment).unwrap(),
         ] {
-            let mut stream = accept_with_timeout(&listener, Duration::from_secs(5));
+            let mut stream = accept_with_timeout(&listener, Duration::from_secs(30));
+            // CLEAR THE INHERITED NONBLOCKING FLAG BEFORE THE READ TIMEOUT CAN
+            // MEAN ANYTHING. The listener is nonblocking (so `accept` can poll a
+            // deadline), and on macOS/BSD the ACCEPTED socket inherits O_NONBLOCK,
+            // where Linux does not. On an inherited-nonblocking socket `read`
+            // returns WouldBlock IMMEDIATELY whenever bytes have not arrived yet,
+            // and `set_read_timeout` governs nothing at all -- so the deadline
+            // below was decorative on the platform where this actually failed.
+            //
+            // That is why the failure was load-sensitive and Mac-only: the test
+            // spawns the real CLI binary, which must be scheduled and finish its
+            // Ed25519/X25519 proof work before its first byte arrives, and under
+            // saturation it loses that race. Reproduced at 1 in 8 with the cores
+            // busy; CI never saw it because Linux does not inherit the flag.
+            //
+            // My first fix raised the timeouts and changed nothing, which is what
+            // exposed the real mechanism: a deadline cannot be too short if it is
+            // never consulted.
             stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_nonblocking(false)
+                .expect("the accepted stream must block so the read timeout applies");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             let request = read_http_request(&mut stream);
             write_json_response(&mut stream, &body);
@@ -1106,7 +1126,23 @@ fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     let mut body_len = None;
     loop {
         let mut buf = [0u8; 4096];
-        let read = stream.read(&mut buf).unwrap();
+        // Name the timeout explicitly. A read deadline expiring here arrives as
+        // an Err(WouldBlock/TimedOut), and unwrapping it reported only a line
+        // number -- while a genuine early close arrives as Ok(0) and reports
+        // "client closed". Two different faults that read identically in a CI
+        // log are two hours of looking in the wrong place.
+        let read = match stream.read(&mut buf) {
+            Ok(read) => read,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                panic!(
+                    "timed out waiting for the CLI subprocess to finish sending its \
+                     request ({error}) -- the subprocess must be scheduled and \
+                     complete its PoP crypto before the first byte arrives, so this \
+                     is load-sensitive rather than a client defect"
+                )
+            }
+            Err(error) => panic!("reading the enroll request failed: {error}"),
+        };
         assert!(read > 0, "client closed before sending a full request");
         bytes.extend_from_slice(&buf[..read]);
         if header_end.is_none() {
