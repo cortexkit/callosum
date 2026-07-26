@@ -23946,6 +23946,204 @@ mod tests {
         harness.cleanup();
     }
 
+    /// Fence every term of the INBOUND PERMIT conjunction individually.
+    ///
+    /// This is the sibling of the final-start fence below, and the same
+    /// effect-deletion sweep found the same shape here: replacing any single
+    /// term so the guard never fires left 8 of 9 undetected. It is the FIRST
+    /// gate on an inbound call (`runtime.rs` peer-session receive path), where
+    /// final-start is the last, so a term unfenced here admits work that the
+    /// later gate may then wave through on a snapshot this permit produced.
+    ///
+    /// `membership_latched` is independently fenceable here, unlike in
+    /// final-start where `effective_verified_locked` implies it -- this
+    /// conjunction does not consult effective-verified at all.
+    #[tokio::test]
+    async fn inbound_permit_fences_each_term_of_its_conjunction() {
+        let mut harness = Harness::new(&[]).await;
+        // The session is held only so the authority has one installed; this
+        // conjunction reads it through the admission state rather than directly.
+        let (_session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let base = harness.admission.authority_snapshot();
+        let local_generation = harness.admission.local_membership.gate().generation;
+
+        let permits = |snapshot: &AuthoritySnapshot, local_gen: u64| {
+            harness
+                .admission
+                .inbound_permit_with_local_generation(
+                    snapshot.session_generation,
+                    snapshot.authority_generation,
+                    local_gen,
+                )
+                .is_some()
+        };
+
+        // Positive control: without it every refusal below is satisfied by an
+        // authority that refuses everything.
+        assert!(
+            permits(&base, local_generation),
+            "the unmodified authority must permit, or no refusal below means anything"
+        );
+
+        // The three generation terms, each drifted alone.
+        let mut drifted = base.clone();
+        drifted.authority_generation = drifted.authority_generation.wrapping_add(1);
+        assert!(
+            !permits(&drifted, local_generation),
+            "a drifted authority generation alone must refuse the permit"
+        );
+
+        let mut drifted = base.clone();
+        drifted.session_generation = drifted.session_generation.wrapping_add(1);
+        assert!(
+            !permits(&drifted, local_generation),
+            "a drifted session generation alone must refuse the permit"
+        );
+
+        assert!(
+            !permits(&base, local_generation.wrapping_add(1)),
+            "a drifted local membership generation alone must refuse the permit"
+        );
+
+        // The state flags, each set and restored, with the re-permit proving the
+        // other eight terms stayed satisfied.
+        type StateFlag = (&'static str, fn(&mut PeerAdmissionState, bool));
+        let flags: [StateFlag; 3] = [
+            ("tombstoned", |s, v| s.tombstoned = v),
+            ("membership_latched", |s, v| s.membership_latched = v),
+            ("exposure_indeterminate", |s, v| {
+                s.exposure_indeterminate = v
+            }),
+        ];
+        for (name, set) in flags {
+            set(
+                &mut harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned"),
+                true,
+            );
+            assert!(
+                !permits(&base, local_generation),
+                "the permit must refuse when `{name}` alone is unsatisfied"
+            );
+            set(
+                &mut harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned"),
+                false,
+            );
+            assert!(
+                permits(&base, local_generation),
+                "clearing `{name}` must re-permit -- otherwise the refusal above \
+                 came from some OTHER unsatisfied term and proved nothing"
+            );
+        }
+
+        // The local membership gate, a different authority from the flags above.
+        // The permit call carries the POST-downgrade generation so that
+        // `allows_new` is the only unsatisfied term rather than generation drift.
+        let latched = harness
+            .admission
+            .local_membership
+            .latch_downgrade(
+                RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                    roster_version: 9,
+                    device_epoch: 1,
+                    org: Some("org".into()),
+                    account: Some("account".into()),
+                    membership_epoch: Some(9),
+                    grant_ref: Some("grant-9".into()),
+                    session_assertion_anchor_ms: Some(10),
+                    reenrollment_enrollment_id: Some("enrollment-9".into()),
+                    resync_required: false,
+                },
+                false,
+            )
+            .expect("the local membership downgrade advances a generation");
+        assert!(
+            !permits(&base, latched),
+            "the permit must refuse once local org membership stops admitting new \
+             work, with the CURRENT local generation so that `allows_new` is the \
+             only unsatisfied term"
+        );
+
+        // Restore, strictly newer on both monotonic axes: an entry carrying
+        // `membership_epoch: None` over `Some(9)` is SILENTLY refused as stale
+        // (`None < Some(_)`) and returns the unchanged generation, which would
+        // leave the gate shut and fail the cases below for the wrong reason.
+        let restored = harness
+            .admission
+            .local_membership
+            .publish_entry(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Member),
+                roster_version: 10,
+                device_epoch: 1,
+                org: Some("org".into()),
+                account: Some("account".into()),
+                membership_epoch: Some(10),
+                grant_ref: Some("grant-10".into()),
+                session_assertion_anchor_ms: Some(10),
+                reenrollment_enrollment_id: Some("enrollment-10".into()),
+                resync_required: false,
+            })
+            .expect("restoring local membership advances a generation");
+        assert!(
+            permits(&base, restored),
+            "local membership restored, so the conjunction permits again"
+        );
+
+        // The two cancellation terms. Both are one-way, so testing one leaves the
+        // other permanently unsatisfied and its own case would prove nothing --
+        // the first sweep of this test caught exactly that, with the tombstone
+        // token surviving because the session fence had already been cancelled.
+        // The token is restored by REPLACEMENT rather than by clearing, which is
+        // what production does when membership recovers.
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstone_token
+            .cancel();
+        assert!(
+            !permits(&base, restored),
+            "the permit must refuse once the tombstone token is cancelled"
+        );
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstone_token = CancellationToken::new();
+        assert!(
+            permits(&base, restored),
+            "a fresh tombstone token must re-permit -- otherwise the refusal above \
+             came from some OTHER term"
+        );
+
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session
+            .as_ref()
+            .expect("the harness installed a session")
+            .fence
+            .cancel();
+        assert!(
+            !permits(&base, restored),
+            "the permit must refuse once the session fence is cancelled"
+        );
+
+        harness.cleanup();
+    }
+
     /// Fence EVERY term of the final-start conjunction individually.
     ///
     /// This is the admission gate: the last point at which a peer's call is
