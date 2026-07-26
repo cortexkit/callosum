@@ -2840,6 +2840,20 @@ impl RendezvousRuntime {
             // Compromise is the sole org reason allowed to mint the real device
             // tombstone. The roster projection remains useful for provenance,
             // while the direct device tombstone path kills the hostile transport key.
+            //
+            // `supersession_generation: None` is DELIBERATE and is the one field
+            // here that carries meaning by its absence: under T1 a None generation
+            // is permanently enforced, because there is no generation at which it
+            // could be cleared. That is the point -- a transport key reported
+            // compromised must not be un-banned by re-enrolling that same key, and
+            // supplying a generation would make exactly that possible.
+            //
+            // It reads as an inconsistency next to the other production mint site
+            // (`rdv_control.rs`, which propagates the worker's generation verbatim
+            // and is correctly supersedable), so the asymmetry is the thing to
+            // preserve: the worker's tombstones follow enrollment lineage, this one
+            // follows the key. Pinned by
+            // `a_compromise_tombstone_is_permanent_not_supersedable`.
             let record = LocalTombstoneRecord {
                 x25519_pubkey_hex: pubkey.to_hex(),
                 enrollment_id: format!("epoch-push:{}", claims.account),
