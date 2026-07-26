@@ -823,6 +823,170 @@ mod tests {
         ));
     }
 
+    /// Drive the A4 branch of `verify_org_transport_binding`, which no test had
+    /// ever executed.
+    ///
+    /// Every other test in this file passes `member_a4: None`, so the entire
+    /// `if let Some(a4)` arm was unexecuted: the account check, the
+    /// session-static binding, and all three device-epoch arms. Effect-deletion
+    /// found it -- neutering the session-static comparison left the whole suite
+    /// green.
+    ///
+    /// The session-static binding is the one that matters. It refuses an A4
+    /// record for one device presented as authority for a DIFFERENT device's
+    /// session, and it is stronger than comparing against a caller-supplied
+    /// expectation because the live session key cannot be chosen by whoever
+    /// presents the record.
+    ///
+    /// Uses the VENDORED signed envelope rather than re-signing one here. Per
+    /// `device-record-key.json`: re-signing preserves field values while
+    /// silently dropping the cross-implementation signature check, which is the
+    /// property the vendored vectors exist to hold.
+    #[test]
+    fn a4_binds_the_record_to_the_live_session_and_account() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let vectors = root.join("test-vectors/rdv-wire");
+        let key_doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(vectors.join("device-record-key.json"))
+                .expect("vendored A4 verification key"),
+        )
+        .expect("key document parses");
+        let pin = fed_core::rdv::FedCloudKeyPin::new(
+            key_doc["key_id"].as_str().expect("key_id"),
+            key_doc["ed25519_pubkey_hex"]
+                .as_str()
+                .expect("ed25519_pubkey_hex"),
+        );
+        let valid = std::fs::read_to_string(vectors.join("device-record.jsonl"))
+            .expect("vendored A4 vectors")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("vector parses"))
+            .find(|vector| vector["vector_id"] == "r1-a4-valid")
+            .expect("the valid A4 vector");
+        let envelope = valid["envelope"].clone();
+        let now_ms = valid["now_ms"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .or_else(|| valid["now_ms"].as_u64())
+            .expect("vector now_ms");
+        let account = "acct-a4-valid";
+        let device_static = "11".repeat(32);
+
+        // The service binding and JWT must be valid across the vector's clock, or
+        // the A4 branch is never reached and every assertion below would be
+        // measuring the wrong refusal.
+        // The binding carries the session static too, so it must be rebuilt for
+        // whichever live key a case uses. Reusing one binding meant the OUTER
+        // session-static check refused first and the A4 comparison was never
+        // reached -- the shadowing this sweep keeps finding, reproduced here on
+        // the first run and caught by the assertion message naming its guard.
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let sign_binding = |live_static: &str| {
+            let mut binding = ServiceTransportBinding::new(
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+                live_static.to_string(),
+                now_ms - 1_000,
+                now_ms + 1_000,
+                "",
+            );
+            let digest = binding.payload_digest().unwrap();
+            binding.sig_hex = hex::encode(key.sign(&digest).to_bytes());
+            binding
+        };
+        let lookup = |_: &str, _: u64| {
+            Ok(EnrolledServicePubkey {
+                ed25519_pubkey_hex: hex::encode(key.verifying_key().to_bytes()),
+                watermark: 9,
+            })
+        };
+        let verifier = |_: &str| {
+            let mut claims = claims();
+            claims.iat_ms = now_ms - 1_000;
+            claims.exp_ms = now_ms + 1_000;
+            Ok(claims)
+        };
+
+        let admit = |expected_account: &str,
+                     live_static: &str,
+                     recorded_epoch: Option<u64>,
+                     recorded_device: Option<&str>| {
+            let binding = sign_binding(live_static);
+            verify_org_transport_binding(OrgTransportBindingInputs {
+                live_session_static: live_static,
+                expected_org: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                service_principal_ulid: "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+                binding: &binding,
+                service_jwt: "compact-jws",
+                bundle_epoch_watermark: 9,
+                roster_entry: &roster(),
+                now_ms,
+                enrolled_service_pubkey_lookup: &lookup,
+                account_jwks_verifier: &verifier,
+                member_a4: Some(A4AdmissionInputs {
+                    envelope: &envelope,
+                    fed_cloud_key: &pin,
+                    expected_account_ulid: expected_account,
+                    recorded_epoch,
+                    recorded_device_x25519: recorded_device,
+                }),
+            })
+        };
+
+        // POSITIVE CONTROL. Without it every refusal below is satisfied by a
+        // branch that refuses everything -- which, on a gate that has never run,
+        // is the likelier failure than a missing check.
+        let admitted = admit(account, &device_static, None, None)
+            .expect("a matching account, device and fresh epoch must admit");
+        assert!(
+            admitted.member_device_record.is_some(),
+            "admission must carry the verified device record forward"
+        );
+
+        // The session-static binding: the SAME valid record, presented on a
+        // session whose static key belongs to a different device.
+        assert!(
+            matches!(
+                admit(account, &"22".repeat(32), None, None),
+                Err(OrgBindingRefusal::A4WrongSessionStatic { .. })
+            ),
+            "an A4 record must not authorize a session whose static key belongs to \
+             another device"
+        );
+
+        // The account binding, independent of the session key.
+        assert!(
+            matches!(
+                admit("acct-somebody-else", &device_static, None, None),
+                Err(OrgBindingRefusal::A4WrongAccount { .. })
+            ),
+            "an A4 record must not authorize a session for another account"
+        );
+
+        // Device-epoch freshness: a recorded epoch ABOVE the record's is stale
+        // evidence and must not admit.
+        assert!(
+            matches!(
+                admit(account, &device_static, Some(9_999), Some(&device_static)),
+                Err(OrgBindingRefusal::DeviceEpochStale)
+            ),
+            "an A4 record older than the recorded device epoch must be refused as stale"
+        );
+
+        // Equal epoch with a conflicting device identity is a producer conflict,
+        // distinct from staleness.
+        assert!(
+            matches!(
+                admit(account, &device_static, Some(7), Some(&"33".repeat(32))),
+                Err(OrgBindingRefusal::DeviceEpochConflict)
+            ),
+            "an equal epoch naming a different device must be refused as a conflict"
+        );
+    }
+
     #[test]
     fn jwt_alone_cannot_admit_when_binding_signature_is_bad() {
         let key = SigningKey::from_bytes(&[9; 32]);
