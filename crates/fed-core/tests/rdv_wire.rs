@@ -253,12 +253,11 @@ fn epoch_push_vectors() -> Vec<EpochPushVector> {
 /// an input the decoder can never receive. SUBC hit exactly that (subconscious
 /// 3b6c3fbe) and fixed it by slicing the claim bytes verbatim.
 ///
-/// Kept as a reconstruction here because it is currently equivalent AND because
-/// the mutation check is what proves it: replacing the parser's `visit_f64`
-/// refusal with `Ok(value as u64)` fails
-/// `epoch_push_claim_vectors_pin_number_and_string_shapes`. If serde_json ever
-/// normalized integral floats, that mutation would start passing -- so the
-/// mutation, not this comment, is the thing that would notice.
+/// Kept as a reconstruction here because it is currently equivalent, and the
+/// assumption is ENFORCED by `serde_json_preserves_the_float_discriminant`
+/// rather than merely written down: a comment does not fail when the thing it
+/// describes changes, and this one would die quietly on a routine `cargo update`
+/// with every test still green.
 fn epoch_push_jws(payload: &Value) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
@@ -266,6 +265,36 @@ fn epoch_push_jws(payload: &Value) -> String {
     let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
     let signature = URL_SAFE_NO_PAD.encode(b"dummy-signature");
     format!("{header}.{body}.{signature}")
+}
+
+/// Enforce the serde_json property that `epoch_push_jws` depends on.
+///
+/// The vector consumer rebuilds each claims payload through `Value`, so
+/// `ep-reject-float-integral` only reaches the parser as a float while
+/// `Value::Number` retains the float discriminant. Swift and JavaScript both
+/// collapse it -- their writers render an integral double as `7` -- and a
+/// consumer there tests an input its decoder can never receive.
+///
+/// This is a standing guard rather than a note. If a future serde_json
+/// normalized integral floats, the vector test would keep passing over an
+/// unreachable input and nothing would say so; this fails that day, naming why.
+#[test]
+fn serde_json_preserves_the_float_discriminant() {
+    let parsed: Value = serde_json::from_str("7.0").expect("7.0 parses");
+    assert!(
+        parsed.is_f64(),
+        "serde_json collapsed an integral float to an integer. \
+         epoch_push_jws rebuilds vector payloads through Value, so \
+         ep-reject-float-integral would now reach the parser as an INTEGER and \
+         could never fail -- slice the claim bytes out of the vector line \
+         verbatim instead, the way SUBC's Swift consumer does"
+    );
+    assert_eq!(
+        serde_json::to_string(&parsed).expect("re-encode"),
+        "7.0",
+        "serde_json no longer round-trips the float FORM, so the reconstructed \
+         JWS body would carry `7` and the float refusal would go untested"
+    );
 }
 
 fn parse_pipe_side(raw: &str) -> PipeSide {
