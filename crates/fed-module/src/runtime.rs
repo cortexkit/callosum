@@ -24126,6 +24126,166 @@ mod tests {
         harness.cleanup();
     }
 
+    /// A suspended node loses EVERY capability at once.
+    ///
+    /// This is the invariant behind the F7 fence, and it is deliberately ONE test
+    /// rather than one per call site. The fence is read at roughly twenty
+    /// production sites and they SHADOW EACH OTHER: neutering any single read
+    /// leaves the whole suite green, while forcing the predicate true at the
+    /// authority fails it (see the note on `LocalMembershipAuthority::gate`).
+    /// Twenty tests would pin twenty call sites; the property that actually
+    /// matters is that no capability survives the suspension.
+    ///
+    /// It matters because these sites guard DISTINCT capabilities rather than
+    /// rechecking one window. A partial fence is not a narrower fence -- it is a
+    /// node that has lost some powers and kept others, which is a state the
+    /// design never describes and nothing else would notice.
+    #[tokio::test]
+    async fn a_suspended_node_loses_every_capability_at_once() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        drop(session);
+        let snapshot = harness.admission.authority_snapshot();
+        let local = || harness.admission.local_membership.gate();
+
+        // Each closure exercises a DIFFERENT standalone read of the fence.
+        let inbound_permit = |gen: u64| {
+            harness
+                .admission
+                .inbound_permit_with_local_generation(
+                    snapshot.session_generation,
+                    snapshot.authority_generation,
+                    gen,
+                )
+                .is_some()
+        };
+        let outbound_facts = || harness.admission.pure_facts().is_some();
+        let exact_session = || {
+            harness
+                .admission
+                .current_exact_session(snapshot.session_generation)
+                .is_some()
+        };
+        // Acquire the permit BEFORE the downgrade and dispatch AFTER it. Taking
+        // it afterwards would be shadowed: `inbound_permit` refuses first, so
+        // `admit_dispatch`'s own read of the fence is never reached and the
+        // assertion would pass without exercising it -- the same shadowing this
+        // test exists to describe, reproduced inside the test itself. It is also
+        // the realistic ordering: a permit taken while healthy, dispatched after
+        // the suspension lands.
+        let held_permit = harness
+            .admission
+            .inbound_permit_with_local_generation(
+                snapshot.session_generation,
+                snapshot.authority_generation,
+                local().generation,
+            )
+            .expect("a permit must be available before the downgrade");
+
+        // Positive control: every capability is available while membership holds.
+        // Without it the refusals below are satisfied by an authority that refuses
+        // everything, which is a dead node rather than a fenced one.
+        assert!(inbound_permit(local().generation), "inbound permit before");
+        assert!(outbound_facts(), "outbound facts before");
+        assert!(exact_session(), "exact session before");
+        assert!(
+            !harness.admission.membership_refused(),
+            "membership must not read as refused before the downgrade"
+        );
+
+        let suspended = harness
+            .admission
+            .local_membership
+            .latch_downgrade(
+                RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                    roster_version: 9,
+                    device_epoch: 1,
+                    org: Some("org".into()),
+                    account: Some("account".into()),
+                    membership_epoch: Some(9),
+                    grant_ref: Some("grant-9".into()),
+                    session_assertion_anchor_ms: Some(10),
+                    reenrollment_enrollment_id: Some("enrollment-9".into()),
+                    resync_required: false,
+                },
+                false,
+            )
+            .expect("the downgrade advances a generation");
+
+        // ALL of them, not any of them. Each assertion names its capability so a
+        // partial failure says which power survived rather than just "false".
+        assert!(
+            !inbound_permit(suspended),
+            "a suspended node must not admit an inbound permit"
+        );
+        assert!(
+            !outbound_facts(),
+            "a suspended node must not resolve outbound session facts"
+        );
+        assert!(
+            !exact_session(),
+            "a suspended node must not resolve an exact session"
+        );
+        // Dispatch is refused too. Honest scope note: `admit_dispatch` compares
+        // BOTH the fence and the local generation, and `latch_downgrade` advances
+        // the generation, so the generation term trips first and shadows the
+        // fence read here. Mutation-checked and confirmed -- neutering
+        // `local.allows_new` inside `admit_dispatch` leaves this green. The
+        // assertion is kept because losing dispatch is part of the invariant, but
+        // it does NOT fence that particular read, and claiming otherwise would be
+        // the shadowing this test exists to describe.
+        assert!(
+            held_permit.admit_dispatch().is_none(),
+            "a permit acquired before the suspension must not still admit dispatch \
+             after it"
+        );
+        assert!(
+            harness.admission.membership_refused(),
+            "a suspended node must report membership as refused"
+        );
+
+        // And all of them come back together. A capability that stays dark after
+        // the grant is restored is the same defect mirrored.
+        let restored = harness
+            .admission
+            .local_membership
+            .publish_entry(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Member),
+                roster_version: 10,
+                device_epoch: 1,
+                org: Some("org".into()),
+                account: Some("account".into()),
+                membership_epoch: Some(10),
+                grant_ref: Some("grant-10".into()),
+                session_assertion_anchor_ms: Some(10),
+                reenrollment_enrollment_id: Some("enrollment-10".into()),
+                resync_required: false,
+            })
+            .expect("restoring membership advances a generation");
+        assert!(inbound_permit(restored), "inbound permit after restore");
+        assert!(outbound_facts(), "outbound facts after restore");
+        assert!(exact_session(), "exact session after restore");
+        assert!(
+            harness
+                .admission
+                .inbound_permit_with_local_generation(
+                    snapshot.session_generation,
+                    snapshot.authority_generation,
+                    restored,
+                )
+                .and_then(|permit| permit.admit_dispatch())
+                .is_some(),
+            "dispatch after restore"
+        );
+        assert!(
+            !harness.admission.membership_refused(),
+            "membership must not read as refused after the restore"
+        );
+
+        harness.cleanup();
+    }
+
     /// Fence every term of the PURE-FACTS conjunction individually.
     ///
     /// Fourth of the sibling conjunctions, and the one on the ORIGIN side: it
