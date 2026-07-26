@@ -1520,6 +1520,66 @@ fn device_record_fixture_vectors_are_all_consumed_with_field_specific_errors() {
     }
 }
 
+/// The compact-JWS shape is structural, and refusing a malformed one is the
+/// only thing standing between a revocation message and a parser that reads
+/// claims out of an unsigned or mis-segmented artifact.
+///
+/// Found by EFFECT-DELETION mutation, which is what constant-function mutation
+/// cannot reach: the parser as a whole is well covered, but deleting only THIS
+/// refusal -- keeping its condition, removing the `return Err` -- left all 23
+/// tests green while a four-segment JWS, an empty protected header, and an
+/// EMPTY SIGNATURE all parsed to a complete `Revoked` claim. Verified by hand
+/// rather than trusting the mutation script, since a mutation reported as
+/// surviving can equally mean the edit was a no-op.
+///
+/// The empty-signature case is the one that matters. Fed does not verify this
+/// signature -- the worker does, before fan-out -- so this parser's structural
+/// refusal is what keeps a segment count from silently standing in for a
+/// signature's presence.
+#[test]
+fn epoch_push_refuses_a_malformed_compact_jws_shape() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let payload = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "typ": "epoch_push",
+            "org": "acme",
+            "account": "acct",
+            "new_epoch": 7,
+            "reason": "revoked",
+        })
+        .to_string(),
+    );
+    let header = URL_SAFE_NO_PAD.encode("header");
+    let signature = URL_SAFE_NO_PAD.encode("sig");
+
+    for (case, jws) in [
+        (
+            "four segments",
+            format!("{header}.{payload}.{signature}.extra"),
+        ),
+        ("empty protected header", format!(".{payload}.{signature}")),
+        ("empty payload", format!("{header}..{signature}")),
+        ("empty signature", format!("{header}.{payload}.")),
+        ("two segments", format!("{header}.{payload}")),
+    ] {
+        let error = parse_epoch_push_jws(&jws)
+            .expect_err(&format!("{case} must be refused as a malformed JWS"));
+        assert!(
+            error.to_string().contains("compact JWS"),
+            "{case} must be refused for its SHAPE, not incidentally by a later \
+             decode step: got {error}"
+        );
+    }
+
+    // The positive control. Without it every assertion above is satisfied by a
+    // parser that refuses everything, and this test would pass against a change
+    // that broke epoch push entirely.
+    let claims = parse_epoch_push_jws(&format!("{header}.{payload}.{signature}"))
+        .expect("a well-formed three-segment JWS must still parse");
+    assert_eq!(claims.new_epoch, 7);
+}
+
 /// rdv-wire §6.4.1 requires a non-empty `org`/`account`, and the bytes on the
 /// wire are the canon: a padded claim is invalid rather than repairable, the
 /// same rule that makes non-NFC strings a refusal instead of a normalization.
