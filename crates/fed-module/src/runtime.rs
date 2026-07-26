@@ -23946,6 +23946,173 @@ mod tests {
         harness.cleanup();
     }
 
+    /// Fence every term of the EXACT-SESSION conjunction individually.
+    ///
+    /// Third of the three sibling conjunctions found by the same effect-deletion
+    /// sweep, and the last still unfenced: all six terms were individually
+    /// neuterable with the whole workspace green.
+    ///
+    /// Lower stakes than the two admission gates -- this one decides whether an
+    /// ORIGIN watermark frame is published on an exact session after a mutating
+    /// settle, not whether a peer's call is admitted. But its mutation-gate term
+    /// appears in no other conjunction, so nothing else can shadow-cover it, and
+    /// a watermark published on a session whose gate has closed is a frame sent
+    /// under authority that no longer holds.
+    #[tokio::test]
+    async fn current_exact_session_fences_each_term_of_its_conjunction() {
+        let mut harness = Harness::new(&[]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let generation = harness.admission.authority_snapshot().session_generation;
+        drop(session);
+
+        let exact = || {
+            harness
+                .admission
+                .current_exact_session(generation)
+                .is_some()
+        };
+
+        // Positive control: without it every refusal below is satisfied by an
+        // authority that resolves nothing.
+        assert!(
+            exact(),
+            "the unmodified authority must resolve an exact session, or no refusal \
+             below means anything"
+        );
+
+        // A generation that does not match the installed session, which is the
+        // only term expressible through the argument rather than through state.
+        assert!(
+            harness
+                .admission
+                .current_exact_session(generation.wrapping_add(1))
+                .is_none(),
+            "a superseded generation alone must refuse the exact session"
+        );
+
+        // State flags, each set and restored, with the re-resolve proving the
+        // other five terms stayed satisfied.
+        type StateFlag = (&'static str, fn(&mut PeerAdmissionState, bool));
+        let flags: [StateFlag; 2] = [
+            ("tombstoned", |s, v| s.tombstoned = v),
+            ("membership_latched", |s, v| s.membership_latched = v),
+        ];
+        for (name, set) in flags {
+            set(
+                &mut harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned"),
+                true,
+            );
+            assert!(
+                !exact(),
+                "the exact session must refuse when `{name}` alone is unsatisfied"
+            );
+            set(
+                &mut harness
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned"),
+                false,
+            );
+            assert!(
+                exact(),
+                "clearing `{name}` must resolve again -- otherwise the refusal above \
+                 came from some OTHER unsatisfied term and proved nothing"
+            );
+        }
+
+        // The mutation gate. Unique to this conjunction, so no other test can
+        // reach it incidentally.
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .gate = MutationGateState::Closed("drained for the test".into());
+        assert!(
+            !exact(),
+            "a closed mutation gate alone must refuse the exact session"
+        );
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .gate = MutationGateState::Open;
+        assert!(exact(), "reopening the mutation gate must resolve again");
+
+        // The local membership gate, a separate authority. This conjunction does
+        // NOT read a local generation, so unlike the two admission gates the
+        // downgrade is the only thing under test here.
+        harness
+            .admission
+            .local_membership
+            .latch_downgrade(
+                RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                    roster_version: 9,
+                    device_epoch: 1,
+                    org: Some("org".into()),
+                    account: Some("account".into()),
+                    membership_epoch: Some(9),
+                    grant_ref: Some("grant-9".into()),
+                    session_assertion_anchor_ms: Some(10),
+                    reenrollment_enrollment_id: Some("enrollment-9".into()),
+                    resync_required: false,
+                },
+                false,
+            )
+            .expect("the local membership downgrade advances a generation");
+        assert!(
+            !exact(),
+            "a local membership that no longer admits new work must refuse"
+        );
+
+        // Restore strictly newer on both monotonic axes: an entry carrying
+        // `membership_epoch: None` over `Some(9)` is SILENTLY refused as stale
+        // (`None < Some(_)`) and returns the unchanged generation, which would
+        // leave the gate shut and fail the final case for the wrong reason.
+        harness
+            .admission
+            .local_membership
+            .publish_entry(RosterEntry {
+                provenance: Provenance::OrgGrant(OrgMembership::Member),
+                roster_version: 10,
+                device_epoch: 1,
+                org: Some("org".into()),
+                account: Some("account".into()),
+                membership_epoch: Some(10),
+                grant_ref: Some("grant-10".into()),
+                session_assertion_anchor_ms: Some(10),
+                reenrollment_enrollment_id: Some("enrollment-10".into()),
+                resync_required: false,
+            })
+            .expect("restoring local membership advances a generation");
+        assert!(exact(), "restored local membership must resolve again");
+
+        // The session fence is one-way, so it runs last and carries no restore.
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .session
+            .as_ref()
+            .expect("the harness installed a session")
+            .fence
+            .cancel();
+        assert!(
+            !exact(),
+            "a cancelled session fence must refuse the exact session"
+        );
+
+        harness.cleanup();
+    }
+
     /// Fence every term of the INBOUND PERMIT conjunction individually.
     ///
     /// This is the sibling of the final-start fence below, and the same
