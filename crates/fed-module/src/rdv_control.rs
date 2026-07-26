@@ -3061,9 +3061,20 @@ mod tests {
         )
         .unwrap();
         assert!(shared.store.rdv_ack_outbox().unwrap().is_empty());
-        assert!(shared.store.rdv_join_notices().unwrap()[0]
-            .acked_at_ms
-            .is_some());
+        // Find the notice by its join_event_id rather than by position. The
+        // query behind this has no ORDER BY -- the set genuinely is unordered, so
+        // adding one to production would be cargo-culting -- and indexing [0]
+        // passes only because SQLite happens to scan in rowid order, which it
+        // never promised. Identity is what this assertion means.
+        assert!(
+            shared
+                .store
+                .rdv_join_notices()
+                .unwrap()
+                .iter()
+                .any(|notice| notice.join_event_id == "join-test" && notice.acked_at_ms.is_some()),
+            "the notice for this join event must be acked"
+        );
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -3117,9 +3128,17 @@ mod tests {
 
         assert_eq!(state.server_cursor.expected_next, Some(3));
         assert!(shared.store.rdv_ack_outbox().unwrap().is_empty());
-        assert!(shared.store.rdv_join_notices().unwrap()[0]
-            .acked_at_ms
-            .is_some());
+        // By identity, not position -- see the note on the sibling test above.
+        assert!(
+            shared
+                .store
+                .rdv_join_notices()
+                .unwrap()
+                .iter()
+                .any(|notice| notice.join_event_id == "join-wire-test"
+                    && notice.acked_at_ms.is_some()),
+            "the notice for this join event must be acked"
+        );
         std::fs::remove_dir_all(root).ok();
     }
 
