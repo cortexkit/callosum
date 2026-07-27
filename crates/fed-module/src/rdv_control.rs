@@ -2137,6 +2137,88 @@ mod tests {
         ));
     }
 
+    /// A wrong `key_id` must reach the LOCKOUT, not the generic protocol error.
+    ///
+    /// The sibling test below proves a bad SIGNATURE refuses. This proves the
+    /// refusal keeps its IDENTITY, which is a separate property and the one that
+    /// carries the rdv-wire §2.2 behaviour: `AccountKeyMismatch` drives
+    /// `account_key_mismatch` lockout -- the control loop RETURNS, stops acting
+    /// on all cloud-delivered state for the account, and requires an interactive
+    /// reset. Every other `ControlError` is transient: log, mark unreachable,
+    /// reconnect with backoff.
+    ///
+    /// So collapsing this arm into `ControlError::Protocol` would turn a
+    /// permanent, loud, spec-mandated lockout into a reconnect loop that retries
+    /// against a substituted account key forever. Found unfenced by
+    /// effect-deletion: rewriting the arm to `Protocol` left all 495 tests green.
+    #[test]
+    fn wrong_account_key_id_locks_out_rather_than_failing_generically() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [34; 32]);
+        let payload = serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices: Vec::new(),
+        }))
+        .unwrap();
+        let (mut raw, _) = signed_raw(&account_key, payload);
+        // A DIFFERENT key_id, with the signature left genuine: the envelope is
+        // well-formed and only the key identity disagrees, which is exactly the
+        // substituted-key case §2.2 describes.
+        raw.key_id = "ffffffffffffffff".into();
+        let bytes = canonical_json(&ServerMessage::Signed(raw.clone()))
+            .unwrap()
+            .into_bytes();
+        let mut state = SessionState::new();
+
+        let result = authenticate_signed_payload(
+            &account_key.pin(),
+            &mut state,
+            raw,
+            &bytes,
+            parse_signed_payload_value,
+        );
+
+        // Describe the outcome without requiring Debug on the success type,
+        // which is not derived and is not worth widening for a test.
+        let outcome = match &result {
+            Err(ControlError::AccountKeyMismatch) => "AccountKeyMismatch".to_string(),
+            Err(other) => format!("other error: {other}"),
+            Ok(_) => "ACCEPTED".to_string(),
+        };
+        assert!(
+            matches!(result, Err(ControlError::AccountKeyMismatch)),
+            "a mismatched key_id must surface as AccountKeyMismatch so the control \
+             loop enters lockout; a generic Protocol error would retry forever \
+             against a substituted key. Got {outcome}"
+        );
+
+        // Positive control: the same envelope under its real key_id authenticates,
+        // so the assertion above is not satisfied by a verifier that refuses
+        // everything.
+        let (good, _) = signed_raw(
+            &account_key,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: Vec::new(),
+            }))
+            .unwrap(),
+        );
+        let good_bytes = canonical_json(&ServerMessage::Signed(good.clone()))
+            .unwrap()
+            .into_bytes();
+        let mut fresh = SessionState::new();
+        assert!(
+            authenticate_signed_payload(
+                &account_key.pin(),
+                &mut fresh,
+                good,
+                &good_bytes,
+                parse_signed_payload_value,
+            )
+            .is_ok(),
+            "a correctly keyed envelope must still authenticate"
+        );
+    }
+
     #[test]
     fn invalid_signature_prevents_typed_parse_and_cursor_mutation() {
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [32; 32]);
