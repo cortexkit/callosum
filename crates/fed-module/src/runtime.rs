@@ -12106,6 +12106,15 @@ impl ReexportHandler {
         };
         match error.code.as_str() {
             "fed_body_too_large" => LedgeredTerminalDisposition::Recorded,
+            // Unreachable through `settle_terminal`, which is the only
+            // production caller: `nonsettling_terminal` lists this same code and
+            // returns before the disposition is consulted, so the advisory path
+            // fences the generation and hands off to recovery instead. Kept
+            // because the two lists are maintained separately and this classifier
+            // is public enough to be called directly -- and because Ambiguous is
+            // the only safe answer if that ordering ever changes. Collapsing it
+            // to NotSent would tell the origin a possibly-executed mutation was
+            // never sent, which is the double-execution direction.
             fed_core::rdv::FED_SUSPENDED_TERMINAL => LedgeredTerminalDisposition::Ambiguous,
             "fed_not_exposed"
             | "fed_unknown_module"
@@ -20551,6 +20560,68 @@ mod tests {
             assert!(harness.admission.obligations_clear());
             harness.cleanup();
         }
+    }
+
+    /// The suspended terminal is ambiguous BY BOTH ROUTES.
+    ///
+    /// Effect-collapse found this arm surviving: rewriting it to `NotSent` left
+    /// the whole suite green. It is not a hole -- `nonsettling_terminal` lists
+    /// the same code and returns from `settle_terminal` before the disposition
+    /// is consulted -- but the two lists are maintained separately, and if the
+    /// code were ever dropped from the advisory list this arm becomes the only
+    /// thing standing between a possibly-executed mutation and a `not_sent`
+    /// settlement, which is the double-execution direction.
+    ///
+    /// So this pins BOTH: the advisory list still claims it, and the classifier
+    /// still answers Ambiguous if it ever stops claiming it.
+    #[test]
+    fn suspended_terminal_is_ambiguous_by_both_routes() {
+        let effect = EffectRef {
+            incarnation: "6f2c1d90-4b7a-4c1e-9f83-2a5d7e0c1b64".to_string(),
+            seq: 7,
+        };
+        let terminal = OutboundTerminal {
+            kind: CallFrameKind::Error,
+            body: serde_json::to_vec(&subc_protocol::ErrorBody {
+                code: fed_core::rdv::FED_SUSPENDED_TERMINAL.to_string(),
+                message: "peer suspended".to_string(),
+            })
+            .unwrap(),
+            body_omitted: false,
+        };
+
+        // Route 1: the advisory list, which is what production reaches first.
+        assert!(
+            ReexportHandler::nonsettling_terminal(&terminal).is_some(),
+            "a suspended terminal must be treated as a non-settling advisory, so \
+             settle_terminal fences the generation and hands off to recovery"
+        );
+
+        // Route 2: the classifier itself, which must independently refuse to
+        // call it not-sent.
+        assert_eq!(
+            ReexportHandler::ledgered_terminal_disposition(&effect, &terminal),
+            LedgeredTerminalDisposition::Ambiguous,
+            "a suspended terminal must never settle as not_sent: the peer may have \
+             executed the mutation before suspending"
+        );
+
+        // Control: a code on neither list settles normally, so neither assertion
+        // above is satisfied by a classifier that answers Ambiguous to everything.
+        let tool_error = OutboundTerminal {
+            kind: CallFrameKind::Error,
+            body: serde_json::to_vec(&subc_protocol::ErrorBody {
+                code: "tool_specific_failure".to_string(),
+                message: "the tool refused".to_string(),
+            })
+            .unwrap(),
+            body_omitted: false,
+        };
+        assert!(ReexportHandler::nonsettling_terminal(&tool_error).is_none());
+        assert_eq!(
+            ReexportHandler::ledgered_terminal_disposition(&effect, &tool_error),
+            LedgeredTerminalDisposition::Recorded
+        );
     }
 
     #[test]
