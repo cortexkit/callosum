@@ -694,13 +694,28 @@ mod tests {
             DispatchOutcome::Internal(_)
         ));
 
-        // NOT COVERED HERE: `StaleRouteHandle`, which belongs on the same
-        // proven-non-execution side as NotSent. `RouteHandle`'s constructor is
+        // NOT COVERED HERE: `StaleRouteHandle`. `RouteHandle`'s constructor is
         // `pub(crate)` to the SDK, so a stale handle cannot be built from this
-        // crate and the arm stays unfenced -- confirmed by mutation, rewriting
-        // it to Ambiguous leaves this test green. Recorded rather than papered
-        // over: reaching it needs either an SDK-side test constructor or a live
-        // reconnect, and inventing a local stand-in would test the stand-in.
+        // crate -- confirmed by mutation, rewriting the arm to Ambiguous leaves
+        // this test green. Reaching it needs an SDK-side test constructor or a
+        // live reconnect, and inventing a local stand-in would test the
+        // stand-in.
+        //
+        // Left as a recorded gap rather than escalated, because drift on THIS
+        // arm cannot cause a double execution. Verified at source: for a
+        // LEDGERED call the forwarder collapses Unavailable, Internal and
+        // Ambiguous onto the same non-settling `fed_dispatch_ambiguous`
+        // terminal, deliberately -- the SDK can prove it did not send, but the
+        // serving-ledger vocabulary cannot persist that proof without a fed-wire
+        // amendment, so it advises ambiguity instead. On the exactly-once path
+        // the three are already indistinguishable.
+        //
+        // The distinction is therefore load-bearing only for PURE calls, where
+        // it selects the wire code the peer sees (`fed_target_unavailable` vs a
+        // non-settling advisory) and no ledger row exists to corrupt. That is a
+        // real difference and worth keeping correct; it is not an exactly-once
+        // hazard, which is why it does not justify a cross-repo change to reach
+        // it.
     }
 
     use subc_protocol::manifest::{
