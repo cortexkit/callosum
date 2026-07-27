@@ -543,6 +543,45 @@ impl PeerDispatch {
     }
 }
 
+/// Map an SDK call failure onto the fed-wire §8.5 dispatch taxonomy.
+///
+/// EXTRACTED SO IT CAN BE TESTED. Inline in `PeerDispatch::call` these arms
+/// were unreachable by any test: in `cfg(test)` builds the consumer is `None`
+/// and the dispatch returns early, so executing a single match required a live
+/// daemon. Effect-collapse confirmed it -- rewriting any arm to a wrong sibling
+/// left the whole suite green.
+///
+/// The distinctions are the serving half of exactly-once, so a wrong arm is a
+/// double execution or an abandoned mutation rather than a wrong log line:
+/// `Unavailable` asserts PROVEN NON-EXECUTION and lets the origin settle
+/// not_sent and retry, while `Ambiguous` admits the module may have run and
+/// forces reconciliation.
+fn classify_call_error(error: CallError) -> DispatchOutcome {
+    match error {
+        // The module's own typed error: relays verbatim (§8.5). The consumer
+        // already decoded the ErrorBody, so re-serialize the same two fields;
+        // ErrorBody is a closed struct, so this is value-identical to the
+        // module's bytes.
+        CallError::Module(body) => DispatchOutcome::ModuleError(
+            serde_json::to_vec(&body).expect("ErrorBody serialization cannot fail"),
+        ),
+        // Proof of non-execution: module down/unroutable class.
+        CallError::NotSent(e) => DispatchOutcome::Unavailable(e.to_string()),
+        CallError::OutcomeUnknown(e) => {
+            DispatchOutcome::Ambiguous(format!("outcome unknown after send: {e}"))
+        }
+        CallError::SubscriptionBackpressure(e) => {
+            DispatchOutcome::Internal(format!("unexpected subscription error: {e}"))
+        }
+        // The SDK refuses a route whose handle no longer matches the live
+        // binding BEFORE sending any frame, so this is proof of non-execution:
+        // the module never saw the call.
+        CallError::StaleRouteHandle(handle) => {
+            DispatchOutcome::Unavailable(format!("route handle went stale: {handle:?}"))
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
     async fn call(&self, module: &str, surface: CallSurfaceKind, body: Vec<u8>) -> DispatchOutcome {
@@ -576,29 +615,7 @@ impl LocalDispatch for PeerDispatch {
             .await
         {
             Ok(bytes) => DispatchOutcome::Response(bytes),
-            Err(CallError::Module(body)) => {
-                // The module's own typed error: relays verbatim (§8.5). The
-                // consumer already decoded the ErrorBody, so re-serialize the
-                // same two fields; ErrorBody is a closed struct, so this is
-                // value-identical to the module's bytes.
-                DispatchOutcome::ModuleError(
-                    serde_json::to_vec(&body).expect("ErrorBody serialization cannot fail"),
-                )
-            }
-            // Proof of non-execution: module down/unroutable class.
-            Err(CallError::NotSent(e)) => DispatchOutcome::Unavailable(e.to_string()),
-            Err(CallError::OutcomeUnknown(e)) => {
-                DispatchOutcome::Ambiguous(format!("outcome unknown after send: {e}"))
-            }
-            Err(CallError::SubscriptionBackpressure(e)) => {
-                DispatchOutcome::Internal(format!("unexpected subscription error: {e}"))
-            }
-            // The SDK refuses a route whose handle no longer matches the live
-            // binding BEFORE sending any frame, so this is proof of
-            // non-execution: the module never saw the call.
-            Err(CallError::StaleRouteHandle(handle)) => {
-                DispatchOutcome::Unavailable(format!("route handle went stale: {handle:?}"))
-            }
+            Err(error) => classify_call_error(error),
         }
     }
 
@@ -616,6 +633,76 @@ impl LocalDispatch for PeerDispatch {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Every SDK failure lands on the RIGHT side of the exactly-once boundary.
+    ///
+    /// This mapping is the serving half of exactly-once. `Unavailable` asserts
+    /// PROVEN NON-EXECUTION -- the origin settles `not_sent` and is free to
+    /// retry -- while `Ambiguous` admits the module may have run and forces
+    /// reconciliation. So a swapped arm is a double execution or an abandoned
+    /// mutation, not a wrong log line.
+    ///
+    /// Each case is asserted by its own name rather than as a group, because
+    /// the failure that matters is one arm drifting to a plausible-looking
+    /// sibling. Effect-collapse found all three unfenced before the mapping was
+    /// extracted from the dispatch body.
+    #[test]
+    fn sdk_failures_map_to_the_correct_side_of_the_exactly_once_boundary() {
+        let io = || {
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "module is down",
+            )) as Box<dyn std::error::Error + Send + Sync>
+        };
+
+        // NotSent: the SDK refused before emitting a frame, so non-execution is
+        // PROVEN and the origin may retry.
+        assert!(
+            matches!(
+                classify_call_error(CallError::NotSent(io())),
+                DispatchOutcome::Unavailable(_)
+            ),
+            "NotSent is proof the module never saw the call; classifying it \
+             Ambiguous would strand a mutation that provably did not run"
+        );
+
+        // OutcomeUnknown: the body WAS accepted by the writer path. The module
+        // may have executed, so this must never claim non-execution.
+        assert!(
+            matches!(
+                classify_call_error(CallError::OutcomeUnknown(io())),
+                DispatchOutcome::Ambiguous(_)
+            ),
+            "OutcomeUnknown means the request reached the writer path; \
+             classifying it Unavailable would tell the origin a possibly-executed \
+             mutation never ran, which is the double-execution direction"
+        );
+
+        // A module's own typed error is a definitive answer and relays verbatim.
+        assert!(matches!(
+            classify_call_error(CallError::Module(subc_protocol::ErrorBody {
+                code: "tool_failed".to_string(),
+                message: "the tool refused".to_string(),
+            })),
+            DispatchOutcome::ModuleError(_)
+        ));
+
+        // Backpressure cannot occur on a unary call; it is a local invariant
+        // breach rather than a statement about execution.
+        assert!(matches!(
+            classify_call_error(CallError::SubscriptionBackpressure(io())),
+            DispatchOutcome::Internal(_)
+        ));
+
+        // NOT COVERED HERE: `StaleRouteHandle`, which belongs on the same
+        // proven-non-execution side as NotSent. `RouteHandle`'s constructor is
+        // `pub(crate)` to the SDK, so a stale handle cannot be built from this
+        // crate and the arm stays unfenced -- confirmed by mutation, rewriting
+        // it to Ambiguous leaves this test green. Recorded rather than papered
+        // over: reaching it needs either an SDK-side test constructor or a live
+        // reconnect, and inventing a local stand-in would test the stand-in.
+    }
+
     use subc_protocol::manifest::{
         ManagementOperation, PipelineAppliesTo, PipelineStageKind, Tool,
     };
