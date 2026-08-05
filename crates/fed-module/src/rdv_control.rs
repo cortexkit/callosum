@@ -896,6 +896,26 @@ async fn run_control_session(
                         );
                         break;
                     }
+                    if frame.code == CloseCode::from(4002) {
+                        // Deliberately does NOT break. Falling through to the
+                        // generic close error keeps the caller's exponential
+                        // backoff, and that is load-bearing here: `break` returns
+                        // Ok(()), which RESETS the backoff to 1s, so two daemons
+                        // sharing one device key would evict each other in a hot
+                        // loop instead of drifting apart to the 60s cap.
+                        //
+                        // Logged specifically because the generic text is
+                        // "websocket closed", which reads as a network fault. The
+                        // AccountDO evicts on 4002 only when another connection
+                        // completes hello with THIS device key, so the cause is
+                        // always a second holder of the key, never the network.
+                        log::warn!(
+                            "rendezvous evicted this control session (4002 superseded): another \
+                             connection authenticated with this device key. Each daemon needs its \
+                             own enrolled key -- two sharing one device_key_path will evict each \
+                             other indefinitely. Reconnecting with backoff."
+                        );
+                    }
                 }
                 let bytes = match message {
                     Message::Ping(_) | Message::Pong(_) => continue,
