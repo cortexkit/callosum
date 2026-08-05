@@ -2836,33 +2836,30 @@ impl RendezvousRuntime {
             return EpochPushDisposition::Refused;
         }
 
-        if claims.reason == EpochPushReason::Compromised {
-            // Compromise is the sole org reason allowed to mint the real device
-            // tombstone. The roster projection remains useful for provenance,
-            // while the direct device tombstone path kills the hostile transport key.
-            //
-            // `supersession_generation: None` is DELIBERATE and is the one field
-            // here that carries meaning by its absence: under T1 a None generation
-            // is permanently enforced, because there is no generation at which it
-            // could be cleared. That is the point -- a transport key reported
-            // compromised must not be un-banned by re-enrolling that same key, and
-            // supplying a generation would make exactly that possible.
-            //
-            // It reads as an inconsistency next to the other production mint site
-            // (`rdv_control.rs`, which propagates the worker's generation verbatim
-            // and is correctly supersedable), so the asymmetry is the thing to
-            // preserve: the worker's tombstones follow enrollment lineage, this one
-            // follows the key. Pinned by
-            // `a_compromise_tombstone_is_permanent_not_supersedable`.
-            let record = LocalTombstoneRecord {
-                x25519_pubkey_hex: pubkey.to_hex(),
-                enrollment_id: format!("epoch-push:{}", claims.account),
-                generation: claims.new_epoch.into(),
-                supersession_generation: None,
-                issued_at_ms: unix_now_ms().into(),
-            };
-            let _ = self.apply_tombstone(&record).await;
-        }
+        // NO EPOCH PUSH REASON MINTS A DEVICE-GLOBAL TOMBSTONE. `compromised` is
+        // ORG-SCOPED, and its whole effect is the hard fence latched above: the
+        // membership stops admitting new work under org authority, and the node
+        // remains recoverable by org action.
+        //
+        // This previously minted a permanent, unsupersedable device tombstone
+        // here -- a device-global effect from an ORG-authored reason. CKCRED's
+        // source review of the producer settled the authority question against
+        // it: `handleOrgCompromise` (cortexkit-account org-api.ts:1192-1209)
+        // gates only on `requireOrgAdmin` for the ADMIN's org and takes the
+        // target account from the request body, with no target-side authority or
+        // consent. So any active admin of an org could mint `compromised` for an
+        // arbitrary member, and mapping that to a permanent device tombstone made
+        // an org role sufficient to brick a member's daemon for every OTHER org
+        // and for its own owner. The stale comment at that producer site still
+        // claims FED hard-fences member devices; the ratified boundary says
+        // otherwise, and this is the consumer half of that correction.
+        //
+        // DEVICE-GLOBAL REVOCATION IS NOT WEAKENED, because it never lived here.
+        // It belongs to the owning account's device lifecycle -- `/v1/device/
+        // revoke` -> a worker-signed tombstone -> `rdv_control.rs`'s mint site,
+        // which propagates the worker's supersession generation verbatim and is
+        // untouched by this change. That path remains the only route to a device
+        // tombstone, and it is authorized by the account that owns the device.
         EpochPushDisposition::Applied
     }
 
@@ -18959,7 +18956,11 @@ mod tests {
                 .await,
             EpochPushDisposition::Applied
         );
-        assert!(shared.store.rdv_is_tombstoned(compromised_peer).unwrap());
+        // Org-scoped: the membership is fenced at Tombstoned severity, and NO
+        // device-global tombstone is minted. See
+        // `no_epoch_push_reason_mints_a_device_global_tombstone` for why the
+        // device half moved to the owning account's lifecycle authority.
+        assert!(!shared.store.rdv_is_tombstoned(compromised_peer).unwrap());
         assert!(matches!(
             shared
                 .store
@@ -19073,7 +19074,9 @@ mod tests {
             .await,
             EpochPushDisposition::Applied
         );
-        assert!(shared.store.rdv_is_tombstoned(downgraded_peer).unwrap());
+        // Org-scoped, so no device tombstone. The severity high-water mark below
+        // is what this test is about, and it lives entirely in the roster.
+        assert!(!shared.store.rdv_is_tombstoned(downgraded_peer).unwrap());
         assert_eq!(
             apply_epoch_push_for(
                 &runtime,
@@ -19092,8 +19095,9 @@ mod tests {
             "a weaker later push must not undo the stronger compromise remediation: {provenance:?}"
         );
         assert!(
-            shared.store.rdv_is_tombstoned(downgraded_peer).unwrap(),
-            "the hostile device key stays fenced"
+            !shared.store.rdv_is_tombstoned(downgraded_peer).unwrap(),
+            "the remediation is org-scoped throughout: the severity ratchet lives \
+             in the roster, and no epoch push reaches the device key"
         );
 
         // Upgrade path: revoked@4 then compromised@5 ratchets up to Tombstoned.
@@ -19174,61 +19178,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A compromise tombstone is PERMANENT, and that is a deliberate choice with
-    /// no other marker on it.
+    /// NO epoch push reason mints a device-global tombstone -- `compromised` is
+    /// org-scoped, and its whole effect is the org membership hard fence.
     ///
-    /// `apply_epoch_push` mints the device tombstone with
-    /// `supersession_generation: None`, and under T1 a None generation means
-    /// permanently enforced -- `rdv_is_tombstoned` returns true for it forever,
-    /// because there is no generation at which it could be cleared. Every other
-    /// tombstone fed writes carries a real generation and IS supersedable by
-    /// re-enrollment.
+    /// This test previously asserted the OPPOSITE (a permanent, unsupersedable
+    /// device tombstone) and was correct about T1 mechanics while wrong about
+    /// authority. CKCRED's source review of the producer settled it: any active
+    /// admin of an org can mint `compromised` naming an arbitrary member
+    /// account, with no target-side authority. Mapping that to a device tombstone
+    /// made an org role sufficient to permanently brick a member's daemon --
+    /// including for every other org and for its own owning account.
     ///
-    /// So the `None` is load-bearing: a transport key reported compromised must
-    /// not be un-banned by re-enrolling that same key, which is exactly what the
-    /// supersession path would otherwise permit. Nothing marked that intent --
-    /// mutation-checked, changing it to `Some(new_epoch)` left the whole suite
-    /// green, so a future reader tidying an "inconsistent" None would silently
-    /// make compromised keys recoverable.
+    /// The invariant that a genuinely compromised transport key must stay fenced
+    /// is unchanged; what changed is WHO may assert it. That authority is the
+    /// owning account's device lifecycle (`/v1/device/revoke` -> worker-signed
+    /// tombstone -> the `rdv_control.rs` mint site), which this test deliberately
+    /// does not touch.
     #[tokio::test]
-    async fn a_compromise_tombstone_is_permanent_not_supersedable() {
-        let (root, shared) = catalog_test_shared("epoch-push-compromise-permanence", Vec::new());
+    async fn no_epoch_push_reason_mints_a_device_global_tombstone() {
+        let (root, shared) = catalog_test_shared("epoch-push-no-device-tombstone", Vec::new());
         let router = AcceptRouter::new(Arc::clone(&shared.store));
         let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
         let peer = DeviceKeypair::generate().unwrap().public();
 
-        // Control: a revoked push mints no device tombstone at all, so the
-        // assertions below cannot be satisfied by a store that bans everything.
         assert_eq!(
             apply_epoch_push_for(&runtime, peer, "acct", 4, EpochPushReason::Revoked).await,
             EpochPushDisposition::Applied
         );
         assert!(
             !shared.store.rdv_is_tombstoned(peer).unwrap(),
-            "a revoked push suspends org membership without minting a device tombstone"
+            "a revoked push is org-scoped and mints no device tombstone"
         );
 
+        // The correction: `compromised` is org-scoped too. An org admin can mint
+        // this for an arbitrary member account with no target-side authority, so
+        // a device-global effect here would let an org role brick a member's
+        // daemon for every other org and for its own owning account.
         assert_eq!(
             apply_epoch_push_for(&runtime, peer, "acct", 5, EpochPushReason::Compromised).await,
             EpochPushDisposition::Applied
         );
         assert!(
-            shared.store.rdv_is_tombstoned(peer).unwrap(),
-            "compromise mints the real device tombstone"
+            !shared.store.rdv_is_tombstoned(peer).unwrap(),
+            "a compromised push must NOT mint a device-global tombstone -- device \
+             revocation is the owning account's lifecycle authority, not an org's"
         );
 
-        // The property that matters: no supersession can lift it. A re-enrollment
-        // at a far higher generation clears an ordinary tombstone; this one must
-        // survive, because the key itself is what was reported compromised.
-        shared
-            .store
-            .rdv_record_supersession(peer, 9_999, "re-enrolled-after-compromise", 1)
-            .expect("recording a supersession watermark");
+        // POSITIVE CONTROL, and the half that must not regress: the owning
+        // account's device-lifecycle path still tombstones. Without this the
+        // assertions above are satisfied by a build that cannot tombstone at all,
+        // which would be a silently disabled revocation fence rather than a
+        // correctly scoped one.
+        runtime
+            .apply_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: "enrollment-lifecycle".to_string(),
+                generation: DecimalString::from(7u64),
+                supersession_generation: Some(DecimalString::from(7u64)),
+                issued_at_ms: DecimalString::from(1u64),
+            })
+            .await;
         assert!(
             shared.store.rdv_is_tombstoned(peer).unwrap(),
-            "a compromise tombstone must survive re-enrollment at ANY generation -- \
-             it carries no supersession generation precisely so there is no \
-             generation at which it can be cleared"
+            "the worker-signed device lifecycle tombstone must still fence the peer"
         );
 
         shared.shutdown.cancel();
