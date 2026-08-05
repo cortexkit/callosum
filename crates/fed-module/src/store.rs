@@ -2409,30 +2409,6 @@ impl FedStore {
             .collect())
     }
 
-    /// Migrate an accepted fresh membership artifact into a Member projection.
-    /// A retained dissolution row is an anti-resurrection fence: only a
-    /// strictly newer membership epoch may form the org grant again.
-    pub fn roster_accept_org_grant(
-        &self,
-        peer: PublicKey,
-        mut entry: RosterEntry,
-    ) -> Result<Option<RosterEntry>, StoreError> {
-        if let Some(current) = self.roster_entry(peer)? {
-            if let (Some(current_epoch), Some(new_epoch)) =
-                (current.membership_epoch, entry.membership_epoch)
-            {
-                if new_epoch < current_epoch
-                    || (new_epoch == current_epoch
-                        && matches!(current.provenance, Provenance::OrgGrant(_)))
-                {
-                    return Ok(None);
-                }
-            }
-        }
-        entry.provenance = Provenance::OrgGrant(OrgMembership::Member);
-        self.roster_commit(peer, entry).map(Some)
-    }
-
     /// Migrate the legacy profile boolean exactly once.  Only explicit true
     /// rows mint trust; peers without that legacy bit remain Pending by absence.
     pub fn migrate_profile_verified(
