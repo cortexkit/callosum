@@ -2879,6 +2879,21 @@ impl RendezvousRuntime {
 
     /// Admit a fresh organization-grant membership projection. Dissolution is retained
     /// as a fence: an equal or older epoch can never resurrect Member.
+    ///
+    /// THE AUTHORITY DOMAIN IS CHECKED BEFORE ANY EPOCH COMPARISON, and the order
+    /// is the point. Previously the same-`{org, account}` constraint lived only on
+    /// the equal-epoch branch, while the STRICTLY-NEWER branch -- the only one that
+    /// can promote to `Member`, and so the only one that can clear a fence -- fell
+    /// through with no org or account comparison at all. A peer fenced by org A at
+    /// epoch 5 was therefore restored by a grant from org B at epoch 6: one org
+    /// clearing another org's fence.
+    ///
+    /// It read as guarded because the branch immediately above it DOES check org
+    /// and account, so the unguarded branch looked covered by the same block. And
+    /// nothing could fail on it: this function has no production caller, so the
+    /// hole was unreachable and invisible at once. Hardened before the A2 carrier
+    /// is wired, precisely so wiring it does not open a live cross-org clear
+    /// window (CKCRED ruling, F11 step 1a).
     pub async fn ingest_org_grant(
         &self,
         pubkey: PublicKey,
@@ -2895,17 +2910,45 @@ impl RendezvousRuntime {
             .entry(pubkey)
             .or_else(|| self.shared.store.roster_entry(pubkey).ok().flatten());
         if let Some(current) = &current {
+            // An org grant may never overwrite LOCAL trust, at any epoch, present
+            // or absent. The two provenances are different authorities rather than
+            // different strengths, and an epoch comparison between them is
+            // meaningless -- a local entry carries no membership epoch at all, so
+            // the old code skipped every branch below and fell into the
+            // unconditional Member mint.
+            //
+            // MEASURED SHADOWING: neutering this arm alone does NOT turn the test
+            // red, because a local entry also has `org: None` / `account: None`
+            // and is refused by the domain check immediately below. Both are kept
+            // -- this one states the authority rule directly rather than relying
+            // on local entries happening to carry no org, which is a property of
+            // today's construction rather than of the rule.
+            if matches!(current.provenance, Provenance::Local(_)) {
+                return EpochPushDisposition::Refused;
+            }
+            // Within OrgGrant, the recorded authority domain must match EXACTLY
+            // before any epoch is considered. Absent recorded org/account fails
+            // closed: an entry that cannot name its authority cannot have that
+            // authority matched against.
+            if current.org.as_deref() != Some(org.as_str())
+                || current.account.as_deref() != Some(account.as_str())
+            {
+                return EpochPushDisposition::Refused;
+            }
             if let Some(recorded) = current.membership_epoch {
                 if membership_epoch < recorded {
                     return EpochPushDisposition::Refused;
                 }
                 if membership_epoch == recorded {
+                    // org/account are already matched above for every branch. At
+                    // an unchanged epoch the grant_ref must ALSO be identical:
+                    // equal-epoch is a refresh of the same grant, not a
+                    // supersession, so a differing ref at the same epoch is a
+                    // producer conflict rather than newer authority.
                     if !matches!(
                         current.provenance,
                         Provenance::OrgGrant(OrgMembership::Member)
-                    ) || current.org.as_deref() != Some(org.as_str())
-                        || current.account.as_deref() != Some(account.as_str())
-                        || current.grant_ref.as_deref() != Some(grant_ref.as_str())
+                    ) || current.grant_ref.as_deref() != Some(grant_ref.as_str())
                     {
                         return EpochPushDisposition::Refused;
                     }
@@ -19190,6 +19233,107 @@ mod tests {
 
         shared.shutdown.cancel();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An org grant may only act WITHIN its own recorded authority domain.
+    ///
+    /// This is the F11 step 1a guard, landed before the A2 carrier is wired so
+    /// that wiring it cannot open a live cross-org clear window. The first
+    /// refusal below is the defect that prompted it: before the guard, a
+    /// strictly-newer grant from ANY org promoted the peer to `Member`, so one
+    /// org could clear another org's fence.
+    ///
+    /// The positive control is not optional. Every refusal here is satisfied by
+    /// an implementation that refuses every grant -- which is a total inability
+    /// to admit org membership, i.e. an outage wearing the shape of a correct
+    /// fence.
+    #[tokio::test]
+    async fn an_org_grant_acts_only_within_its_recorded_authority_domain() {
+        let (root, shared) = catalog_test_shared("org-grant-authority-domain", Vec::new());
+        let router = AcceptRouter::new(Arc::clone(&shared.store));
+        let runtime = RendezvousRuntime::new(Arc::clone(&shared), router);
+
+        let grant = |peer, org: &str, account: &str, epoch, grant_ref: &str| {
+            let runtime = &runtime;
+            let (org, account, grant_ref) =
+                (org.to_string(), account.to_string(), grant_ref.to_string());
+            async move {
+                runtime
+                    .ingest_org_grant(peer, org, account, epoch, grant_ref, 200)
+                    .await
+            }
+        };
+
+        // No recorded entry: the first signed org grant may be admitted.
+        let fresh = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            grant(fresh, "org-a", "acct-a", 5, "grant-5").await,
+            EpochPushDisposition::Applied,
+            "a peer with no recorded entry may accept its first org grant"
+        );
+
+        // THE DEFECT: a strictly-newer grant from a DIFFERENT org must not clear
+        // the authority recorded by org A. This returned Applied before the guard.
+        assert_eq!(
+            grant(fresh, "org-b", "acct-a", 6, "grant-6").await,
+            EpochPushDisposition::Refused,
+            "a foreign org must not supersede, at a higher epoch or any epoch"
+        );
+
+        // Same org, different account: also outside the recorded domain.
+        assert_eq!(
+            grant(fresh, "org-a", "acct-other", 6, "grant-6").await,
+            EpochPushDisposition::Refused,
+            "a foreign account must not supersede even within the same org"
+        );
+
+        // POSITIVE CONTROL: the recorded domain, strictly newer, still promotes.
+        // Without this the three refusals above are satisfied by a build that
+        // admits no org grant at all.
+        assert_eq!(
+            grant(fresh, "org-a", "acct-a", 6, "grant-6").await,
+            EpochPushDisposition::Applied,
+            "a strictly newer grant within the recorded org/account must promote"
+        );
+        assert!(matches!(
+            shared
+                .store
+                .roster_entry(fresh)
+                .unwrap()
+                .unwrap()
+                .provenance,
+            Provenance::OrgGrant(OrgMembership::Member)
+        ));
+
+        // A LOCAL entry is a different authority, not a weaker one. It carries no
+        // membership epoch, so before the guard it skipped every epoch branch and
+        // fell into the unconditional Member mint -- an org grant silently
+        // overwriting locally-paired trust.
+        let local = DeviceKeypair::generate().unwrap().public();
+        shared
+            .store
+            .roster_commit(local, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        assert_eq!(
+            grant(local, "org-a", "acct-a", 9, "grant-9").await,
+            EpochPushDisposition::Refused,
+            "an org grant must never overwrite local trust, at any epoch"
+        );
+        assert!(
+            matches!(
+                shared
+                    .store
+                    .roster_entry(local)
+                    .unwrap()
+                    .unwrap()
+                    .provenance,
+                Provenance::Local(LocalTrust::Verified)
+            ),
+            "the local entry must be untouched by the refused grant"
+        );
+
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
     }
 
     /// NO epoch push reason mints a device-global tombstone -- `compromised`
