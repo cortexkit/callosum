@@ -2849,17 +2849,16 @@ impl RendezvousRuntime {
         // to other orgs and to the owning account -- and because the flag is
         // monotone with no clear path, THAT FENCE IS NOT RECOVERABLE TODAY.
         //
-        // This is therefore an INTERIM state, not the F11 end state: the
-        // permanent device-global brick is gone, the cross-org membership fence
-        // remains. Per-org fencing and an explicit recovery path are the
-        // remaining F11 work. Do not describe this as recoverable until that
-        // lands.
+        // This is therefore an INTERIM state: the permanent device-global brick
+        // is gone, the cross-org membership fence remains. Per-org fencing and an
+        // explicit recovery path are still to come. Do not describe this as
+        // recoverable until they land.
         //
         // This previously minted a permanent, unsupersedable device tombstone
-        // here -- a device-global effect from an ORG-authored reason. CKCRED's
-        // source review of the producer settled the authority question against
-        // it: `handleOrgCompromise` (cortexkit-account org-api.ts:1192-1209)
-        // gates only on `requireOrgAdmin` for the ADMIN's org and takes the
+        // here -- a device-global effect from an ORG-authored reason. The account
+        // service's compromise endpoint (`handleOrgCompromise` in
+        // cortexkit-account, workers/account/src/org-api.ts) gates only on the
+        // caller being an admin of the ORG named in the path, and takes the
         // target account from the request body, with no target-side authority or
         // consent. So any active admin of an org could mint `compromised` for an
         // arbitrary member, and mapping that to a permanent device tombstone made
@@ -2891,9 +2890,12 @@ impl RendezvousRuntime {
     /// It read as guarded because the branch immediately above it DOES check org
     /// and account, so the unguarded branch looked covered by the same block. And
     /// nothing could fail on it: this function has no production caller, so the
-    /// hole was unreachable and invisible at once. Hardened before the A2 carrier
-    /// is wired, precisely so wiring it does not open a live cross-org clear
-    /// window (CKCRED ruling, F11 step 1a).
+    /// hole was unreachable and invisible at once.
+    ///
+    /// Nothing signed can promote a peer back to `Member` today: no inbound
+    /// message carries a positive membership assertion, only downgrades. The
+    /// guard is in place ahead of that message existing, so that connecting it
+    /// cannot open a window where one org clears another org's fence.
     pub async fn ingest_org_grant(
         &self,
         pubkey: PublicKey,
@@ -19237,11 +19239,12 @@ mod tests {
 
     /// An org grant may only act WITHIN its own recorded authority domain.
     ///
-    /// This is the F11 step 1a guard, landed before the A2 carrier is wired so
-    /// that wiring it cannot open a live cross-org clear window. The first
-    /// refusal below is the defect that prompted it: before the guard, a
-    /// strictly-newer grant from ANY org promoted the peer to `Member`, so one
-    /// org could clear another org's fence.
+    /// Fences the authority-domain guard, which was hardened before the positive
+    /// membership carrier is connected so that enabling it cannot create a
+    /// cross-org clear window. The first refusal below is the defect that
+    /// prompted the guard: without it, a strictly-newer grant from ANY org
+    /// promoted the peer to `Member`, so one org could clear another org's
+    /// fence.
     ///
     /// The positive control is not optional. Every refusal here is satisfied by
     /// an implementation that refuses every grant -- which is a total inability
@@ -19342,14 +19345,15 @@ mod tests {
     /// SCOPE CAVEAT: "lands on the membership" is not yet "org-scoped". The
     /// fence it latches is the process-global `hard_fenced` flag published to
     /// every peer, and it is monotone with no clear path, so it is not
-    /// recoverable today. Per-org fencing and recovery are open F11 work; this
+    /// recoverable today. Per-org fencing and recovery are still to come; this
     /// test pins only that the DEVICE key is out of reach.
     ///
     /// This test previously asserted the OPPOSITE (a permanent, unsupersedable
     /// device tombstone) and was correct about T1 mechanics while wrong about
-    /// authority. CKCRED's source review of the producer settled it: any active
-    /// admin of an org can mint `compromised` naming an arbitrary member
-    /// account, with no target-side authority. Mapping that to a device tombstone
+    /// authority. The account service's compromise endpoint authorizes only the
+    /// caller as an admin of the org named in the path, so any active admin of
+    /// an org can mint `compromised` naming an arbitrary member account, with no
+    /// target-side authority. Mapping that to a device tombstone
     /// made an org role sufficient to permanently brick a member's daemon --
     /// including for every other org and for its own owning account.
     ///

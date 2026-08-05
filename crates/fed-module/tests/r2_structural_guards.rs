@@ -93,16 +93,16 @@ fn carriage_claim_names_match_ckcred_and_parse_as_federation_exposure() {
     assert_eq!(
         claim_names_bytes.as_slice(),
         br#"["federation_exposure"]"#,
-        "claim names must remain byte-identical to CKCRED's A2 claim name"
+        "claim names must remain byte-identical to the account service's claim name"
     );
     assert_eq!(
         blake3::hash(&claim_names_bytes),
         blake3::hash(br#"["federation_exposure"]"#),
-        "claim-name compatibility hash drifted from CKCRED"
+        "claim-name compatibility hash drifted from the account service's fixture"
     );
 
     let non_empty = parse_federation_exposure(&claim_bytes(case(&fixture, "present_non_empty")))
-        .expect("CKCRED's non-empty federation_exposure claim must parse");
+        .expect("the account service's non-empty federation_exposure claim must parse");
     assert_eq!(
         non_empty,
         vec![

@@ -1,4 +1,4 @@
-//! Room-1 org admission primitives.
+//! Org admission primitives.
 //!
 //! This module keeps the security-sensitive decision pure.  It verifies the
 //! service binding and the account-JWKS result before the runtime publishes any
@@ -24,7 +24,8 @@ pub const ADMISSION_FACTS_SCHEMA: u64 = 1;
 pub const ADMISSION_FACTS_MAX_BYTES: usize = 4096;
 pub const ADMISSION_FACTS_MAX_DEPTH: usize = 3;
 /// The largest role value that keeps the maximal member package exactly at the
-/// SUBC wire budget when every other field uses its longest valid value.
+/// daemon's admission-facts wire budget when every other field uses its longest
+/// valid value.
 pub const ADMISSION_FACTS_MAX_ROLE_BYTES: usize = 3779;
 pub const SERVICE_BINDING_TYP: &str = "transport_binding";
 pub const SERVICE_BINDING_ALG: &str = "EdDSA";
