@@ -250,8 +250,9 @@ fn epoch_push_vectors() -> Vec<EpochPushVector> {
 /// Foundation and JavaScript both COLLAPSE it -- their writers render an integral
 /// double as `7` -- so the same reconstruction in Swift or TypeScript makes
 /// `ep-reject-float-integral` unreachable, and the test then passes forever over
-/// an input the decoder can never receive. A sibling implementation hit exactly
-/// that and fixed it by slicing the claim bytes out of the vector line verbatim.
+/// an input the decoder can never receive. Slicing the raw claim bytes out of the
+/// vector line preserves the float form; reconstructing through a JSON value type
+/// only preserves it where that type keeps the discriminant, as serde_json does.
 ///
 /// Kept as a reconstruction here because it is currently equivalent, and the
 /// assumption is ENFORCED by `serde_json_preserves_the_float_discriminant`

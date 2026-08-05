@@ -19239,8 +19239,8 @@ mod tests {
 
     /// An org grant may only act WITHIN its own recorded authority domain.
     ///
-    /// Fences the authority-domain guard, which was hardened before the positive
-    /// membership carrier is connected so that enabling it cannot create a
+    /// Fences the authority-domain guard, hardened while no inbound message can
+    /// promote a peer to `Member`, so that adding such a message cannot create a
     /// cross-org clear window. The first refusal below is the defect that
     /// prompted the guard: without it, a strictly-newer grant from ANY org
     /// promoted the peer to `Member`, so one org could clear another org's
