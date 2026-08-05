@@ -2786,8 +2786,8 @@ impl RendezvousRuntime {
                         pubkey.fingerprint(),
                     );
                     // Fall through to the write path so the stronger remediation is
-                    // durably applied at the unchanged epoch (and, for compromise,
-                    // the device tombstone is minted).
+                    // durably applied at the unchanged epoch. No reason mints a
+                    // device tombstone here; remediation lands on the membership.
                 }
             }
         }
@@ -2836,10 +2836,24 @@ impl RendezvousRuntime {
             return EpochPushDisposition::Refused;
         }
 
-        // NO EPOCH PUSH REASON MINTS A DEVICE-GLOBAL TOMBSTONE. `compromised` is
-        // ORG-SCOPED, and its whole effect is the hard fence latched above: the
-        // membership stops admitting new work under org authority, and the node
-        // remains recoverable by org action.
+        // NO EPOCH PUSH REASON MINTS A DEVICE-GLOBAL TOMBSTONE. The remediation
+        // is the hard fence latched above, and nothing here reaches the device
+        // key.
+        //
+        // HONEST SCOPE, because the obvious reading of "org-scoped" is not true
+        // yet: `latch_local_membership` feeds the SINGLE monotone
+        // `LocalMembershipAuthority::hard_fenced` flag, which is process-global
+        // and published to every peer. `RosterEntry` carries `org`, but the
+        // admission gate does not read it. So one org's `compromised` still
+        // fences this node's sessions with EVERY peer, including peers belonging
+        // to other orgs and to the owning account -- and because the flag is
+        // monotone with no clear path, THAT FENCE IS NOT RECOVERABLE TODAY.
+        //
+        // This is therefore an INTERIM state, not the F11 end state: the
+        // permanent device-global brick is gone, the cross-org membership fence
+        // remains. Per-org fencing and an explicit recovery path are the
+        // remaining F11 work. Do not describe this as recoverable until that
+        // lands.
         //
         // This previously minted a permanent, unsupersedable device tombstone
         // here -- a device-global effect from an ORG-authored reason. CKCRED's
@@ -19096,8 +19110,8 @@ mod tests {
         );
         assert!(
             !shared.store.rdv_is_tombstoned(downgraded_peer).unwrap(),
-            "the remediation is org-scoped throughout: the severity ratchet lives \
-             in the roster, and no epoch push reaches the device key"
+            "remediation lands on the membership throughout: the severity ratchet \
+             lives in the roster, and no epoch push reaches the device key"
         );
 
         // Upgrade path: revoked@4 then compromised@5 ratchets up to Tombstoned.
@@ -19178,8 +19192,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// NO epoch push reason mints a device-global tombstone -- `compromised` is
-    /// org-scoped, and its whole effect is the org membership hard fence.
+    /// NO epoch push reason mints a device-global tombstone -- `compromised`
+    /// lands on the org membership, and its whole effect is that hard fence.
+    ///
+    /// SCOPE CAVEAT: "lands on the membership" is not yet "org-scoped". The
+    /// fence it latches is the process-global `hard_fenced` flag published to
+    /// every peer, and it is monotone with no clear path, so it is not
+    /// recoverable today. Per-org fencing and recovery are open F11 work; this
+    /// test pins only that the DEVICE key is out of reach.
     ///
     /// This test previously asserted the OPPOSITE (a permanent, unsupersedable
     /// device tombstone) and was correct about T1 mechanics while wrong about
@@ -19207,10 +19227,10 @@ mod tests {
         );
         assert!(
             !shared.store.rdv_is_tombstoned(peer).unwrap(),
-            "a revoked push is org-scoped and mints no device tombstone"
+            "a revoked push lands on the membership and mints no device tombstone"
         );
 
-        // The correction: `compromised` is org-scoped too. An org admin can mint
+        // The correction: `compromised` lands on the membership too. An org admin can mint
         // this for an arbitrary member account with no target-side authority, so
         // a device-global effect here would let an org role brick a member's
         // daemon for every other org and for its own owning account.
