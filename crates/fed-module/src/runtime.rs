@@ -8124,14 +8124,11 @@ impl ConnectionManager {
     }
 
     #[cfg(test)]
-    async fn take_test_relay_grant_attempt(&self) -> Option<Option<RawConnection>> {
-        let attempt = self
-            .relay_grant_attempt
+    fn take_test_relay_grant_attempt(&self) -> Option<TestRelayGrantAttempt> {
+        self.relay_grant_attempt
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()?;
-        let _ = attempt.entered.send(());
-        Some(attempt.result.await.unwrap_or(None))
+            .take()
     }
 
     async fn run(mut self) {
@@ -8753,11 +8750,32 @@ impl ConnectionManager {
                 ) {
                     return DialAttempt::Backoff;
                 }
-                self.relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer)
-                    .await
-                    .map_or(DialAttempt::Backoff, |raw| {
-                        DialAttempt::Connected(Box::new(raw))
-                    })
+                let relay = self.relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer);
+                tokio::pin!(relay);
+                let mut accepted_open = true;
+                let raw = loop {
+                    tokio::select! {
+                        biased;
+                        accepted = self.runtime.accepted_rx.recv(), if accepted_open => {
+                            match accepted {
+                                Some((stream, noise)) => {
+                                    break Some(RawConnection {
+                                        stream,
+                                        noise,
+                                        local_attempt_id: None,
+                                        source: CandidateSource::StaticProfile,
+                                        carrier: CarrierKind::Tcp,
+                                    });
+                                }
+                                None => accepted_open = false,
+                            }
+                        }
+                        raw = &mut relay => break raw,
+                    }
+                };
+                raw.map_or(DialAttempt::Backoff, |raw| {
+                    DialAttempt::Connected(Box::new(raw))
+                })
             }
             DialControlAction::Retry(command) => {
                 let mut active = None;
@@ -8893,24 +8911,27 @@ impl ConnectionManager {
         None
     }
 
-    async fn relay_grant_to_raw(
+    fn relay_grant_to_raw(
         &self,
         ticket: RelayGrantTicket,
         local_attempt_id: Option<String>,
         source: CandidateSource,
-    ) -> Option<RawConnection> {
+    ) -> impl std::future::Future<Output = Option<RawConnection>> + Send + 'static {
+        // The caller owns this future so that, if an inbound connection wins
+        // the connection race, dropping the future also closes any relay
+        // transport opened by this attempt but not attached to a session.
+        let keypair = Arc::clone(&self.runtime.shared.keypair);
+        let peer_key = self.peer().public_key;
         #[cfg(test)]
-        if let Some(result) = self.take_test_relay_grant_attempt().await {
-            return result;
+        let test_attempt = self.take_test_relay_grant_attempt();
+        async move {
+            #[cfg(test)]
+            if let Some(attempt) = test_attempt {
+                let _ = attempt.entered.send(());
+                return attempt.result.await.unwrap_or(None);
+            }
+            Self::relay_ticket_to_raw(&keypair, peer_key, ticket, local_attempt_id, source).await
         }
-        Self::relay_ticket_to_raw(
-            &self.runtime.shared.keypair,
-            self.peer().public_key,
-            ticket,
-            local_attempt_id,
-            source,
-        )
-        .await
     }
 
     async fn relay_ticket_to_raw(
@@ -9727,7 +9748,33 @@ impl ConnectionManager {
             command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                 match command {
                     Some(PeerControl::RelayGrant(ticket)) => {
-                        self.relay_grant_to_raw(*ticket, None, CandidateSource::LiveOffer).await
+                        let relay = self.relay_grant_to_raw(
+                            *ticket,
+                            None,
+                            CandidateSource::LiveOffer,
+                        );
+                        tokio::pin!(relay);
+                        let mut accepted_open = true;
+                        loop {
+                            tokio::select! {
+                                biased;
+                                accepted = self.runtime.accepted_rx.recv(), if accepted_open => {
+                                    match accepted {
+                                        Some((stream, noise)) => {
+                                            break Some(RawConnection {
+                                                stream,
+                                                noise,
+                                                local_attempt_id: None,
+                                                source: CandidateSource::StaticProfile,
+                                                carrier: CarrierKind::Tcp,
+                                            });
+                                        }
+                                        None => accepted_open = false,
+                                    }
+                                }
+                                raw = &mut relay => break raw,
+                            }
+                        }
                     }
                     Some(command) => {
                         // In this retry path, only a relay-grant message can
@@ -18117,9 +18164,16 @@ mod tests {
         }
     }
 
-    fn dormant_relay_test_manager(
-        label: &str,
-    ) -> (PathBuf, Arc<Shared>, ConnectionManager, DeviceKeypair) {
+    struct RelayManagerFixture {
+        root: PathBuf,
+        shared: Arc<Shared>,
+        manager: ConnectionManager,
+        peer_key: DeviceKeypair,
+        accepted_tx: mpsc::Sender<(BoxedSessionStream, NoiseSession)>,
+        control_tx: mpsc::Sender<PeerControl>,
+    }
+
+    fn dormant_relay_test_manager(label: &str) -> RelayManagerFixture {
         let (root, shared) = catalog_test_shared(label, Vec::new());
         let peer_key = DeviceKeypair::generate().unwrap();
         let peer = Arc::new(peer_for_tombstone_test(peer_key.public()));
@@ -18129,8 +18183,8 @@ mod tests {
             DEFAULT_MAX_BODY_BYTES,
         );
         admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
-        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
-        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (control_tx, control_rx) = mpsc::channel(1);
         let manager = ConnectionManager::new(PeerRuntime {
             shared: Arc::clone(&shared),
             peer,
@@ -18140,7 +18194,14 @@ mod tests {
             accepted_rx,
             control_rx,
         });
-        (root, shared, manager, peer_key)
+        RelayManagerFixture {
+            root,
+            shared,
+            manager,
+            peer_key,
+            accepted_tx,
+            control_tx,
+        }
     }
 
     fn dormant_relay_state(manager: &ConnectionManager, deadline: Instant) -> DormantPeerState {
@@ -18229,9 +18290,157 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inbound_during_dial_control_relay_wait_preempts_redemption() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx,
+            control_tx,
+        } = dormant_relay_test_manager("dial-control-relay-preemption");
+        let peer_public = peer_key.public();
+        let (inbound, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
+        let RawConnection { stream, noise, .. } = inbound;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        manager.set_relay_grant_attempt(entered_tx, result_rx);
+        let dial =
+            tokio::spawn(async move { manager.next_connection(&CandidateSet::default()).await });
+        assert!(control_tx
+            .send(PeerControl::RelayGrant(Box::new(dormant_relay_ticket(
+                peer_public,
+            ))))
+            .await
+            .is_ok());
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("dial-control relay attempt did not start")
+            .unwrap();
+
+        assert!(accepted_tx.send((stream, noise)).await.is_ok());
+        let attempt = timeout(Duration::from_millis(500), dial)
+            .await
+            .expect("inbound connection waited for dial-control relay redemption")
+            .unwrap();
+        let DialAttempt::Connected(raw) = attempt else {
+            panic!("inbound connection did not win dial-control relay redemption");
+        };
+        assert_eq!(raw.carrier, CarrierKind::Tcp);
+        assert_eq!(raw.source, CandidateSource::StaticProfile);
+        assert!(
+            result_tx.send(None).is_err(),
+            "preempted relay redemption remained alive"
+        );
+
+        peer_task.abort();
+        drop(raw);
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inbound_during_failed_dial_relay_wait_preempts_redemption() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx,
+            control_tx,
+        } = dormant_relay_test_manager("failed-dial-relay-preemption");
+        let peer_public = peer_key.public();
+        let (inbound, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
+        let RawConnection { stream, noise, .. } = inbound;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        manager.set_relay_grant_attempt(entered_tx, result_rx);
+        let backoff = tokio::spawn(async move { manager.sleep_after_failed_dial().await });
+        assert!(control_tx
+            .send(PeerControl::RelayGrant(Box::new(dormant_relay_ticket(
+                peer_public,
+            ))))
+            .await
+            .is_ok());
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("failed-dial relay attempt did not start")
+            .unwrap();
+
+        assert!(accepted_tx.send((stream, noise)).await.is_ok());
+        let raw = timeout(Duration::from_millis(500), backoff)
+            .await
+            .expect("inbound connection waited for failed-dial relay redemption")
+            .unwrap()
+            .expect("inbound connection did not win failed-dial relay redemption");
+        assert_eq!(raw.carrier, CarrierKind::Tcp);
+        assert_eq!(raw.source, CandidateSource::StaticProfile);
+        assert!(
+            result_tx.send(None).is_err(),
+            "preempted relay redemption remained alive"
+        );
+
+        peer_task.abort();
+        drop(raw);
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_redemption_without_inbound_still_completes_normally() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx: _accepted_tx,
+            control_tx,
+        } = dormant_relay_test_manager("relay-redemption-positive-control");
+        let peer_public = peer_key.public();
+        let (relay, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        manager.set_relay_grant_attempt(entered_tx, result_rx);
+        assert!(result_tx.send(Some(relay)).is_ok());
+        let dial =
+            tokio::spawn(async move { manager.next_connection(&CandidateSet::default()).await });
+        assert!(control_tx
+            .send(PeerControl::RelayGrant(Box::new(dormant_relay_ticket(
+                peer_public,
+            ))))
+            .await
+            .is_ok());
+
+        timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("relay redemption did not start")
+            .unwrap();
+        let attempt = timeout(Duration::from_secs(1), dial)
+            .await
+            .expect("relay redemption did not complete without inbound competition")
+            .unwrap();
+        let DialAttempt::Connected(raw) = attempt else {
+            panic!("completed relay redemption did not produce a connection");
+        };
+        assert_eq!(raw.carrier, CarrierKind::RelayWs);
+        assert_eq!(raw.source, CandidateSource::LiveOffer);
+
+        peer_task.abort();
+        drop(raw);
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dormant_relay_grant_cannot_overrun_the_grace_deadline() {
-        let (root, shared, mut manager, peer_key) =
-            dormant_relay_test_manager("dormant-relay-deadline");
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx: _accepted_tx,
+            control_tx: _control_tx,
+        } = dormant_relay_test_manager("dormant-relay-deadline");
         let deadline = Instant::now() + Duration::from_millis(150);
         let dormant = dormant_relay_state(&manager, deadline);
         let retained_link = Arc::clone(&manager.link);
@@ -18270,8 +18479,14 @@ mod tests {
 
     #[tokio::test]
     async fn expired_dormant_relay_grant_partitions_before_dialing() {
-        let (root, shared, mut manager, peer_key) =
-            dormant_relay_test_manager("expired-dormant-relay-grant");
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx: _accepted_tx,
+            control_tx: _control_tx,
+        } = dormant_relay_test_manager("expired-dormant-relay-grant");
         let deadline = Instant::now()
             .checked_sub(Duration::from_millis(1))
             .unwrap();
@@ -18302,8 +18517,14 @@ mod tests {
 
     #[tokio::test]
     async fn failed_dormant_relay_grant_within_grace_restores_dormant() {
-        let (root, shared, mut manager, peer_key) =
-            dormant_relay_test_manager("failed-dormant-relay-grant");
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx: _accepted_tx,
+            control_tx: _control_tx,
+        } = dormant_relay_test_manager("failed-dormant-relay-grant");
         let deadline = Instant::now() + Duration::from_secs(1);
         let dormant = dormant_relay_state(&manager, deadline);
         let (entered_tx, entered_rx) = oneshot::channel();
@@ -18331,8 +18552,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dormant_relay_grant_within_grace_still_promotes() {
-        let (root, shared, mut manager, peer_key) =
-            dormant_relay_test_manager("successful-dormant-relay-grant");
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx: _accepted_tx,
+            control_tx: _control_tx,
+        } = dormant_relay_test_manager("successful-dormant-relay-grant");
         let peer_public = peer_key.public();
         let (raw, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
         let deadline = Instant::now() + Duration::from_secs(5);
