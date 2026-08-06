@@ -592,6 +592,98 @@ const MIGRATIONS: &[Migration] = &[
             CREATE INDEX fed_audit_ts ON fed_audit (ts_unix_ms, row_id);
         ",
     },
+    Migration {
+        version: 26,
+        statements: "
+            CREATE TABLE account_standing (
+              org TEXT NOT NULL,
+              account TEXT NOT NULL,
+              membership_epoch INTEGER NOT NULL CHECK (membership_epoch BETWEEN 0 AND 9007199254740991),
+              authority_version INTEGER NOT NULL CHECK (authority_version BETWEEN 0 AND 9007199254740991),
+              authority_version_floor INTEGER NOT NULL CHECK (authority_version_floor BETWEEN 0 AND 9007199254740991),
+              conflict_at_version INTEGER CHECK (conflict_at_version IS NULL OR conflict_at_version BETWEEN 0 AND 9007199254740991),
+              severity TEXT NOT NULL CHECK (severity IN ('member','suspended','tombstoned','dissolved')),
+              generation INTEGER NOT NULL CHECK (generation BETWEEN 0 AND 9007199254740991),
+              provenance TEXT,
+              -- F12-POLICY-COMPLETE
+              role TEXT,
+              ceiling_tier INTEGER CHECK (ceiling_tier IS NULL OR ceiling_tier BETWEEN 1 AND 5),
+              ceiling_credential TEXT CHECK (ceiling_credential IS NULL OR ceiling_credential IN ('ask','allowed')),
+              ceiling_financial TEXT CHECK (ceiling_financial IS NULL OR ceiling_financial IN ('ask','allowed')),
+              exposure_id INTEGER REFERENCES exposure_set(id) ON DELETE RESTRICT,
+              payload_hash BLOB CHECK (payload_hash IS NULL OR length(payload_hash) = 32),
+              last_verified_ms INTEGER CHECK (last_verified_ms IS NULL OR last_verified_ms >= 0),
+              fenced_at_ms INTEGER CHECK (fenced_at_ms IS NULL OR fenced_at_ms >= 0),
+              retain_until_ms INTEGER CHECK (retain_until_ms IS NULL
+                OR retain_until_ms >= COALESCE(fenced_at_ms, last_verified_ms)),
+              CHECK ((role IS NULL) = (ceiling_tier IS NULL)
+                 AND (role IS NULL) = (ceiling_credential IS NULL)
+                 AND (role IS NULL) = (ceiling_financial IS NULL)
+                 AND (role IS NULL) = (exposure_id IS NULL)
+                 AND (role IS NULL) = (payload_hash IS NULL)),
+              CHECK (severity <> 'member' OR role IS NOT NULL),
+              -- F12-SEVERITY-DERIVED
+              CHECK (CASE severity
+                WHEN 'member'    THEN fenced_at_ms IS NULL
+                                  AND last_verified_ms IS NOT NULL
+                                  AND retain_until_ms IS NOT NULL
+                WHEN 'suspended' THEN fenced_at_ms IS NOT NULL
+                                  AND last_verified_ms IS NULL
+                                  AND retain_until_ms IS NOT NULL
+                ELSE fenced_at_ms IS NOT NULL
+                 AND last_verified_ms IS NULL
+                 AND retain_until_ms IS NULL
+              END),
+              PRIMARY KEY (org, account));
+
+            CREATE TABLE exposure_set (
+              id INTEGER PRIMARY KEY,
+              content_hash BLOB NOT NULL UNIQUE CHECK (length(content_hash) = 32),
+              entry_count INTEGER NOT NULL CHECK (entry_count BETWEEN 0 AND 256),
+              payload BLOB NOT NULL);
+
+            CREATE TABLE device_binding (
+              peer_static TEXT NOT NULL,
+              account TEXT NOT NULL,
+              device_epoch INTEGER NOT NULL CHECK (device_epoch BETWEEN 0 AND 9007199254740991),
+              generation INTEGER NOT NULL CHECK (generation BETWEEN 0 AND 9007199254740991),
+              last_seen_ms INTEGER NOT NULL CHECK (last_seen_ms >= 0),
+              retain_until_ms INTEGER NOT NULL CHECK (retain_until_ms >= last_seen_ms),
+              PRIMARY KEY (peer_static, account));
+
+            CREATE TABLE local_org_authority (
+              org TEXT PRIMARY KEY,
+              membership_epoch INTEGER NOT NULL CHECK (membership_epoch BETWEEN 0 AND 9007199254740991),
+              authority_version INTEGER NOT NULL CHECK (authority_version BETWEEN 0 AND 9007199254740991),
+              authority_version_floor INTEGER NOT NULL CHECK (authority_version_floor BETWEEN 0 AND 9007199254740991),
+              severity TEXT NOT NULL CHECK (severity IN ('member','suspended','tombstoned','dissolved')),
+              generation INTEGER NOT NULL CHECK (generation BETWEEN 0 AND 9007199254740991),
+              fenced_at_ms INTEGER CHECK (fenced_at_ms IS NULL OR fenced_at_ms >= 0),
+              CHECK ((severity = 'member') = (fenced_at_ms IS NULL)));
+
+            CREATE TABLE org_authority_floor (
+              org TEXT PRIMARY KEY,
+              max_floor INTEGER NOT NULL CHECK (max_floor BETWEEN 0 AND 9007199254740991));
+
+            CREATE TABLE org_authority_regression (
+              org TEXT PRIMARY KEY,
+              observed_version INTEGER NOT NULL CHECK (observed_version BETWEEN 0 AND 9007199254740991),
+              required_floor INTEGER NOT NULL CHECK (required_floor > observed_version
+                AND required_floor <= 9007199254740991),
+              latched_at_ms INTEGER NOT NULL CHECK (latched_at_ms >= 0));
+
+            CREATE TABLE legacy_unattributed_fence (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              latched_at_ms INTEGER NOT NULL CHECK (latched_at_ms >= 0));
+
+            CREATE INDEX account_standing_by_org ON account_standing(org);
+            CREATE INDEX account_standing_reclaimable
+              ON account_standing(retain_until_ms)
+              WHERE severity IN ('member','suspended') AND retain_until_ms IS NOT NULL;
+            CREATE INDEX device_binding_by_account ON device_binding(account);
+            CREATE INDEX device_binding_reclaimable ON device_binding(retain_until_ms);
+        ",
+    },
 ];
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
@@ -13321,6 +13413,437 @@ mod tests {
             "a successful v15 migration must install both body columns together"
         );
         drop(legacy);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn v26_schema_store(tag: &str) -> (std::path::PathBuf, SqliteStore) {
+        let dir = temp_dir(tag);
+        let store = open_sqlite(&descriptor(&dir)).unwrap();
+        store.migrate("fed", MIGRATIONS).unwrap();
+        (dir, store)
+    }
+
+    fn insert_empty_exposure(conn: &rusqlite::Connection, id: i64) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO exposure_set (id, content_hash, entry_count, payload)
+             VALUES (?1, zeroblob(32), 0, x'')",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    fn insert_account_standing(
+        conn: &rusqlite::Connection,
+        account: &str,
+        severity: &str,
+        exposure_id: Option<i64>,
+        last_verified_ms: Option<i64>,
+        fenced_at_ms: Option<i64>,
+        retain_until_ms: Option<i64>,
+    ) -> rusqlite::Result<usize> {
+        let role = exposure_id.map(|_| "role");
+        let ceiling_tier = exposure_id.map(|_| 1_i64);
+        let ceiling_credential = exposure_id.map(|_| "ask");
+        let ceiling_financial = exposure_id.map(|_| "allowed");
+        let payload_hash = exposure_id.map(|_| vec![0_u8; 32]);
+        conn.execute(
+            "INSERT INTO account_standing (
+                org, account, membership_epoch, authority_version,
+                authority_version_floor, conflict_at_version, severity, generation,
+                provenance, role, ceiling_tier, ceiling_credential, ceiling_financial,
+                exposure_id, payload_hash, last_verified_ms, fenced_at_ms, retain_until_ms
+             ) VALUES (
+                'org', ?1, 0, 0, 0, NULL, ?2, 0, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+             )",
+            rusqlite::params![
+                account,
+                severity,
+                role,
+                ceiling_tier,
+                ceiling_credential,
+                ceiling_financial,
+                exposure_id,
+                payload_hash,
+                last_verified_ms,
+                fenced_at_ms,
+                retain_until_ms,
+            ],
+        )
+    }
+
+    #[test]
+    fn v26_migration_installs_authority_schema_without_losing_v25_data() {
+        let dir = temp_dir("authority-v26-migration");
+        let desc = descriptor(&dir);
+        let legacy = open_sqlite(&desc).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..25]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO fed_audit_checkpoint
+                     (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                     VALUES (1, 7, x'01', 8, 9)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        legacy.migrate("fed", &MIGRATIONS[25..]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                let checkpoint: (i64, i64, i64) = conn.query_row(
+                    "SELECT sealed_row_id, sealed_at_unix_ms, pruned_rows
+                     FROM fed_audit_checkpoint WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                assert_eq!(checkpoint, (7, 8, 9));
+
+                for name in [
+                    "account_standing",
+                    "exposure_set",
+                    "device_binding",
+                    "local_org_authority",
+                    "org_authority_floor",
+                    "org_authority_regression",
+                    "legacy_unattributed_fence",
+                    "account_standing_by_org",
+                    "account_standing_reclaimable",
+                    "device_binding_by_account",
+                    "device_binding_reclaimable",
+                ] {
+                    let exists: i64 = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                        [name],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(exists, 1, "v26 must install {name}");
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        drop(legacy);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn v26_migration_runner_rolls_back_partway_failure_to_v25() {
+        let dir = temp_dir("authority-v26-migration-atomic");
+        let desc = descriptor(&dir);
+        let legacy = open_sqlite(&desc).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..25]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO fed_audit_checkpoint
+                     (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                     VALUES (1, 7, x'01', 8, 9)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let broken_v26 = [Migration {
+            version: 26,
+            statements: "
+                CREATE TABLE account_standing (org TEXT NOT NULL);
+                CREATE TABLE exposure_set (id INTEGER PRIMARY KEY);
+                this is intentionally invalid SQL;
+            ",
+        }];
+        assert!(
+            legacy.migrate("fed", &broken_v26).is_err(),
+            "the test migration must fail after creating v26 tables"
+        );
+        legacy
+            .with_conn(|conn| {
+                for name in ["account_standing", "exposure_set"] {
+                    let exists: i64 = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                        [name],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(exists, 0, "failed v26 migration must not leave {name}");
+                }
+                let pruned_rows: i64 = conn.query_row(
+                    "SELECT pruned_rows FROM fed_audit_checkpoint WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(pruned_rows, 9, "the v25 store must remain intact");
+                Ok(())
+            })
+            .unwrap();
+
+        legacy.migrate("fed", &MIGRATIONS[25..]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                let exists: i64 = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'account_standing')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(exists, 1, "the retry must still apply v26");
+                Ok(())
+            })
+            .unwrap();
+
+        drop(legacy);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Enforces invariant `F12-POLICY-COMPLETE`.
+    #[test]
+    fn a_member_row_cannot_exist_without_a_complete_policy() {
+        let (dir, store) = v26_schema_store("authority-policy-complete");
+        store
+            .with_conn(|conn| {
+                insert_empty_exposure(conn, 1)?;
+                assert!(
+                    insert_account_standing(
+                        conn,
+                        "member-with-policy",
+                        "member",
+                        Some(1),
+                        Some(10),
+                        None,
+                        Some(20)
+                    )
+                    .is_ok(),
+                    "a member with a complete policy must be admitted"
+                );
+                assert!(
+                    insert_account_standing(
+                        conn,
+                        "suspended-without-policy",
+                        "suspended",
+                        None,
+                        None,
+                        Some(10),
+                        Some(20)
+                    )
+                    .is_ok(),
+                    "a refusal-first row without policy must be admitted"
+                );
+                assert!(
+                    conn.execute(
+                        "INSERT INTO account_standing (
+                            org, account, membership_epoch, authority_version,
+                            authority_version_floor, severity, generation, role,
+                            last_verified_ms, fenced_at_ms, retain_until_ms
+                         ) VALUES (
+                            'org', 'partial-policy', 0, 0, 0, 'suspended', 0, 'role',
+                            NULL, 10, 20
+                         )",
+                        [],
+                    )
+                    .is_err(),
+                    "a partial policy tuple must be rejected"
+                );
+                assert!(
+                    insert_account_standing(
+                        conn,
+                        "member-without-policy",
+                        "member",
+                        None,
+                        Some(10),
+                        None,
+                        Some(20)
+                    )
+                    .is_err(),
+                    "a member without a policy must be rejected"
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Enforces invariant `F12-SEVERITY-DERIVED`.
+    #[test]
+    fn schema_rejects_contradictory_severity_and_fence() {
+        let (dir, store) = v26_schema_store("authority-severity-derived");
+        store
+            .with_conn(|conn| {
+                insert_empty_exposure(conn, 1)?;
+                for (
+                    account,
+                    severity,
+                    exposure_id,
+                    last_verified_ms,
+                    fenced_at_ms,
+                    retain_until_ms,
+                ) in [
+                    ("member", "member", Some(1), Some(10), None, Some(20)),
+                    ("suspended", "suspended", None, None, Some(10), Some(20)),
+                    ("tombstoned", "tombstoned", None, None, Some(10), None),
+                    ("dissolved", "dissolved", None, None, Some(10), None),
+                ] {
+                    assert!(
+                        insert_account_standing(
+                            conn,
+                            account,
+                            severity,
+                            exposure_id,
+                            last_verified_ms,
+                            fenced_at_ms,
+                            retain_until_ms,
+                        )
+                        .is_ok(),
+                        "a valid {severity} row must be admitted"
+                    );
+                }
+                assert!(
+                    insert_account_standing(
+                        conn,
+                        "member-fenced",
+                        "member",
+                        Some(1),
+                        Some(10),
+                        Some(10),
+                        Some(20)
+                    )
+                    .is_err(),
+                    "a member must not carry a fence timestamp"
+                );
+                assert!(
+                    insert_account_standing(
+                        conn,
+                        "suspended-unfenced",
+                        "suspended",
+                        None,
+                        None,
+                        None,
+                        Some(20)
+                    )
+                    .is_err(),
+                    "a suspended row must carry a fence timestamp"
+                );
+                assert!(
+                    insert_account_standing(
+                        conn,
+                        "tombstoned-reclaimable",
+                        "tombstoned",
+                        None,
+                        None,
+                        Some(10),
+                        Some(20)
+                    )
+                    .is_err(),
+                    "a tombstoned row must not carry a reclamation deadline"
+                );
+                assert!(
+                    insert_account_standing(
+                        conn,
+                        "dissolved-verified",
+                        "dissolved",
+                        None,
+                        Some(10),
+                        Some(10),
+                        None
+                    )
+                    .is_err(),
+                    "a dissolved row must not carry a verification timestamp"
+                );
+                assert!(
+                    insert_account_standing(
+                        conn,
+                        "member-before-anchor",
+                        "member",
+                        Some(1),
+                        Some(20),
+                        None,
+                        Some(10)
+                    )
+                    .is_err(),
+                    "a deadline before its verification anchor must be rejected"
+                );
+                assert!(
+                    conn.execute(
+                        "INSERT INTO local_org_authority
+                         (org, membership_epoch, authority_version, authority_version_floor,
+                          severity, generation, fenced_at_ms)
+                         VALUES ('member-local', 0, 0, 0, 'member', 0, NULL)",
+                        [],
+                    )
+                    .is_ok(),
+                    "an unfenced local member must be admitted"
+                );
+                assert!(
+                    conn.execute(
+                        "INSERT INTO local_org_authority
+                         (org, membership_epoch, authority_version, authority_version_floor,
+                          severity, generation, fenced_at_ms)
+                         VALUES ('member-local-fenced', 0, 0, 0, 'member', 0, 10)",
+                        [],
+                    )
+                    .is_err(),
+                    "a fenced local member must be rejected"
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Enforces invariant `F12-EMPTY-NOT-NULL`.
+    #[test]
+    fn empty_exposure_is_not_null_exposure() {
+        let (dir, store) = v26_schema_store("authority-empty-exposure");
+        store
+            .with_conn(|conn| {
+                insert_empty_exposure(conn, 1)?;
+                assert!(
+                    insert_account_standing(conn, "empty-exposure", "member", Some(1), Some(10), None, Some(20)).is_ok(),
+                    "a complete policy may reference the canonical empty exposure set"
+                );
+                assert!(
+                    insert_account_standing(conn, "absent-policy", "suspended", None, None, Some(10), Some(20)).is_ok(),
+                    "a refusal-first row may have no policy"
+                );
+                assert!(
+                    conn.execute(
+                        "INSERT INTO account_standing (
+                            org, account, membership_epoch, authority_version,
+                            authority_version_floor, severity, generation, role,
+                            ceiling_tier, ceiling_credential, ceiling_financial, payload_hash,
+                            last_verified_ms, fenced_at_ms, retain_until_ms
+                         ) VALUES (
+                            'org', 'null-exposure', 0, 0, 0, 'member', 0, 'role', 1, 'ask',
+                            'allowed', zeroblob(32), 10, NULL, 20
+                         )",
+                        [],
+                    )
+                    .is_err(),
+                    "a policy with a NULL exposure reference must be rejected"
+                );
+                let empty_entry_count: i64 = conn.query_row(
+                    "SELECT entry_count FROM exposure_set WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(empty_entry_count, 0);
+                let member_exposure_id: Option<i64> = conn.query_row(
+                    "SELECT exposure_id FROM account_standing WHERE account = 'empty-exposure'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let absent_policy: (Option<String>, Option<i64>) = conn.query_row(
+                    "SELECT role, exposure_id FROM account_standing WHERE account = 'absent-policy'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(member_exposure_id, Some(1));
+                assert_eq!(absent_policy, (None, None));
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
 
