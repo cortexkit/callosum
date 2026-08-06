@@ -18,7 +18,7 @@ use fed_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::roster::{OrgMembership, Provenance, RosterEntry};
+use crate::roster::{DomainGenerationSet, OrgMembership, Provenance, RosterEntry};
 
 pub const ADMISSION_FACTS_SCHEMA: u64 = 1;
 pub const ADMISSION_FACTS_MAX_BYTES: usize = 4096;
@@ -227,6 +227,15 @@ pub struct OrgTransportAdmission {
     pub service_principal_ulid: String,
     pub jwt_epoch: u64,
     pub member_device_record: Option<DeviceRecord>,
+}
+
+/// Org-scoped session authority snapshot.
+///
+/// See `F12-GEN-SET` in `docs/design/f12-authority-domains.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgAuthoritySnapshot {
+    pub org: String,
+    pub generations: DomainGenerationSet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

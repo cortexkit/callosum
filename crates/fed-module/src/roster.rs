@@ -39,6 +39,16 @@ pub enum OrgMembership {
     Tombstoned,
 }
 
+/// Canonical generation vocabulary for one admitted authority domain.
+///
+/// See `F12-GEN-SET` in `docs/design/f12-authority-domains.md`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DomainGenerationSet {
+    pub local_generation: u64,
+    pub account_authority_generation: u64,
+    pub device_binding_generation: u64,
+}
+
 impl OrgMembership {
     /// Remediation strength of an org-grant state, ordered so a later, weaker
     /// epoch push can never undo a stronger earlier one. This encodes
