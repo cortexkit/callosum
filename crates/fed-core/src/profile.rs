@@ -2200,13 +2200,45 @@ mod tests {
 
     #[test]
     fn a2_exposure_parser_rejects_malformed_claim_instead_of_treating_it_as_absent() {
-        for a2 in [
-            serde_json::json!({ "federation_exposure": null }),
-            serde_json::json!({ "federation_exposure": { "module": "m" } }),
-            serde_json::json!([{"module": "m", "tool": "read"}]),
+        // Each case asserts WHICH refusal it produces, not merely that it is
+        // refused. These three inputs fail for two different reasons, and a
+        // bare is_err() cannot tell them apart -- nor can it tell any of them
+        // from a parser that refuses EVERY claim, which would be a total
+        // inability to consume org exposure rather than a working guard.
+        for (a2, expected) in [
+            (
+                serde_json::json!({ "federation_exposure": null }),
+                "federation_exposure claim must be an array",
+            ),
+            (
+                serde_json::json!({ "federation_exposure": { "module": "m" } }),
+                "federation_exposure claim must be an array",
+            ),
+            (
+                serde_json::json!([{"module": "m", "tool": "read"}]),
+                "A2 assertion must be a JSON object",
+            ),
         ] {
-            assert!(parse_a2_member_exposure_claims(&a2, true).is_err());
+            let error = parse_a2_member_exposure_claims(&a2, true)
+                .expect_err("a malformed claim must never parse as absent");
+            match &error {
+                FederationExposureError::Parse(message) => assert_eq!(
+                    message, expected,
+                    "refused for the wrong reason: {a2} gave {error:?}"
+                ),
+                other => panic!("expected a parse refusal for {a2}, got {other:?}"),
+            }
         }
+
+        // POSITIVE CONTROL: a well-formed claim in the same run still parses.
+        // Without it every assertion above is satisfied by a parser that
+        // refuses everything.
+        let good = serde_json::json!({
+            "federation_exposure": [{ "module": "m", "tool": "read" }]
+        });
+        let parsed = parse_a2_member_exposure_claims(&good, true)
+            .expect("a well-formed claim must still be accepted");
+        assert_eq!(parsed.presence, ExposureClaimPresence::PresentNonEmpty);
     }
 
     #[test]
