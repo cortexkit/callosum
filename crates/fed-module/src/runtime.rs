@@ -15119,6 +15119,7 @@ mod tests {
             decision: "allowed".to_string(),
             outcome: None,
             duration_ms: None,
+            detail: None,
         }
     }
 
