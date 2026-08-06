@@ -493,6 +493,7 @@ name = "fed-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "blake3",
  "curve25519-dalek",
  "ed25519-dalek",
  "futures-util",

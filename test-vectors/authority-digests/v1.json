@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "name": "empty-exposure",
+      "role": "observer",
+      "ceiling_tier": 1,
+      "ceiling_credential": 0,
+      "ceiling_financial": 0,
+      "entries": [],
+      "exposure_preimage_hex": "636b2d6665642f6578706f737572652d7365742f76310000000000",
+      "exposure_hash_hex": "4b20e2b16019b57a3505b227c9447fd7e8e69515caefa54b3294ae2939f08eb0",
+      "payload_preimage_hex": "636b2d6665642f617574686f726974792d7061796c6f61642f763100000000086f627365727665720100004b20e2b16019b57a3505b227c9447fd7e8e69515caefa54b3294ae2939f08eb0",
+      "payload_hash_hex": "d02227c3779c62eb6612b4bd9e93dc39b10f9bf6217ecd723e9a993d4925521e"
+    },
+    {
+      "name": "same-pair-tool",
+      "role": "operator",
+      "ceiling_tier": 3,
+      "ceiling_credential": 1,
+      "ceiling_financial": 0,
+      "entries": [
+        { "module": "shared", "kind": "tool", "name": "describe" }
+      ],
+      "exposure_preimage_hex": "636b2d6665642f6578706f737572652d7365742f763100000000010000000673686172656400000000086465736372696265",
+      "exposure_hash_hex": "c0f9bbeeb1d9cf4ac22bcb3b413d8d18ca410adf8e1e00d0b00d96edfab4a10f",
+      "payload_preimage_hex": "636b2d6665642f617574686f726974792d7061796c6f61642f763100000000086f70657261746f72030100c0f9bbeeb1d9cf4ac22bcb3b413d8d18ca410adf8e1e00d0b00d96edfab4a10f",
+      "payload_hash_hex": "c68cf1c6a3d1c63c542c1efda31143a1e916d8add5a3ac979f5c5fd67e1b6cda"
+    },
+    {
+      "name": "same-pair-operation",
+      "role": "operator",
+      "ceiling_tier": 3,
+      "ceiling_credential": 1,
+      "ceiling_financial": 0,
+      "entries": [
+        { "module": "shared", "kind": "operation", "name": "describe" }
+      ],
+      "exposure_preimage_hex": "636b2d6665642f6578706f737572652d7365742f763100000000010000000673686172656401000000086465736372696265",
+      "exposure_hash_hex": "f610ed57691438ed057a70e6135bed7cec51ca38dc97d67ae4e3533c76b2af2d",
+      "payload_preimage_hex": "636b2d6665642f617574686f726974792d7061796c6f61642f763100000000086f70657261746f72030100f610ed57691438ed057a70e6135bed7cec51ca38dc97d67ae4e3533c76b2af2d",
+      "payload_hash_hex": "a3785580f6769c6854e82fed11c450c9a76c768fd4d89708072f9aa5e86e2efc"
+    },
+    {
+      "name": "terminator-framing",
+      "role": "auditor",
+      "ceiling_tier": 2,
+      "ceiling_credential": 0,
+      "ceiling_financial": 1,
+      "entries": [
+        { "module": "mod:alpha", "kind": "tool", "name": "scan" }
+      ],
+      "exposure_preimage_hex": "636b2d6665642f6578706f737572652d7365742f76310000000001000000096d6f643a616c70686100000000047363616e",
+      "exposure_hash_hex": "2ae02550c1169631613be083e61197d18d2825845b08af69a4675f2edc49b590",
+      "payload_preimage_hex": "636b2d6665642f617574686f726974792d7061796c6f61642f7631000000000761756469746f720200012ae02550c1169631613be083e61197d18d2825845b08af69a4675f2edc49b590",
+      "payload_hash_hex": "91adde253d7bed2dfa2028b8ebcce0576ac793cd865d1e0a3a14f7d2f3701d13"
+    },
+    {
+      "name": "boundary-256",
+      "role": "administrator",
+      "ceiling_tier": 5,
+      "ceiling_credential": 1,
+      "ceiling_financial": 1,
+      "entries": [],
+      "entry_series": {
+        "module": "boundary",
+        "kind": "tool",
+        "name_prefix": "tool-",
+        "count": 256,
+        "zero_pad_width": 3
+      },
+      "exposure_hash_hex": "68ef085dae99bd226642eb281f8ff51c18fdb897bfdfcb15592d3e7f24cdeb8d",
+      "payload_preimage_hex": "636b2d6665642f617574686f726974792d7061796c6f61642f7631000000000d61646d696e6973747261746f7205010168ef085dae99bd226642eb281f8ff51c18fdb897bfdfcb15592d3e7f24cdeb8d",
+      "payload_hash_hex": "d8d94b118fa3376a53901cd746c67dfc91d184ebd5cf878acf652768114674b0"
+    }
+  ]
+}
