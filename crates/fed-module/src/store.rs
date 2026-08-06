@@ -34,7 +34,7 @@ use fed_core::{
     frame::EffectRef,
     identity::PublicKey,
     profile::{parse_federation_exposure, ExposeEntry, DEFAULT_MAX_BODY_BYTES},
-    rdv::{Candidate, DecimalString, LocalTombstoneRecord},
+    rdv::{Candidate, DecimalString, LocalTombstoneRecord, A4_TTL_MS, ASSERTION_TTL_MS},
     strict_json::MAX_SAFE_INT,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior};
@@ -49,6 +49,9 @@ pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
 const SEND_LOG_COMPACTION_BATCH_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
+const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
+const AUTHORITY_RETENTION_SKEW_MS: u64 = 120_000;
+const AUTHORITY_RETAIN_MS: u64 = ASSERTION_TTL_MS + AUTHORITY_RETENTION_SKEW_MS;
 
 const RDV_TOMBSTONE_RECONCILIATION_QUERY: &str = "SELECT EXISTS(
                 SELECT 1 FROM rdv_tombstones
@@ -762,6 +765,83 @@ impl AuthoritySeverity {
     fn is_fenced(self) -> bool {
         self != Self::Member
     }
+}
+
+/// The auditable classification of one legacy roster row before authority migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyOrgGrantClassification {
+    /// Local trust remains on its existing axis and creates no org authority.
+    LocalTrust,
+    /// This restrictive `OrgGrant` row can become a no-policy authority fence.
+    Migratable { severity: AuthoritySeverity },
+    /// The row cannot support a safe authority migration.
+    Blocks(LegacyOrgGrantBlock),
+}
+
+/// The specific legacy shape that prevented authority migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyOrgGrantBlock {
+    Member,
+    MissingOrg,
+    InvalidOrg,
+    MissingAccount,
+    InvalidAccount,
+    MissingMembershipEpoch,
+    InvalidMembershipEpoch,
+    MissingGrantRef,
+    GrantRefMismatch,
+}
+
+/// Classify one legacy roster row without repairing absent or contradictory facts.
+///
+/// See `F12-LEGACY-CLASSIFIER` in `docs/design/f12-authority-domains.md`.
+pub fn classify_legacy_orggrant(entry: &RosterEntry) -> LegacyOrgGrantClassification {
+    let Provenance::OrgGrant(membership) = entry.provenance else {
+        return LegacyOrgGrantClassification::LocalTrust;
+    };
+    let severity = match membership {
+        OrgMembership::Member => {
+            return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::Member);
+        }
+        OrgMembership::Suspended => AuthoritySeverity::Suspended,
+        OrgMembership::Tombstoned => AuthoritySeverity::Tombstoned,
+        OrgMembership::Dissolved => AuthoritySeverity::Dissolved,
+    };
+    let Some(org) = entry.org.as_deref() else {
+        return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::MissingOrg);
+    };
+    if validate_authority_key(org, "org").is_err() {
+        return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::InvalidOrg);
+    }
+    let Some(account) = entry.account.as_deref() else {
+        return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::MissingAccount);
+    };
+    if validate_authority_key(account, "account").is_err() {
+        return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::InvalidAccount);
+    }
+    let Some(membership_epoch) = entry.membership_epoch else {
+        return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::MissingMembershipEpoch);
+    };
+    if membership_epoch > MAX_SAFE_INT {
+        return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::InvalidMembershipEpoch);
+    }
+    let Some(grant_ref) = entry.grant_ref.as_deref() else {
+        return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::MissingGrantRef);
+    };
+    if grant_ref != format!("epoch-push:{membership_epoch}") {
+        return LegacyOrgGrantClassification::Blocks(LegacyOrgGrantBlock::GrantRefMismatch);
+    }
+    LegacyOrgGrantClassification::Migratable { severity }
+}
+
+/// Counts the durable rows created by one completed legacy authority migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LegacyAuthorityMigration {
+    pub migrated: bool,
+    pub account_standings: u64,
+    pub device_bindings: u64,
+    pub local_org_authorities: u64,
+    pub legacy_unattributed_fence: bool,
 }
 
 /// The two values permitted for an authority ceiling flag.
@@ -2488,6 +2568,139 @@ impl FedStore {
                 rusqlite::params![authority_sql_value(latched_at_ms, "latched_at_ms")?],
             )?;
             Ok(latched_at_ms)
+        })
+    }
+
+    /// Preflight and atomically split legacy roster authority into the v26 tables.
+    ///
+    /// `local_peer` identifies this node's roster row. Only a classifier-approved
+    /// `OrgGrant` for that peer may create local-org authority; ordinary local trust
+    /// is deliberately left on its existing axis.
+    pub fn migrate_legacy_authority(
+        &self,
+        local_peer: Option<PublicKey>,
+        migration_time_ms: u64,
+    ) -> Result<LegacyAuthorityMigration, StoreError> {
+        with_write_transaction(self, |tx| {
+            if authority_migration_marker_exists(tx)? {
+                return Ok(LegacyAuthorityMigration::default());
+            }
+            preflight_legacy_exposure_tx(tx)?;
+            ensure_authority_migration_targets_empty_tx(tx)?;
+
+            let rows = legacy_roster_rows_tx(tx)?;
+            let mut candidates = Vec::new();
+            let mut local_candidate = None;
+            let local_peer = local_peer.map(PublicKey::to_hex);
+            for (peer, entry) in rows {
+                let severity = match classify_legacy_orggrant(&entry) {
+                    LegacyOrgGrantClassification::LocalTrust => continue,
+                    LegacyOrgGrantClassification::Migratable { severity } => severity,
+                    LegacyOrgGrantClassification::Blocks(reason) => {
+                        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                            StoreError::Backend(format!(
+                                "legacy authority migration blocked for {}: {reason:?}",
+                                peer.to_hex()
+                            )),
+                        )));
+                    }
+                };
+                if entry.device_epoch > MAX_SAFE_INT {
+                    return Err(authority_corruption(format!(
+                        "legacy authority migration blocked for {}: device_epoch exceeds MAX_SAFE_INT",
+                        peer.to_hex()
+                    )));
+                }
+                let candidate = LegacyAuthorityCandidate {
+                    peer_static: peer.to_hex(),
+                    org: entry.org.expect("classifier requires org"),
+                    account: entry.account.expect("classifier requires account"),
+                    membership_epoch: entry
+                        .membership_epoch
+                        .expect("classifier requires membership_epoch"),
+                    severity,
+                    device_epoch: entry.device_epoch,
+                };
+                if local_peer.as_deref() == Some(candidate.peer_static.as_str()) {
+                    local_candidate = Some(candidate.clone());
+                }
+                candidates.push(candidate);
+            }
+
+            let account_rows = merge_legacy_authority_candidates(&candidates)?;
+            let device_retain_until_ms = migration_time_ms
+                .checked_add(A4_TTL_MS)
+                .and_then(|deadline| deadline.checked_add(AUTHORITY_RETENTION_SKEW_MS))
+                .ok_or_else(|| authority_corruption("legacy device retention deadline overflow"))?;
+            let mut outcome = LegacyAuthorityMigration {
+                migrated: true,
+                account_standings: u64::try_from(account_rows.len())
+                    .map_err(|_| authority_corruption("too many legacy account rows"))?,
+                device_bindings: u64::try_from(candidates.len())
+                    .map_err(|_| authority_corruption("too many legacy device rows"))?,
+                ..LegacyAuthorityMigration::default()
+            };
+            let mut org_floors = BTreeSet::new();
+            for candidate in &account_rows {
+                let standing = legacy_account_standing(candidate, migration_time_ms)?;
+                validate_authority_account_shape(&standing)?;
+                write_authority_account_standing_tx(tx, &standing)?;
+                org_floors.insert(standing.org);
+            }
+            for candidate in &candidates {
+                let binding = AuthorityDeviceBinding {
+                    peer_static: candidate.peer_static.clone(),
+                    account: candidate.account.clone(),
+                    device_epoch: candidate.device_epoch,
+                    generation: 0,
+                    last_seen_ms: migration_time_ms,
+                    retain_until_ms: device_retain_until_ms,
+                };
+                validate_authority_device_binding(&binding)
+                    .map_err(|error| authority_corruption(error.to_string()))?;
+                insert_authority_device_binding_tx(tx, &binding)?;
+            }
+            if let Some(candidate) = local_candidate {
+                let local = AuthorityLocalOrg {
+                    org: candidate.org.clone(),
+                    membership_epoch: candidate.membership_epoch,
+                    authority_version: 0,
+                    authority_version_floor: 0,
+                    severity: candidate.severity,
+                    generation: 0,
+                    fenced_at_ms: Some(migration_time_ms),
+                };
+                validate_authority_local_org(&local)
+                    .map_err(|error| authority_corruption(error.to_string()))?;
+                insert_authority_local_org_tx(tx, &local)?;
+                org_floors.insert(local.org);
+                outcome.local_org_authorities = 1;
+                if candidate.severity == AuthoritySeverity::Tombstoned {
+                    tx.execute(
+                        "INSERT INTO legacy_unattributed_fence (id, latched_at_ms) VALUES (1, ?1)",
+                        rusqlite::params![authority_sql_value(
+                            migration_time_ms,
+                            "legacy_unattributed_fence.latched_at_ms"
+                        )?],
+                    )?;
+                    outcome.legacy_unattributed_fence = true;
+                }
+            }
+            for org in org_floors {
+                tx.execute(
+                    "INSERT INTO org_authority_floor (org, max_floor) VALUES (?1, 0)",
+                    [org],
+                )?;
+            }
+            verify_authority_migration_reconstruction_tx(tx)?;
+            tx.execute(
+                "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
+                rusqlite::params![
+                    LEGACY_AUTHORITY_MIGRATION_MARKER,
+                    authority_sql_value(migration_time_ms, "legacy migration time")?
+                ],
+            )?;
+            Ok(outcome)
         })
     }
 
@@ -6459,6 +6672,344 @@ fn drain_orphan_releases(
             settled_bytes: checked_nonnegative(usage.settled_bytes, "settled_bytes")?,
         },
     )
+}
+
+#[derive(Debug, Clone)]
+struct LegacyAuthorityCandidate {
+    peer_static: String,
+    org: String,
+    account: String,
+    membership_epoch: u64,
+    severity: AuthoritySeverity,
+    device_epoch: u64,
+}
+
+fn authority_migration_marker_exists(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT 1 FROM fed_migration_markers WHERE name = ?1",
+        [LEGACY_AUTHORITY_MIGRATION_MARKER],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|marker| marker.is_some())
+}
+
+fn preflight_legacy_exposure_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let peer_keys = {
+        let mut statement =
+            tx.prepare("SELECT peer_pubkey_hex FROM fed_exposure ORDER BY peer_pubkey_hex")?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for peer_key in peer_keys {
+        PublicKey::from_hex(&peer_key).map_err(|error| {
+            authority_corruption(format!(
+                "legacy exposure has invalid peer key {peer_key}: {error}"
+            ))
+        })?;
+        let Some(record) = exposure_record_conn(tx, &peer_key)? else {
+            return Err(authority_corruption(
+                "legacy exposure row disappeared during migration preflight",
+            ));
+        };
+        if let Some(entries) = record.org_grant_exposure {
+            digest_exposure_set(&entries).map_err(|error| {
+                authority_corruption(format!(
+                    "legacy exposure for {peer_key} is invalid: {error}"
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_authority_migration_targets_empty_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<()> {
+    for table in [
+        "account_standing",
+        "device_binding",
+        "local_org_authority",
+        "org_authority_floor",
+        "org_authority_regression",
+        "legacy_unattributed_fence",
+    ] {
+        let exists: Option<i64> = tx
+            .query_row(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if exists.is_some() {
+            return Err(authority_corruption(format!(
+                "legacy authority migration requires an empty {table}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn legacy_roster_rows_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<Vec<(PublicKey, RosterEntry)>> {
+    let peer_keys = {
+        let mut statement =
+            tx.prepare("SELECT peer_pubkey_hex FROM roster ORDER BY peer_pubkey_hex ASC")?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    peer_keys
+        .into_iter()
+        .map(|peer_key| {
+            let peer = PublicKey::from_hex(&peer_key).map_err(|error| {
+                authority_corruption(format!(
+                    "legacy roster has invalid peer key {peer_key}: {error}"
+                ))
+            })?;
+            let entry = roster_entry_conn(tx, &peer_key)?.ok_or_else(|| {
+                authority_corruption("legacy roster row disappeared during migration preflight")
+            })?;
+            Ok((peer, entry))
+        })
+        .collect()
+}
+
+fn merge_legacy_authority_candidates(
+    candidates: &[LegacyAuthorityCandidate],
+) -> rusqlite::Result<Vec<LegacyAuthorityCandidate>> {
+    let mut by_account = BTreeMap::<(String, String), Vec<&LegacyAuthorityCandidate>>::new();
+    for candidate in candidates {
+        by_account
+            .entry((candidate.org.clone(), candidate.account.clone()))
+            .or_default()
+            .push(candidate);
+    }
+    let mut merged = Vec::with_capacity(by_account.len());
+    for ((org, account), candidates) in by_account {
+        let max_epoch = candidates
+            .iter()
+            .map(|candidate| candidate.membership_epoch)
+            .max()
+            .ok_or_else(|| authority_corruption("legacy account group unexpectedly empty"))?;
+        let max_epoch_severities = candidates
+            .iter()
+            .filter(|candidate| candidate.membership_epoch == max_epoch)
+            .map(|candidate| candidate.severity)
+            .collect::<BTreeSet<_>>();
+        if max_epoch_severities.len() != 1 {
+            return Err(authority_corruption(format!(
+                "legacy authority migration found conflicting max-epoch rows for ({org}, {account})"
+            )));
+        }
+        let severity = candidates
+            .iter()
+            .map(|candidate| candidate.severity)
+            .max()
+            .ok_or_else(|| authority_corruption("legacy account group unexpectedly empty"))?;
+        merged.push(LegacyAuthorityCandidate {
+            peer_static: String::new(),
+            org,
+            account,
+            membership_epoch: max_epoch,
+            severity,
+            device_epoch: 0,
+        });
+    }
+    Ok(merged)
+}
+
+fn legacy_account_standing(
+    candidate: &LegacyAuthorityCandidate,
+    migration_time_ms: u64,
+) -> rusqlite::Result<AuthorityAccountStanding> {
+    let (fenced_at_ms, retain_until_ms) = match candidate.severity {
+        AuthoritySeverity::Suspended => (
+            Some(migration_time_ms),
+            Some(
+                migration_time_ms
+                    .checked_add(AUTHORITY_RETAIN_MS)
+                    .ok_or_else(|| {
+                        authority_corruption("legacy suspended retention deadline overflow")
+                    })?,
+            ),
+        ),
+        AuthoritySeverity::Tombstoned | AuthoritySeverity::Dissolved => {
+            (Some(migration_time_ms), None)
+        }
+        AuthoritySeverity::Member => {
+            return Err(authority_corruption(
+                "legacy authority classifier admitted a member row",
+            ));
+        }
+    };
+    Ok(AuthorityAccountStanding {
+        org: candidate.org.clone(),
+        account: candidate.account.clone(),
+        membership_epoch: candidate.membership_epoch,
+        authority_version: 0,
+        authority_version_floor: 0,
+        conflict_at_version: None,
+        severity: candidate.severity,
+        generation: 0,
+        provenance: None,
+        policy: None,
+        last_verified_ms: None,
+        fenced_at_ms,
+        retain_until_ms,
+    })
+}
+
+fn insert_authority_device_binding_tx(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &AuthorityDeviceBinding,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO device_binding
+            (peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            binding.peer_static,
+            binding.account,
+            authority_sql_value(binding.device_epoch, "device_epoch")?,
+            authority_sql_value(binding.generation, "device_binding.generation")?,
+            authority_sql_value(binding.last_seen_ms, "device_binding.last_seen_ms")?,
+            authority_sql_value(binding.retain_until_ms, "device_binding.retain_until_ms")?,
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_authority_local_org_tx(
+    tx: &rusqlite::Transaction<'_>,
+    local: &AuthorityLocalOrg,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO local_org_authority
+            (org, membership_epoch, authority_version, authority_version_floor,
+             severity, generation, fenced_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            local.org,
+            authority_sql_value(local.membership_epoch, "local membership_epoch")?,
+            authority_sql_value(local.authority_version, "local authority_version")?,
+            authority_sql_value(
+                local.authority_version_floor,
+                "local authority_version_floor"
+            )?,
+            local.severity.as_sql(),
+            authority_sql_value(local.generation, "local authority generation")?,
+            local
+                .fenced_at_ms
+                .map(|value| authority_sql_value(value, "local fenced_at_ms"))
+                .transpose()?,
+        ],
+    )?;
+    Ok(())
+}
+
+fn verify_authority_migration_reconstruction_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<()> {
+    let account_keys = {
+        let mut statement =
+            tx.prepare("SELECT org, account FROM account_standing ORDER BY org, account")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut expected_floors = BTreeMap::<String, u64>::new();
+    for (org, account) in account_keys {
+        let standing = authority_account_standing_conn(tx, &org, &account)?.ok_or_else(|| {
+            authority_corruption("authority account row disappeared during reconstruction")
+        })?;
+        if let Some(policy) = standing.policy {
+            let exposure =
+                authority_exposure_set_conn(tx, policy.exposure_id)?.ok_or_else(|| {
+                    authority_corruption("authority policy references a missing exposure set")
+                })?;
+            if *blake3::hash(&exposure.canonical_bytes).as_bytes() != exposure.content_hash {
+                return Err(authority_corruption(
+                    "authority exposure content hash does not match its canonical bytes",
+                ));
+            }
+            if rederive_authority_payload_hash(&policy, exposure.content_hash)?
+                != policy.payload_hash
+            {
+                return Err(authority_corruption(
+                    "authority policy payload hash does not match durable columns",
+                ));
+            }
+        }
+        expected_floors
+            .entry(standing.org)
+            .and_modify(|floor| *floor = (*floor).max(standing.authority_version_floor))
+            .or_insert(standing.authority_version_floor);
+    }
+    let local_rows = {
+        let mut statement = tx
+            .prepare("SELECT org, authority_version_floor FROM local_org_authority ORDER BY org")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    nonnegative_i64(row.get(1)?, "local authority_version_floor")?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (org, floor) in local_rows {
+        expected_floors
+            .entry(org)
+            .and_modify(|current| *current = (*current).max(floor))
+            .or_insert(floor);
+    }
+    let actual_floors = {
+        let mut statement =
+            tx.prepare("SELECT org, max_floor FROM org_authority_floor ORDER BY org")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    nonnegative_i64(row.get(1)?, "org_authority_floor.max_floor")?,
+                ))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        rows
+    };
+    if actual_floors != expected_floors {
+        return Err(authority_corruption(
+            "org authority floors do not match their account and local rows",
+        ));
+    }
+    Ok(())
+}
+
+fn rederive_authority_payload_hash(
+    policy: &AuthorityPolicyRecord,
+    exposure_hash: Digest,
+) -> rusqlite::Result<Digest> {
+    if policy.role.is_empty() {
+        return Err(authority_corruption(
+            "authority policy role must not be empty",
+        ));
+    }
+    let role_len = u32::try_from(policy.role.len())
+        .map_err(|_| authority_corruption("authority policy role is too long"))?;
+    let mut preimage = b"ck-fed/authority-payload/v1\0".to_vec();
+    preimage.extend_from_slice(&role_len.to_be_bytes());
+    preimage.extend_from_slice(policy.role.as_bytes());
+    preimage.push(policy.ceiling_tier);
+    preimage.push(policy.ceiling_credential.as_digest_value());
+    preimage.push(policy.ceiling_financial.as_digest_value());
+    preimage.extend_from_slice(&exposure_hash);
+    Ok(*blake3::hash(&preimage).as_bytes())
 }
 
 struct PreparedAuthorityPolicy {
@@ -16434,5 +16985,782 @@ mod tests {
             outcome: None,
             duration_ms: None,
         }
+    }
+
+    fn legacy_test_peer() -> PublicKey {
+        DeviceKeypair::generate().unwrap().public()
+    }
+
+    fn legacy_org_grant(
+        membership: OrgMembership,
+        org: Option<&str>,
+        account: Option<&str>,
+        membership_epoch: Option<u64>,
+        grant_ref: Option<&str>,
+        device_epoch: u64,
+    ) -> RosterEntry {
+        RosterEntry {
+            provenance: Provenance::OrgGrant(membership),
+            roster_version: 0,
+            device_epoch,
+            org: org.map(str::to_string),
+            account: account.map(str::to_string),
+            membership_epoch,
+            grant_ref: grant_ref.map(str::to_string),
+            session_assertion_anchor_ms: None,
+            reenrollment_enrollment_id: None,
+            resync_required: false,
+        }
+    }
+
+    fn migratable_legacy_org_grant() -> RosterEntry {
+        legacy_org_grant(
+            OrgMembership::Suspended,
+            Some("org"),
+            Some("account"),
+            Some(7),
+            Some("epoch-push:7"),
+            3,
+        )
+    }
+
+    fn assert_classifier_refusal_with_control(entry: RosterEntry, reason: LegacyOrgGrantBlock) {
+        assert_eq!(
+            classify_legacy_orggrant(&migratable_legacy_org_grant()),
+            LegacyOrgGrantClassification::Migratable {
+                severity: AuthoritySeverity::Suspended,
+            },
+            "the refusal control must retain the one migratable legacy shape"
+        );
+        assert_eq!(
+            classify_legacy_orggrant(&entry),
+            LegacyOrgGrantClassification::Blocks(reason)
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_admits_only_the_migratable_shape() {
+        assert_eq!(
+            classify_legacy_orggrant(&migratable_legacy_org_grant()),
+            LegacyOrgGrantClassification::Migratable {
+                severity: AuthoritySeverity::Suspended,
+            }
+        );
+        assert_eq!(
+            classify_legacy_orggrant(&legacy_org_grant(
+                OrgMembership::Tombstoned,
+                Some("org"),
+                Some("account"),
+                Some(8),
+                Some("epoch-push:8"),
+                0,
+            )),
+            LegacyOrgGrantClassification::Migratable {
+                severity: AuthoritySeverity::Tombstoned,
+            }
+        );
+        assert_eq!(
+            classify_legacy_orggrant(&legacy_org_grant(
+                OrgMembership::Dissolved,
+                Some("org"),
+                Some("account"),
+                Some(9),
+                Some("epoch-push:9"),
+                0,
+            )),
+            LegacyOrgGrantClassification::Migratable {
+                severity: AuthoritySeverity::Dissolved,
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_member_with_a_restrictive_control() {
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Member,
+                Some("org"),
+                Some("account"),
+                Some(7),
+                Some("epoch-push:7"),
+                0,
+            ),
+            LegacyOrgGrantBlock::Member,
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_missing_org_with_a_restrictive_control() {
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Suspended,
+                None,
+                Some("account"),
+                Some(7),
+                Some("epoch-push:7"),
+                0,
+            ),
+            LegacyOrgGrantBlock::MissingOrg,
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_missing_account_with_a_restrictive_control() {
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Suspended,
+                Some("org"),
+                None,
+                Some(7),
+                Some("epoch-push:7"),
+                0,
+            ),
+            LegacyOrgGrantBlock::MissingAccount,
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_missing_epoch_with_a_restrictive_control() {
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Suspended,
+                Some("org"),
+                Some("account"),
+                None,
+                Some("epoch-push:7"),
+                0,
+            ),
+            LegacyOrgGrantBlock::MissingMembershipEpoch,
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_missing_grant_ref_with_a_restrictive_control() {
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Suspended,
+                Some("org"),
+                Some("account"),
+                Some(7),
+                None,
+                0,
+            ),
+            LegacyOrgGrantBlock::MissingGrantRef,
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_foreign_grant_ref_with_a_restrictive_control() {
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Suspended,
+                Some("org"),
+                Some("account"),
+                Some(7),
+                Some("other:7"),
+                0,
+            ),
+            LegacyOrgGrantBlock::GrantRefMismatch,
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_invalid_identity_with_a_restrictive_control() {
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Suspended,
+                Some(""),
+                Some("account"),
+                Some(7),
+                Some("epoch-push:7"),
+                0,
+            ),
+            LegacyOrgGrantBlock::InvalidOrg,
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_invalid_account_with_a_restrictive_control() {
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Suspended,
+                Some("org"),
+                Some(""),
+                Some(7),
+                Some("epoch-push:7"),
+                0,
+            ),
+            LegacyOrgGrantBlock::InvalidAccount,
+        );
+    }
+
+    #[test]
+    fn legacy_orggrant_classifier_blocks_out_of_range_epoch_with_a_restrictive_control() {
+        let epoch = MAX_SAFE_INT + 1;
+        assert_classifier_refusal_with_control(
+            legacy_org_grant(
+                OrgMembership::Suspended,
+                Some("org"),
+                Some("account"),
+                Some(epoch),
+                Some(&format!("epoch-push:{epoch}")),
+                0,
+            ),
+            LegacyOrgGrantBlock::InvalidMembershipEpoch,
+        );
+    }
+
+    #[test]
+    fn migration_blocks_an_out_of_range_device_epoch_with_a_restrictive_control() {
+        let (control_dir, control_store) = authority_store("authority-legacy-device-control");
+        control_store
+            .roster_commit(legacy_test_peer(), migratable_legacy_org_grant())
+            .unwrap();
+        assert!(
+            control_store
+                .migrate_legacy_authority(None, 1)
+                .unwrap()
+                .migrated,
+            "a device epoch in the durable authority range must migrate"
+        );
+        drop(control_store);
+        std::fs::remove_dir_all(control_dir).ok();
+
+        let (dir, store) = authority_store("authority-legacy-device-range");
+        let peer = legacy_test_peer();
+        store
+            .roster_commit(
+                peer,
+                legacy_org_grant(
+                    OrgMembership::Suspended,
+                    Some("org"),
+                    Some("account"),
+                    Some(7),
+                    Some("epoch-push:7"),
+                    MAX_SAFE_INT + 1,
+                ),
+            )
+            .unwrap();
+        assert!(
+            store.migrate_legacy_authority(None, 1).is_err(),
+            "an unrepresentable device epoch must block rather than truncate"
+        );
+        assert_eq!(
+            store.authority_account_standing("org", "account").unwrap(),
+            None
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn migration_merges_consistent_rows_and_fails_conflicting_ones() {
+        let (dir, store) = authority_store("authority-legacy-merge");
+        let high_epoch_peer = legacy_test_peer();
+        let lower_epoch_peer = legacy_test_peer();
+        store
+            .roster_commit(
+                high_epoch_peer,
+                legacy_org_grant(
+                    OrgMembership::Suspended,
+                    Some("org"),
+                    Some("account"),
+                    Some(9),
+                    Some("epoch-push:9"),
+                    9,
+                ),
+            )
+            .unwrap();
+        // The lower epoch arrives last. This distinguishes max severity from a
+        // last-write implementation while retaining the greater epoch.
+        store
+            .roster_commit(
+                lower_epoch_peer,
+                legacy_org_grant(
+                    OrgMembership::Tombstoned,
+                    Some("org"),
+                    Some("account"),
+                    Some(5),
+                    Some("epoch-push:5"),
+                    5,
+                ),
+            )
+            .unwrap();
+        let outcome = store.migrate_legacy_authority(None, 1_000).unwrap();
+        assert_eq!(outcome.account_standings, 1);
+        assert_eq!(outcome.device_bindings, 2);
+        let standing = store
+            .authority_account_standing("org", "account")
+            .unwrap()
+            .unwrap();
+        assert_eq!(standing.membership_epoch, 9);
+        assert_eq!(standing.severity, AuthoritySeverity::Tombstoned);
+        assert_eq!(standing.policy, None);
+        assert_eq!(standing.provenance, None);
+        let migrated_exposure_sets: i64 = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM exposure_set", [], |row| row.get(0))
+            })
+            .unwrap();
+        assert_eq!(
+            migrated_exposure_sets, 0,
+            "no-policy legacy migration must not synthesize an exposure set"
+        );
+        assert_eq!(standing.fenced_at_ms, Some(1_000));
+        assert_eq!(standing.retain_until_ms, None);
+        assert_eq!(store.authority_org_floor("org").unwrap(), Some(0));
+        assert_eq!(
+            store
+                .authority_device_binding(&high_epoch_peer.to_hex(), "account")
+                .unwrap()
+                .unwrap()
+                .device_epoch,
+            9
+        );
+        assert_eq!(
+            store
+                .authority_device_binding(&lower_epoch_peer.to_hex(), "account")
+                .unwrap()
+                .unwrap()
+                .device_epoch,
+            5
+        );
+        assert!(
+            !store
+                .migrate_legacy_authority(None, 2_000)
+                .unwrap()
+                .migrated
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+
+        let (conflict_dir, conflict_store) = authority_store("authority-legacy-tied-conflict");
+        conflict_store
+            .roster_commit(
+                legacy_test_peer(),
+                legacy_org_grant(
+                    OrgMembership::Suspended,
+                    Some("org"),
+                    Some("account"),
+                    Some(9),
+                    Some("epoch-push:9"),
+                    0,
+                ),
+            )
+            .unwrap();
+        conflict_store
+            .roster_commit(
+                legacy_test_peer(),
+                legacy_org_grant(
+                    OrgMembership::Tombstoned,
+                    Some("org"),
+                    Some("account"),
+                    Some(9),
+                    Some("epoch-push:9"),
+                    0,
+                ),
+            )
+            .unwrap();
+        assert!(
+            conflict_store
+                .migrate_legacy_authority(None, 1_000)
+                .is_err(),
+            "equal maximum epochs with conflicting authority must block migration"
+        );
+        assert_eq!(
+            conflict_store
+                .authority_account_standing("org", "account")
+                .unwrap(),
+            None,
+            "a failed merge must roll back every target row"
+        );
+        drop(conflict_store);
+        std::fs::remove_dir_all(conflict_dir).ok();
+    }
+
+    /// See `F12-RETENTION-ANCHORS` in `docs/design/f12-authority-domains.md`.
+    #[test]
+    fn retention_anchors_hold_for_every_severity() {
+        let (dir, store) = authority_store("authority-legacy-retention-anchors");
+        for (membership, account, epoch) in [
+            (OrgMembership::Suspended, "suspended", 1),
+            (OrgMembership::Tombstoned, "tombstoned", 2),
+            (OrgMembership::Dissolved, "dissolved", 3),
+        ] {
+            store
+                .roster_commit(
+                    legacy_test_peer(),
+                    legacy_org_grant(
+                        membership,
+                        Some("org"),
+                        Some(account),
+                        Some(epoch),
+                        Some(&format!("epoch-push:{epoch}")),
+                        0,
+                    ),
+                )
+                .unwrap();
+        }
+        // A value far behind the wall clock proves migration uses the supplied
+        // durable anchor rather than silently repairing a rolled-back clock.
+        store.migrate_legacy_authority(None, 17).unwrap();
+        let suspended = store
+            .authority_account_standing("org", "suspended")
+            .unwrap()
+            .unwrap();
+        assert_eq!(suspended.last_verified_ms, None);
+        assert_eq!(suspended.fenced_at_ms, Some(17));
+        assert_eq!(suspended.retain_until_ms, Some(17 + AUTHORITY_RETAIN_MS));
+        for account in ["tombstoned", "dissolved"] {
+            let permanent = store
+                .authority_account_standing("org", account)
+                .unwrap()
+                .unwrap();
+            assert_eq!(permanent.last_verified_ms, None);
+            assert_eq!(permanent.fenced_at_ms, Some(17));
+            assert_eq!(permanent.retain_until_ms, None);
+        }
+        let member = store
+            .authority_write_account_standing(&authority_member_write(
+                "member-org",
+                "member",
+                1,
+                1,
+                0,
+                authority_policy("operator"),
+            ))
+            .unwrap();
+        assert_eq!(member.last_verified_ms, Some(100));
+        assert_eq!(member.fenced_at_ms, None);
+        assert_eq!(member.retain_until_ms, Some(520));
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_local_trust_row_never_becomes_org_authority() {
+        let (dir, store) = authority_store("authority-legacy-local-trust");
+        let local_peer = legacy_test_peer();
+        let local_entry = store
+            .roster_commit(local_peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        let remote_peer = legacy_test_peer();
+        store
+            .roster_commit(remote_peer, migratable_legacy_org_grant())
+            .unwrap();
+        let outcome = store
+            .migrate_legacy_authority(Some(local_peer), 100)
+            .unwrap();
+        assert_eq!(outcome.local_org_authorities, 0);
+        assert_eq!(store.roster_entry(local_peer).unwrap(), Some(local_entry));
+        assert_eq!(store.authority_local_org("org").unwrap(), None);
+        assert!(
+            store
+                .authority_account_standing("org", "account")
+                .unwrap()
+                .is_some(),
+            "the remote restrictive control must still migrate"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+
+        let (member_dir, member_store) = authority_store("authority-legacy-local-member");
+        let member_peer = legacy_test_peer();
+        member_store
+            .roster_commit(
+                member_peer,
+                legacy_org_grant(
+                    OrgMembership::Member,
+                    Some("org"),
+                    Some("account"),
+                    Some(1),
+                    Some("epoch-push:1"),
+                    0,
+                ),
+            )
+            .unwrap();
+        member_store
+            .roster_commit(legacy_test_peer(), migratable_legacy_org_grant())
+            .unwrap();
+        assert!(
+            member_store
+                .migrate_legacy_authority(Some(member_peer), 100)
+                .is_err(),
+            "an OrgGrant(Member) local row blocks rather than inventing local authority"
+        );
+        assert_eq!(member_store.authority_local_org("org").unwrap(), None);
+        drop(member_store);
+        std::fs::remove_dir_all(member_dir).ok();
+    }
+
+    #[test]
+    fn legacy_tombstoned_local_row_records_the_unattributed_fence() {
+        let (dir, store) = authority_store("authority-legacy-sentinel");
+        let local_peer = legacy_test_peer();
+        store
+            .roster_commit(
+                local_peer,
+                legacy_org_grant(
+                    OrgMembership::Tombstoned,
+                    Some("org"),
+                    Some("account"),
+                    Some(1),
+                    Some("epoch-push:1"),
+                    0,
+                ),
+            )
+            .unwrap();
+        let outcome = store
+            .migrate_legacy_authority(Some(local_peer), 55)
+            .unwrap();
+        assert!(outcome.legacy_unattributed_fence);
+        assert_eq!(
+            store.authority_legacy_unattributed_fence().unwrap(),
+            Some(55)
+        );
+        drop(store);
+        let reopened = FedStore::open(&descriptor(&dir)).unwrap();
+        assert_eq!(
+            reopened.authority_legacy_unattributed_fence().unwrap(),
+            Some(55),
+            "the legacy sentinel remains durable across restart"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn write_legacy_exposure_for_test(store: &FedStore, peer: PublicKey, exposure_json: &str) {
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO fed_exposure
+                        (peer_pubkey_hex, org_grant_exposure, exposure_provenance,
+                         exposure_generation, authority_generation)
+                     VALUES (?1, ?2, 'org_grant', 0, 0)",
+                    rusqlite::params![peer.to_hex(), exposure_json],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn exposure_preflight_rejects_invalid_entry_shape_with_a_clean_control() {
+        let (control_dir, control_store) = authority_store("authority-legacy-exposure-control");
+        let control_peer = legacy_test_peer();
+        control_store
+            .roster_commit(control_peer, migratable_legacy_org_grant())
+            .unwrap();
+        write_legacy_exposure_for_test(
+            &control_store,
+            control_peer,
+            r#"[{"module":"inventory","tool":"read"}]"#,
+        );
+        assert!(
+            control_store
+                .migrate_legacy_authority(None, 1)
+                .unwrap()
+                .migrated,
+            "a complete non-duplicate exposure entry must pass preflight"
+        );
+        drop(control_store);
+        std::fs::remove_dir_all(control_dir).ok();
+
+        let (dir, store) = authority_store("authority-legacy-exposure-shape");
+        let peer = legacy_test_peer();
+        store
+            .roster_commit(peer, migratable_legacy_org_grant())
+            .unwrap();
+        write_legacy_exposure_for_test(&store, peer, r#"[{"module":"bad module","tool":"read"}]"#);
+        assert!(
+            store.migrate_legacy_authority(None, 1).is_err(),
+            "an entry whose identifier parser rejects must block migration"
+        );
+        assert_eq!(
+            store.authority_account_standing("org", "account").unwrap(),
+            None
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn exposure_preflight_rejects_duplicates_with_a_clean_control() {
+        let (control_dir, control_store) = authority_store("authority-legacy-duplicate-control");
+        let control_peer = legacy_test_peer();
+        control_store
+            .roster_commit(control_peer, migratable_legacy_org_grant())
+            .unwrap();
+        write_legacy_exposure_for_test(&control_store, control_peer, "[]");
+        assert!(
+            control_store
+                .migrate_legacy_authority(None, 1)
+                .unwrap()
+                .migrated,
+            "an empty, clean exposure set must pass preflight"
+        );
+        drop(control_store);
+        std::fs::remove_dir_all(control_dir).ok();
+
+        let (dir, store) = authority_store("authority-legacy-exposure-duplicate");
+        let peer = legacy_test_peer();
+        store
+            .roster_commit(peer, migratable_legacy_org_grant())
+            .unwrap();
+        write_legacy_exposure_for_test(
+            &store,
+            peer,
+            r#"[{"module":"inventory","tool":"read"},{"module":"inventory","tool":"read"}]"#,
+        );
+        assert!(
+            store.migrate_legacy_authority(None, 1).is_err(),
+            "duplicate exposure entries must block rather than being deduplicated"
+        );
+        assert_eq!(
+            store.authority_account_standing("org", "account").unwrap(),
+            None
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn exposure_preflight_rejects_over_limit_entries_with_a_clean_control() {
+        let (control_dir, control_store) =
+            authority_store("authority-legacy-exposure-limit-control");
+        let control_peer = legacy_test_peer();
+        control_store
+            .roster_commit(control_peer, migratable_legacy_org_grant())
+            .unwrap();
+        write_legacy_exposure_for_test(&control_store, control_peer, "[]");
+        assert!(
+            control_store
+                .migrate_legacy_authority(None, 1)
+                .unwrap()
+                .migrated
+        );
+        drop(control_store);
+        std::fs::remove_dir_all(control_dir).ok();
+
+        let (dir, store) = authority_store("authority-legacy-exposure-limit");
+        let peer = legacy_test_peer();
+        store
+            .roster_commit(peer, migratable_legacy_org_grant())
+            .unwrap();
+        let entries = (0..257)
+            .map(
+                |index| serde_json::json!({"module": "inventory", "tool": format!("read-{index}")}),
+            )
+            .collect::<Vec<_>>();
+        write_legacy_exposure_for_test(&store, peer, &serde_json::to_string(&entries).unwrap());
+        assert!(
+            store.migrate_legacy_authority(None, 1).is_err(),
+            "an over-limit set must block even though every individual entry is shaped correctly"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn migration_reconstruction_checks_only_policy_bearing_rows() {
+        let (dir, store) = authority_store("authority-migration-reconstruction");
+        store
+            .authority_fence_account(&AuthorityAccountFence {
+                org: "fence-org".to_string(),
+                account: "fence-account".to_string(),
+                membership_epoch: 1,
+                authority_version: 1,
+                severity: AuthoritySeverity::Suspended,
+                provenance: None,
+                fenced_at_ms: 100,
+                retain_until_ms: Some(520),
+            })
+            .unwrap();
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "policy-org",
+                "policy-account",
+                1,
+                1,
+                0,
+                authority_policy("operator"),
+            ))
+            .unwrap();
+        with_write_transaction(&store, verify_authority_migration_reconstruction_tx).unwrap();
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE account_standing SET payload_hash = zeroblob(32)
+                     WHERE org = 'policy-org' AND account = 'policy-account'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            with_write_transaction(&store, verify_authority_migration_reconstruction_tx).is_err(),
+            "a policy-bearing row must re-derive its durable payload hash"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn migration_reconstruction_rejects_exposure_hash_and_floor_mismatches() {
+        let (dir, store) = authority_store("authority-migration-reconstruction-corruption");
+        let standing = store
+            .authority_write_account_standing(&authority_member_write(
+                "policy-org",
+                "policy-account",
+                1,
+                1,
+                0,
+                authority_policy("operator"),
+            ))
+            .unwrap();
+        with_write_transaction(&store, verify_authority_migration_reconstruction_tx).unwrap();
+        let exposure_id = standing.policy.unwrap().exposure_id;
+        let original_canonical_bytes = store
+            .authority_exposure_set(exposure_id)
+            .unwrap()
+            .unwrap()
+            .canonical_bytes;
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE exposure_set SET payload = x'' WHERE id = ?1",
+                    [exposure_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            with_write_transaction(&store, verify_authority_migration_reconstruction_tx).is_err(),
+            "a policy exposure hash must cover its canonical bytes"
+        );
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE exposure_set SET payload = ?2 WHERE id = ?1",
+                    rusqlite::params![exposure_id, original_canonical_bytes],
+                )?;
+                conn.execute(
+                    "UPDATE org_authority_floor SET max_floor = 0 WHERE org = 'policy-org'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            with_write_transaction(&store, verify_authority_migration_reconstruction_tx).is_err(),
+            "the durable org floor must equal the recomputed account maximum"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 }
