@@ -92,10 +92,22 @@ fn the_producer_boundary_set_is_accepted_whole() {
 
 /// One entry past the boundary is refused WHOLE.
 ///
-/// The assertion names the digest stage specifically. An implementation that
-/// truncated to 256 and continued would also stop short of applying 257, and
-/// would be far worse than an outright refusal: the caller would hold a
-/// silently narrowed authority set it believed was complete.
+/// The assertion is that the refusal is on CARDINALITY and names the observed
+/// count -- not that a particular stage produced it. Both stages bound it and
+/// they are MUTUALLY SHADOWING here: the parser refuses first, and the digest
+/// would refuse anything reaching canonical bytes by another route. Either
+/// alone satisfies this vector, so this test fences neither individually; both
+/// are kept because they guard different entry points, and the A2 claim path
+/// reaches only the parser.
+///
+/// The parser bound was ADDED after this test first passed against the digest
+/// alone. That is why the stage is deliberately not pinned: pinning it would
+/// have made a defence-in-depth improvement look like a regression.
+///
+/// An implementation that truncated to 256 and continued would also stop short
+/// of applying 257, and would be far worse than an outright refusal -- the
+/// caller would hold a silently narrowed authority set it believed was
+/// complete.
 #[test]
 fn one_entry_past_the_boundary_is_refused_whole_not_truncated() {
     let (bytes, reason, declared) = case("oversized_257");
@@ -106,7 +118,8 @@ fn one_entry_past_the_boundary_is_refused_whole_not_truncated() {
     );
 
     match preflight(&bytes) {
-        Preflight::RefusedByDigest(DigestError::TooManyExposureEntries { actual }) => {
+        Preflight::RefusedByParser(FederationExposureError::TooManyEntries { actual })
+        | Preflight::RefusedByDigest(DigestError::TooManyExposureEntries { actual }) => {
             assert_eq!(actual, 257, "the refusal must name the observed count");
         }
         other => panic!("257 entries must be refused on cardinality: {other:?}"),

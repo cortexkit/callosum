@@ -2035,3 +2035,56 @@ fn producer_signed_epoch_push_parses_with_a_numeric_new_epoch() {
         expected["reason"].as_str().unwrap()
     );
 }
+
+/// The A2 claim path refuses an over-limit exposure set WHOLE.
+///
+/// THIS WAS A REAL HOLE, not a hypothetical. `parse_a2_member_exposure_claims`
+/// parses and never digests, and the cardinality bound originally lived ONLY in
+/// `digest_exposure_set` -- so a signed 257-entry claim was accepted whole with
+/// every entry applied. Verified by probe before the bound moved into the
+/// parser, then re-verified refused afterwards.
+///
+/// It was unreachable at the time because the A2 delivery path has no
+/// production caller, which is exactly why it was worth closing then: the fix
+/// costs nothing while nothing can reach it, and wiring the carrier later would
+/// have opened it silently.
+///
+/// The assertion is on refusal WHOLE. A truncating parser also stops short of
+/// applying 257 entries, so "did not apply everything" cannot separate the two
+/// -- and truncation is the worse outcome, because the caller holds a silently
+/// narrowed authority set it believes is complete.
+#[test]
+fn the_a2_claim_path_refuses_an_over_limit_exposure_set_whole() {
+    let entry = |i: usize| serde_json::json!({ "module": "fixture-module", "tool": format!("tool_{i:03}") });
+
+    // POSITIVE CONTROL FIRST: the boundary set is accepted with every entry
+    // intact. Without this the refusal below is satisfied by a parser that
+    // refuses every claim, which is a total inability to accept org exposure
+    // rather than a working bound.
+    let at_bound: Vec<_> = (0..256).map(entry).collect();
+    let accepted = fed_core::profile::parse_a2_member_exposure_claims(
+        &serde_json::json!({ "federation_exposure": at_bound }),
+        true,
+    )
+    .expect("the 256-entry boundary must be accepted");
+    assert_eq!(
+        accepted.federation_exposure.as_ref().map(Vec::len),
+        Some(256),
+        "every boundary entry must survive, not a truncated prefix"
+    );
+
+    // One past the bound, delivered through the A2 entry point specifically.
+    let over_bound: Vec<_> = (0..257).map(entry).collect();
+    let error = fed_core::profile::parse_a2_member_exposure_claims(
+        &serde_json::json!({ "federation_exposure": over_bound }),
+        true,
+    )
+    .expect_err("257 entries must be refused on the A2 path, not only in the digest");
+    assert!(
+        matches!(
+            error,
+            fed_core::profile::FederationExposureError::TooManyEntries { actual: 257 }
+        ),
+        "must refuse on cardinality and name the observed count: {error:?}"
+    );
+}

@@ -5,6 +5,7 @@ use std::{collections::HashSet, error::Error, fmt, path::PathBuf};
 
 use serde::Deserialize;
 
+use crate::authority_digest::MAX_EXPOSURE_ENTRIES;
 use crate::identity::PublicKey;
 
 /// Bounds from fed-wire §6/§8: hello-advertised limits and the deadline knob.
@@ -444,6 +445,28 @@ pub fn parse_a2_member_exposure_claims(
 fn parse_federation_exposure_entries(
     raw: Vec<RawFederationEntry>,
 ) -> Result<FederationExposure, FederationExposureError> {
+    // CARDINALITY IS CHECKED HERE, BEFORE THE PER-ENTRY LOOP, and it is checked
+    // here IN ADDITION to `digest_exposure_set` rather than instead of it.
+    //
+    // The two are MUTUALLY SHADOWING for any claim that reaches both, but they
+    // do NOT cover the same entry points, which is why both are required. The
+    // A2 claim path (`parse_a2_member_exposure_claims`) parses and never
+    // digests, so without this check a signed 257-entry claim was accepted
+    // whole -- verified by probe before this was added, not assumed. The
+    // migration preflight runs parser THEN digest, so it was covered either
+    // way.
+    //
+    // REFUSE WHOLE, NEVER TRUNCATE. A truncating parser also stops short of
+    // applying the extra entries, so no local observation distinguishes it from
+    // a refusal -- the difference only appears later, in a caller holding a
+    // silently narrowed authority set it believes is complete. That is strictly
+    // worse than a refusal and is the failure the bound exists to prevent.
+    //
+    // Checked before the loop so an oversized array cannot drive per-entry
+    // validation work.
+    if raw.len() > MAX_EXPOSURE_ENTRIES {
+        return Err(FederationExposureError::TooManyEntries { actual: raw.len() });
+    }
     let mut out = Vec::with_capacity(raw.len());
     for entry in raw {
         match (entry.tool, entry.operation) {
@@ -569,12 +592,23 @@ pub enum FederationExposureError {
         axis: &'static str,
         name: String,
     },
+    /// The claim carries more entries than the authority bound permits.
+    ///
+    /// Carries the observed count so the refusal names what it saw rather than
+    /// only that a bound exists.
+    TooManyEntries {
+        actual: usize,
+    },
 }
 
 impl fmt::Display for FederationExposureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parse(e) => write!(f, "federation_exposure parse: {e}"),
+            Self::TooManyEntries { actual } => write!(
+                f,
+                "federation_exposure has {actual} entries, exceeding {MAX_EXPOSURE_ENTRIES}"
+            ),
             Self::EntryHasBothFields {
                 module,
                 tool,
