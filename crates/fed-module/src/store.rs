@@ -52,6 +52,18 @@ const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
 const AUTHORITY_RETENTION_SKEW_MS: u64 = 120_000;
 const AUTHORITY_RETAIN_MS: u64 = ASSERTION_TTL_MS + AUTHORITY_RETENTION_SKEW_MS;
+/// Maximum total on-disk bytes allowed for the authority tables and their indexes.
+pub const MAX_AUTHORITY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_AUTHORITY_ROWS: i64 = 100_000;
+const AUTHORITY_TABLES: &[&str] = &[
+    "account_standing",
+    "exposure_set",
+    "device_binding",
+    "local_org_authority",
+    "org_authority_floor",
+    "org_authority_regression",
+    "legacy_unattributed_fence",
+];
 
 const RDV_TOMBSTONE_RECONCILIATION_QUERY: &str = "SELECT EXISTS(
                 SELECT 1 FROM rdv_tombstones
@@ -901,6 +913,14 @@ pub struct AuthorityExposureSet {
     pub content_hash: Digest,
     pub entry_count: u32,
     pub canonical_bytes: Vec<u8>,
+}
+
+/// The rows reclaimed by one serialized authority retention sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AuthorityRetentionResult {
+    pub account_standings_reclaimed: u64,
+    pub device_bindings_reclaimed: u64,
+    pub exposure_sets_collected: u64,
 }
 
 /// The policy tuple projected from an account-standing row.
@@ -2044,6 +2064,8 @@ pub struct FedStore {
     roster_entries_reads: AtomicUsize,
     #[cfg(test)]
     roster_entry_reads: AtomicUsize,
+    #[cfg(test)]
+    authority_byte_limit: std::sync::atomic::AtomicU64,
 }
 
 /// In-memory face of a block-reserved counter.
@@ -2063,6 +2085,9 @@ impl FedStore {
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let store = open_sqlite(descriptor)?;
         store.migrate("fed", MIGRATIONS)?;
+        // F12-CLASS-BUDGET requires boot to fail closed when dbstat cannot
+        // measure authority storage; there is no unbounded fallback.
+        probe_authority_byte_budget(&store)?;
         backfill_rdv_tombstone_summaries(&store)?;
 
         let (incarnation, ledger_epoch) = store.with_conn(|conn| {
@@ -2158,6 +2183,8 @@ impl FedStore {
             roster_entries_reads: AtomicUsize::new(0),
             #[cfg(test)]
             roster_entry_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            authority_byte_limit: std::sync::atomic::AtomicU64::new(MAX_AUTHORITY_BYTES),
         })
     }
 
@@ -2205,6 +2232,20 @@ impl FedStore {
     ) -> Result<Option<AuthorityExposureSet>, StoreError> {
         self.store
             .with_conn(|conn| authority_exposure_set_by_hash_conn(conn, &content_hash))
+    }
+
+    /// Reclaims expired orphan authority rows and collects unreferenced exposure
+    /// sets in one serialized transaction.
+    pub fn authority_retention_sweep(
+        &self,
+        now_ms: u64,
+    ) -> Result<AuthorityRetentionResult, StoreError> {
+        with_authority_write_transaction(self, |tx| authority_retention_sweep_tx(tx, now_ms))
+    }
+
+    #[cfg(test)]
+    fn set_authority_byte_limit_for_test(&self, limit: u64) {
+        self.authority_byte_limit.store(limit, Ordering::SeqCst);
     }
 
     /// Returns one durable device-to-account binding.
@@ -2261,9 +2302,13 @@ impl FedStore {
             .as_ref()
             .map(prepare_authority_policy)
             .transpose()?;
-        with_write_transaction(self, |tx| {
+        with_authority_write_transaction(self, |tx| {
             let current = authority_account_standing_conn(tx, &write.org, &write.account)?;
             validate_authority_account_transition(current.as_ref(), write)?;
+            let previous_exposure_id = current
+                .as_ref()
+                .and_then(|row| row.policy.as_ref())
+                .map(|policy| policy.exposure_id);
             let policy = prepared_policy
                 .as_ref()
                 .map(|policy| ensure_authority_exposure_set_tx(tx, policy))
@@ -2302,6 +2347,9 @@ impl FedStore {
             write_authority_account_standing_tx(tx, &standing)?;
             authority_fault_after_account_write(self)?;
             advance_authority_org_floor_tx(tx, &standing.org, standing.authority_version_floor)?;
+            if previous_exposure_id != standing.policy.as_ref().map(|policy| policy.exposure_id) {
+                collect_unreferenced_exposure_sets_tx(tx)?;
+            }
             Ok(standing)
         })
     }
@@ -2313,7 +2361,7 @@ impl FedStore {
         fence: &AuthorityAccountFence,
     ) -> Result<AuthorityAccountStanding, StoreError> {
         validate_authority_fence(fence)?;
-        with_write_transaction(self, |tx| {
+        with_authority_write_transaction(self, |tx| {
             let current = authority_account_standing_conn(tx, &fence.org, &fence.account)?;
             let severity = current
                 .as_ref()
@@ -2389,7 +2437,7 @@ impl FedStore {
     ) -> Result<AuthorityVersionComparison, StoreError> {
         validate_authority_key(org, "org")?;
         validate_authority_key(account, "account")?;
-        with_write_transaction(self, |tx| {
+        with_authority_write_transaction(self, |tx| {
             let current = authority_account_standing_conn(tx, org, account)?;
             let comparison = compare_authority_version(current.as_ref(), observed);
             if comparison == AuthorityVersionComparison::AuthorityVersionConflict {
@@ -2415,7 +2463,7 @@ impl FedStore {
         binding: &AuthorityDeviceBinding,
     ) -> Result<AuthorityDeviceBinding, StoreError> {
         validate_authority_device_binding(binding)?;
-        with_write_transaction(self, |tx| {
+        with_authority_write_transaction(self, |tx| {
             let current =
                 authority_device_binding_conn(tx, &binding.peer_static, &binding.account)?;
             if let Some(current) = &current {
@@ -2457,7 +2505,7 @@ impl FedStore {
         write: &AuthorityLocalOrg,
     ) -> Result<AuthorityLocalOrg, StoreError> {
         validate_authority_local_org(write)?;
-        with_write_transaction(self, |tx| {
+        with_authority_write_transaction(self, |tx| {
             let current = authority_local_org_conn(tx, &write.org)?;
             if let Some(current) = &current {
                 if write.membership_epoch < current.membership_epoch {
@@ -2532,7 +2580,7 @@ impl FedStore {
         latch: &AuthorityRegressionLatch,
     ) -> Result<AuthorityRegressionLatch, StoreError> {
         validate_authority_regression_latch(latch)?;
-        with_write_transaction(self, |tx| {
+        with_authority_write_transaction(self, |tx| {
             if let Some(existing) = authority_regression_latch_conn(tx, &latch.org)? {
                 return Ok(existing);
             }
@@ -2558,7 +2606,7 @@ impl FedStore {
         &self,
         latched_at_ms: u64,
     ) -> Result<u64, StoreError> {
-        with_write_transaction(self, |tx| {
+        with_authority_write_transaction(self, |tx| {
             let existing = authority_legacy_unattributed_fence_conn(tx)?;
             if let Some(existing) = existing {
                 return Ok(existing);
@@ -2581,7 +2629,7 @@ impl FedStore {
         local_peer: Option<PublicKey>,
         migration_time_ms: u64,
     ) -> Result<LegacyAuthorityMigration, StoreError> {
-        with_write_transaction(self, |tx| {
+        with_authority_write_transaction(self, |tx| {
             if authority_migration_marker_exists(tx)? {
                 return Ok(LegacyAuthorityMigration::default());
             }
@@ -8150,6 +8198,265 @@ where
         transaction.commit()?;
         Ok(value)
     })
+}
+
+fn authority_capacity_error(message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName(format!("node_authority_capacity: {}", message.into()))
+}
+
+fn measure_authority_bytes_from_source(
+    conn: &rusqlite::Connection,
+    source: &str,
+) -> rusqlite::Result<u64> {
+    // The source is an internal relation name. Keeping it as a parameter makes
+    // the unavailable-measurement path testable without weakening the boot probe.
+    let query = format!(
+        "SELECT COALESCE(SUM(pgsize), 0) FROM {source}
+          WHERE name IN (
+              SELECT name FROM sqlite_master
+               WHERE tbl_name IN (
+                   'account_standing', 'exposure_set', 'device_binding',
+                   'local_org_authority', 'org_authority_floor',
+                   'org_authority_regression', 'legacy_unattributed_fence'
+               )
+          )"
+    );
+    let bytes: i64 = conn.query_row(&query, [], |row| row.get(0))?;
+    u64::try_from(bytes)
+        .map_err(|_| authority_corruption("authority dbstat byte count is negative"))
+}
+
+fn measure_authority_bytes(conn: &rusqlite::Connection) -> rusqlite::Result<u64> {
+    measure_authority_bytes_from_source(conn, "dbstat")
+}
+
+fn probe_authority_byte_budget_from_source(
+    conn: &rusqlite::Connection,
+    source: &str,
+    limit: u64,
+) -> rusqlite::Result<()> {
+    let bytes = measure_authority_bytes_from_source(conn, source)?;
+    if bytes > limit {
+        return Err(authority_capacity_error(format!(
+            "authority tables occupy {bytes} bytes at boot"
+        )));
+    }
+    Ok(())
+}
+
+fn probe_authority_byte_budget(store: &SqliteStore) -> Result<(), StoreError> {
+    store.with_conn(|conn| {
+        probe_authority_byte_budget_from_source(conn, "dbstat", MAX_AUTHORITY_BYTES)
+    })
+}
+
+#[cfg(test)]
+fn authority_byte_limit(store: &FedStore) -> u64 {
+    store.authority_byte_limit.load(Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn authority_byte_limit(_store: &FedStore) -> u64 {
+    MAX_AUTHORITY_BYTES
+}
+
+fn enforce_authority_bounds(
+    store: &FedStore,
+    tx: &rusqlite::Transaction<'_>,
+) -> rusqlite::Result<()> {
+    let bytes = measure_authority_bytes(tx)?;
+    let limit = authority_byte_limit(store);
+    if bytes > limit {
+        return Err(authority_capacity_error(format!(
+            "authority tables occupy {bytes} bytes, exceeding limit {limit}"
+        )));
+    }
+    for table in AUTHORITY_TABLES {
+        let count: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })?;
+        if count > MAX_AUTHORITY_ROWS {
+            return Err(authority_capacity_error(format!(
+                "authority table {table} has {count} rows, exceeding limit {MAX_AUTHORITY_ROWS}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn with_authority_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
+where
+    F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+{
+    store.store.with_conn(|conn| {
+        let transaction =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let value = f(&transaction)?;
+        // F12-CLASS-BUDGET checks the transaction's uncommitted authority pages
+        // before commit, so an over-limit candidate rolls back when it is dropped.
+        enforce_authority_bounds(store, &transaction)?;
+        transaction.commit()?;
+        #[cfg(test)]
+        store
+            .durable_transaction_commits
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(value)
+    })
+}
+
+fn collect_unreferenced_exposure_sets_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM exposure_set
+          WHERE NOT EXISTS (
+              SELECT 1 FROM account_standing
+               WHERE account_standing.exposure_id = exposure_set.id
+          )",
+        [],
+    )?;
+    Ok(())
+}
+
+fn authority_retention_sweep_tx(
+    tx: &rusqlite::Transaction<'_>,
+    now_ms: u64,
+) -> rusqlite::Result<AuthorityRetentionResult> {
+    let account_candidates = {
+        let mut statement = tx.prepare(
+            "SELECT org, account, severity, last_verified_ms, fenced_at_ms,
+                    retain_until_ms
+               FROM account_standing
+              ORDER BY org, account",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                // F12-CLASS-RETENTION requires severity to determine disposition
+                // before the deadline is read; NULL is not a permanent marker.
+                let severity = AuthoritySeverity::from_sql(&row.get::<_, String>(2)?)?;
+                let last_verified_ms = row.get::<_, Option<i64>>(3)?;
+                let fenced_at_ms = row.get::<_, Option<i64>>(4)?;
+                let (anchor, retain_until_ms) = match severity {
+                    AuthoritySeverity::Member => {
+                        if last_verified_ms.is_none() || fenced_at_ms.is_some() {
+                            return Err(authority_corruption(
+                                "member authority row has invalid retention anchors",
+                            ));
+                        }
+                        (last_verified_ms, row.get::<_, Option<i64>>(5)?)
+                    }
+                    AuthoritySeverity::Suspended => {
+                        if last_verified_ms.is_some() || fenced_at_ms.is_none() {
+                            return Err(authority_corruption(
+                                "suspended authority row has invalid retention anchors",
+                            ));
+                        }
+                        (fenced_at_ms, row.get::<_, Option<i64>>(5)?)
+                    }
+                    AuthoritySeverity::Tombstoned | AuthoritySeverity::Dissolved => {
+                        let retain_until_ms = row.get::<_, Option<i64>>(5)?;
+                        if last_verified_ms.is_some()
+                            || fenced_at_ms.is_none()
+                            || retain_until_ms.is_some()
+                        {
+                            return Err(authority_corruption(
+                                "permanent authority row has invalid retention anchors",
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                };
+                let anchor = anchor.ok_or_else(|| {
+                    authority_corruption("reclaimable authority row is missing its anchor")
+                })?;
+                let retain_until_ms = retain_until_ms.ok_or_else(|| {
+                    authority_corruption(
+                        "reclaimable authority row is missing its retention deadline",
+                    )
+                })?;
+                if retain_until_ms < anchor {
+                    return Err(authority_corruption(
+                        "authority retention deadline precedes its anchor",
+                    ));
+                }
+                let anchor = nonnegative_i64(anchor, "authority retention anchor")?;
+                let retain_until_ms =
+                    nonnegative_i64(retain_until_ms, "authority retention deadline")?;
+                if now_ms < anchor as u64 || now_ms < retain_until_ms as u64 {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    severity,
+                )))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().flatten().collect::<Vec<_>>()
+    };
+
+    let device_candidates = {
+        let mut statement = tx.prepare(
+            "SELECT peer_static, account, last_seen_ms, retain_until_ms
+               FROM device_binding
+              ORDER BY peer_static, account",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                let last_seen_ms = nonnegative_i64(row.get(2)?, "device_binding.last_seen_ms")?;
+                let retain_until_ms =
+                    nonnegative_i64(row.get(3)?, "device_binding.retain_until_ms")?;
+                if retain_until_ms < last_seen_ms {
+                    return Err(authority_corruption(
+                        "device binding retention deadline precedes last_seen",
+                    ));
+                }
+                // A clock rollback retains the row when now precedes last_seen.
+                if now_ms < last_seen_ms as u64 || now_ms < retain_until_ms as u64 {
+                    return Ok(None);
+                }
+                Ok(Some((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().flatten().collect::<Vec<_>>()
+    };
+
+    let mut result = AuthorityRetentionResult::default();
+    for (peer_static, account) in device_candidates {
+        result.device_bindings_reclaimed += u64::try_from(tx.execute(
+            "DELETE FROM device_binding WHERE peer_static = ?1 AND account = ?2",
+            rusqlite::params![peer_static, account],
+        )?)
+        .map_err(|_| authority_corruption("device retention count overflow"))?;
+    }
+
+    for (org, account, severity) in account_candidates {
+        // The v26 schema has no durable session-reference relation, so this
+        // predicate evaluates the stored device bindings only.
+        let has_device: bool = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM device_binding WHERE account = ?1
+             )",
+            [&account],
+            |row| row.get(0),
+        )?;
+        if has_device {
+            continue;
+        }
+        result.account_standings_reclaimed += u64::try_from(tx.execute(
+            "DELETE FROM account_standing
+              WHERE org = ?1 AND account = ?2 AND severity = ?3",
+            rusqlite::params![org, account, severity.as_sql()],
+        )?)
+        .map_err(|_| authority_corruption("account retention count overflow"))?;
+    }
+    result.exposure_sets_collected = u64::try_from({
+        let before: i64 =
+            tx.query_row("SELECT COUNT(*) FROM exposure_set", [], |row| row.get(0))?;
+        collect_unreferenced_exposure_sets_tx(tx)?;
+        let after: i64 = tx.query_row("SELECT COUNT(*) FROM exposure_set", [], |row| row.get(0))?;
+        before.saturating_sub(after)
+    })
+    .map_err(|_| authority_corruption("exposure collection count overflow"))?;
+    Ok(result)
 }
 
 fn with_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
@@ -15758,6 +16065,19 @@ mod tests {
         }
     }
 
+    fn authority_policy_with_tool(role: &str, module: &str, tool: &str) -> AuthorityPolicyInput {
+        AuthorityPolicyInput {
+            role: role.to_string(),
+            ceiling_tier: 3,
+            ceiling_credential: AuthorityCeiling::Allowed,
+            ceiling_financial: AuthorityCeiling::Ask,
+            exposure: vec![ExposeEntry::Tool {
+                module: module.to_string(),
+                tool: tool.to_string(),
+            }],
+        }
+    }
+
     fn authority_member_write(
         org: &str,
         account: &str,
@@ -17441,6 +17761,366 @@ mod tests {
         assert_eq!(member.last_verified_ms, Some(100));
         assert_eq!(member.fenced_at_ms, None);
         assert_eq!(member.retain_until_ms, Some(520));
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// F12-CLASS-RETENTION: positive controls prove each reclaimable class is
+    /// swept; negative controls prove each permanent class remains.
+    #[test]
+    fn authority_retention_sweep_covers_every_class() {
+        let (dir, store) = authority_store("authority-retention-sweep-classes");
+        let member = store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "member",
+                1,
+                1,
+                1,
+                authority_policy("member"),
+            ))
+            .unwrap();
+        let member_exposure_id = member.policy.as_ref().unwrap().exposure_id;
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "live-account",
+                1,
+                2,
+                1,
+                authority_policy_with_tool("live", "inventory", "list"),
+            ))
+            .unwrap();
+        store
+            .authority_fence_account(&AuthorityAccountFence {
+                org: "org".to_string(),
+                account: "suspended".to_string(),
+                membership_epoch: 1,
+                authority_version: 1,
+                severity: AuthoritySeverity::Suspended,
+                provenance: None,
+                fenced_at_ms: 100,
+                retain_until_ms: Some(200),
+            })
+            .unwrap();
+        for (account, severity) in [
+            ("tombstoned", AuthoritySeverity::Tombstoned),
+            ("dissolved", AuthoritySeverity::Dissolved),
+        ] {
+            store
+                .authority_fence_account(&AuthorityAccountFence {
+                    org: "org".to_string(),
+                    account: account.to_string(),
+                    membership_epoch: 1,
+                    authority_version: 1,
+                    severity,
+                    provenance: None,
+                    fenced_at_ms: 100,
+                    retain_until_ms: None,
+                })
+                .unwrap();
+        }
+        store
+            .authority_write_device_binding(&AuthorityDeviceBinding {
+                peer_static: "expired-device".to_string(),
+                account: "member".to_string(),
+                device_epoch: 1,
+                generation: 1,
+                last_seen_ms: 100,
+                retain_until_ms: 200,
+            })
+            .unwrap();
+        store
+            .authority_write_device_binding(&AuthorityDeviceBinding {
+                peer_static: "live-device".to_string(),
+                account: "live-account".to_string(),
+                device_epoch: 1,
+                generation: 1,
+                last_seen_ms: 100,
+                retain_until_ms: 2_000,
+            })
+            .unwrap();
+        store
+            .authority_write_local_org(&AuthorityLocalOrg {
+                org: "local-org".to_string(),
+                membership_epoch: 1,
+                authority_version: 1,
+                authority_version_floor: 1,
+                severity: AuthoritySeverity::Member,
+                generation: 1,
+                fenced_at_ms: None,
+            })
+            .unwrap();
+        store
+            .authority_latch_regression(&AuthorityRegressionLatch {
+                org: "latched-org".to_string(),
+                observed_version: 1,
+                required_floor: 2,
+                latched_at_ms: 100,
+            })
+            .unwrap();
+        store
+            .authority_record_legacy_unattributed_fence(100)
+            .unwrap();
+
+        let commits_before_sweep = store.durable_transaction_commit_count();
+        let result = store.authority_retention_sweep(1_000).unwrap();
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            commits_before_sweep + 1,
+            "retention and exposure collection must commit once"
+        );
+        assert_eq!(result.account_standings_reclaimed, 2);
+        assert_eq!(result.device_bindings_reclaimed, 1);
+        assert_eq!(result.exposure_sets_collected, 1);
+        assert!(store
+            .authority_account_standing("org", "member")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .authority_account_standing("org", "suspended")
+            .unwrap()
+            .is_none());
+        for account in ["tombstoned", "dissolved"] {
+            assert!(store
+                .authority_account_standing("org", account)
+                .unwrap()
+                .is_some());
+        }
+        assert!(store
+            .authority_device_binding("expired-device", "member")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .authority_device_binding("live-device", "live-account")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .authority_account_standing("org", "live-account")
+            .unwrap()
+            .is_some());
+        assert!(store.authority_local_org("local-org").unwrap().is_some());
+        assert!(store
+            .authority_regression_latch("latched-org")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .authority_legacy_unattributed_fence()
+            .unwrap()
+            .is_some());
+        assert!(store
+            .authority_exposure_set(member_exposure_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(store.authority_org_floor("org").unwrap(), Some(2));
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authority_retention_sweep_retains_on_clock_rollback() {
+        let (dir, store) = authority_store("authority-retention-clock-rollback");
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "member",
+                1,
+                1,
+                1,
+                authority_policy("member"),
+            ))
+            .unwrap();
+        store
+            .authority_fence_account(&AuthorityAccountFence {
+                org: "org".to_string(),
+                account: "suspended".to_string(),
+                membership_epoch: 1,
+                authority_version: 1,
+                severity: AuthoritySeverity::Suspended,
+                provenance: None,
+                fenced_at_ms: 100,
+                retain_until_ms: Some(520),
+            })
+            .unwrap();
+        store
+            .authority_write_device_binding(&AuthorityDeviceBinding {
+                peer_static: "rollback-device".to_string(),
+                account: "rollback".to_string(),
+                device_epoch: 1,
+                generation: 1,
+                last_seen_ms: 100,
+                retain_until_ms: 520,
+            })
+            .unwrap();
+        let result = store.authority_retention_sweep(99).unwrap();
+        assert_eq!(result, AuthorityRetentionResult::default());
+        let before_horizon = store.authority_retention_sweep(300).unwrap();
+        assert_eq!(before_horizon, AuthorityRetentionResult::default());
+        assert!(store
+            .authority_account_standing("org", "member")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .authority_account_standing("org", "suspended")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .authority_device_binding("rollback-device", "rollback")
+            .unwrap()
+            .is_some());
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The deadline is a consistency field, not the permanent-row marker.
+    #[test]
+    fn retention_disposition_reads_severity_not_null() {
+        let (dir, store) = authority_store("authority-retention-corruption");
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("PRAGMA ignore_check_constraints = ON", [])?;
+                insert_account_standing(
+                    conn,
+                    "bad-suspended",
+                    "suspended",
+                    None,
+                    None,
+                    Some(100),
+                    None,
+                )?;
+                insert_account_standing(
+                    conn,
+                    "bad-terminal",
+                    "tombstoned",
+                    None,
+                    None,
+                    Some(100),
+                    Some(200),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.authority_retention_sweep(1_000).is_err());
+        let rows: i64 = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM account_standing", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            rows, 2,
+            "corrupt rows must be retained after a failed sweep"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// F12-GC-SAFE: a referenced set remains protected by the foreign key, while
+    /// dropping its last reference collects it in that same write transaction.
+    #[test]
+    fn exposure_set_gc_never_drops_a_referenced_set() {
+        let (dir, store) = authority_store("authority-exposure-gc");
+        let first = store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "account",
+                1,
+                1,
+                1,
+                authority_policy_with_tool("one", "inventory", "read"),
+            ))
+            .unwrap();
+        let first_id = first.policy.as_ref().unwrap().exposure_id;
+        let commits_before = store.durable_transaction_commit_count();
+        let second = store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "account",
+                1,
+                2,
+                2,
+                authority_policy_with_tool("two", "inventory", "write"),
+            ))
+            .unwrap();
+        let second_id = second.policy.as_ref().unwrap().exposure_id;
+        assert_ne!(first_id, second_id);
+        assert_eq!(
+            store.durable_transaction_commit_count(),
+            commits_before + 1,
+            "replacing the last reference and collecting it must commit once"
+        );
+        assert!(store.authority_exposure_set(first_id).unwrap().is_none());
+        assert!(store.authority_exposure_set(second_id).unwrap().is_some());
+        let delete_referenced = store
+            .store
+            .with_conn(|conn| conn.execute("DELETE FROM exposure_set WHERE id = ?1", [second_id]));
+        assert!(
+            delete_referenced.is_err(),
+            "ON DELETE RESTRICT must protect references"
+        );
+        assert!(store.authority_exposure_set(second_id).unwrap().is_some());
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authority_byte_budget_rolls_back_over_limit() {
+        let (dir, store) = authority_store("authority-byte-budget");
+        let current_bytes = store.store.with_conn(measure_authority_bytes).unwrap();
+        store.set_authority_byte_limit_for_test(current_bytes + 1);
+        let exposure = (0..256)
+            .map(|index| ExposeEntry::Tool {
+                module: format!("module-{index}-{}", "x".repeat(512)),
+                tool: format!("tool-{index}-{}", "y".repeat(512)),
+            })
+            .collect();
+        let mut write = authority_member_write(
+            "org",
+            "over-budget",
+            1,
+            1,
+            1,
+            AuthorityPolicyInput {
+                role: "over-budget".to_string(),
+                ceiling_tier: 3,
+                ceiling_credential: AuthorityCeiling::Allowed,
+                ceiling_financial: AuthorityCeiling::Ask,
+                exposure,
+            },
+        );
+        write.retain_until_ms = Some(520);
+        assert!(store.authority_write_account_standing(&write).is_err());
+        assert!(store
+            .authority_account_standing("org", "over-budget")
+            .unwrap()
+            .is_none());
+        let exposure_sets: i64 = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM exposure_set", [], |row| row.get(0))
+            })
+            .unwrap();
+        assert_eq!(
+            exposure_sets, 0,
+            "the candidate exposure must roll back with the row"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn budget_measurement_unavailable_fails_closed() {
+        let (dir, store) = authority_store("authority-budget-probe");
+        let result = store.store.with_conn(|conn| {
+            probe_authority_byte_budget_from_source(conn, "dbstat_unavailable", MAX_AUTHORITY_BYTES)
+        });
+        assert!(
+            result.is_err(),
+            "an unavailable budget probe must not fall back"
+        );
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
