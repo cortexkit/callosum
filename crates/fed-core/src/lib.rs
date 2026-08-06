@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod authority_digest;
 pub mod catalog;
 pub mod frame;
 pub mod identity;

@@ -10,6 +10,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 snow = { workspace = true }
 sha2 = { workspace = true }
+blake3 = { workspace = true }
 uuid = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
@@ -25,3 +26,4 @@ futures-util = "0.3"
 unicode-normalization = "0.1"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
