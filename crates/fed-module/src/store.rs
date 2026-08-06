@@ -2605,6 +2605,13 @@ impl FedStore {
                         )));
                     }
                 };
+                // MUTUALLY SHADOWING: this range check and the v26 database CHECK on
+                // `device_binding.device_epoch` reject the same invalid legacy value
+                // through different paths. Each is individually removable only because
+                // the other still rejects it; removing both admits it. Keep this check
+                // for its auditable rollout-blocking reason, and keep the CHECK as the
+                // storage backstop for INSERTs that bypass classification. Do not delete
+                // either unless the other path is shown unreachable for this input.
                 if entry.device_epoch > MAX_SAFE_INT {
                     return Err(authority_corruption(format!(
                         "legacy authority migration blocked for {}: device_epoch exceeds MAX_SAFE_INT",
