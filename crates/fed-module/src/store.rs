@@ -15680,6 +15680,188 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Enforces invariant `F12-CLASS-FLOOR`, defined in
+    /// `docs/design/f12-authority-domains.md`.
+    #[test]
+    fn a_lower_account_floor_arriving_last_cannot_reduce_the_org_max() {
+        let (dir, store) = authority_store("authority-floor-monotone");
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "high",
+                1,
+                9,
+                0,
+                authority_policy("operator"),
+            ))
+            .unwrap();
+        assert_eq!(store.authority_org_floor("org").unwrap(), Some(9));
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "lower-arrives-last",
+                1,
+                5,
+                0,
+                authority_policy("auditor"),
+            ))
+            .unwrap();
+        assert_eq!(
+            store.authority_org_floor("org").unwrap(),
+            Some(9),
+            "a lower account floor must not clobber the org-wide receive watermark"
+        );
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "higher-control",
+                1,
+                11,
+                0,
+                authority_policy("reader"),
+            ))
+            .unwrap();
+        assert_eq!(
+            store.authority_org_floor("org").unwrap(),
+            Some(11),
+            "a genuinely higher account floor must still advance the org watermark"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Enforces invariant `F12-CLASS-FLOOR`, defined in
+    /// `docs/design/f12-authority-domains.md`.
+    #[test]
+    fn lower_per_axis_floor_writes_cannot_regress_receive_watermarks() {
+        let (dir, store) = authority_store("authority-per-axis-floor-monotone");
+        let policy = authority_policy("operator");
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "account-org",
+                "account",
+                1,
+                9,
+                0,
+                policy.clone(),
+            ))
+            .unwrap();
+        let mut lower_account =
+            authority_member_write("account-org", "account", 1, 9, 0, policy.clone());
+        lower_account.authority_version_floor = 3;
+        assert_eq!(
+            store
+                .authority_write_account_standing(&lower_account)
+                .unwrap()
+                .authority_version_floor,
+            9
+        );
+        assert_eq!(
+            store
+                .authority_write_account_standing(&authority_member_write(
+                    "account-org",
+                    "account",
+                    1,
+                    10,
+                    0,
+                    policy,
+                ))
+                .unwrap()
+                .authority_version_floor,
+            10,
+            "a higher account floor remains accepted"
+        );
+
+        let local = AuthorityLocalOrg {
+            org: "local-org".to_string(),
+            membership_epoch: 1,
+            authority_version: 9,
+            authority_version_floor: 9,
+            severity: AuthoritySeverity::Member,
+            generation: 0,
+            fenced_at_ms: None,
+        };
+        store.authority_write_local_org(&local).unwrap();
+        let lower_local = AuthorityLocalOrg {
+            authority_version_floor: 3,
+            ..local.clone()
+        };
+        assert_eq!(
+            store
+                .authority_write_local_org(&lower_local)
+                .unwrap()
+                .authority_version_floor,
+            9
+        );
+        assert_eq!(
+            store
+                .authority_write_local_org(&AuthorityLocalOrg {
+                    authority_version: 10,
+                    authority_version_floor: 10,
+                    ..local
+                })
+                .unwrap()
+                .authority_version_floor,
+            10,
+            "a higher local floor remains accepted"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_lower_fence_cannot_regress_durable_authority_fields() {
+        let (dir, store) = authority_store("authority-fence-monotone");
+        let first = store
+            .authority_fence_account(&AuthorityAccountFence {
+                org: "org".to_string(),
+                account: "account".to_string(),
+                membership_epoch: 9,
+                authority_version: 9,
+                severity: AuthoritySeverity::Tombstoned,
+                provenance: Some("epoch-push".to_string()),
+                fenced_at_ms: 100,
+                retain_until_ms: None,
+            })
+            .unwrap();
+        assert_eq!(first.generation, 1);
+        let lower = store
+            .authority_fence_account(&AuthorityAccountFence {
+                org: "org".to_string(),
+                account: "account".to_string(),
+                membership_epoch: 4,
+                authority_version: 4,
+                severity: AuthoritySeverity::Suspended,
+                provenance: Some("epoch-push".to_string()),
+                fenced_at_ms: 200,
+                retain_until_ms: Some(620),
+            })
+            .unwrap();
+        assert_eq!(lower.membership_epoch, 9);
+        assert_eq!(lower.authority_version, 9);
+        assert_eq!(lower.authority_version_floor, 9);
+        assert_eq!(lower.severity, AuthoritySeverity::Tombstoned);
+        assert_eq!(lower.generation, 1);
+        let higher = store
+            .authority_fence_account(&AuthorityAccountFence {
+                org: "org".to_string(),
+                account: "account".to_string(),
+                membership_epoch: 10,
+                authority_version: 10,
+                severity: AuthoritySeverity::Dissolved,
+                provenance: Some("epoch-push".to_string()),
+                fenced_at_ms: 300,
+                retain_until_ms: None,
+            })
+            .unwrap();
+        assert_eq!(higher.membership_epoch, 10);
+        assert_eq!(higher.authority_version_floor, 10);
+        assert_eq!(higher.severity, AuthoritySeverity::Dissolved);
+        assert_eq!(higher.generation, 2);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn authority_crash_windows_leave_no_partial_authority_state() {
         let (dir, store) = authority_store("authority-crash-windows");
