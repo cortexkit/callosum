@@ -1487,34 +1487,158 @@ where
     send_client_message(ws, &update).await
 }
 
+const MAX_LAN_CANDIDATES: usize = 4;
+const TAILNET_ULA_PREFIX: [u8; 6] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceTable {
+    default_interface: String,
+    interfaces: Vec<InterfaceRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceRecord {
+    name: String,
+    addresses: Vec<IpAddr>,
+}
+
 fn local_candidate_advertisement(
     shared: &Shared,
 ) -> (u16, Vec<LanCandidate>, Vec<PublicCandidate>) {
-    let Some(addr) = shared.profile.listen_addr.as_deref() else {
+    candidate_advertisement_from_listen_addr(
+        shared.profile.listen_addr.as_deref(),
+        enumerate_interface_table,
+    )
+}
+
+fn candidate_advertisement_from_listen_addr<F>(
+    listen_addr: Option<&str>,
+    enumerate: F,
+) -> (u16, Vec<LanCandidate>, Vec<PublicCandidate>)
+where
+    F: FnOnce() -> Result<InterfaceTable, String>,
+{
+    let Some(addr) = listen_addr else {
         return (0, Vec::new(), Vec::new());
     };
     let Ok(socket) = addr.parse::<SocketAddr>() else {
         return (0, Vec::new(), Vec::new());
     };
+    if socket.port() == 0 {
+        // An ephemeral port cannot be dialled across a restart, so it has no
+        // stable endpoint to advertise.
+        return (0, Vec::new(), Vec::new());
+    }
+
+    if !socket.ip().is_unspecified() {
+        let (lan, public) = candidates_for_ip(socket.ip(), socket.port());
+        return (socket.port(), lan, public);
+    }
+
+    match enumerate() {
+        Ok(table) => candidates_from_interface_table(socket.port(), &table),
+        Err(error) => {
+            log::warn!("could not enumerate local interfaces for rendezvous candidates: {error}");
+            let (lan, public) = candidates_for_ip(socket.ip(), socket.port());
+            (socket.port(), lan, public)
+        }
+    }
+}
+
+fn enumerate_interface_table() -> Result<InterfaceTable, String> {
+    let default_interface = default_net::get_default_interface()
+        .map_err(|error| format!("default-route interface lookup failed: {error}"))?;
+    let interfaces = default_net::get_interfaces();
+
+    Ok(InterfaceTable {
+        default_interface: default_interface.name,
+        interfaces: interfaces
+            .into_iter()
+            .map(|interface| InterfaceRecord {
+                name: interface.name,
+                addresses: interface
+                    .ipv4
+                    .into_iter()
+                    .map(|network| IpAddr::V4(network.addr))
+                    .chain(
+                        interface
+                            .ipv6
+                            .into_iter()
+                            .map(|network| IpAddr::V6(network.addr)),
+                    )
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
+fn candidates_from_interface_table(
+    port: u16,
+    table: &InterfaceTable,
+) -> (u16, Vec<LanCandidate>, Vec<PublicCandidate>) {
+    let tailnet_interfaces: HashSet<&str> = table
+        .interfaces
+        .iter()
+        .filter(|interface| interface.addresses.iter().copied().any(is_tailnet_address))
+        .map(|interface| interface.name.as_str())
+        .collect();
+    let mut seen = HashSet::new();
     let mut lan = Vec::new();
     let mut public = Vec::new();
-    if is_lan_advertisable(socket.ip()) {
-        lan.push(LanCandidate {
-            addr: socket.to_string(),
-        });
+
+    for interface in &table.interfaces {
+        if interface.name != table.default_interface
+            && !tailnet_interfaces.contains(interface.name.as_str())
+        {
+            continue;
+        }
+        for &ip in &interface.addresses {
+            if !seen.insert(ip) {
+                continue;
+            }
+            let (mut address_lan, mut address_public) = candidates_for_ip(ip, port);
+            if lan.len() < MAX_LAN_CANDIDATES {
+                lan.append(&mut address_lan);
+            }
+            public.append(&mut address_public);
+        }
     }
-    if is_global_unicast(socket.ip()) {
-        public.push(PublicCandidate {
-            addr: socket.to_string(),
-        });
+
+    (port, lan, public)
+}
+
+fn candidates_for_ip(ip: IpAddr, port: u16) -> (Vec<LanCandidate>, Vec<PublicCandidate>) {
+    let addr = SocketAddr::new(ip, port).to_string();
+    let lan = if is_lan_advertisable(ip) && !is_ipv6_link_local(ip) {
+        vec![LanCandidate { addr: addr.clone() }]
+    } else {
+        Vec::new()
+    };
+    let public = if is_global_unicast(ip) {
+        vec![PublicCandidate { addr }]
+    } else {
+        Vec::new()
+    };
+    (lan, public)
+}
+
+fn is_tailnet_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(v6) => v6.octets()[..TAILNET_ULA_PREFIX.len()] == TAILNET_ULA_PREFIX,
     }
-    (socket.port(), lan, public)
+}
+
+fn is_ipv6_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
 }
 
 fn is_lan_advertisable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => !v4.is_unspecified() && (v4.is_private() || v4.is_link_local()),
-        IpAddr::V6(v6) => !v6.is_unspecified() && v6.is_unicast_link_local(),
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified() && (v6.is_unicast_link_local() || v6.is_unique_local())
+        }
     }
 }
 
@@ -4962,5 +5086,225 @@ mod tests {
         drop(runtime);
         drop(shared);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    fn fake_interface_table(
+        default_interface: &str,
+        entries: &[(&str, &[&str])],
+    ) -> InterfaceTable {
+        InterfaceTable {
+            default_interface: default_interface.to_string(),
+            interfaces: entries
+                .iter()
+                .map(|(name, addresses)| InterfaceRecord {
+                    name: (*name).to_string(),
+                    addresses: addresses
+                        .iter()
+                        .map(|address| address.parse().unwrap())
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn lan_addresses(candidates: &[LanCandidate]) -> Vec<&str> {
+        candidates
+            .iter()
+            .map(|candidate| candidate.addr.as_str())
+            .collect()
+    }
+
+    fn public_addresses(candidates: &[PublicCandidate]) -> Vec<&str> {
+        candidates
+            .iter()
+            .map(|candidate| candidate.addr.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn wildcard_advertises_only_default_route_private_address() {
+        let table = fake_interface_table(
+            "en0",
+            &[
+                ("en0", &["192.168.1.44", "fe80::1"]),
+                ("bridge100", &["192.168.139.3"]),
+                ("awdl0", &["fe80::2"]),
+            ],
+        );
+        let (port, lan, public) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+
+        assert_eq!(port, 7841);
+        assert_eq!(lan_addresses(&lan), ["192.168.1.44:7841"]);
+        assert!(public.is_empty());
+        assert!(!lan_addresses(&lan).contains(&"192.168.139.3:7841"));
+        assert!(!lan_addresses(&lan).contains(&"[fe80::1]:7841"));
+    }
+
+    #[test]
+    fn non_default_bridge_is_excluded_with_default_positive_control() {
+        let table = fake_interface_table(
+            "en0",
+            &[("en0", &["10.0.0.8"]), ("docker0", &["172.17.0.1"])],
+        );
+        let (_, lan, _) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+
+        assert_eq!(lan_addresses(&lan), ["10.0.0.8:7841"]);
+        assert!(!lan_addresses(&lan).contains(&"172.17.0.1:7841"));
+    }
+
+    #[test]
+    fn ipv6_link_local_is_excluded_even_when_lan_predicate_accepts_it() {
+        let link_local: IpAddr = "fe80::1".parse().unwrap();
+        assert!(is_lan_advertisable(link_local));
+        let table = fake_interface_table("en0", &[("en0", &["fe80::1"])]);
+
+        let (_, lan, public) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+
+        assert!(lan.is_empty());
+        assert!(public.is_empty());
+    }
+
+    #[test]
+    fn concrete_listen_addr_skips_enumeration() {
+        let enumerated = Cell::new(false);
+        let (port, lan, public) =
+            candidate_advertisement_from_listen_addr(Some("192.168.1.44:7841"), || {
+                enumerated.set(true);
+                Err("must not enumerate a concrete address".to_string())
+            });
+
+        assert_eq!(port, 7841);
+        assert_eq!(lan_addresses(&lan), ["192.168.1.44:7841"]);
+        assert!(public.is_empty());
+        assert!(!enumerated.get());
+    }
+
+    #[test]
+    fn enumeration_failure_falls_back_without_failing_the_session() {
+        let (_, lan, public) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+                Err("synthetic enumeration failure".to_string())
+            });
+
+        assert!(lan.is_empty());
+        assert!(public.is_empty());
+    }
+
+    #[test]
+    fn ephemeral_port_publishes_no_candidates() {
+        let table = fake_interface_table("en0", &[("en0", &["192.168.1.44", "2606:4700::1"])]);
+        let (port, lan, public) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:0"), || Ok(table));
+
+        assert_eq!(port, 0);
+        assert!(lan.is_empty());
+        assert!(public.is_empty());
+    }
+
+    #[test]
+    fn refresh_reenumerates_changed_interface_table() {
+        let first = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
+        let second = fake_interface_table("en0", &[("en0", &["192.168.1.45"])]);
+        let first_advertisement =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(first));
+        let second_advertisement =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(second));
+
+        assert_eq!(lan_addresses(&first_advertisement.1), ["192.168.1.44:7841"]);
+        assert_eq!(
+            lan_addresses(&second_advertisement.1),
+            ["192.168.1.45:7841"]
+        );
+        assert!(!lan_addresses(&second_advertisement.1).contains(&"192.168.1.44:7841"));
+    }
+
+    #[test]
+    fn tailnet_ula_is_lan_only_and_carrier_nat_needs_tailnet_interface() {
+        let table = fake_interface_table(
+            "en0",
+            &[
+                ("en0", &["192.168.1.44", "2606:4700::1", "100.80.1.2"]),
+                ("utun7", &["fd7a:115c:a1e0::1234", "100.64.42.73"]),
+                ("wan0", &["100.80.1.3"]),
+                ("other-v6", &["fd00::1"]),
+            ],
+        );
+        let (_, lan, public) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+
+        assert!(is_lan_advertisable("fd7a:115c:a1e0::1234".parse().unwrap()));
+        assert!(!is_global_unicast("fd7a:115c:a1e0::1234".parse().unwrap()));
+        assert_eq!(
+            lan_addresses(&lan),
+            ["192.168.1.44:7841", "[fd7a:115c:a1e0::1234]:7841",]
+        );
+        assert!(!lan_addresses(&lan).contains(&"100.80.1.2:7841"));
+        assert!(!lan_addresses(&lan).contains(&"100.64.42.73:7841"));
+        assert!(!lan_addresses(&lan).contains(&"100.80.1.3:7841"));
+        assert!(!lan_addresses(&lan).contains(&"[fd00::1]:7841"));
+        assert_eq!(public_addresses(&public), ["[2606:4700::1]:7841"]);
+        assert!(!public_addresses(&public).contains(&"[fd7a:115c:a1e0::1234]:7841"));
+        assert!(!public_addresses(&public).contains(&"100.64.42.73:7841"));
+        assert!(!public_addresses(&public).contains(&"[fd00::1]:7841"));
+    }
+
+    #[test]
+    fn carrier_nat_on_non_tailnet_interface_is_not_published() {
+        let table = fake_interface_table(
+            "en0",
+            &[("en0", &["192.168.1.44"]), ("wan0", &["100.80.1.3"])],
+        );
+        let (_, lan, public) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+
+        assert_eq!(lan_addresses(&lan), ["192.168.1.44:7841"]);
+        assert!(!lan_addresses(&lan).contains(&"100.80.1.3:7841"));
+        assert!(!public_addresses(&public).contains(&"100.80.1.3:7841"));
+    }
+
+    #[test]
+    fn duplicate_interface_addresses_are_published_once() {
+        let table = fake_interface_table(
+            "en0",
+            &[
+                ("en0", &["192.168.1.44"]),
+                ("utun7", &["fd7a:115c:a1e0::1234", "192.168.1.44"]),
+            ],
+        );
+        let (_, lan, _) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+
+        assert_eq!(
+            lan_addresses(&lan),
+            ["192.168.1.44:7841", "[fd7a:115c:a1e0::1234]:7841"]
+        );
+    }
+
+    #[test]
+    fn lan_candidates_are_capped_at_four() {
+        let table = fake_interface_table(
+            "en0",
+            &[(
+                "en0",
+                &["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"],
+            )],
+        );
+        let (_, lan, _) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+
+        assert_eq!(lan.len(), MAX_LAN_CANDIDATES);
+        assert_eq!(
+            lan_addresses(&lan),
+            [
+                "10.0.0.1:7841",
+                "10.0.0.2:7841",
+                "10.0.0.3:7841",
+                "10.0.0.4:7841",
+            ]
+        );
+        assert!(!lan_addresses(&lan).contains(&"10.0.0.5:7841"));
     }
 }
