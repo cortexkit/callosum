@@ -1,0 +1,2123 @@
+{
+  "comment": "Producer-derived exposure preflight vectors. Vendored VERBATIM from the account service so this repo tests what the producer actually emits rather than what it believes the producer emits. Do not hand-edit: regenerate from source. This family is PURE DATA -- no JWT, no signature, no time semantics, so consumers must NOT pin a clock for it.",
+  "source": {
+    "repo": "cortexkit-account",
+    "commit": "3282b4149f218f87beb12018b43e7a1f596111cc",
+    "path": "workers/account/test/fixtures/room2-contract-samples.json",
+    "family": "exposure_preflight",
+    "vendored_on": "2026-08-06"
+  },
+  "contract": "room2-ceilings-taxonomy-quorum.md @ d3cf7487 + Room2 v1.2 exposure validation amendment",
+  "cases": {
+    "valid_256": {
+      "exposure": [
+        {
+          "module": "fixture-module",
+          "tool": "tool_000"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_001"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_002"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_003"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_004"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_005"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_006"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_007"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_008"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_009"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_010"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_011"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_012"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_013"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_014"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_015"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_016"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_017"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_018"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_019"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_020"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_021"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_022"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_023"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_024"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_025"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_026"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_027"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_028"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_029"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_030"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_031"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_032"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_033"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_034"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_035"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_036"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_037"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_038"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_039"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_040"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_041"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_042"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_043"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_044"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_045"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_046"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_047"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_048"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_049"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_050"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_051"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_052"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_053"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_054"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_055"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_056"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_057"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_058"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_059"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_060"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_061"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_062"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_063"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_064"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_065"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_066"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_067"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_068"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_069"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_070"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_071"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_072"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_073"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_074"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_075"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_076"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_077"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_078"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_079"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_080"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_081"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_082"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_083"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_084"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_085"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_086"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_087"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_088"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_089"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_090"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_091"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_092"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_093"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_094"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_095"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_096"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_097"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_098"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_099"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_100"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_101"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_102"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_103"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_104"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_105"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_106"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_107"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_108"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_109"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_110"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_111"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_112"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_113"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_114"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_115"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_116"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_117"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_118"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_119"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_120"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_121"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_122"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_123"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_124"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_125"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_126"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_127"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_128"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_129"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_130"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_131"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_132"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_133"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_134"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_135"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_136"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_137"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_138"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_139"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_140"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_141"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_142"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_143"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_144"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_145"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_146"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_147"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_148"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_149"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_150"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_151"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_152"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_153"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_154"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_155"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_156"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_157"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_158"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_159"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_160"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_161"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_162"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_163"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_164"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_165"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_166"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_167"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_168"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_169"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_170"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_171"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_172"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_173"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_174"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_175"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_176"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_177"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_178"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_179"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_180"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_181"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_182"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_183"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_184"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_185"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_186"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_187"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_188"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_189"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_190"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_191"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_192"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_193"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_194"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_195"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_196"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_197"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_198"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_199"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_200"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_201"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_202"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_203"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_204"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_205"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_206"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_207"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_208"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_209"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_210"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_211"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_212"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_213"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_214"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_215"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_216"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_217"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_218"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_219"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_220"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_221"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_222"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_223"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_224"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_225"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_226"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_227"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_228"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_229"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_230"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_231"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_232"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_233"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_234"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_235"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_236"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_237"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_238"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_239"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_240"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_241"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_242"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_243"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_244"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_245"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_246"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_247"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_248"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_249"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_250"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_251"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_252"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_253"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_254"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_255"
+        }
+      ],
+      "expect": {
+        "outcome": "accept",
+        "count": 256
+      }
+    },
+    "oversized_257": {
+      "exposure": [
+        {
+          "module": "fixture-module",
+          "tool": "tool_000"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_001"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_002"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_003"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_004"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_005"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_006"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_007"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_008"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_009"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_010"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_011"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_012"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_013"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_014"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_015"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_016"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_017"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_018"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_019"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_020"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_021"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_022"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_023"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_024"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_025"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_026"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_027"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_028"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_029"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_030"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_031"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_032"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_033"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_034"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_035"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_036"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_037"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_038"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_039"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_040"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_041"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_042"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_043"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_044"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_045"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_046"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_047"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_048"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_049"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_050"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_051"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_052"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_053"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_054"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_055"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_056"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_057"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_058"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_059"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_060"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_061"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_062"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_063"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_064"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_065"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_066"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_067"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_068"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_069"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_070"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_071"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_072"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_073"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_074"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_075"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_076"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_077"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_078"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_079"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_080"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_081"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_082"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_083"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_084"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_085"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_086"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_087"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_088"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_089"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_090"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_091"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_092"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_093"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_094"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_095"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_096"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_097"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_098"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_099"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_100"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_101"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_102"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_103"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_104"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_105"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_106"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_107"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_108"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_109"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_110"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_111"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_112"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_113"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_114"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_115"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_116"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_117"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_118"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_119"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_120"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_121"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_122"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_123"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_124"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_125"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_126"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_127"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_128"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_129"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_130"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_131"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_132"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_133"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_134"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_135"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_136"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_137"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_138"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_139"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_140"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_141"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_142"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_143"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_144"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_145"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_146"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_147"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_148"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_149"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_150"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_151"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_152"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_153"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_154"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_155"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_156"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_157"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_158"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_159"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_160"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_161"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_162"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_163"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_164"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_165"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_166"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_167"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_168"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_169"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_170"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_171"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_172"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_173"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_174"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_175"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_176"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_177"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_178"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_179"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_180"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_181"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_182"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_183"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_184"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_185"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_186"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_187"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_188"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_189"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_190"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_191"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_192"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_193"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_194"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_195"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_196"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_197"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_198"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_199"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_200"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_201"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_202"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_203"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_204"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_205"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_206"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_207"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_208"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_209"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_210"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_211"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_212"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_213"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_214"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_215"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_216"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_217"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_218"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_219"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_220"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_221"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_222"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_223"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_224"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_225"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_226"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_227"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_228"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_229"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_230"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_231"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_232"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_233"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_234"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_235"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_236"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_237"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_238"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_239"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_240"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_241"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_242"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_243"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_244"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_245"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_246"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_247"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_248"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_249"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_250"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_251"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_252"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_253"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_254"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_255"
+        },
+        {
+          "module": "fixture-module",
+          "tool": "tool_256"
+        }
+      ],
+      "expect": {
+        "outcome": "block_rollout",
+        "reason": "exposure_too_many_entries",
+        "count": 257
+      }
+    },
+    "duplicate": {
+      "exposure": [
+        {
+          "module": "cortexkit-credentials",
+          "operation": "credential.get"
+        },
+        {
+          "module": "cortexkit-credentials",
+          "operation": "credential.get"
+        }
+      ],
+      "expect": {
+        "outcome": "block_rollout",
+        "reason": "duplicate_exposure"
+      }
+    },
+    "malformed_identifier": {
+      "exposure": [
+        {
+          "module": "fixture-module",
+          "tool": "bad.tool"
+        }
+      ],
+      "expect": {
+        "outcome": "block_rollout",
+        "reason": "bad_tool"
+      }
+    },
+    "malformed_shape": {
+      "exposure": [
+        {
+          "module": "fixture-module",
+          "tool": "tool_ok",
+          "operation": "op.ok"
+        }
+      ],
+      "expect": {
+        "outcome": "block_rollout",
+        "reason": "exactly_one_of_tool_or_operation"
+      }
+    }
+  }
+}
