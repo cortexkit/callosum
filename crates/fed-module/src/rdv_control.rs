@@ -1531,7 +1531,7 @@ where
     }
 
     if !socket.ip().is_unspecified() {
-        let (lan, public) = candidates_for_ip(socket.ip(), socket.port());
+        let (lan, public) = candidates_for_ip(socket.ip(), socket.port(), false);
         return (socket.port(), lan, public);
     }
 
@@ -1539,7 +1539,7 @@ where
         Ok(table) => candidates_from_interface_table(socket.port(), &table),
         Err(error) => {
             log::warn!("could not enumerate local interfaces for rendezvous candidates: {error}");
-            let (lan, public) = candidates_for_ip(socket.ip(), socket.port());
+            let (lan, public) = candidates_for_ip(socket.ip(), socket.port(), false);
             (socket.port(), lan, public)
         }
     }
@@ -1596,7 +1596,9 @@ fn candidates_from_interface_table(
             if !seen.insert(ip) {
                 continue;
             }
-            let (mut address_lan, mut address_public) = candidates_for_ip(ip, port);
+            let is_tailnet_interface = tailnet_interfaces.contains(interface.name.as_str());
+            let (mut address_lan, mut address_public) =
+                candidates_for_ip(ip, port, is_tailnet_interface);
             if lan.len() < MAX_LAN_CANDIDATES {
                 lan.append(&mut address_lan);
             }
@@ -1607,9 +1609,15 @@ fn candidates_from_interface_table(
     (port, lan, public)
 }
 
-fn candidates_for_ip(ip: IpAddr, port: u16) -> (Vec<LanCandidate>, Vec<PublicCandidate>) {
+fn candidates_for_ip(
+    ip: IpAddr,
+    port: u16,
+    is_tailnet_interface: bool,
+) -> (Vec<LanCandidate>, Vec<PublicCandidate>) {
     let addr = SocketAddr::new(ip, port).to_string();
-    let lan = if is_lan_advertisable(ip) && !is_ipv6_link_local(ip) {
+    let lan = if (is_lan_advertisable(ip) || (is_tailnet_interface && is_carrier_grade_nat(ip)))
+        && !is_ipv6_link_local(ip)
+    {
         vec![LanCandidate { addr: addr.clone() }]
     } else {
         Vec::new()
@@ -1620,6 +1628,13 @@ fn candidates_for_ip(ip: IpAddr, port: u16) -> (Vec<LanCandidate>, Vec<PublicCan
         Vec::new()
     };
     (lan, public)
+}
+
+fn is_carrier_grade_nat(ip: IpAddr) -> bool {
+    const CGNAT_NETWORK: u32 = (100 << 24) | (64 << 16);
+    const CGNAT_MASK: u32 = 0xffc0_0000;
+
+    matches!(ip, IpAddr::V4(v4) if u32::from(v4) & CGNAT_MASK == CGNAT_NETWORK)
 }
 
 fn is_tailnet_address(ip: IpAddr) -> bool {
@@ -5239,16 +5254,29 @@ mod tests {
         assert!(!is_global_unicast("fd7a:115c:a1e0::1234".parse().unwrap()));
         assert_eq!(
             lan_addresses(&lan),
-            ["192.168.1.44:7841", "[fd7a:115c:a1e0::1234]:7841",]
+            [
+                "192.168.1.44:7841",
+                "[fd7a:115c:a1e0::1234]:7841",
+                "100.64.42.73:7841",
+            ]
         );
         assert!(!lan_addresses(&lan).contains(&"100.80.1.2:7841"));
-        assert!(!lan_addresses(&lan).contains(&"100.64.42.73:7841"));
+        assert!(lan_addresses(&lan).contains(&"100.64.42.73:7841"));
         assert!(!lan_addresses(&lan).contains(&"100.80.1.3:7841"));
         assert!(!lan_addresses(&lan).contains(&"[fd00::1]:7841"));
         assert_eq!(public_addresses(&public), ["[2606:4700::1]:7841"]);
         assert!(!public_addresses(&public).contains(&"[fd7a:115c:a1e0::1234]:7841"));
         assert!(!public_addresses(&public).contains(&"100.64.42.73:7841"));
         assert!(!public_addresses(&public).contains(&"[fd00::1]:7841"));
+    }
+
+    #[test]
+    fn carrier_nat_range_is_exact() {
+        assert!(is_carrier_grade_nat("100.64.0.0".parse().unwrap()));
+        assert!(is_carrier_grade_nat("100.127.255.255".parse().unwrap()));
+        assert!(!is_carrier_grade_nat("100.63.255.255".parse().unwrap()));
+        assert!(!is_carrier_grade_nat("100.128.0.0".parse().unwrap()));
+        assert!(!is_carrier_grade_nat("192.168.1.1".parse().unwrap()));
     }
 
     #[test]
