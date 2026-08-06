@@ -1437,6 +1437,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         DispatchFrame::Terminal {
                             frame,
                             outcome_code,
+                            detail: None,
                         }
                     }
                     TerminalChoice::Cancelled => {
@@ -1447,6 +1448,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         DispatchFrame::Terminal {
                             frame,
                             outcome_code,
+                            detail: None,
                         }
                     }
                     TerminalChoice::Shutdown => {
@@ -1457,20 +1459,23 @@ impl<D: LocalDispatch> Forwarder<D> {
                         DispatchFrame::Terminal {
                             frame,
                             outcome_code,
+                            detail: None,
                         }
                     }
                     TerminalChoice::BoundExpired => {
                         unreachable!("non-ledgered calls do not watch the bound")
                     }
                 };
-                let (frame, outcome_code, should_settle) = match dispatch_frame {
+                let (frame, outcome_code, detail, should_settle) = match dispatch_frame {
                     DispatchFrame::Terminal {
                         frame,
                         outcome_code,
+                        detail,
                     } => {
                         let (frame, outcome_code) =
                             cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
-                        (frame, outcome_code, true)
+                        let detail = audit_module_error_detail(outcome_code, detail);
+                        (frame, outcome_code, detail, true)
                     }
                     DispatchFrame::Ambiguous => {
                         let (frame, outcome_code) = control_terminal(
@@ -1478,7 +1483,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             FED_DISPATCH_AMBIGUOUS,
                             "local dispatch outcome is unknown",
                         );
-                        (frame, outcome_code, false)
+                        (frame, outcome_code, None, false)
                     }
                 };
 
@@ -1505,6 +1510,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         decision: "allowed".to_string(),
                         outcome: None,
                         duration_ms: None,
+                        detail: None,
                     },
                     AuditEvent {
                         ts_unix_ms: now_unix_ms(),
@@ -1516,6 +1522,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         decision: "settled".to_string(),
                         outcome: Some(outcome_code.to_string()),
                         duration_ms: Some(started.elapsed().as_millis() as u64),
+                        detail,
                     },
                 ];
                 let audit_store = Arc::clone(&store);
@@ -1594,17 +1601,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                             outcome,
                             true,
                         );
-                        let (frame, outcome_code, should_settle) = match dispatch_frame {
+                        let (frame, outcome_code, detail, should_settle) = match dispatch_frame {
                             DispatchFrame::Terminal {
                                 frame,
                                 outcome_code,
+                                detail,
                             } => {
                                 let (frame, outcome_code) = cap_compliant_terminal(
                                     frame,
                                     outcome_code,
                                     peer_max_body_bytes,
                                 );
-                                (frame, outcome_code, true)
+                                let detail = audit_module_error_detail(outcome_code, detail);
+                                (frame, outcome_code, detail, true)
                             }
                             DispatchFrame::Ambiguous => {
                                 let (frame, outcome_code) = control_terminal(
@@ -1612,7 +1621,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                     FED_DISPATCH_AMBIGUOUS,
                                     "local dispatch outcome is unknown",
                                 );
-                                (frame, outcome_code, false)
+                                (frame, outcome_code, None, false)
                             }
                         };
                         let settled = settlement_state
@@ -1650,7 +1659,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 &settlement_effect,
                                 &settlement_module,
                                 &settlement_call_name,
-                                outcome_code,
+                                (outcome_code, detail.as_deref()),
                                 started.elapsed().as_millis() as u64,
                             );
                         }
@@ -1718,12 +1727,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                                 Some(DispatchFrame::Terminal {
                                     frame,
                                     outcome_code,
+                                    detail,
                                 }) => {
                                     let (frame, outcome_code) = cap_compliant_terminal(
                                         frame,
                                         outcome_code,
                                         peer_max_body_bytes,
                                     );
+                                    let detail = audit_module_error_detail(outcome_code, detail);
                                     if let Err(error) = admission.settle(
                                         &peer_fingerprint,
                                         &call_meta,
@@ -1743,7 +1754,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                             &effect,
                                             &module,
                                             &call_name,
-                                            outcome_code,
+                                            (outcome_code, detail.as_deref()),
                                             started.elapsed().as_millis() as u64,
                                         );
                                     }
@@ -1894,6 +1905,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             decision: decision.to_string(),
             outcome: outcome.map(str::to_string),
             duration_ms,
+            detail: None,
         };
         if let Err(e) = self.store.append_audit(&event) {
             // Audit failure must not take down the data plane, but it must
@@ -1915,8 +1927,32 @@ enum DispatchFrame {
     Terminal {
         frame: OutboundCallFrame,
         outcome_code: &'static str,
+        detail: Option<String>,
     },
     Ambiguous,
+}
+
+const AUDIT_DETAIL_MAX_BYTES: usize = 128;
+
+/// Extract only the bounded machine-readable code from a module ErrorBody.
+/// Malformed or unexpected module output is deliberately ignored because audit
+/// logging is observability and must never change the serving result.
+fn extract_module_error_code(body: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let code = value.get("code")?.as_str()?;
+    let mut end = code.len().min(AUDIT_DETAIL_MAX_BYTES);
+    while end > 0 && !code.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(code[..end].to_string())
+}
+
+fn audit_module_error_detail(outcome_code: &str, detail: Option<String>) -> Option<String> {
+    if outcome_code == "module_error" {
+        detail
+    } else {
+        None
+    }
 }
 
 fn joined_dispatch_outcome(
@@ -1954,7 +1990,7 @@ fn dispatch_outcome_to_frame(
     outcome: DispatchOutcome,
     ledgered: bool,
 ) -> DispatchFrame {
-    let (frame, outcome_code) = match outcome {
+    let (frame, outcome_code, detail) = match outcome {
         DispatchOutcome::Response(bytes) => (
             OutboundCallFrame {
                 effect: effect.clone(),
@@ -1963,16 +1999,21 @@ fn dispatch_outcome_to_frame(
                 body_omitted: false,
             },
             "response",
+            None,
         ),
-        DispatchOutcome::ModuleError(bytes) => (
-            OutboundCallFrame {
-                effect: effect.clone(),
-                kind: "error",
-                body: bytes,
-                body_omitted: false,
-            },
-            "module_error",
-        ),
+        DispatchOutcome::ModuleError(bytes) => {
+            let detail = extract_module_error_code(&bytes);
+            (
+                OutboundCallFrame {
+                    effect: effect.clone(),
+                    kind: "error",
+                    body: bytes,
+                    body_omitted: false,
+                },
+                "module_error",
+                detail,
+            )
+        }
         DispatchOutcome::Unavailable(detail) => {
             log::warn!("dispatch unavailable for {module}: {detail}");
             if ledgered {
@@ -1988,6 +2029,7 @@ fn dispatch_outcome_to_frame(
                     "target module is unavailable",
                 ),
                 "fed_target_unavailable",
+                None,
             )
         }
         DispatchOutcome::Internal(detail) => {
@@ -1998,6 +2040,7 @@ fn dispatch_outcome_to_frame(
             (
                 OutboundCallFrame::error(effect, "fed_internal", "internal error"),
                 "fed_internal",
+                None,
             )
         }
         DispatchOutcome::Ambiguous(detail) => {
@@ -2008,6 +2051,7 @@ fn dispatch_outcome_to_frame(
     DispatchFrame::Terminal {
         frame,
         outcome_code,
+        detail,
     }
 }
 
@@ -2059,6 +2103,7 @@ fn append_allowed_audit(
         decision: "allowed".to_string(),
         outcome: None,
         duration_ms: None,
+        detail: None,
     };
     if let Err(error) = store.append_audit(&event) {
         log::error!("audit append failed: {error}");
@@ -2071,9 +2116,10 @@ fn append_settled_audit(
     effect: &EffectRef,
     module: &str,
     tool: &str,
-    outcome: &str,
+    outcome: (&str, Option<&str>),
     duration_ms: u64,
 ) {
+    let (outcome, detail) = outcome;
     let event = AuditEvent {
         ts_unix_ms: now_unix_ms(),
         peer_fingerprint: peer_fingerprint.to_string(),
@@ -2084,6 +2130,7 @@ fn append_settled_audit(
         decision: "settled".to_string(),
         outcome: Some(outcome.to_string()),
         duration_ms: Some(duration_ms),
+        detail: audit_module_error_detail(outcome, detail.map(str::to_string)),
     };
     if let Err(e) = store.append_audit(&event) {
         log::error!("audit append failed: {e}");
@@ -2701,6 +2748,25 @@ mod tests {
             .query_map(
                 rusqlite::params![effect.incarnation.as_str(), effect.seq as i64],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    fn audit_details(dir: &std::path::Path, effect: &EffectRef) -> Vec<Option<String>> {
+        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT detail FROM fed_audit
+                 WHERE incarnation = ?1 AND seq = ?2
+                 ORDER BY row_id ASC",
+            )
+            .unwrap();
+        statement
+            .query_map(
+                rusqlite::params![effect.incarnation.as_str(), effect.seq as i64],
+                |row| row.get(0),
             )
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -3337,6 +3403,43 @@ mod tests {
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             crate::store::AuditChainState::Intact
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ledgered_module_error_records_code_and_relays_verbatim() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let module_error = br#"{"code":"ledger_tool_failed","message":"private detail"}"#;
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+            module_error.to_vec(),
+        )));
+        let (store, dir) = temp_store("ledger-module-error");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+        let frame = rx.recv().await.expect("module error must get a terminal");
+        assert_eq!(frame.kind, "error");
+        assert_eq!(frame.body, module_error);
+        assert_eq!(
+            audit_details(&dir, &effect(1)),
+            vec![None, Some("ledger_tool_failed".to_string())]
+        );
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "error".to_string(),
+                body: module_error.to_vec(),
+            }
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4472,8 +4575,8 @@ mod tests {
     async fn module_error_relays_verbatim() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        // Byte-exact ErrorBody with local detail the fed layer must not touch
-        // because the module, not federation, authored it.
+        // The module-authored ErrorBody must be relayed byte-for-byte; extracting
+        // its diagnostic code for audit must not rewrite the peer-visible body.
         let module_error =
             br#"{"code":"tool_failed","message":"/private/path/detail is fine here"}"#;
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
@@ -4488,6 +4591,149 @@ mod tests {
         assert_eq!(
             frame.body, module_error,
             "module ErrorBody must relay byte-exact"
+        );
+        assert_eq!(
+            audit_details(&dir, &effect(1)),
+            vec![None, Some("tool_failed".to_string())]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn malformed_module_error_body_is_fail_open_and_records_no_detail() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let module_error = br#"not-json"#;
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+            module_error.to_vec(),
+        )));
+        let (store, dir) = temp_store("module-error-malformed");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("malformed body must not suppress the terminal")
+            .expect("malformed body still gets a terminal");
+        assert_eq!(frame.kind, "error");
+        assert_eq!(frame.body, module_error);
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None, None]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn code_less_module_error_body_is_fail_open_and_records_no_detail() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let module_error = br#"{"message":"only a message"}"#;
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+            module_error.to_vec(),
+        )));
+        let (store, dir) = temp_store("module-error-code-less");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("code-less body must not suppress the terminal")
+            .expect("code-less body still gets a terminal");
+        assert_eq!(frame.kind, "error");
+        assert_eq!(frame.body, module_error);
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None, None]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn non_string_module_error_code_is_fail_open_and_records_no_detail() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let module_error = br#"{"code":42,"message":"not a code"}"#;
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+            module_error.to_vec(),
+        )));
+        let (store, dir) = temp_store("module-error-non-string-code");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("non-string code must not suppress the terminal")
+            .expect("non-string code still gets a terminal");
+        assert_eq!(frame.kind, "error");
+        assert_eq!(frame.body, module_error);
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None, None]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn overlong_module_error_code_is_truncated_in_audit() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let code = "x".repeat(AUDIT_DETAIL_MAX_BYTES + 17);
+        let module_error = serde_json::json!({"code": code, "message": "ignored"});
+        let module_error = serde_json::to_vec(&module_error).unwrap();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+            module_error.clone(),
+        )));
+        let (store, dir) = temp_store("module-error-long-code");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("long code must not suppress the terminal")
+            .expect("long code still gets a terminal");
+        assert_eq!(frame.kind, "error");
+        assert_eq!(frame.body, module_error);
+        assert_eq!(
+            audit_details(&dir, &effect(1)),
+            vec![None, Some("x".repeat(AUDIT_DETAIL_MAX_BYTES))]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn multibyte_module_error_code_truncates_at_utf8_boundary() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let code = format!("{}é", "x".repeat(AUDIT_DETAIL_MAX_BYTES - 1));
+        assert_eq!(code.len(), AUDIT_DETAIL_MAX_BYTES + 1);
+        let module_error =
+            serde_json::to_vec(&serde_json::json!({"code": code, "message": "ignored"})).unwrap();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+            module_error.clone(),
+        )));
+        let (store, dir) = temp_store("module-error-multibyte-code");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("multibyte code must not suppress the terminal")
+            .expect("multibyte code still gets a terminal");
+        assert_eq!(
+            audit_details(&dir, &effect(1)),
+            vec![None, Some("x".repeat(AUDIT_DETAIL_MAX_BYTES - 1))]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn settled_audit_ignores_detail_for_non_module_outcome() {
+        let (store, dir) = temp_store("settled-audit-detail-class");
+        append_settled_audit(
+            &store,
+            "fp",
+            &effect(1),
+            "stub",
+            "stub_echo",
+            ("response", Some("must-not-be-recorded")),
+            1,
+        );
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            crate::store::AuditChainState::Intact
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4510,6 +4756,7 @@ mod tests {
             !text.contains("config_divergence") && !text.contains("/Users"),
             "local detail leaked over the wire: {text}"
         );
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None, None]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

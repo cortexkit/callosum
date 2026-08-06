@@ -704,6 +704,10 @@ const MIGRATIONS: &[Migration] = &[
             CREATE INDEX device_binding_reclaimable ON device_binding(retain_until_ms);
         ",
     },
+    Migration {
+        version: 27,
+        statements: "ALTER TABLE fed_audit ADD COLUMN detail TEXT NULL;",
+    },
 ];
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
@@ -1106,7 +1110,8 @@ pub fn compare_authority_version(
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
 /// initial `allowed` append and set by [`FedStore::settle_audit`] when the
 /// effect settles; refusals append with the refusal code as decision and an
-/// immediate outcome.
+/// immediate outcome. `detail` stores only a bounded module error code, never
+/// the module's free-form error message.
 #[derive(Debug, Clone)]
 pub struct AuditEvent {
     pub ts_unix_ms: u64,
@@ -1118,6 +1123,7 @@ pub struct AuditEvent {
     pub decision: String,
     pub outcome: Option<String>,
     pub duration_ms: Option<u64>,
+    pub detail: Option<String>,
 }
 
 /// Result of checking the retained serving-audit chain and its optional seal.
@@ -4356,8 +4362,8 @@ impl FedStore {
             transaction.execute(
                 "INSERT INTO fed_audit
                  (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
-                  decision, outcome, duration_ms, prev_hash, row_hash, hash_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                  decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
                     event.ts_unix_ms as i64,
                     event.peer_fingerprint,
@@ -4368,6 +4374,7 @@ impl FedStore {
                     event.decision,
                     event.outcome,
                     event.duration_ms.map(|d| d as i64),
+                    event.detail,
                     prev_hash,
                     row_hash,
                     AUDIT_HASH_VERSION,
@@ -4393,8 +4400,8 @@ impl FedStore {
                 transaction.execute(
                     "INSERT INTO fed_audit
                      (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
-                      decision, outcome, duration_ms, prev_hash, row_hash, hash_version)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                      decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     rusqlite::params![
                         event.ts_unix_ms as i64,
                         event.peer_fingerprint,
@@ -4405,6 +4412,7 @@ impl FedStore {
                         event.decision,
                         event.outcome,
                         event.duration_ms.map(|duration| duration as i64),
+                        event.detail,
                         prev_hash,
                         row_hash,
                         AUDIT_HASH_VERSION,
@@ -8309,11 +8317,11 @@ fn verify_audit_rows(
 ) -> rusqlite::Result<(bool, Option<i64>)> {
     let query = if sealed_row_id.is_some() {
         "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
-                tool, decision, outcome, duration_ms, prev_hash, row_hash, hash_version
+                tool, decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version
          FROM fed_audit WHERE row_id > ?1 ORDER BY row_id ASC"
     } else {
         "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module,
-                tool, decision, outcome, duration_ms, prev_hash, row_hash, hash_version
+                tool, decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version
          FROM fed_audit ORDER BY row_id ASC"
     };
     let mut statement = transaction.prepare(query)?;
@@ -8339,12 +8347,15 @@ fn verify_audit_rows(
             duration_ms: row
                 .get::<_, Option<i64>>(9)?
                 .map(|duration| duration as u64),
+            detail: row.get(10)?,
         };
-        let prev_hash: String = row.get(10)?;
-        let row_hash: String = row.get(11)?;
-        let hash_version: i64 = row.get(12)?;
-        if !matches!(hash_version, LEGACY_AUDIT_HASH_VERSION | AUDIT_HASH_VERSION)
-            || prev_hash != expected_prev
+        let prev_hash: String = row.get(11)?;
+        let row_hash: String = row.get(12)?;
+        let hash_version: i64 = row.get(13)?;
+        if !matches!(
+            hash_version,
+            LEGACY_AUDIT_HASH_VERSION | PREVIOUS_AUDIT_HASH_VERSION | AUDIT_HASH_VERSION
+        ) || prev_hash != expected_prev
             || row_hash != hash_row(&prev_hash, &event, hash_version)
         {
             broken_at = Some(row_id);
@@ -9677,7 +9688,8 @@ fn now_unix_ms() -> u64 {
 
 const GENESIS_HASH: &str = "fed-audit-genesis";
 const LEGACY_AUDIT_HASH_VERSION: i64 = 1;
-const AUDIT_HASH_VERSION: i64 = 2;
+const PREVIOUS_AUDIT_HASH_VERSION: i64 = 2;
+const AUDIT_HASH_VERSION: i64 = 3;
 
 /// Deterministic row hash: sha256 over the previous hash and every field in a
 /// length-prefixed encoding (no delimiter-injection ambiguity).
@@ -9714,11 +9726,17 @@ fn hash_row(prev_hash: &str, event: &AuditEvent, hash_version: i64) -> String {
             &mut hasher,
             &event.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
         );
+    } else if hash_version == PREVIOUS_AUDIT_HASH_VERSION {
+        feed(&mut hasher, &hash_version.to_string());
+        feed_option(&mut hasher, event.outcome.as_deref());
+        let duration = event.duration_ms.map(|duration| duration.to_string());
+        feed_option(&mut hasher, duration.as_deref());
     } else {
         feed(&mut hasher, &hash_version.to_string());
         feed_option(&mut hasher, event.outcome.as_deref());
         let duration = event.duration_ms.map(|duration| duration.to_string());
         feed_option(&mut hasher, duration.as_deref());
+        feed_option(&mut hasher, event.detail.as_deref());
     }
     hex::encode(hasher.finalize())
 }
@@ -9906,6 +9924,7 @@ mod tests {
         decision: String,
         outcome: Option<String>,
         duration_ms: Option<i64>,
+        detail: Option<String>,
         prev_hash: String,
         row_hash: String,
         hash_version: i64,
@@ -9916,7 +9935,7 @@ mod tests {
         let mut statement = connection
             .prepare(
                 "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq,
-                        module, tool, decision, outcome, duration_ms, prev_hash,
+                        module, tool, decision, outcome, duration_ms, detail, prev_hash,
                         row_hash, hash_version
                    FROM fed_audit ORDER BY row_id ASC",
             )
@@ -9934,9 +9953,10 @@ mod tests {
                     decision: row.get(7)?,
                     outcome: row.get(8)?,
                     duration_ms: row.get(9)?,
-                    prev_hash: row.get(10)?,
-                    row_hash: row.get(11)?,
-                    hash_version: row.get(12)?,
+                    detail: row.get(10)?,
+                    prev_hash: row.get(11)?,
+                    row_hash: row.get(12)?,
+                    hash_version: row.get(13)?,
                 })
             })
             .unwrap()
@@ -10142,6 +10162,7 @@ mod tests {
                 decision: "allowed".to_string(),
                 outcome: None,
                 duration_ms: None,
+                detail: None,
             },
             AuditEvent {
                 ts_unix_ms: 1_700_000_000_002,
@@ -10153,6 +10174,7 @@ mod tests {
                 decision: "settled".to_string(),
                 outcome: Some("response".to_string()),
                 duration_ms: Some(42),
+                detail: None,
             },
         ];
 
@@ -10199,6 +10221,7 @@ mod tests {
                     decision: if i == 3 { "fed_not_exposed" } else { "allowed" }.to_string(),
                     outcome: (i != 3).then(|| "response".to_string()),
                     duration_ms: (i != 3).then_some(42),
+                    detail: None,
                 })
                 .unwrap();
         }
@@ -10233,6 +10256,7 @@ mod tests {
                         decision: "allowed".to_string(),
                         outcome: None,
                         duration_ms: None,
+                        detail: None,
                     })
                     .unwrap();
             }
@@ -10271,6 +10295,7 @@ mod tests {
                     decision: "allowed".to_string(),
                     outcome: None,
                     duration_ms: None,
+                    detail: None,
                 })
                 .unwrap();
         }
@@ -10344,6 +10369,7 @@ mod tests {
                     decision: "allowed".to_string(),
                     outcome: None,
                     duration_ms: None,
+                    detail: None,
                 })
                 .unwrap();
         }
@@ -10387,6 +10413,7 @@ mod tests {
                 decision: "allowed".to_string(),
                 outcome: None,
                 duration_ms: None,
+                detail: None,
             })
             .unwrap();
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
@@ -10431,6 +10458,7 @@ mod tests {
                 decision: "allowed".to_string(),
                 outcome: None,
                 duration_ms: None,
+                detail: None,
             })
             .unwrap();
         let (prev_hash, sealed_hash): (String, Vec<u8>) = store
@@ -10470,6 +10498,7 @@ mod tests {
             decision: "allowed".to_string(),
             outcome: None,
             duration_ms: None,
+            detail: None,
         };
         store.append_audit(&event).unwrap();
         let row = stored_audit_rows(&dir).pop().unwrap();
@@ -10515,6 +10544,7 @@ mod tests {
                 decision: "allowed".to_string(),
                 outcome: None,
                 duration_ms: None,
+                detail: None,
             })
             .unwrap();
         store
@@ -10551,6 +10581,7 @@ mod tests {
             decision: "allowed".to_string(),
             outcome: None,
             duration_ms: None,
+            detail: None,
         };
         {
             let legacy_store = open_sqlite(&desc).unwrap();
@@ -10585,6 +10616,97 @@ mod tests {
 
         let store = FedStore::open(&desc).unwrap();
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_hash_v2_encoding_remains_frozen() {
+        const V2_ROW_HASH: &str =
+            "a6708071b1d4fd6df97e105c466aadb3fec8b47e1d563f96a1ea28a4f3aae10a";
+        let event = AuditEvent {
+            ts_unix_ms: 1,
+            peer_fingerprint: "fp".to_string(),
+            incarnation: "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42".to_string(),
+            seq: 1,
+            module: "m".to_string(),
+            tool: "t".to_string(),
+            decision: "allowed".to_string(),
+            outcome: None,
+            duration_ms: None,
+            detail: None,
+        };
+        assert_eq!(
+            hash_row(GENESIS_HASH, &event, PREVIOUS_AUDIT_HASH_VERSION),
+            V2_ROW_HASH
+        );
+    }
+
+    #[test]
+    fn audit_hash_chain_accepts_mixed_hash_versions() {
+        let dir = temp_dir("audit-mixed-hash-versions");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+
+        append_audit_with_hash_version(&store, &audit_event(1, 1_000), PREVIOUS_AUDIT_HASH_VERSION);
+        store.append_audit(&audit_event(2, 1_001)).unwrap();
+
+        let rows = stored_audit_rows(&dir);
+        assert_eq!(
+            rows.iter().map(|row| row.hash_version).collect::<Vec<_>>(),
+            vec![PREVIOUS_AUDIT_HASH_VERSION, AUDIT_HASH_VERSION]
+        );
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_hash_v3_distinguishes_absent_and_empty_detail() {
+        let dir = temp_dir("audit-detail-null-empty");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let mut event = audit_event(1, 1_000);
+        event.detail = Some(String::new());
+        store.append_audit(&event).unwrap();
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE fed_audit SET detail = NULL WHERE row_id = 1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::BrokenAt { row_id: 1 }
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn pruned_mixed_audit_hash_versions_verify_from_the_seal() {
+        let dir = temp_dir("audit-pruned-mixed-hash-versions");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+
+        append_audit_with_hash_version(&store, &audit_event(1, 1_000), PREVIOUS_AUDIT_HASH_VERSION);
+        store.append_audit(&audit_event(2, 1_001)).unwrap();
+        append_audit_with_hash_version(&store, &audit_event(3, 2_000), PREVIOUS_AUDIT_HASH_VERSION);
+        store.append_audit(&audit_event(4, 2_001)).unwrap();
+
+        let outcome = store.fed_audit_prune_batch(1_500, NO_CAP, 0, 10).unwrap();
+        assert_eq!(outcome.deleted_rows, 2);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        assert_eq!(
+            stored_audit_rows(&dir)
+                .iter()
+                .map(|row| row.hash_version)
+                .collect::<Vec<_>>(),
+            vec![PREVIOUS_AUDIT_HASH_VERSION, AUDIT_HASH_VERSION]
+        );
+
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -14456,6 +14578,7 @@ mod tests {
                 decision: "allowed".to_string(),
                 outcome: None,
                 duration_ms: None,
+                detail: None,
             };
             let t = Instant::now();
             store.append_audit(&event).unwrap();
@@ -14483,6 +14606,7 @@ mod tests {
                 decision: "allowed".to_string(),
                 outcome: None,
                 duration_ms: None,
+                detail: None,
             };
             let settled = AuditEvent {
                 ts_unix_ms: now_unix_ms(),
@@ -14494,6 +14618,7 @@ mod tests {
                 decision: "settled".to_string(),
                 outcome: Some("response".to_string()),
                 duration_ms: Some(3),
+                detail: None,
             };
             let t = Instant::now();
             store.ledger_admit(peer, &effect, 1, None).unwrap();
@@ -17042,9 +17167,47 @@ mod tests {
                     decision: "allowed".to_string(),
                     outcome: None,
                     duration_ms: None,
+                    detail: None,
                 })
                 .unwrap();
         }
+    }
+
+    fn append_audit_with_hash_version(store: &FedStore, event: &AuditEvent, hash_version: i64) {
+        store
+            .store
+            .with_conn(|connection| {
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    connection,
+                    TransactionBehavior::Immediate,
+                )?;
+                let prev_hash = audit_predecessor_hash(&transaction)?;
+                let row_hash = hash_row(&prev_hash, event, hash_version);
+                transaction.execute(
+                    "INSERT INTO fed_audit
+                     (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+                      decision, outcome, duration_ms, detail, prev_hash, row_hash, hash_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    rusqlite::params![
+                        event.ts_unix_ms as i64,
+                        &event.peer_fingerprint,
+                        &event.incarnation,
+                        event.seq as i64,
+                        &event.module,
+                        &event.tool,
+                        &event.decision,
+                        event.outcome.as_deref(),
+                        event.duration_ms.map(|duration| duration as i64),
+                        event.detail.as_deref(),
+                        prev_hash,
+                        row_hash,
+                        hash_version,
+                    ],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// T2 (bounded batch): 5×batch_rows age-eligible rows -> each call deletes
@@ -17487,6 +17650,7 @@ mod tests {
             decision: "allowed".to_string(),
             outcome: None,
             duration_ms: None,
+            detail: None,
         }
     }
 
