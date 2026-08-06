@@ -13,7 +13,7 @@ modules it will expose. Build from the pinned commits:
 ```sh
 # in subconscious/
 cargo build --release --bin subc-core            # both machines
-# in subc-federation/
+# in callosum/
 cargo build --release -p fed-module --bin fed-module   # both machines
 
 # One binary, two roles by argv: subc supervises it with `--subc` (serve mode);
@@ -145,7 +145,7 @@ Both machines run the fed-module supervised, with managed storage and the
   "version": 1,
   "storage": { "backend": "sqlite" },          // REQUIRED: fed-module refuses to run without managed storage
   "modules": {
-    "subc-federation": {                       // module_id — unchanged; storage/lease/audit all key off this
+    "callosum": {                             // module_id — storage/lease/audit all key off this
       "program": "~/.local/share/cortexkit/bin/ck-callosum",  // fleet bin dir: same binary `ck callosum` discovers
       "env": { "FED_PROFILE": "/path/to/profile.json" },
       "reserved": true,
@@ -200,7 +200,7 @@ It proves the exposed call, prints a 20-sample latency ledger, and asserts
 the typed `fed_not_exposed` refusal. Reference numbers: ~0.4 ms median
 federated-loopback, RTT + ~6 ms across a real WAN.
 
-Health: `supervisor.health_probe` on `subc-federation` returns per-peer
+Health: `supervisor.health_probe` on `callosum` returns per-peer
 tunnel state (`dialing` / `awaiting_dial` / `established` / `closed:<why>`)
 in the metrics payload; status is `failing` when every peer is down,
 `degraded` when some are.
@@ -309,7 +309,7 @@ to update an existing peer). Open the box's fed port for the direct baseline:
 established conntrack flow). The direct session reaps `Stale` after the
 staleness window (~3× the keepalive), then the box (lower-pubkey initiator)
 issues a relay grant and both sides redeem a pipe. `subc-probe --health-probe
-subc-federation` shows `carrier=relay` once established.
+callosum` shows `carrier=relay` once established.
 
 1. **Direct → relay fallover** (also the live floor for the G1.5 relay dialer).
    Establish direct (`carrier=direct`), DROP 7841 both directions, watch the
@@ -510,7 +510,7 @@ rendezvous worker unchanged (F3 never touched `workers/`). Box: `ufw allow
 Evidence sources per drill: origin `send_log` (`state`, `peer_ledger_epoch`
 columns), serving `dedup_ledger` + `ledger_meta` (epoch), `peer_epoch_poison`
 table, `fed_audit`, daemon logs (`RUST_LOG=fed_module=debug`), and
-`subc-probe --health-probe subc-federation` for gate/poison health.
+`subc-probe --health-probe callosum` for gate/poison health.
 
 **E1 — store-recreation honesty (audit finding I-1).** Establish, run a few
 mutating edits, arm a partition (box outbound 443 drop for relay, or 7841
@@ -522,9 +522,30 @@ mutating gate closed until reconcile completes; a fresh mutating call then
 flows. (Pre-F3 behavior: false `not_sent` — double-execution on caller retry.)
 
 **E2 — rollback poison tripwire (design §9.3).** Establish, run mutating
-edits to seq N, `cp` the box store.db aside, run more edits to seq N+k
-(settled, watermark advanced), stop the box daemon, restore the OLD store.db
-(same epoch, missing N+1..N+k), restart, reconnect. PASS: origin sentinel
+edits to seq N, snapshot the box store (see below), run more edits to seq N+k
+(settled, watermark advanced), stop the box daemon, restore the OLD snapshot
+(same epoch, missing N+1..N+k), restart, reconnect.
+
+> SNAPSHOT AND RESTORE THE WHOLE STORE DIRECTORY, NEVER `store.db` ALONE.
+> The store is four files: `store.db`, `store.db-wal`, `store.db-shm`, and the
+> `.lease`. The WAL holds committed rows not yet folded into `store.db`, so a
+> lone `cp store.db` is missing its tail from the instant it completes — the
+> snapshot would sit at some point BEFORE seq N and the drill would no longer
+> be testing the interval it claims. Restoring a lone `store.db` is worse: an
+> old main file left beside the live newer `-wal` is an inconsistent pairing.
+> Stop the daemon first and copy the directory; a clean shutdown folds the WAL
+> in and removes the sidecars, which is why a correctly-stopped store has only
+> `store.db` and `.lease`.
+>
+> That also makes `?mode=ro` AMBIGUOUS on a snapshot: read-only cannot create
+> the `-shm` it needs, so it refuses BOTH for a cleanly-stopped complete store
+> and for an incomplete copy. The discriminator is whether the daemon was
+> stopped first, which the check cannot see. Verify a snapshot by ROW COUNT
+> against the source (`fed_audit` is the sensitive one — it grows continuously,
+> while `fed_identity`, `roster` and `dedup_ledger` all read correctly from a
+> copy missing its tail).
+
+PASS: origin sentinel
 query hits a same-epoch complete-miss → `FED_LEDGER_EPOCH_POISON` log line,
 row in origin `peer_epoch_poison` (survives an origin daemon restart —
 assert), misses classify ambiguous, watermark does NOT advance past the
