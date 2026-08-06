@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
 use fed_core::{
+    authority_digest::{digest_authority_payload, digest_exposure_set, AuthorityPayload, Digest},
     frame::EffectRef,
     identity::PublicKey,
     profile::{parse_federation_exposure, ExposeEntry, DEFAULT_MAX_BODY_BYTES},
@@ -725,6 +726,260 @@ pub enum RosterCasCommit {
     Superseded {
         current: Option<RosterEntry>,
     },
+}
+
+/// The durable severity of one account or local-org authority row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AuthoritySeverity {
+    Member,
+    Suspended,
+    Tombstoned,
+    Dissolved,
+}
+
+impl AuthoritySeverity {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Suspended => "suspended",
+            Self::Tombstoned => "tombstoned",
+            Self::Dissolved => "dissolved",
+        }
+    }
+
+    fn from_sql(value: &str) -> rusqlite::Result<Self> {
+        match value {
+            "member" => Ok(Self::Member),
+            "suspended" => Ok(Self::Suspended),
+            "tombstoned" => Ok(Self::Tombstoned),
+            "dissolved" => Ok(Self::Dissolved),
+            other => Err(authority_corruption(format!(
+                "unknown authority severity {other}"
+            ))),
+        }
+    }
+
+    fn is_fenced(self) -> bool {
+        self != Self::Member
+    }
+}
+
+/// The two values permitted for an authority ceiling flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorityCeiling {
+    Ask,
+    Allowed,
+}
+
+impl AuthorityCeiling {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Allowed => "allowed",
+        }
+    }
+
+    fn as_digest_value(self) -> u8 {
+        match self {
+            Self::Ask => 0,
+            Self::Allowed => 1,
+        }
+    }
+
+    fn from_sql(value: &str, column: &'static str) -> rusqlite::Result<Self> {
+        match value {
+            "ask" => Ok(Self::Ask),
+            "allowed" => Ok(Self::Allowed),
+            other => Err(authority_corruption(format!(
+                "unknown {column} authority ceiling {other}"
+            ))),
+        }
+    }
+}
+
+/// Policy fields supplied by a verified authority artifact before durable dedupe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityPolicyInput {
+    pub role: String,
+    pub ceiling_tier: u8,
+    pub ceiling_credential: AuthorityCeiling,
+    pub ceiling_financial: AuthorityCeiling,
+    pub exposure: Vec<ExposeEntry>,
+}
+
+impl AuthorityPolicyInput {
+    /// Returns the authority-payload digest used to compare policies.
+    pub fn payload_hash(&self) -> Result<Digest, StoreError> {
+        Ok(prepare_authority_policy(self)?.payload_hash)
+    }
+}
+
+/// The content-addressed durable exposure-set row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityExposureSet {
+    pub id: i64,
+    pub content_hash: Digest,
+    pub entry_count: u32,
+    pub canonical_bytes: Vec<u8>,
+}
+
+/// The policy tuple projected from an account-standing row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityPolicyRecord {
+    pub role: String,
+    pub ceiling_tier: u8,
+    pub ceiling_credential: AuthorityCeiling,
+    pub ceiling_financial: AuthorityCeiling,
+    pub exposure_id: i64,
+    pub payload_hash: Digest,
+}
+
+/// A durable account authority row. `policy = None` is the explicit
+/// no-last-good-policy form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityAccountStanding {
+    pub org: String,
+    pub account: String,
+    pub membership_epoch: u64,
+    pub authority_version: u64,
+    pub authority_version_floor: u64,
+    pub conflict_at_version: Option<u64>,
+    pub severity: AuthoritySeverity,
+    pub generation: u64,
+    pub provenance: Option<String>,
+    pub policy: Option<AuthorityPolicyRecord>,
+    pub last_verified_ms: Option<u64>,
+    pub fenced_at_ms: Option<u64>,
+    pub retain_until_ms: Option<u64>,
+}
+
+/// Complete account-standing state to write. The policy is deduplicated inside
+/// the same transaction as the account row and its org-wide floor advance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityAccountStandingWrite {
+    pub org: String,
+    pub account: String,
+    pub membership_epoch: u64,
+    pub authority_version: u64,
+    pub authority_version_floor: u64,
+    pub conflict_at_version: Option<u64>,
+    pub severity: AuthoritySeverity,
+    pub generation: u64,
+    pub provenance: Option<String>,
+    pub policy: Option<AuthorityPolicyInput>,
+    pub last_verified_ms: Option<u64>,
+    pub fenced_at_ms: Option<u64>,
+    pub retain_until_ms: Option<u64>,
+}
+
+/// A restrictive account transition that atomically fences the account and
+/// advances its receive floor when the input is current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityAccountFence {
+    pub org: String,
+    pub account: String,
+    pub membership_epoch: u64,
+    pub authority_version: u64,
+    pub severity: AuthoritySeverity,
+    pub provenance: Option<String>,
+    pub fenced_at_ms: u64,
+    pub retain_until_ms: Option<u64>,
+}
+
+/// The device-to-account evidence needed by an org authority domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityDeviceBinding {
+    pub peer_static: String,
+    pub account: String,
+    pub device_epoch: u64,
+    pub generation: u64,
+    pub last_seen_ms: u64,
+    pub retain_until_ms: u64,
+}
+
+/// The local member axis for one organization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityLocalOrg {
+    pub org: String,
+    pub membership_epoch: u64,
+    pub authority_version: u64,
+    pub authority_version_floor: u64,
+    pub severity: AuthoritySeverity,
+    pub generation: u64,
+    pub fenced_at_ms: Option<u64>,
+}
+
+/// A durable, org-scoped authority-version regression latch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorityRegressionLatch {
+    pub org: String,
+    pub observed_version: u64,
+    pub required_floor: u64,
+    pub latched_at_ms: u64,
+}
+
+/// The values ordered by the authority-version comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorityVersionInput {
+    pub membership_epoch: u64,
+    pub authority_version: u64,
+    pub payload_hash: Option<Digest>,
+}
+
+/// The authority-version transition selected after lineage, version, and
+/// payload comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorityVersionComparison {
+    NewLineage,
+    StaleLineage,
+    Stale,
+    Refresh,
+    AuthorityVersionConflict,
+    ReplacePolicy,
+    AdvanceWatermark,
+    ProducerConflict,
+}
+
+/// Compare an arriving authority artifact with one durable account row.
+///
+/// Regression diagnosis against the org aggregate is separate from this
+/// per-account comparison.
+pub fn compare_authority_version(
+    current: Option<&AuthorityAccountStanding>,
+    observed: AuthorityVersionInput,
+) -> AuthorityVersionComparison {
+    let Some(current) = current else {
+        return AuthorityVersionComparison::NewLineage;
+    };
+    if observed.membership_epoch < current.membership_epoch {
+        return AuthorityVersionComparison::StaleLineage;
+    }
+    if observed.membership_epoch > current.membership_epoch {
+        return if observed.authority_version < current.authority_version_floor {
+            AuthorityVersionComparison::ProducerConflict
+        } else {
+            AuthorityVersionComparison::NewLineage
+        };
+    }
+    if observed.authority_version < current.authority_version_floor {
+        return AuthorityVersionComparison::Stale;
+    }
+    if observed.authority_version > current.authority_version_floor {
+        return if current.policy.as_ref().map(|policy| policy.payload_hash) == observed.payload_hash
+        {
+            AuthorityVersionComparison::AdvanceWatermark
+        } else {
+            AuthorityVersionComparison::ReplacePolicy
+        };
+    }
+    if current.conflict_at_version == Some(observed.authority_version) {
+        return AuthorityVersionComparison::AuthorityVersionConflict;
+    }
+    if current.policy.as_ref().map(|policy| policy.payload_hash) == observed.payload_hash {
+        AuthorityVersionComparison::Refresh
+    } else {
+        AuthorityVersionComparison::AuthorityVersionConflict
+    }
 }
 
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
@@ -1835,6 +2090,405 @@ impl FedStore {
     /// caller must treat it as a proof boundary for any miss across restarts.
     pub fn ledger_epoch(&self) -> &str {
         &self.ledger_epoch
+    }
+
+    /// Returns one durable account-standing row.
+    pub fn authority_account_standing(
+        &self,
+        org: &str,
+        account: &str,
+    ) -> Result<Option<AuthorityAccountStanding>, StoreError> {
+        validate_authority_key(org, "org")?;
+        validate_authority_key(account, "account")?;
+        self.store
+            .with_conn(|conn| authority_account_standing_conn(conn, org, account))
+    }
+
+    /// Returns the canonical exposure-set row identified by its SQLite id.
+    pub fn authority_exposure_set(
+        &self,
+        id: i64,
+    ) -> Result<Option<AuthorityExposureSet>, StoreError> {
+        if id <= 0 {
+            return Err(StoreError::Backend(
+                "authority exposure id must be positive".to_string(),
+            ));
+        }
+        self.store
+            .with_conn(|conn| authority_exposure_set_conn(conn, id))
+    }
+
+    /// Returns the canonical exposure-set row identified by its content digest.
+    pub fn authority_exposure_set_by_hash(
+        &self,
+        content_hash: Digest,
+    ) -> Result<Option<AuthorityExposureSet>, StoreError> {
+        self.store
+            .with_conn(|conn| authority_exposure_set_by_hash_conn(conn, &content_hash))
+    }
+
+    /// Returns one durable device-to-account binding.
+    pub fn authority_device_binding(
+        &self,
+        peer_static: &str,
+        account: &str,
+    ) -> Result<Option<AuthorityDeviceBinding>, StoreError> {
+        validate_authority_key(peer_static, "peer_static")?;
+        validate_authority_key(account, "account")?;
+        self.store
+            .with_conn(|conn| authority_device_binding_conn(conn, peer_static, account))
+    }
+
+    /// Returns the local authority row for one organization.
+    pub fn authority_local_org(&self, org: &str) -> Result<Option<AuthorityLocalOrg>, StoreError> {
+        validate_authority_key(org, "org")?;
+        self.store
+            .with_conn(|conn| authority_local_org_conn(conn, org))
+    }
+
+    /// Returns the durable aggregate receive floor for one organization.
+    pub fn authority_org_floor(&self, org: &str) -> Result<Option<u64>, StoreError> {
+        validate_authority_key(org, "org")?;
+        self.store
+            .with_conn(|conn| authority_org_floor_conn(conn, org))
+    }
+
+    /// Returns the durable regression latch for one organization.
+    pub fn authority_regression_latch(
+        &self,
+        org: &str,
+    ) -> Result<Option<AuthorityRegressionLatch>, StoreError> {
+        validate_authority_key(org, "org")?;
+        self.store
+            .with_conn(|conn| authority_regression_latch_conn(conn, org))
+    }
+
+    /// Returns the irreversible legacy fence timestamp when one was recorded.
+    pub fn authority_legacy_unattributed_fence(&self) -> Result<Option<u64>, StoreError> {
+        self.store
+            .with_conn(authority_legacy_unattributed_fence_conn)
+    }
+
+    /// Writes one account-standing row and advances the org floor in the same
+    /// durable transaction.
+    pub fn authority_write_account_standing(
+        &self,
+        write: &AuthorityAccountStandingWrite,
+    ) -> Result<AuthorityAccountStanding, StoreError> {
+        validate_authority_account_write(write)?;
+        let prepared_policy = write
+            .policy
+            .as_ref()
+            .map(prepare_authority_policy)
+            .transpose()?;
+        with_write_transaction(self, |tx| {
+            let current = authority_account_standing_conn(tx, &write.org, &write.account)?;
+            validate_authority_account_transition(current.as_ref(), write)?;
+            let policy = prepared_policy
+                .as_ref()
+                .map(|policy| ensure_authority_exposure_set_tx(tx, policy))
+                .transpose()?;
+            let comparison = compare_authority_version(
+                current.as_ref(),
+                AuthorityVersionInput {
+                    membership_epoch: write.membership_epoch,
+                    authority_version: write.authority_version,
+                    payload_hash: policy.as_ref().map(|policy| policy.payload_hash),
+                },
+            );
+            validate_authority_account_write_comparison(current.as_ref(), comparison, write)?;
+            let standing = AuthorityAccountStanding {
+                org: write.org.clone(),
+                account: write.account.clone(),
+                membership_epoch: write.membership_epoch,
+                authority_version: write.authority_version,
+                authority_version_floor: current.as_ref().map_or(
+                    write.authority_version_floor,
+                    |row| {
+                        row.authority_version_floor
+                            .max(write.authority_version_floor)
+                    },
+                ),
+                conflict_at_version: write.conflict_at_version,
+                severity: write.severity,
+                generation: write.generation,
+                provenance: write.provenance.clone(),
+                policy,
+                last_verified_ms: write.last_verified_ms,
+                fenced_at_ms: write.fenced_at_ms,
+                retain_until_ms: write.retain_until_ms,
+            };
+            validate_authority_account_shape(&standing)?;
+            write_authority_account_standing_tx(tx, &standing)?;
+            authority_fault_after_account_write(self)?;
+            advance_authority_org_floor_tx(tx, &standing.org, standing.authority_version_floor)?;
+            Ok(standing)
+        })
+    }
+
+    /// Records a restrictive account transition without letting a later caller
+    /// observe a fence, its epoch, and its generation independently.
+    pub fn authority_fence_account(
+        &self,
+        fence: &AuthorityAccountFence,
+    ) -> Result<AuthorityAccountStanding, StoreError> {
+        validate_authority_fence(fence)?;
+        with_write_transaction(self, |tx| {
+            let current = authority_account_standing_conn(tx, &fence.org, &fence.account)?;
+            let severity = current
+                .as_ref()
+                .map_or(fence.severity, |row| row.severity.max(fence.severity));
+            let membership_epoch = current.as_ref().map_or(fence.membership_epoch, |row| {
+                row.membership_epoch.max(fence.membership_epoch)
+            });
+            let authority_version = current.as_ref().map_or(fence.authority_version, |row| {
+                row.authority_version.max(fence.authority_version)
+            });
+            let authority_version_floor = current.as_ref().map_or(fence.authority_version, |row| {
+                row.authority_version_floor.max(fence.authority_version)
+            });
+            let changed = current.as_ref().is_none_or(|row| {
+                row.severity != severity
+                    || row.membership_epoch != membership_epoch
+                    || row.authority_version != authority_version
+            });
+            let generation = match current.as_ref() {
+                Some(row) if changed => row
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| counter_error("authority account generation overflow"))?,
+                Some(row) => row.generation,
+                None => 1,
+            };
+            let retain_until_ms = match severity {
+                AuthoritySeverity::Suspended => current
+                    .as_ref()
+                    .filter(|row| row.severity == AuthoritySeverity::Suspended)
+                    .and_then(|row| row.retain_until_ms)
+                    .or(fence.retain_until_ms),
+                AuthoritySeverity::Tombstoned | AuthoritySeverity::Dissolved => None,
+                AuthoritySeverity::Member => unreachable!("a fence is always restrictive"),
+            };
+            let standing = AuthorityAccountStanding {
+                org: fence.org.clone(),
+                account: fence.account.clone(),
+                membership_epoch,
+                authority_version,
+                authority_version_floor,
+                conflict_at_version: current.as_ref().and_then(|row| row.conflict_at_version),
+                severity,
+                generation,
+                provenance: fence
+                    .provenance
+                    .clone()
+                    .or_else(|| current.as_ref().and_then(|row| row.provenance.clone())),
+                policy: current.as_ref().and_then(|row| row.policy.clone()),
+                last_verified_ms: None,
+                fenced_at_ms: current
+                    .as_ref()
+                    .filter(|row| row.severity.is_fenced())
+                    .and_then(|row| row.fenced_at_ms)
+                    .or(Some(fence.fenced_at_ms)),
+                retain_until_ms,
+            };
+            validate_authority_account_shape(&standing)?;
+            write_authority_account_standing_tx(tx, &standing)?;
+            authority_fault_after_account_write(self)?;
+            advance_authority_org_floor_tx(tx, &standing.org, standing.authority_version_floor)?;
+            Ok(standing)
+        })
+    }
+
+    /// Records a same-version payload conflict. A recorded conflict remains until
+    /// a later account row carries a strictly higher authority version.
+    pub fn authority_record_version_conflict(
+        &self,
+        org: &str,
+        account: &str,
+        observed: AuthorityVersionInput,
+    ) -> Result<AuthorityVersionComparison, StoreError> {
+        validate_authority_key(org, "org")?;
+        validate_authority_key(account, "account")?;
+        with_write_transaction(self, |tx| {
+            let current = authority_account_standing_conn(tx, org, account)?;
+            let comparison = compare_authority_version(current.as_ref(), observed);
+            if comparison == AuthorityVersionComparison::AuthorityVersionConflict {
+                tx.execute(
+                    "UPDATE account_standing
+                        SET conflict_at_version = ?3
+                      WHERE org = ?1 AND account = ?2",
+                    rusqlite::params![
+                        org,
+                        account,
+                        authority_sql_value(observed.authority_version, "authority_version")?
+                    ],
+                )?;
+            }
+            Ok(comparison)
+        })
+    }
+
+    /// Writes a device binding after checking that its epoch and generation do
+    /// not move backwards.
+    pub fn authority_write_device_binding(
+        &self,
+        binding: &AuthorityDeviceBinding,
+    ) -> Result<AuthorityDeviceBinding, StoreError> {
+        validate_authority_device_binding(binding)?;
+        with_write_transaction(self, |tx| {
+            let current =
+                authority_device_binding_conn(tx, &binding.peer_static, &binding.account)?;
+            if let Some(current) = &current {
+                if binding.device_epoch < current.device_epoch {
+                    return Err(authority_corruption("device epoch must not regress"));
+                }
+                if binding.generation < current.generation {
+                    return Err(authority_corruption(
+                        "device binding generation must not regress",
+                    ));
+                }
+            }
+            tx.execute(
+                "INSERT INTO device_binding
+                    (peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(peer_static, account) DO UPDATE SET
+                    device_epoch = excluded.device_epoch,
+                    generation = excluded.generation,
+                    last_seen_ms = excluded.last_seen_ms,
+                    retain_until_ms = excluded.retain_until_ms",
+                rusqlite::params![
+                    binding.peer_static,
+                    binding.account,
+                    authority_sql_value(binding.device_epoch, "device_epoch")?,
+                    authority_sql_value(binding.generation, "device_binding.generation")?,
+                    authority_sql_value(binding.last_seen_ms, "device_binding.last_seen_ms")?,
+                    authority_sql_value(binding.retain_until_ms, "device_binding.retain_until_ms")?,
+                ],
+            )?;
+            Ok(binding.clone())
+        })
+    }
+
+    /// Writes the local-org axis and advances the same org aggregate in one
+    /// transaction.
+    pub fn authority_write_local_org(
+        &self,
+        write: &AuthorityLocalOrg,
+    ) -> Result<AuthorityLocalOrg, StoreError> {
+        validate_authority_local_org(write)?;
+        with_write_transaction(self, |tx| {
+            let current = authority_local_org_conn(tx, &write.org)?;
+            if let Some(current) = &current {
+                if write.membership_epoch < current.membership_epoch {
+                    return Err(authority_corruption(
+                        "local membership epoch must not regress",
+                    ));
+                }
+                if write.authority_version < current.authority_version {
+                    return Err(authority_corruption(
+                        "local authority version must not regress",
+                    ));
+                }
+                if write.generation < current.generation {
+                    return Err(authority_corruption(
+                        "local authority generation must not regress",
+                    ));
+                }
+                if write.severity < current.severity {
+                    return Err(authority_corruption(
+                        "local authority severity must not weaken",
+                    ));
+                }
+            }
+            let local = AuthorityLocalOrg {
+                authority_version_floor: current.as_ref().map_or(
+                    write.authority_version_floor,
+                    |row| {
+                        row.authority_version_floor
+                            .max(write.authority_version_floor)
+                    },
+                ),
+                ..write.clone()
+            };
+            tx.execute(
+                "INSERT INTO local_org_authority
+                    (org, membership_epoch, authority_version, authority_version_floor,
+                     severity, generation, fenced_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(org) DO UPDATE SET
+                    membership_epoch = excluded.membership_epoch,
+                    authority_version = excluded.authority_version,
+                    authority_version_floor = excluded.authority_version_floor,
+                    severity = excluded.severity,
+                    generation = excluded.generation,
+                    fenced_at_ms = excluded.fenced_at_ms",
+                rusqlite::params![
+                    local.org,
+                    authority_sql_value(local.membership_epoch, "local membership_epoch")?,
+                    authority_sql_value(local.authority_version, "local authority_version")?,
+                    authority_sql_value(
+                        local.authority_version_floor,
+                        "local authority_version_floor"
+                    )?,
+                    local.severity.as_sql(),
+                    authority_sql_value(local.generation, "local authority generation")?,
+                    local
+                        .fenced_at_ms
+                        .map(|value| authority_sql_value(value, "local fenced_at_ms"))
+                        .transpose()?,
+                ],
+            )?;
+            authority_fault_after_local_write(self)?;
+            advance_authority_org_floor_tx(tx, &local.org, local.authority_version_floor)?;
+            Ok(local)
+        })
+    }
+
+    /// Records the first confirmed regression for an organization. This API has
+    /// no clearing path.
+    pub fn authority_latch_regression(
+        &self,
+        latch: &AuthorityRegressionLatch,
+    ) -> Result<AuthorityRegressionLatch, StoreError> {
+        validate_authority_regression_latch(latch)?;
+        with_write_transaction(self, |tx| {
+            if let Some(existing) = authority_regression_latch_conn(tx, &latch.org)? {
+                return Ok(existing);
+            }
+            tx.execute(
+                "INSERT INTO org_authority_regression
+                    (org, observed_version, required_floor, latched_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    latch.org,
+                    authority_sql_value(latch.observed_version, "observed_version")?,
+                    authority_sql_value(latch.required_floor, "required_floor")?,
+                    authority_sql_value(latch.latched_at_ms, "latched_at_ms")?,
+                ],
+            )?;
+            authority_fault_after_regression_write(self)?;
+            Ok(latch.clone())
+        })
+    }
+
+    /// Records the legacy unattributed fence once. This API deliberately has no
+    /// clearing path.
+    pub fn authority_record_legacy_unattributed_fence(
+        &self,
+        latched_at_ms: u64,
+    ) -> Result<u64, StoreError> {
+        with_write_transaction(self, |tx| {
+            let existing = authority_legacy_unattributed_fence_conn(tx)?;
+            if let Some(existing) = existing {
+                return Ok(existing);
+            }
+            tx.execute(
+                "INSERT INTO legacy_unattributed_fence (id, latched_at_ms) VALUES (1, ?1)",
+                rusqlite::params![authority_sql_value(latched_at_ms, "latched_at_ms")?],
+            )?;
+            Ok(latched_at_ms)
+        })
     }
 
     /// Load every durable roster row in a stable order for the startup replay
@@ -5807,6 +6461,679 @@ fn drain_orphan_releases(
     )
 }
 
+struct PreparedAuthorityPolicy {
+    exposure_hash: Digest,
+    exposure_entry_count: u32,
+    exposure_canonical_bytes: Vec<u8>,
+    payload_hash: Digest,
+    role: String,
+    ceiling_tier: u8,
+    ceiling_credential: AuthorityCeiling,
+    ceiling_financial: AuthorityCeiling,
+}
+
+fn prepare_authority_policy(
+    policy: &AuthorityPolicyInput,
+) -> Result<PreparedAuthorityPolicy, StoreError> {
+    if policy.role.is_empty() {
+        return Err(StoreError::Backend(
+            "authority role must not be empty".to_string(),
+        ));
+    }
+    let exposure = digest_exposure_set(&policy.exposure)
+        .map_err(|error| StoreError::Backend(format!("invalid authority exposure: {error}")))?;
+    let payload = digest_authority_payload(
+        AuthorityPayload {
+            role: &policy.role,
+            ceiling_tier: policy.ceiling_tier,
+            ceiling_credential: policy.ceiling_credential.as_digest_value(),
+            ceiling_financial: policy.ceiling_financial.as_digest_value(),
+        },
+        &exposure,
+    )
+    .map_err(|error| StoreError::Backend(format!("invalid authority policy: {error}")))?;
+    Ok(PreparedAuthorityPolicy {
+        exposure_hash: *exposure.hash(),
+        exposure_entry_count: exposure.entry_count(),
+        exposure_canonical_bytes: exposure.canonical_bytes().to_vec(),
+        payload_hash: *payload.hash(),
+        role: policy.role.clone(),
+        ceiling_tier: policy.ceiling_tier,
+        ceiling_credential: policy.ceiling_credential,
+        ceiling_financial: policy.ceiling_financial,
+    })
+}
+
+fn authority_corruption(message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message.into(),
+        )),
+    )
+}
+
+fn authority_sql_value(value: u64, name: &str) -> rusqlite::Result<i64> {
+    i64::try_from(value).map_err(|_| counter_error(&format!("{name} exceeds SQLite INTEGER")))
+}
+
+fn validate_authority_key(value: &str, name: &str) -> Result<(), StoreError> {
+    if value.is_empty() || value.bytes().any(|byte| byte == 0) {
+        return Err(StoreError::Backend(format!(
+            "authority {name} must be non-empty text"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_authority_account_write(
+    write: &AuthorityAccountStandingWrite,
+) -> Result<(), StoreError> {
+    validate_authority_key(&write.org, "org")?;
+    validate_authority_key(&write.account, "account")?;
+    if let Some(conflict_at_version) = write.conflict_at_version {
+        if conflict_at_version != write.authority_version {
+            return Err(StoreError::Backend(
+                "authority conflict version must equal authority_version".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_authority_fence(fence: &AuthorityAccountFence) -> Result<(), StoreError> {
+    validate_authority_key(&fence.org, "org")?;
+    validate_authority_key(&fence.account, "account")?;
+    if !fence.severity.is_fenced() {
+        return Err(StoreError::Backend(
+            "an authority fence must use a restrictive severity".to_string(),
+        ));
+    }
+    if fence.severity == AuthoritySeverity::Suspended
+        && fence
+            .retain_until_ms
+            .is_none_or(|retain_until_ms| retain_until_ms < fence.fenced_at_ms)
+    {
+        return Err(StoreError::Backend(
+            "a suspended authority fence needs a retention deadline".to_string(),
+        ));
+    }
+    if matches!(
+        fence.severity,
+        AuthoritySeverity::Tombstoned | AuthoritySeverity::Dissolved
+    ) && fence.retain_until_ms.is_some()
+    {
+        return Err(StoreError::Backend(
+            "a permanent authority fence must not have a retention deadline".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_authority_device_binding(binding: &AuthorityDeviceBinding) -> Result<(), StoreError> {
+    validate_authority_key(&binding.peer_static, "peer_static")?;
+    validate_authority_key(&binding.account, "account")?;
+    if binding.retain_until_ms < binding.last_seen_ms {
+        return Err(StoreError::Backend(
+            "device binding retention precedes last_seen".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_authority_local_org(write: &AuthorityLocalOrg) -> Result<(), StoreError> {
+    validate_authority_key(&write.org, "org")?;
+    if (write.severity == AuthoritySeverity::Member) != write.fenced_at_ms.is_none() {
+        return Err(StoreError::Backend(
+            "local authority severity and fence timestamp disagree".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_authority_regression_latch(latch: &AuthorityRegressionLatch) -> Result<(), StoreError> {
+    validate_authority_key(&latch.org, "org")?;
+    if latch.required_floor <= latch.observed_version {
+        return Err(StoreError::Backend(
+            "regression required floor must exceed observed version".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_authority_account_transition(
+    current: Option<&AuthorityAccountStanding>,
+    write: &AuthorityAccountStandingWrite,
+) -> rusqlite::Result<()> {
+    let Some(current) = current else {
+        return Ok(());
+    };
+    if write.membership_epoch < current.membership_epoch {
+        return Err(authority_corruption(
+            "authority membership epoch must not regress",
+        ));
+    }
+    if write.authority_version < current.authority_version {
+        return Err(authority_corruption("authority version must not regress"));
+    }
+    if write.generation < current.generation {
+        return Err(authority_corruption(
+            "authority generation must not regress",
+        ));
+    }
+    if write.severity < current.severity {
+        return Err(authority_corruption("authority severity must not weaken"));
+    }
+    if let Some(conflict_at_version) = current.conflict_at_version {
+        if write.authority_version <= conflict_at_version
+            && write.conflict_at_version != Some(conflict_at_version)
+        {
+            return Err(authority_corruption(
+                "a same-version authority conflict requires a strictly higher resolution version",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_authority_account_write_comparison(
+    current: Option<&AuthorityAccountStanding>,
+    comparison: AuthorityVersionComparison,
+    write: &AuthorityAccountStandingWrite,
+) -> rusqlite::Result<()> {
+    match comparison {
+        AuthorityVersionComparison::StaleLineage
+        | AuthorityVersionComparison::Stale
+        | AuthorityVersionComparison::AuthorityVersionConflict
+        | AuthorityVersionComparison::ProducerConflict => {
+            return Err(authority_corruption(
+                "authority write is not accepted by the authority-version comparison",
+            ));
+        }
+        AuthorityVersionComparison::Refresh | AuthorityVersionComparison::AdvanceWatermark => {
+            if let Some(current) = current {
+                if write.generation != current.generation {
+                    return Err(authority_corruption(
+                        "an unchanged authority payload must not bump generation",
+                    ));
+                }
+            }
+        }
+        AuthorityVersionComparison::NewLineage | AuthorityVersionComparison::ReplacePolicy => {
+            if let Some(current) = current {
+                let expected_generation = current
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| counter_error("authority account generation overflow"))?;
+                if write.generation != expected_generation {
+                    return Err(authority_corruption(
+                        "a changed authority payload must advance generation exactly once",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_authority_account_shape(standing: &AuthorityAccountStanding) -> rusqlite::Result<()> {
+    let policy_present = standing.policy.is_some();
+    match standing.severity {
+        AuthoritySeverity::Member => {
+            if !policy_present
+                || standing.last_verified_ms.is_none()
+                || standing.fenced_at_ms.is_some()
+                || standing.retain_until_ms.is_none()
+            {
+                return Err(authority_corruption(
+                    "member authority row has an invalid policy or anchor",
+                ));
+            }
+        }
+        AuthoritySeverity::Suspended => {
+            if standing.last_verified_ms.is_some()
+                || standing.fenced_at_ms.is_none()
+                || standing.retain_until_ms.is_none()
+            {
+                return Err(authority_corruption(
+                    "suspended authority row has invalid anchors",
+                ));
+            }
+        }
+        AuthoritySeverity::Tombstoned | AuthoritySeverity::Dissolved => {
+            if standing.last_verified_ms.is_some()
+                || standing.fenced_at_ms.is_none()
+                || standing.retain_until_ms.is_some()
+            {
+                return Err(authority_corruption(
+                    "permanent authority row has invalid anchors",
+                ));
+            }
+        }
+    }
+    let anchor = standing.fenced_at_ms.or(standing.last_verified_ms);
+    if standing
+        .retain_until_ms
+        .zip(anchor)
+        .is_some_and(|(retain_until_ms, anchor)| retain_until_ms < anchor)
+    {
+        return Err(authority_corruption(
+            "authority retention precedes its anchor",
+        ));
+    }
+    Ok(())
+}
+
+fn authority_account_standing_conn(
+    conn: &rusqlite::Connection,
+    org: &str,
+    account: &str,
+) -> rusqlite::Result<Option<AuthorityAccountStanding>> {
+    conn.query_row(
+        "SELECT org, account, membership_epoch, authority_version, authority_version_floor,
+                conflict_at_version, severity, generation, provenance, role, ceiling_tier,
+                ceiling_credential, ceiling_financial, exposure_id, payload_hash,
+                last_verified_ms, fenced_at_ms, retain_until_ms
+           FROM account_standing WHERE org = ?1 AND account = ?2",
+        rusqlite::params![org, account],
+        row_to_authority_account_standing,
+    )
+    .optional()
+}
+
+fn row_to_authority_account_standing(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AuthorityAccountStanding> {
+    let role = row.get::<_, Option<String>>(9)?;
+    let ceiling_tier = row.get::<_, Option<i64>>(10)?;
+    let ceiling_credential = row.get::<_, Option<String>>(11)?;
+    let ceiling_financial = row.get::<_, Option<String>>(12)?;
+    let exposure_id = row.get::<_, Option<i64>>(13)?;
+    let payload_hash = row.get::<_, Option<Vec<u8>>>(14)?;
+    let policy = match (
+        role,
+        ceiling_tier,
+        ceiling_credential,
+        ceiling_financial,
+        exposure_id,
+        payload_hash,
+    ) {
+        (None, None, None, None, None, None) => None,
+        (
+            Some(role),
+            Some(ceiling_tier),
+            Some(ceiling_credential),
+            Some(ceiling_financial),
+            Some(exposure_id),
+            Some(payload_hash),
+        ) if exposure_id > 0 => Some(AuthorityPolicyRecord {
+            role,
+            ceiling_tier: u8::try_from(ceiling_tier)
+                .map_err(|_| authority_corruption("authority ceiling tier is invalid"))?,
+            ceiling_credential: AuthorityCeiling::from_sql(&ceiling_credential, "credential")?,
+            ceiling_financial: AuthorityCeiling::from_sql(&ceiling_financial, "financial")?,
+            exposure_id,
+            payload_hash: authority_digest_from_bytes(&payload_hash, "payload_hash")?,
+        }),
+        _ => {
+            return Err(authority_corruption(
+                "authority policy tuple is partial or invalid",
+            ))
+        }
+    };
+    let standing = AuthorityAccountStanding {
+        org: row.get(0)?,
+        account: row.get(1)?,
+        membership_epoch: nonnegative_i64(row.get(2)?, "membership_epoch")?,
+        authority_version: nonnegative_i64(row.get(3)?, "authority_version")?,
+        authority_version_floor: nonnegative_i64(row.get(4)?, "authority_version_floor")?,
+        conflict_at_version: row
+            .get::<_, Option<i64>>(5)?
+            .map(|value| nonnegative_i64(value, "conflict_at_version"))
+            .transpose()?,
+        severity: AuthoritySeverity::from_sql(&row.get::<_, String>(6)?)?,
+        generation: nonnegative_i64(row.get(7)?, "authority generation")?,
+        provenance: row.get(8)?,
+        policy,
+        last_verified_ms: row
+            .get::<_, Option<i64>>(15)?
+            .map(|value| nonnegative_i64(value, "last_verified_ms"))
+            .transpose()?,
+        fenced_at_ms: row
+            .get::<_, Option<i64>>(16)?
+            .map(|value| nonnegative_i64(value, "fenced_at_ms"))
+            .transpose()?,
+        retain_until_ms: row
+            .get::<_, Option<i64>>(17)?
+            .map(|value| nonnegative_i64(value, "retain_until_ms"))
+            .transpose()?,
+    };
+    validate_authority_account_shape(&standing)?;
+    Ok(standing)
+}
+
+fn authority_digest_from_bytes(value: &[u8], field: &str) -> rusqlite::Result<Digest> {
+    value
+        .try_into()
+        .map_err(|_| authority_corruption(format!("{field} must be a 32-byte digest")))
+}
+
+fn authority_exposure_set_conn(
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> rusqlite::Result<Option<AuthorityExposureSet>> {
+    conn.query_row(
+        "SELECT id, content_hash, entry_count, payload FROM exposure_set WHERE id = ?1",
+        [id],
+        row_to_authority_exposure_set,
+    )
+    .optional()
+}
+
+fn authority_exposure_set_by_hash_conn(
+    conn: &rusqlite::Connection,
+    content_hash: &Digest,
+) -> rusqlite::Result<Option<AuthorityExposureSet>> {
+    conn.query_row(
+        "SELECT id, content_hash, entry_count, payload FROM exposure_set WHERE content_hash = ?1",
+        [content_hash.as_slice()],
+        row_to_authority_exposure_set,
+    )
+    .optional()
+}
+
+fn row_to_authority_exposure_set(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AuthorityExposureSet> {
+    let id = row.get::<_, i64>(0)?;
+    if id <= 0 {
+        return Err(authority_corruption(
+            "authority exposure id must be positive",
+        ));
+    }
+    let entry_count = row.get::<_, i64>(2)?;
+    let entry_count = u32::try_from(entry_count)
+        .map_err(|_| authority_corruption("authority exposure entry count is invalid"))?;
+    Ok(AuthorityExposureSet {
+        id,
+        content_hash: authority_digest_from_bytes(&row.get::<_, Vec<u8>>(1)?, "content_hash")?,
+        entry_count,
+        canonical_bytes: row.get(3)?,
+    })
+}
+
+fn ensure_authority_exposure_set_tx(
+    tx: &rusqlite::Transaction<'_>,
+    policy: &PreparedAuthorityPolicy,
+) -> rusqlite::Result<AuthorityPolicyRecord> {
+    if let Some(existing) = authority_exposure_set_by_hash_conn(tx, &policy.exposure_hash)? {
+        if existing.content_hash != policy.exposure_hash
+            || existing.entry_count != policy.exposure_entry_count
+            || existing.canonical_bytes != policy.exposure_canonical_bytes
+        {
+            return Err(authority_corruption(
+                "authority exposure hash hit failed canonical verification",
+            ));
+        }
+        return Ok(AuthorityPolicyRecord {
+            role: policy.role.clone(),
+            ceiling_tier: policy.ceiling_tier,
+            ceiling_credential: policy.ceiling_credential,
+            ceiling_financial: policy.ceiling_financial,
+            exposure_id: existing.id,
+            payload_hash: policy.payload_hash,
+        });
+    }
+    tx.execute(
+        "INSERT INTO exposure_set (content_hash, entry_count, payload) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            policy.exposure_hash.as_slice(),
+            i64::from(policy.exposure_entry_count),
+            &policy.exposure_canonical_bytes,
+        ],
+    )?;
+    let exposure_id = tx.last_insert_rowid();
+    if exposure_id <= 0 {
+        return Err(authority_corruption(
+            "authority exposure insert returned an invalid id",
+        ));
+    }
+    Ok(AuthorityPolicyRecord {
+        role: policy.role.clone(),
+        ceiling_tier: policy.ceiling_tier,
+        ceiling_credential: policy.ceiling_credential,
+        ceiling_financial: policy.ceiling_financial,
+        exposure_id,
+        payload_hash: policy.payload_hash,
+    })
+}
+
+fn write_authority_account_standing_tx(
+    tx: &rusqlite::Transaction<'_>,
+    standing: &AuthorityAccountStanding,
+) -> rusqlite::Result<()> {
+    let (role, ceiling_tier, ceiling_credential, ceiling_financial, exposure_id, payload_hash) =
+        match &standing.policy {
+            Some(policy) => (
+                Some(policy.role.as_str()),
+                Some(i64::from(policy.ceiling_tier)),
+                Some(policy.ceiling_credential.as_sql()),
+                Some(policy.ceiling_financial.as_sql()),
+                Some(policy.exposure_id),
+                Some(policy.payload_hash.as_slice()),
+            ),
+            None => (None, None, None, None, None, None),
+        };
+    tx.execute(
+        "INSERT INTO account_standing (
+            org, account, membership_epoch, authority_version, authority_version_floor,
+            conflict_at_version, severity, generation, provenance, role, ceiling_tier,
+            ceiling_credential, ceiling_financial, exposure_id, payload_hash,
+            last_verified_ms, fenced_at_ms, retain_until_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
+         ) ON CONFLICT(org, account) DO UPDATE SET
+            membership_epoch = excluded.membership_epoch,
+            authority_version = excluded.authority_version,
+            authority_version_floor = excluded.authority_version_floor,
+            conflict_at_version = excluded.conflict_at_version,
+            severity = excluded.severity,
+            generation = excluded.generation,
+            provenance = excluded.provenance,
+            role = excluded.role,
+            ceiling_tier = excluded.ceiling_tier,
+            ceiling_credential = excluded.ceiling_credential,
+            ceiling_financial = excluded.ceiling_financial,
+            exposure_id = excluded.exposure_id,
+            payload_hash = excluded.payload_hash,
+            last_verified_ms = excluded.last_verified_ms,
+            fenced_at_ms = excluded.fenced_at_ms,
+            retain_until_ms = excluded.retain_until_ms",
+        rusqlite::params![
+            &standing.org,
+            &standing.account,
+            authority_sql_value(standing.membership_epoch, "membership_epoch")?,
+            authority_sql_value(standing.authority_version, "authority_version")?,
+            authority_sql_value(standing.authority_version_floor, "authority_version_floor")?,
+            standing
+                .conflict_at_version
+                .map(|value| authority_sql_value(value, "conflict_at_version"))
+                .transpose()?,
+            standing.severity.as_sql(),
+            authority_sql_value(standing.generation, "authority generation")?,
+            &standing.provenance,
+            role,
+            ceiling_tier,
+            ceiling_credential,
+            ceiling_financial,
+            exposure_id,
+            payload_hash,
+            standing
+                .last_verified_ms
+                .map(|value| authority_sql_value(value, "last_verified_ms"))
+                .transpose()?,
+            standing
+                .fenced_at_ms
+                .map(|value| authority_sql_value(value, "fenced_at_ms"))
+                .transpose()?,
+            standing
+                .retain_until_ms
+                .map(|value| authority_sql_value(value, "retain_until_ms"))
+                .transpose()?,
+        ],
+    )?;
+    Ok(())
+}
+
+fn authority_device_binding_conn(
+    conn: &rusqlite::Connection,
+    peer_static: &str,
+    account: &str,
+) -> rusqlite::Result<Option<AuthorityDeviceBinding>> {
+    conn.query_row(
+        "SELECT peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms
+           FROM device_binding WHERE peer_static = ?1 AND account = ?2",
+        rusqlite::params![peer_static, account],
+        |row| {
+            Ok(AuthorityDeviceBinding {
+                peer_static: row.get(0)?,
+                account: row.get(1)?,
+                device_epoch: nonnegative_i64(row.get(2)?, "device_epoch")?,
+                generation: nonnegative_i64(row.get(3)?, "device_binding.generation")?,
+                last_seen_ms: nonnegative_i64(row.get(4)?, "device_binding.last_seen_ms")?,
+                retain_until_ms: nonnegative_i64(row.get(5)?, "device_binding.retain_until_ms")?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn authority_local_org_conn(
+    conn: &rusqlite::Connection,
+    org: &str,
+) -> rusqlite::Result<Option<AuthorityLocalOrg>> {
+    conn.query_row(
+        "SELECT org, membership_epoch, authority_version, authority_version_floor,
+                severity, generation, fenced_at_ms
+           FROM local_org_authority WHERE org = ?1",
+        [org],
+        |row| {
+            Ok(AuthorityLocalOrg {
+                org: row.get(0)?,
+                membership_epoch: nonnegative_i64(row.get(1)?, "local membership_epoch")?,
+                authority_version: nonnegative_i64(row.get(2)?, "local authority_version")?,
+                authority_version_floor: nonnegative_i64(
+                    row.get(3)?,
+                    "local authority_version_floor",
+                )?,
+                severity: AuthoritySeverity::from_sql(&row.get::<_, String>(4)?)?,
+                generation: nonnegative_i64(row.get(5)?, "local authority generation")?,
+                fenced_at_ms: row
+                    .get::<_, Option<i64>>(6)?
+                    .map(|value| nonnegative_i64(value, "local fenced_at_ms"))
+                    .transpose()?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn authority_org_floor_conn(
+    conn: &rusqlite::Connection,
+    org: &str,
+) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT max_floor FROM org_authority_floor WHERE org = ?1",
+        [org],
+        |row| nonnegative_i64(row.get(0)?, "org_authority_floor.max_floor"),
+    )
+    .optional()
+}
+
+fn advance_authority_org_floor_tx(
+    tx: &rusqlite::Transaction<'_>,
+    org: &str,
+    floor: u64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO org_authority_floor (org, max_floor) VALUES (?1, ?2)
+         ON CONFLICT(org) DO UPDATE SET max_floor = MAX(max_floor, excluded.max_floor)",
+        rusqlite::params![
+            org,
+            authority_sql_value(floor, "org_authority_floor.max_floor")?
+        ],
+    )?;
+    Ok(())
+}
+
+fn authority_regression_latch_conn(
+    conn: &rusqlite::Connection,
+    org: &str,
+) -> rusqlite::Result<Option<AuthorityRegressionLatch>> {
+    conn.query_row(
+        "SELECT org, observed_version, required_floor, latched_at_ms
+           FROM org_authority_regression WHERE org = ?1",
+        [org],
+        |row| {
+            Ok(AuthorityRegressionLatch {
+                org: row.get(0)?,
+                observed_version: nonnegative_i64(row.get(1)?, "observed_version")?,
+                required_floor: nonnegative_i64(row.get(2)?, "required_floor")?,
+                latched_at_ms: nonnegative_i64(row.get(3)?, "latched_at_ms")?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn authority_legacy_unattributed_fence_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT latched_at_ms FROM legacy_unattributed_fence WHERE id = 1",
+        [],
+        |row| nonnegative_i64(row.get(0)?, "legacy_unattributed_fence.latched_at_ms"),
+    )
+    .optional()
+}
+
+fn authority_fault_after_account_write(_store: &FedStore) -> rusqlite::Result<()> {
+    #[cfg(any(test, feature = "fault-hooks"))]
+    if _store
+        .fault_hooks
+        .fail(FaultPoint::AuthorityAfterAccountBeforeOrgFloor)
+    {
+        return Err(fault_error(FaultPoint::AuthorityAfterAccountBeforeOrgFloor));
+    }
+    Ok(())
+}
+
+fn authority_fault_after_local_write(_store: &FedStore) -> rusqlite::Result<()> {
+    #[cfg(any(test, feature = "fault-hooks"))]
+    if _store
+        .fault_hooks
+        .fail(FaultPoint::AuthorityAfterLocalBeforeOrgFloor)
+    {
+        return Err(fault_error(FaultPoint::AuthorityAfterLocalBeforeOrgFloor));
+    }
+    Ok(())
+}
+
+fn authority_fault_after_regression_write(_store: &FedStore) -> rusqlite::Result<()> {
+    #[cfg(any(test, feature = "fault-hooks"))]
+    if _store
+        .fault_hooks
+        .fail(FaultPoint::AuthorityAfterRegressionBeforeCommit)
+    {
+        return Err(fault_error(
+            FaultPoint::AuthorityAfterRegressionBeforeCommit,
+        ));
+    }
+    Ok(())
+}
+
 fn roster_entry_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
@@ -7382,6 +8709,9 @@ pub enum FaultPoint {
     ExposureCas,
     ExposureAfterLatch,
     ExposureAfterCommitBeforePublish,
+    AuthorityAfterAccountBeforeOrgFloor,
+    AuthorityAfterLocalBeforeOrgFloor,
+    AuthorityAfterRegressionBeforeCommit,
 }
 
 #[cfg(any(test, feature = "fault-hooks"))]
@@ -13848,6 +15178,597 @@ mod tests {
             })
             .unwrap();
         drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn authority_store(tag: &str) -> (std::path::PathBuf, FedStore) {
+        let dir = temp_dir(tag);
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        (dir, store)
+    }
+
+    fn authority_policy(role: &str) -> AuthorityPolicyInput {
+        AuthorityPolicyInput {
+            role: role.to_string(),
+            ceiling_tier: 3,
+            ceiling_credential: AuthorityCeiling::Allowed,
+            ceiling_financial: AuthorityCeiling::Ask,
+            exposure: vec![ExposeEntry::Tool {
+                module: "inventory".to_string(),
+                tool: "read".to_string(),
+            }],
+        }
+    }
+
+    fn authority_member_write(
+        org: &str,
+        account: &str,
+        membership_epoch: u64,
+        authority_version: u64,
+        generation: u64,
+        policy: AuthorityPolicyInput,
+    ) -> AuthorityAccountStandingWrite {
+        AuthorityAccountStandingWrite {
+            org: org.to_string(),
+            account: account.to_string(),
+            membership_epoch,
+            authority_version,
+            authority_version_floor: authority_version,
+            conflict_at_version: None,
+            severity: AuthoritySeverity::Member,
+            generation,
+            provenance: Some("a2".to_string()),
+            policy: Some(policy),
+            last_verified_ms: Some(100),
+            fenced_at_ms: None,
+            retain_until_ms: Some(520),
+        }
+    }
+
+    #[test]
+    fn authority_accessors_round_trip_every_v26_authority_row() {
+        let (dir, store) = authority_store("authority-accessors");
+        let policy = authority_policy("operator");
+        let standing = store
+            .authority_write_account_standing(&authority_member_write(
+                "org-a",
+                "account-a",
+                2,
+                4,
+                1,
+                policy.clone(),
+            ))
+            .unwrap();
+        let stored_standing = store
+            .authority_account_standing("org-a", "account-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_standing, standing);
+        let exposure_id = stored_standing.policy.as_ref().unwrap().exposure_id;
+        let exposure = store.authority_exposure_set(exposure_id).unwrap().unwrap();
+        assert_eq!(exposure.entry_count, 1);
+        assert_eq!(
+            store
+                .authority_exposure_set_by_hash(exposure.content_hash)
+                .unwrap(),
+            Some(exposure.clone())
+        );
+        assert_eq!(
+            store
+                .authority_write_device_binding(&AuthorityDeviceBinding {
+                    peer_static: "peer-a".to_string(),
+                    account: "account-a".to_string(),
+                    device_epoch: 7,
+                    generation: 3,
+                    last_seen_ms: 50,
+                    retain_until_ms: 60,
+                })
+                .unwrap(),
+            store
+                .authority_device_binding("peer-a", "account-a")
+                .unwrap()
+                .unwrap()
+        );
+        let local = AuthorityLocalOrg {
+            org: "org-a".to_string(),
+            membership_epoch: 2,
+            authority_version: 8,
+            authority_version_floor: 8,
+            severity: AuthoritySeverity::Member,
+            generation: 4,
+            fenced_at_ms: None,
+        };
+        assert_eq!(store.authority_write_local_org(&local).unwrap(), local);
+        assert_eq!(store.authority_local_org("org-a").unwrap(), Some(local));
+        assert_eq!(store.authority_org_floor("org-a").unwrap(), Some(8));
+        let latch = AuthorityRegressionLatch {
+            org: "org-a".to_string(),
+            observed_version: 6,
+            required_floor: 8,
+            latched_at_ms: 70,
+        };
+        assert_eq!(store.authority_latch_regression(&latch).unwrap(), latch);
+        assert_eq!(
+            store
+                .authority_latch_regression(&AuthorityRegressionLatch {
+                    observed_version: 7,
+                    required_floor: 9,
+                    latched_at_ms: 80,
+                    ..latch.clone()
+                })
+                .unwrap(),
+            latch
+        );
+        assert_eq!(
+            store.authority_regression_latch("org-a").unwrap(),
+            Some(latch)
+        );
+        assert_eq!(
+            store
+                .authority_record_legacy_unattributed_fence(90)
+                .unwrap(),
+            90
+        );
+        assert_eq!(
+            store
+                .authority_record_legacy_unattributed_fence(100)
+                .unwrap(),
+            90
+        );
+        assert_eq!(
+            store.authority_legacy_unattributed_fence().unwrap(),
+            Some(90)
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authority_version_comparison_checks_lineage_then_version_then_payload() {
+        let policy = authority_policy("operator");
+        let hash = policy.payload_hash().unwrap();
+        let different_hash = authority_policy("auditor").payload_hash().unwrap();
+        let current = AuthorityAccountStanding {
+            org: "org".to_string(),
+            account: "account".to_string(),
+            membership_epoch: 4,
+            authority_version: 9,
+            authority_version_floor: 9,
+            conflict_at_version: None,
+            severity: AuthoritySeverity::Member,
+            generation: 2,
+            provenance: None,
+            policy: Some(AuthorityPolicyRecord {
+                role: policy.role.clone(),
+                ceiling_tier: policy.ceiling_tier,
+                ceiling_credential: policy.ceiling_credential,
+                ceiling_financial: policy.ceiling_financial,
+                exposure_id: 1,
+                payload_hash: hash,
+            }),
+            last_verified_ms: Some(100),
+            fenced_at_ms: None,
+            retain_until_ms: Some(520),
+        };
+        assert_eq!(
+            compare_authority_version(
+                None,
+                AuthorityVersionInput {
+                    membership_epoch: 1,
+                    authority_version: 1,
+                    payload_hash: Some(hash),
+                }
+            ),
+            AuthorityVersionComparison::NewLineage
+        );
+        assert_eq!(
+            compare_authority_version(
+                Some(&current),
+                AuthorityVersionInput {
+                    membership_epoch: 3,
+                    authority_version: 99,
+                    payload_hash: Some(hash),
+                }
+            ),
+            AuthorityVersionComparison::StaleLineage
+        );
+        assert_eq!(
+            compare_authority_version(
+                Some(&current),
+                AuthorityVersionInput {
+                    membership_epoch: 5,
+                    authority_version: 8,
+                    payload_hash: Some(hash),
+                }
+            ),
+            AuthorityVersionComparison::ProducerConflict
+        );
+        assert_eq!(
+            compare_authority_version(
+                Some(&current),
+                AuthorityVersionInput {
+                    membership_epoch: 4,
+                    authority_version: 8,
+                    payload_hash: Some(hash),
+                }
+            ),
+            AuthorityVersionComparison::Stale
+        );
+        assert_eq!(
+            compare_authority_version(
+                Some(&current),
+                AuthorityVersionInput {
+                    membership_epoch: 4,
+                    authority_version: 9,
+                    payload_hash: Some(hash),
+                }
+            ),
+            AuthorityVersionComparison::Refresh
+        );
+        assert_eq!(
+            compare_authority_version(
+                Some(&current),
+                AuthorityVersionInput {
+                    membership_epoch: 4,
+                    authority_version: 9,
+                    payload_hash: Some(different_hash),
+                }
+            ),
+            AuthorityVersionComparison::AuthorityVersionConflict
+        );
+        assert_eq!(
+            compare_authority_version(
+                Some(&current),
+                AuthorityVersionInput {
+                    membership_epoch: 4,
+                    authority_version: 10,
+                    payload_hash: Some(hash),
+                }
+            ),
+            AuthorityVersionComparison::AdvanceWatermark
+        );
+        assert_eq!(
+            compare_authority_version(
+                Some(&current),
+                AuthorityVersionInput {
+                    membership_epoch: 4,
+                    authority_version: 10,
+                    payload_hash: Some(different_hash),
+                }
+            ),
+            AuthorityVersionComparison::ReplacePolicy
+        );
+    }
+
+    #[test]
+    fn authority_account_write_enforces_the_version_generation_matrix() {
+        let (dir, store) = authority_store("authority-write-matrix");
+        let unchanged_policy = authority_policy("operator");
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "account",
+                1,
+                4,
+                7,
+                unchanged_policy.clone(),
+            ))
+            .unwrap();
+        assert!(
+            store
+                .authority_write_account_standing(&authority_member_write(
+                    "org",
+                    "account",
+                    1,
+                    5,
+                    8,
+                    unchanged_policy.clone(),
+                ))
+                .is_err(),
+            "an unchanged policy must not consume a generation"
+        );
+        let unchanged = store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "account",
+                1,
+                5,
+                7,
+                unchanged_policy,
+            ))
+            .unwrap();
+        assert_eq!(unchanged.generation, 7);
+        let changed_policy = authority_policy("auditor");
+        assert!(
+            store
+                .authority_write_account_standing(&authority_member_write(
+                    "org",
+                    "account",
+                    1,
+                    6,
+                    7,
+                    changed_policy.clone(),
+                ))
+                .is_err(),
+            "a changed policy must advance the generation"
+        );
+        let changed = store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "account",
+                1,
+                6,
+                8,
+                changed_policy,
+            ))
+            .unwrap();
+        assert_eq!(changed.generation, 8);
+        assert!(
+            store
+                .authority_write_account_standing(&authority_member_write(
+                    "org",
+                    "account",
+                    1,
+                    6,
+                    8,
+                    authority_policy("reader"),
+                ))
+                .is_err(),
+            "a same-version policy conflict has no durable side winner"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Enforces invariant `F12-CONFLICT-DURABLE`, defined in
+    /// `docs/design/f12-authority-domains.md`.
+    #[test]
+    fn an_authority_version_conflict_survives_restart() {
+        let (dir, store) = authority_store("authority-conflict-durable");
+        let first_policy = authority_policy("operator");
+        let conflicting_policy = authority_policy("auditor");
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "account",
+                1,
+                7,
+                1,
+                first_policy.clone(),
+            ))
+            .unwrap();
+        let conflict = store
+            .authority_record_version_conflict(
+                "org",
+                "account",
+                AuthorityVersionInput {
+                    membership_epoch: 1,
+                    authority_version: 7,
+                    payload_hash: Some(conflicting_policy.payload_hash().unwrap()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            conflict,
+            AuthorityVersionComparison::AuthorityVersionConflict
+        );
+        drop(store);
+
+        let reopened = FedStore::open(&descriptor(&dir)).unwrap();
+        let conflicted = reopened
+            .authority_account_standing("org", "account")
+            .unwrap()
+            .unwrap();
+        assert_eq!(conflicted.conflict_at_version, Some(7));
+        assert_eq!(
+            compare_authority_version(
+                Some(&conflicted),
+                AuthorityVersionInput {
+                    membership_epoch: 1,
+                    authority_version: 7,
+                    payload_hash: Some(first_policy.payload_hash().unwrap()),
+                }
+            ),
+            AuthorityVersionComparison::AuthorityVersionConflict,
+            "a stored conflict refuses even the first same-version payload after restart"
+        );
+        assert!(
+            reopened
+                .authority_write_account_standing(&authority_member_write(
+                    "org",
+                    "account",
+                    1,
+                    7,
+                    2,
+                    first_policy.clone(),
+                ))
+                .is_err(),
+            "a same-version write cannot clear the durable conflict"
+        );
+        let mut resolution = authority_member_write("org", "account", 1, 8, 2, conflicting_policy);
+        resolution.last_verified_ms = Some(110);
+        resolution.retain_until_ms = Some(530);
+        let resolved = reopened
+            .authority_write_account_standing(&resolution)
+            .unwrap();
+        assert_eq!(resolved.conflict_at_version, None);
+        assert_eq!(
+            compare_authority_version(
+                Some(&resolved),
+                AuthorityVersionInput {
+                    membership_epoch: 1,
+                    authority_version: 8,
+                    payload_hash: resolved.policy.as_ref().map(|policy| policy.payload_hash),
+                }
+            ),
+            AuthorityVersionComparison::Refresh,
+            "a strictly higher version positively resolves the durable conflict"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Enforces invariant `F12-CLASS-FLOOR`, defined in
+    /// `docs/design/f12-authority-domains.md`.
+    #[test]
+    fn concurrent_account_floor_advances_keep_the_org_max_consistent() {
+        let (dir, store) = authority_store("authority-floor-concurrent");
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "a",
+                1,
+                1,
+                0,
+                authority_policy("operator"),
+            ))
+            .unwrap();
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "b",
+                1,
+                1,
+                0,
+                authority_policy("auditor"),
+            ))
+            .unwrap();
+        let store = Arc::new(store);
+        let barrier = Arc::new(Barrier::new(3));
+        let left_store = Arc::clone(&store);
+        let left_barrier = Arc::clone(&barrier);
+        let left = std::thread::spawn(move || {
+            left_barrier.wait();
+            left_store.authority_write_account_standing(&authority_member_write(
+                "org",
+                "a",
+                1,
+                7,
+                0,
+                authority_policy("operator"),
+            ))
+        });
+        let right_store = Arc::clone(&store);
+        let right_barrier = Arc::clone(&barrier);
+        let right = std::thread::spawn(move || {
+            right_barrier.wait();
+            right_store.authority_write_account_standing(&authority_member_write(
+                "org",
+                "b",
+                1,
+                9,
+                0,
+                authority_policy("auditor"),
+            ))
+        });
+        barrier.wait();
+        assert_eq!(left.join().unwrap().unwrap().authority_version_floor, 7);
+        assert_eq!(right.join().unwrap().unwrap().authority_version_floor, 9);
+        assert_eq!(store.authority_org_floor("org").unwrap(), Some(9));
+        let local = AuthorityLocalOrg {
+            org: "org".to_string(),
+            membership_epoch: 1,
+            authority_version: 11,
+            authority_version_floor: 11,
+            severity: AuthoritySeverity::Member,
+            generation: 0,
+            fenced_at_ms: None,
+        };
+        store.authority_write_local_org(&local).unwrap();
+        assert_eq!(store.authority_org_floor("org").unwrap(), Some(11));
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authority_crash_windows_leave_no_partial_authority_state() {
+        let (dir, store) = authority_store("authority-crash-windows");
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "account",
+                1,
+                4,
+                3,
+                authority_policy("operator"),
+            ))
+            .unwrap();
+        store
+            .fault_hooks()
+            .arm(FaultPoint::AuthorityAfterAccountBeforeOrgFloor);
+        assert!(store
+            .authority_fence_account(&AuthorityAccountFence {
+                org: "org".to_string(),
+                account: "account".to_string(),
+                membership_epoch: 2,
+                authority_version: 8,
+                severity: AuthoritySeverity::Suspended,
+                provenance: Some("epoch-push".to_string()),
+                fenced_at_ms: 200,
+                retain_until_ms: Some(620),
+            })
+            .is_err());
+        drop(store);
+
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let before_fence = store
+            .authority_account_standing("org", "account")
+            .unwrap()
+            .unwrap();
+        assert_eq!(before_fence.severity, AuthoritySeverity::Member);
+        assert_eq!(before_fence.membership_epoch, 1);
+        assert_eq!(before_fence.generation, 3);
+        assert_eq!(before_fence.authority_version_floor, 4);
+        assert_eq!(store.authority_org_floor("org").unwrap(), Some(4));
+
+        store
+            .authority_write_local_org(&AuthorityLocalOrg {
+                org: "local-org".to_string(),
+                membership_epoch: 1,
+                authority_version: 2,
+                authority_version_floor: 2,
+                severity: AuthoritySeverity::Member,
+                generation: 0,
+                fenced_at_ms: None,
+            })
+            .unwrap();
+        store
+            .fault_hooks()
+            .arm(FaultPoint::AuthorityAfterLocalBeforeOrgFloor);
+        assert!(store
+            .authority_write_local_org(&AuthorityLocalOrg {
+                org: "local-org".to_string(),
+                membership_epoch: 2,
+                authority_version: 6,
+                authority_version_floor: 6,
+                severity: AuthoritySeverity::Suspended,
+                generation: 1,
+                fenced_at_ms: Some(300),
+            })
+            .is_err());
+        drop(store);
+
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let before_local = store.authority_local_org("local-org").unwrap().unwrap();
+        assert_eq!(before_local.authority_version_floor, 2);
+        assert_eq!(before_local.generation, 0);
+        assert_eq!(store.authority_org_floor("local-org").unwrap(), Some(2));
+        store
+            .fault_hooks()
+            .arm(FaultPoint::AuthorityAfterRegressionBeforeCommit);
+        assert!(store
+            .authority_latch_regression(&AuthorityRegressionLatch {
+                org: "org".to_string(),
+                observed_version: 3,
+                required_floor: 4,
+                latched_at_ms: 400,
+            })
+            .is_err());
+        drop(store);
+
+        let reopened = FedStore::open(&descriptor(&dir)).unwrap();
+        assert_eq!(reopened.authority_regression_latch("org").unwrap(), None);
+        drop(reopened);
         std::fs::remove_dir_all(dir).ok();
     }
 
