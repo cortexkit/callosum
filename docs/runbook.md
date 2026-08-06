@@ -778,3 +778,65 @@ know it skipped the window check.
   lineage.
 - The verify code is derived from both keys, so it changes when the peer re-keys.
   A cached code from the previous identity will not match.
+
+## Vendored cross-repo vectors: drift check (2026-08-06)
+
+Fed vendors test vectors minted by other repositories, because a fixture written
+here encodes what THIS repository believes a producer emits and therefore agrees
+with its own misunderstanding. Vectors minted by the producer disagree out loud.
+
+Current vendored corpora and their sources are recorded INSIDE each file, under a
+`source` key naming repo, commit, path and family. That is what makes this check
+mechanical rather than archaeological.
+
+### The gap this check exists to cover
+
+`every_vendored_case_has_a_consumer` (in the consuming test) asserts that every
+case IN THE VENDORED FILE is executed. It reads the local snapshot and cannot
+see the producing repository, so it catches exactly one direction:
+
+| failure | caught? |
+|---|---|
+| a vendored case has no consumer here | YES, the suite goes red |
+| the producer ADDS a case and we never re-vendor | NO, the suite stays green forever |
+
+The second direction has no automatic mechanism. A CI check would need the
+sibling repository, which is not present in fed's CI — and a cross-repo test that
+silently SKIPS in CI is worse than no test, because it reports coverage it does
+not have. So this is a procedure step rather than a gate, and it is written down
+because that is the only thing keeping it real.
+
+### Run before any release, and after any peer reports a corpus change
+
+For each vendored file under `test-vectors/` that carries a `source` key:
+
+1. Read the `source` block: repo, commit, path, family.
+2. In the sibling repository, compare that family at its current HEAD against the
+   vendored copy.
+3. A difference is REAL PRODUCER DRIFT, not noise — producer corpora are minted
+   deterministically (fixed `iat`, deterministic `jti`) precisely so that a diff
+   after regeneration means something changed.
+4. If the family GREW, re-vendor and add a consumer for each new case. The
+   consumer test will fail until every case has one, which is the direction that
+   direction is fenced.
+5. If a case CHANGED, treat it as a contract change and read what moved before
+   updating — a changed expectation may mean the producer's rule changed, not
+   that the fixture was corrected.
+
+### Assertion rules for any new vendored consumer
+
+- MIRROR THE PRODUCTION CHAIN, not a convenient entry point into it. Trace the
+  real consumer and enumerate every stage it runs; assert WHICH stage refused,
+  not merely that something did. A vector executed against the wrong stage
+  carries the authority of a cross-repo contract while measuring something else,
+  which is worse than a vector nobody runs.
+- ASSERT REFUSAL WHOLE, not non-acceptance. A truncating implementation also
+  stops short of applying an over-limit set, so a non-acceptance assertion
+  cannot separate the two — and truncation is the worse failure, because the
+  caller holds a silently narrowed set it believes is complete.
+- ORDER THE ACCEPT CASE FIRST. Every refusal is satisfied by an implementation
+  that refuses everything, which on an authority path is an outage, not a fence.
+- SIGNED families: verify at the corpus's own `verification_times`, never wall
+  clock, and assert the signature VERIFIES as a precondition of any negative —
+  otherwise a key mismatch masquerades as the refusal under test. Pure-data
+  families must NOT pin a clock.
