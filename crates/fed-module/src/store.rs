@@ -592,6 +592,10 @@ const MIGRATIONS: &[Migration] = &[
             CREATE INDEX fed_audit_ts ON fed_audit (ts_unix_ms, row_id);
         ",
     },
+    // v26 creates the per-org authority tables. `F12-*` markers in the CHECK
+    // constraints below and in the tests name invariants defined in
+    // docs/design/f12-authority-domains.md, which is the normative source; the
+    // rules are cited rather than restated so there is one copy to keep true.
     Migration {
         version: 26,
         statements: "
