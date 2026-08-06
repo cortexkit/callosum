@@ -512,6 +512,20 @@ columns), serving `dedup_ledger` + `ledger_meta` (epoch), `peer_epoch_poison`
 table, `fed_audit`, daemon logs (`RUST_LOG=fed_module=debug`), and
 `subc-probe --health-probe callosum` for gate/poison health.
 
+The store lives at `$XDG_DATA_HOME/cortexkit/<module_id>/store.db` (the
+daemon derives the path from the module id and hands it over on HELLO_ACK;
+fed-module does not choose it). READ IT READ-ONLY, WITH THE DAEMON RUNNING:
+
+```sh
+sqlite3 "file:$HOME/.local/share/cortexkit/callosum/store.db?mode=ro" \
+  "SELECT state, COUNT(*) FROM send_log GROUP BY state;"
+```
+
+`?mode=ro` is not politeness — the daemon holds a single-writer lease, and a
+plain `sqlite3 <path>` opens read-write, which creates sidecar files as a side
+effect of a "read". Read-only also refuses outright on a store whose `-wal`
+and `-shm` are absent, which is the signal described under E2.
+
 **E1 — store-recreation honesty (audit finding I-1).** Establish, run a few
 mutating edits, arm a partition (box outbound 443 drop for relay, or 7841
 iptables for direct) mid-effect so one effect remains `intent`-unsettled. Stop the
