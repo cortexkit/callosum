@@ -5,7 +5,7 @@ use std::{
 };
 
 #[cfg(test)]
-use crate::runtime::AuthoritySnapshot;
+use crate::runtime::DispatchAuthoritySnapshot;
 use crate::{
     forwarder::{
         AdmissionDecision, CallMeta, EffectAdmission, PureDedupTracker, RingAdmission,
@@ -495,7 +495,7 @@ mod tests {
             mutating: Some(false),
             confirmed_watermark: None,
             peer_mgmt_v1: false,
-            authority_snapshot: AuthoritySnapshot {
+            authority_snapshot: DispatchAuthoritySnapshot {
                 effective_verified: true,
                 org_grant_exposure: None,
                 exposure_indeterminate: false,

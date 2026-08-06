@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    runtime::{AuthoritySnapshot, InboundDispatchGuard, PeerAdmission},
+    runtime::{DispatchAuthoritySnapshot, InboundDispatchGuard, PeerAdmission},
     store::{AuditEvent, FedStore},
 };
 
@@ -792,7 +792,7 @@ pub struct InboundCall {
     pub mutating: Option<bool>,
     pub confirmed_watermark: Option<EffectRef>,
     pub peer_mgmt_v1: bool,
-    pub(crate) authority_snapshot: AuthoritySnapshot,
+    pub(crate) authority_snapshot: DispatchAuthoritySnapshot,
     pub deadline_ms: u64,
     pub body: Vec<u8>,
 }
@@ -894,7 +894,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         surface: CallSurfaceKind,
         module: &str,
         name: &str,
-        snapshot: &AuthoritySnapshot,
+        snapshot: &DispatchAuthoritySnapshot,
     ) -> Result<Option<InboundDispatchGuard>, ()> {
         match &self.authority {
             Some(authority) => authority
@@ -2752,8 +2752,8 @@ mod tests {
         profile_with_expose(r#"{ "module": "stub", "tool": "stub_echo" }"#)
     }
 
-    fn test_authority_snapshot() -> AuthoritySnapshot {
-        AuthoritySnapshot {
+    fn test_authority_snapshot() -> DispatchAuthoritySnapshot {
+        DispatchAuthoritySnapshot {
             effective_verified: true,
             org_grant_exposure: None,
             exposure_indeterminate: false,

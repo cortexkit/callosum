@@ -1018,6 +1018,27 @@ pub struct AuthorityRegressionLatch {
     pub latched_at_ms: u64,
 }
 
+/// Minimal account state retained by runtime boot reconstruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthorityBootAccount {
+    pub(crate) org: String,
+    pub(crate) account: String,
+    pub(crate) conflict_at_version: Option<u64>,
+    pub(crate) severity: AuthoritySeverity,
+    pub(crate) generation: u64,
+}
+
+/// Durable authority input consumed exactly once while runtime admission is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthorityBootSnapshot {
+    pub(crate) accounts: Vec<AuthorityBootAccount>,
+    pub(crate) devices: Vec<AuthorityDeviceBinding>,
+    pub(crate) local_orgs: Vec<AuthorityLocalOrg>,
+    pub(crate) org_floors: Vec<(String, u64)>,
+    pub(crate) regressions: Vec<AuthorityRegressionLatch>,
+    pub(crate) legacy_unattributed_fence: Option<u64>,
+}
+
 /// The values ordered by the authority-version comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthorityVersionInput {
@@ -2085,9 +2106,10 @@ impl FedStore {
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let store = open_sqlite(descriptor)?;
         store.migrate("fed", MIGRATIONS)?;
-        // F12-CLASS-BUDGET requires boot to fail closed when dbstat cannot
-        // measure authority storage; there is no unbounded fallback.
+        // F12-CLASS-BUDGET requires boot to fail closed when durable authority
+        // cannot be measured within its bounds.
         probe_authority_byte_budget(&store)?;
+        probe_authority_row_budget(&store)?;
         backfill_rdv_tombstone_summaries(&store)?;
 
         let (incarnation, ledger_epoch) = store.with_conn(|conn| {
@@ -2197,6 +2219,14 @@ impl FedStore {
     /// caller must treat it as a proof boundary for any miss across restarts.
     pub fn ledger_epoch(&self) -> &str {
         &self.ledger_epoch
+    }
+
+    /// Loads the bounded durable input for runtime authority reconstruction.
+    ///
+    /// This is intentionally a boot-only aggregate rather than a general table
+    /// enumeration surface (`F12-BOOT-BEFORE-ADMIT`).
+    pub(crate) fn authority_boot_snapshot(&self) -> Result<AuthorityBootSnapshot, StoreError> {
+        self.store.with_conn(authority_boot_snapshot_conn)
     }
 
     /// Returns one durable account-standing row.
@@ -7332,6 +7362,144 @@ fn validate_authority_account_shape(standing: &AuthorityAccountStanding) -> rusq
     Ok(())
 }
 
+fn authority_boot_snapshot_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<AuthorityBootSnapshot> {
+    enforce_authority_row_bounds(conn)?;
+
+    let accounts = {
+        let mut statement = conn.prepare(
+            "SELECT org, account, membership_epoch, authority_version, authority_version_floor,
+                    conflict_at_version, severity, generation, provenance, role, ceiling_tier,
+                    ceiling_credential, ceiling_financial, exposure_id, payload_hash,
+                    last_verified_ms, fenced_at_ms, retain_until_ms
+               FROM account_standing ORDER BY org, account",
+        )?;
+        let rows = statement
+            .query_map([], row_to_authority_account_standing)?
+            .map(|row| {
+                let row = row?;
+                validate_authority_boot_key(&row.org, "account_standing.org")?;
+                validate_authority_boot_key(&row.account, "account_standing.account")?;
+                Ok(AuthorityBootAccount {
+                    org: row.org,
+                    account: row.account,
+                    conflict_at_version: row.conflict_at_version,
+                    severity: row.severity,
+                    generation: row.generation,
+                })
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let devices = {
+        let mut statement = conn.prepare(
+            "SELECT peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms
+               FROM device_binding ORDER BY peer_static, account",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                let binding = AuthorityDeviceBinding {
+                    peer_static: row.get(0)?,
+                    account: row.get(1)?,
+                    device_epoch: nonnegative_i64(row.get(2)?, "device_epoch")?,
+                    generation: nonnegative_i64(row.get(3)?, "device_binding.generation")?,
+                    last_seen_ms: nonnegative_i64(row.get(4)?, "device_binding.last_seen_ms")?,
+                    retain_until_ms: nonnegative_i64(
+                        row.get(5)?,
+                        "device_binding.retain_until_ms",
+                    )?,
+                };
+                validate_authority_boot_key(&binding.peer_static, "device_binding.peer_static")?;
+                validate_authority_boot_key(&binding.account, "device_binding.account")?;
+                Ok(binding)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let local_orgs = {
+        let mut statement = conn.prepare(
+            "SELECT org, membership_epoch, authority_version, authority_version_floor,
+                    severity, generation, fenced_at_ms
+               FROM local_org_authority ORDER BY org",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                let local = AuthorityLocalOrg {
+                    org: row.get(0)?,
+                    membership_epoch: nonnegative_i64(row.get(1)?, "local membership_epoch")?,
+                    authority_version: nonnegative_i64(row.get(2)?, "local authority_version")?,
+                    authority_version_floor: nonnegative_i64(
+                        row.get(3)?,
+                        "local authority_version_floor",
+                    )?,
+                    severity: AuthoritySeverity::from_sql(&row.get::<_, String>(4)?)?,
+                    generation: nonnegative_i64(row.get(5)?, "local authority generation")?,
+                    fenced_at_ms: row
+                        .get::<_, Option<i64>>(6)?
+                        .map(|value| nonnegative_i64(value, "local fenced_at_ms"))
+                        .transpose()?,
+                };
+                validate_authority_boot_key(&local.org, "local_org_authority.org")?;
+                Ok(local)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let org_floors = {
+        let mut statement =
+            conn.prepare("SELECT org, max_floor FROM org_authority_floor ORDER BY org")?;
+        let rows = statement
+            .query_map([], |row| {
+                let org: String = row.get(0)?;
+                validate_authority_boot_key(&org, "org_authority_floor.org")?;
+                Ok((
+                    org,
+                    nonnegative_i64(row.get(1)?, "org_authority_floor.max_floor")?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let regressions = {
+        let mut statement = conn.prepare(
+            "SELECT org, observed_version, required_floor, latched_at_ms
+               FROM org_authority_regression ORDER BY org",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                let regression = AuthorityRegressionLatch {
+                    org: row.get(0)?,
+                    observed_version: nonnegative_i64(row.get(1)?, "observed_version")?,
+                    required_floor: nonnegative_i64(row.get(2)?, "required_floor")?,
+                    latched_at_ms: nonnegative_i64(row.get(3)?, "latched_at_ms")?,
+                };
+                validate_authority_boot_key(&regression.org, "org_authority_regression.org")?;
+                Ok(regression)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    Ok(AuthorityBootSnapshot {
+        accounts,
+        devices,
+        local_orgs,
+        org_floors,
+        regressions,
+        legacy_unattributed_fence: authority_legacy_unattributed_fence_conn(conn)?,
+    })
+}
+
+fn validate_authority_boot_key(value: &str, name: &'static str) -> rusqlite::Result<()> {
+    validate_authority_key(value, name)
+        .map_err(|error| authority_corruption(format!("invalid {name} at boot: {error}")))
+}
+
 fn authority_account_standing_conn(
     conn: &rusqlite::Connection,
     org: &str,
@@ -8250,6 +8418,24 @@ fn probe_authority_byte_budget(store: &SqliteStore) -> Result<(), StoreError> {
     })
 }
 
+fn enforce_authority_row_bounds(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    for table in AUTHORITY_TABLES {
+        let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })?;
+        if count > MAX_AUTHORITY_ROWS {
+            return Err(authority_capacity_error(format!(
+                "authority table {table} has {count} rows, exceeding limit {MAX_AUTHORITY_ROWS}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn probe_authority_row_budget(store: &SqliteStore) -> Result<(), StoreError> {
+    store.with_conn(enforce_authority_row_bounds)
+}
+
 #[cfg(test)]
 fn authority_byte_limit(store: &FedStore) -> u64 {
     store.authority_byte_limit.load(Ordering::SeqCst)
@@ -8271,17 +8457,7 @@ fn enforce_authority_bounds(
             "authority tables occupy {bytes} bytes, exceeding limit {limit}"
         )));
     }
-    for table in AUTHORITY_TABLES {
-        let count: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })?;
-        if count > MAX_AUTHORITY_ROWS {
-            return Err(authority_capacity_error(format!(
-                "authority table {table} has {count} rows, exceeding limit {MAX_AUTHORITY_ROWS}"
-            )));
-        }
-    }
-    Ok(())
+    enforce_authority_row_bounds(tx)
 }
 
 fn with_authority_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
@@ -18448,6 +18624,221 @@ mod tests {
             "the durable org floor must equal the recomputed account maximum"
         );
         drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authority_boot_snapshot_reads_every_runtime_axis_and_boot_guard() {
+        let (dir, store) = authority_store("authority-boot-snapshot");
+        let account = store
+            .authority_write_account_standing(&authority_member_write(
+                "org",
+                "account",
+                1,
+                7,
+                11,
+                authority_policy("member"),
+            ))
+            .unwrap();
+        store
+            .authority_write_device_binding(&AuthorityDeviceBinding {
+                peer_static: "peer-static".to_string(),
+                account: "account".to_string(),
+                device_epoch: 3,
+                generation: 13,
+                last_seen_ms: 100,
+                retain_until_ms: 200,
+            })
+            .unwrap();
+        store
+            .authority_write_local_org(&AuthorityLocalOrg {
+                org: "org".to_string(),
+                membership_epoch: 1,
+                authority_version: 9,
+                authority_version_floor: 9,
+                severity: AuthoritySeverity::Member,
+                generation: 17,
+                fenced_at_ms: None,
+            })
+            .unwrap();
+        let regression = store
+            .authority_latch_regression(&AuthorityRegressionLatch {
+                org: "regressed-org".to_string(),
+                observed_version: 4,
+                required_floor: 5,
+                latched_at_ms: 101,
+            })
+            .unwrap();
+        store
+            .authority_record_legacy_unattributed_fence(102)
+            .unwrap();
+
+        let snapshot = store.authority_boot_snapshot().unwrap();
+        assert_eq!(
+            snapshot.accounts,
+            vec![AuthorityBootAccount {
+                org: "org".to_string(),
+                account: "account".to_string(),
+                conflict_at_version: None,
+                severity: AuthoritySeverity::Member,
+                generation: 11,
+            }]
+        );
+        assert_eq!(snapshot.devices.len(), 1);
+        assert_eq!(snapshot.devices[0].generation, 13);
+        assert_eq!(snapshot.local_orgs.len(), 1);
+        assert_eq!(snapshot.local_orgs[0].generation, 17);
+        assert!(snapshot
+            .org_floors
+            .contains(&("org".to_string(), account.authority_version_floor.max(9))));
+        assert_eq!(snapshot.regressions, vec![regression]);
+        assert_eq!(snapshot.legacy_unattributed_fence, Some(102));
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authority_boot_snapshot_rejects_each_invalid_runtime_key_with_positive_control() {
+        let (dir, store) = authority_store("authority-boot-invalid-keys");
+        assert_eq!(
+            store.authority_boot_snapshot().unwrap(),
+            AuthorityBootSnapshot {
+                accounts: Vec::new(),
+                devices: Vec::new(),
+                local_orgs: Vec::new(),
+                org_floors: Vec::new(),
+                regressions: Vec::new(),
+                legacy_unattributed_fence: None,
+            }
+        );
+        let clean_authority = crate::runtime::AuthorityDomains::reconstruct(&store);
+        assert_eq!(
+            clean_authority.boot_status(),
+            crate::runtime::AuthorityBootStatus::Ready
+        );
+        let cases = [
+            (
+                "INSERT INTO account_standing
+                    (org, account, membership_epoch, authority_version, authority_version_floor,
+                     severity, generation, fenced_at_ms, retain_until_ms)
+                 VALUES ('', 'account', 0, 0, 0, 'suspended', 0, 1, 2)",
+                "DELETE FROM account_standing",
+                "account_standing.org",
+            ),
+            (
+                "INSERT INTO account_standing
+                    (org, account, membership_epoch, authority_version, authority_version_floor,
+                     severity, generation, fenced_at_ms, retain_until_ms)
+                 VALUES ('org', '', 0, 0, 0, 'suspended', 0, 1, 2)",
+                "DELETE FROM account_standing",
+                "account_standing.account",
+            ),
+            (
+                "INSERT INTO device_binding
+                    (peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms)
+                 VALUES ('', 'account', 0, 0, 0, 1)",
+                "DELETE FROM device_binding",
+                "device_binding.peer_static",
+            ),
+            (
+                "INSERT INTO device_binding
+                    (peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms)
+                 VALUES ('peer', '', 0, 0, 0, 1)",
+                "DELETE FROM device_binding",
+                "device_binding.account",
+            ),
+            (
+                "INSERT INTO local_org_authority
+                    (org, membership_epoch, authority_version, authority_version_floor,
+                     severity, generation, fenced_at_ms)
+                 VALUES ('', 0, 0, 0, 'suspended', 0, 1)",
+                "DELETE FROM local_org_authority",
+                "local_org_authority.org",
+            ),
+            (
+                "INSERT INTO org_authority_floor (org, max_floor) VALUES ('', 0)",
+                "DELETE FROM org_authority_floor",
+                "org_authority_floor.org",
+            ),
+            (
+                "INSERT INTO org_authority_regression
+                    (org, observed_version, required_floor, latched_at_ms)
+                 VALUES ('', 0, 1, 1)",
+                "DELETE FROM org_authority_regression",
+                "org_authority_regression.org",
+            ),
+        ];
+        for (insert, delete, field) in cases {
+            store
+                .store
+                .with_conn(|conn| {
+                    conn.execute(insert, [])?;
+                    Ok(())
+                })
+                .unwrap();
+            let error = store
+                .authority_boot_snapshot()
+                .expect_err("an invalid authority key must fail boot reconstruction");
+            assert!(
+                error.to_string().contains(field),
+                "wrong invalid-key error for {field}: {error}"
+            );
+            let authority = crate::runtime::AuthorityDomains::reconstruct(&store);
+            assert!(matches!(
+                authority.boot_status(),
+                crate::runtime::AuthorityBootStatus::Failed(_)
+            ));
+            assert!(authority.snapshot("org", "account", "peer").is_none());
+            store
+                .store
+                .with_conn(|conn| {
+                    conn.execute(delete, [])?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn authority_store_refuses_an_over_limit_boot_population_without_truncating() {
+        let (dir, raw_store) = v26_schema_store("authority-boot-row-bound");
+        raw_store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "WITH RECURSIVE rows(value) AS (
+                         VALUES(0)
+                         UNION ALL
+                         SELECT value + 1 FROM rows WHERE value < 100000
+                     )
+                     INSERT INTO device_binding
+                         (peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms)
+                     SELECT printf('peer-%06d', value), 'account', 0, 0, 0, 1 FROM rows;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot_error = raw_store
+            .with_conn(authority_boot_snapshot_conn)
+            .expect_err("the boot snapshot must refuse rather than truncate");
+        assert!(
+            snapshot_error
+                .to_string()
+                .contains("device_binding has 100001 rows"),
+            "unexpected snapshot-bound error: {snapshot_error}"
+        );
+        drop(raw_store);
+
+        let error = FedStore::open(&descriptor(&dir))
+            .err()
+            .expect("an over-limit authority population must fail store open");
+        assert!(
+            error.to_string().contains("device_binding has 100001 rows"),
+            "unexpected boot-bound error: {error}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 }

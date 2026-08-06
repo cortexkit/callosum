@@ -31,7 +31,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex as StdMutex, Weak,
+        Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -84,8 +84,8 @@ use crate::store::{RosterCasCommit, RosterRetryCommit};
 
 use crate::{
     admission::{
-        verify_org_transport_binding, OrgBindingRefusal, OrgTransportAdmission,
-        OrgTransportBindingInputs, OrgTransportGate,
+        verify_org_transport_binding, OrgAuthoritySnapshot, OrgBindingRefusal,
+        OrgTransportAdmission, OrgTransportBindingInputs, OrgTransportGate,
     },
     forwarder::{
         CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
@@ -102,13 +102,13 @@ use crate::{
         CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
     roster::{
-        org_session_admission_fresh, LocalMembershipAuthority, LocalTrust, OrgMembership,
-        Provenance, RosterAuthority, RosterEntry,
+        org_session_admission_fresh, DomainGenerationSet, LocalMembershipAuthority, LocalTrust,
+        OrgMembership, Provenance, RosterAuthority, RosterEntry,
     },
     store::{
-        CappedLedgerAnswer, CappedLedgerBody, DurableExposureRecord, FedStore,
-        RdvReenrollmentResetRequirement, RdvSupersessionDisposition, RdvSupersessionReconciliation,
-        SettlementTransition,
+        AuthorityBootSnapshot, AuthorityRegressionLatch, AuthoritySeverity, CappedLedgerAnswer,
+        CappedLedgerBody, DurableExposureRecord, FedStore, RdvReenrollmentResetRequirement,
+        RdvSupersessionDisposition, RdvSupersessionReconciliation, SettlementTransition,
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
@@ -203,6 +203,331 @@ pub fn new_catalog_watch() -> watch::Sender<CatalogWatchValue> {
     watch::channel(None).0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AuthorityBootStatus {
+    Loading,
+    Ready,
+    AuthorityLocked,
+    Failed(String),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthorityAxisStatus {
+    Missing,
+    Stale,
+    Fenced,
+    Usable,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RuntimeAuthorityAxis {
+    generation: u64,
+    admits: bool,
+    fresh: bool,
+}
+
+impl RuntimeAuthorityAxis {
+    fn booted(generation: u64, admits: bool) -> Self {
+        Self {
+            generation,
+            admits,
+            fresh: false,
+        }
+    }
+
+    fn status(self) -> AuthorityAxisStatus {
+        if !self.admits {
+            AuthorityAxisStatus::Fenced
+        } else if !self.fresh {
+            AuthorityAxisStatus::Stale
+        } else {
+            AuthorityAxisStatus::Usable
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AuthorityDomainState {
+    boot_status: AuthorityBootStatus,
+    accounts: HashMap<(String, String), RuntimeAuthorityAxis>,
+    devices: HashMap<(String, String), RuntimeAuthorityAxis>,
+    local_orgs: HashMap<String, RuntimeAuthorityAxis>,
+    org_floors: HashMap<String, u64>,
+    regressions: HashMap<String, AuthorityRegressionLatch>,
+    legacy_unattributed_fence: Option<u64>,
+}
+
+impl Default for AuthorityDomainState {
+    fn default() -> Self {
+        Self {
+            boot_status: AuthorityBootStatus::Loading,
+            accounts: HashMap::new(),
+            devices: HashMap::new(),
+            local_orgs: HashMap::new(),
+            org_floors: HashMap::new(),
+            regressions: HashMap::new(),
+            legacy_unattributed_fence: None,
+        }
+    }
+}
+
+/// Process authority boot projection.
+///
+/// See `F12-AXIS-DECOMP` and `F12-BOOT-BEFORE-ADMIT` in
+/// `docs/design/f12-authority-domains.md`.
+#[derive(Debug, Default)]
+pub struct AuthorityDomains {
+    state: StdRwLock<AuthorityDomainState>,
+}
+
+impl AuthorityDomains {
+    pub fn reconstruct(store: &FedStore) -> Arc<Self> {
+        let authority = Arc::new(Self::default());
+        match store.authority_boot_snapshot() {
+            Ok(snapshot) => authority.install_boot_snapshot(snapshot),
+            Err(error) => authority.fail_boot(error.to_string()),
+        }
+        authority
+    }
+
+    #[cfg(test)]
+    fn ready_for_test() -> Arc<Self> {
+        let authority = Arc::new(Self::default());
+        authority.install_boot_snapshot(AuthorityBootSnapshot {
+            accounts: Vec::new(),
+            devices: Vec::new(),
+            local_orgs: Vec::new(),
+            org_floors: Vec::new(),
+            regressions: Vec::new(),
+            legacy_unattributed_fence: None,
+        });
+        authority
+    }
+
+    fn install_boot_snapshot(&self, snapshot: AuthorityBootSnapshot) {
+        let mut next = AuthorityDomainState::default();
+        for account in snapshot.accounts {
+            let key = (account.org, account.account);
+            let admits = account.severity == AuthoritySeverity::Member
+                && account.conflict_at_version.is_none();
+            next.accounts.insert(
+                key,
+                RuntimeAuthorityAxis::booted(account.generation, admits),
+            );
+        }
+        for device in snapshot.devices {
+            let key = (device.peer_static, device.account);
+            next.devices
+                .insert(key, RuntimeAuthorityAxis::booted(device.generation, true));
+        }
+        for local in snapshot.local_orgs {
+            let key = local.org;
+            let admits = local.severity == AuthoritySeverity::Member;
+            next.local_orgs
+                .insert(key, RuntimeAuthorityAxis::booted(local.generation, admits));
+        }
+        for (org, floor) in snapshot.org_floors {
+            next.org_floors.insert(org, floor);
+        }
+        for regression in snapshot.regressions {
+            next.regressions.insert(regression.org.clone(), regression);
+        }
+        next.legacy_unattributed_fence = snapshot.legacy_unattributed_fence;
+        next.boot_status = if next.legacy_unattributed_fence.is_some() {
+            AuthorityBootStatus::AuthorityLocked
+        } else {
+            AuthorityBootStatus::Ready
+        };
+
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+    }
+
+    fn fail_boot(&self, error: String) {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = AuthorityDomainState {
+            boot_status: AuthorityBootStatus::Failed(error.clone()),
+            ..AuthorityDomainState::default()
+        };
+        log::error!(
+            "durable authority reconstruction failed; org admission remains closed: {error}"
+        );
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn boot_status(&self) -> AuthorityBootStatus {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .boot_status
+            .clone()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn org_floor(&self, org: &str) -> Option<u64> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .org_floors
+            .get(org)
+            .copied()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn regression_latch(&self, org: &str) -> Option<AuthorityRegressionLatch> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .regressions
+            .get(org)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_axis_status(&self, org: &str) -> AuthorityAxisStatus {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .local_orgs
+            .get(org)
+            .copied()
+            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn account_axis_status(&self, org: &str, account: &str) -> AuthorityAxisStatus {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .accounts
+            .get(&(org.to_string(), account.to_string()))
+            .copied()
+            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_axis_status(
+        &self,
+        peer_static: &str,
+        account: &str,
+    ) -> AuthorityAxisStatus {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .devices
+            .get(&(peer_static.to_string(), account.to_string()))
+            .copied()
+            .map_or(AuthorityAxisStatus::Missing, RuntimeAuthorityAxis::status)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_local_fresh(&self, org: &str, generation: u64) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(axis) = state.local_orgs.get_mut(org) else {
+            return false;
+        };
+        if axis.generation != generation {
+            return false;
+        }
+        axis.fresh = true;
+        true
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_account_fresh(&self, org: &str, account: &str, generation: u64) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(axis) = state
+            .accounts
+            .get_mut(&(org.to_string(), account.to_string()))
+        else {
+            return false;
+        };
+        if axis.generation != generation {
+            return false;
+        }
+        axis.fresh = true;
+        true
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_device_fresh(
+        &self,
+        peer_static: &str,
+        account: &str,
+        generation: u64,
+    ) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(axis) = state
+            .devices
+            .get_mut(&(peer_static.to_string(), account.to_string()))
+        else {
+            return false;
+        };
+        if axis.generation != generation {
+            return false;
+        }
+        axis.fresh = true;
+        true
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        org: &str,
+        account: &str,
+        peer_static: &str,
+    ) -> Option<OrgAuthoritySnapshot> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.boot_status != AuthorityBootStatus::Ready || state.regressions.contains_key(org) {
+            return None;
+        }
+        let local = state.local_orgs.get(org)?;
+        let account_axis = state
+            .accounts
+            .get(&(org.to_string(), account.to_string()))?;
+        let device = state
+            .devices
+            .get(&(peer_static.to_string(), account.to_string()))?;
+        if [local, account_axis, device]
+            .into_iter()
+            .any(|axis| axis.status() != AuthorityAxisStatus::Usable)
+        {
+            return None;
+        }
+        Some(OrgAuthoritySnapshot {
+            org: org.to_string(),
+            generations: DomainGenerationSet {
+                local_generation: local.generation,
+                account_authority_generation: account_axis.generation,
+                device_binding_generation: device.generation,
+            },
+        })
+    }
+}
+
 /// Everything shared by all peers of one fed-module process.
 pub struct Shared {
     pub keypair: Arc<DeviceKeypair>,
@@ -212,6 +537,8 @@ pub struct Shared {
     pub roster: Arc<RosterAuthority>,
     /// Shared local account/org membership authority consumed by every peer.
     pub local_membership: Arc<LocalMembershipAuthority>,
+    /// Durable org-domain authority, reconstructed while its admission gate is closed.
+    pub authority_domains: Arc<AuthorityDomains>,
     pub catalog: CatalogClient,
     /// Retained catalog sender. It lives here so dropping the poller cannot make
     /// receiver closure look like an incompatible daemon.
@@ -1675,6 +2002,7 @@ impl RendezvousRuntime {
             Arc::clone(&self.shared.roster),
             self.shared.shutdown.clone(),
             Arc::clone(&self.shared.local_membership),
+            Arc::clone(&self.shared.authority_domains),
         );
         let roster_entry = match self.shared.store.roster_entry(peer.public_key) {
             Ok(Some(entry)) => Some(entry),
@@ -4404,6 +4732,7 @@ impl OriginSendLogCapacity {
 struct AdmissionSession {
     handle: SessionHandle,
     generation: u64,
+    authority: AuthoritySnapshot,
     facts: SessionFacts,
     fence: CancellationToken,
 }
@@ -4430,13 +4759,19 @@ struct ProviderGeneration {
     force_cancel: CancellationToken,
 }
 
-/// The generation-bearing authority state handed to the forwarder.
-///
-/// The exposure value is kept as the optional org-grant projection rather than
-/// copying the static profile. `None` therefore retains the static fallback,
-/// while `Some([])` remains an explicit deny-all authority.
+/// Org-domain authority captured by a session (`F12-GEN-SET`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthoritySnapshot {
+    pub session_generation: u64,
+    pub domains: HashMap<String, OrgAuthoritySnapshot>,
+}
+
+/// Authority retained by the currently deployed profile/roster dispatch path.
+///
+/// This compatibility state is deliberately separate from org-domain snapshots;
+/// composed carrier activation consumes [`AuthoritySnapshot`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DispatchAuthoritySnapshot {
     pub effective_verified: bool,
     pub org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     pub exposure_indeterminate: bool,
@@ -4520,6 +4855,8 @@ pub(crate) struct PeerAdmission {
     exposure_retry_shutdown: CancellationToken,
     reconnect_authority: Option<(PublicKey, Arc<RosterAuthority>)>,
     local_membership: Arc<LocalMembershipAuthority>,
+    authority_domains: Arc<AuthorityDomains>,
+    peer_static: Option<String>,
     changed: Notify,
     /// Coalesced wakeups for the per-peer origin body compactor.
     compaction_quiescent: Notify,
@@ -4650,6 +4987,8 @@ impl PeerAdmission {
             exposure_retry_shutdown: CancellationToken::new(),
             reconnect_authority: None,
             local_membership: LocalMembershipAuthority::new(),
+            authority_domains: Arc::new(AuthorityDomains::default()),
+            peer_static: None,
             changed: Notify::new(),
             compaction_quiescent: Notify::new(),
             compaction_capacity: Notify::new(),
@@ -4687,12 +5026,13 @@ impl PeerAdmission {
         let mut authority = Self::new_for_peer(health, peer_name, reservation_bytes);
         let authority_mut = Arc::get_mut(&mut authority).expect("new authority has one owner");
         authority_mut.exposure_context = Some((peer, Arc::clone(&store)));
+        authority_mut.peer_static = Some(peer.to_hex());
 
         // Restart reload (spec §6): reconstruct the in-memory exposure
         // authority from the durable fed_exposure record BEFORE admission
         // opens, so a restarted peer never serves from a stale or widened
         // in-memory state. The durable record supplies the effective set,
-        // provenance, and BOTH generation counters; a missing row leaves the
+        // provenance, and the durable generation counters; a missing row leaves the
         // initial state (None / Local / 0 / 0) so the first reconcile uses the
         // static fallback as D0 (spec §5.5). This read happens before the
         // authority is live, so the authority lock is never held over store
@@ -4751,6 +5091,7 @@ impl PeerAdmission {
             roster,
             shutdown,
             LocalMembershipAuthority::new(),
+            Arc::new(AuthorityDomains::default()),
         )
     }
 
@@ -4764,6 +5105,7 @@ impl PeerAdmission {
         roster: Arc<RosterAuthority>,
         shutdown: CancellationToken,
         local_membership: Arc<LocalMembershipAuthority>,
+        authority_domains: Arc<AuthorityDomains>,
     ) -> Arc<Self> {
         let mut authority =
             Self::new_for_peer_with_exposure(store, peer, health, peer_name, reservation_bytes);
@@ -4771,6 +5113,7 @@ impl PeerAdmission {
         authority_mut.reconnect_authority = Some((peer, roster));
         authority_mut.exposure_retry_shutdown = shutdown;
         authority_mut.local_membership = local_membership;
+        authority_mut.authority_domains = authority_domains;
         authority
     }
 
@@ -4866,11 +5209,11 @@ impl PeerAdmission {
         advanced
     }
 
-    pub(crate) fn authority_snapshot(&self) -> AuthoritySnapshot {
+    pub(crate) fn authority_snapshot(&self) -> DispatchAuthoritySnapshot {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let state = self.state.lock().expect("peer admission lock poisoned");
-        AuthoritySnapshot {
+        DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             org_grant_exposure: state.org_grant_exposure.clone(),
             exposure_indeterminate: state.exposure_indeterminate,
@@ -4882,6 +5225,25 @@ impl PeerAdmission {
             local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
+        }
+    }
+
+    fn session_authority_snapshot(
+        &self,
+        state: &PeerAdmissionState,
+        session_generation: u64,
+    ) -> AuthoritySnapshot {
+        let mut domains = HashMap::new();
+        if let (Some(peer_static), Some(entry)) = (&self.peer_static, state.roster_entry.as_ref()) {
+            if let (Some(org), Some(account)) = (entry.org.as_deref(), entry.account.as_deref()) {
+                if let Some(snapshot) = self.authority_domains.snapshot(org, account, peer_static) {
+                    domains.insert(snapshot.org.clone(), snapshot);
+                }
+            }
+        }
+        AuthoritySnapshot {
+            session_generation,
+            domains,
         }
     }
 
@@ -5549,9 +5911,11 @@ impl PeerAdmission {
         ));
         state.generations.entry(generation).or_default().minting = !poisoned;
         let fence = CancellationToken::new();
+        let authority = self.session_authority_snapshot(&state, generation);
         state.session = Some(AdmissionSession {
             handle,
             generation,
+            authority,
             facts: SessionFacts {
                 peer_incarnation: negotiated.peer_incarnation.clone(),
                 peer_ledger_epoch: negotiated.peer_ledger_epoch.clone(),
@@ -5560,6 +5924,14 @@ impl PeerAdmission {
             },
             fence: fence.clone(),
         });
+        debug_assert!(state.session.as_ref().is_some_and(|session| {
+            session.authority.session_generation == generation
+                && session
+                    .authority
+                    .domains
+                    .iter()
+                    .all(|(org, snapshot)| org == &snapshot.org)
+        }));
         state.gate = MutationGateState::Closed(if poisoned {
             "peer ledger epoch is poisoned".to_string()
         } else {
@@ -5786,7 +6158,7 @@ impl PeerAdmission {
         surface: CallSurfaceKind,
         module: &str,
         name: &str,
-        snapshot: &AuthoritySnapshot,
+        snapshot: &DispatchAuthoritySnapshot,
     ) -> Option<InboundDispatchGuard> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
@@ -6646,7 +7018,7 @@ impl PeerAdmission {
         let local = self.local_membership.gate();
         let state = self.state.lock().expect("peer admission lock poisoned");
         let session = state.session.as_ref()?;
-        let snapshot = AuthoritySnapshot {
+        let snapshot = DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             org_grant_exposure: state.org_grant_exposure.clone(),
             exposure_indeterminate: state.exposure_indeterminate,
@@ -6955,7 +7327,7 @@ enum MutationAdmissionError {
 struct InboundAdmissionPermit {
     authority: Weak<PeerAdmission>,
     generation: u64,
-    snapshot: AuthoritySnapshot,
+    snapshot: DispatchAuthoritySnapshot,
 }
 
 pub(crate) struct InboundDispatchGuard {
@@ -12384,7 +12756,11 @@ mod tests {
 
     use crate::{
         forwarder::{DispatchOutcome, InboundCall, LocalDispatch, OutboundCallFrame},
-        store::{AuditChainState, AuditEvent, LedgerMeta},
+        store::{
+            AuditChainState, AuditEvent, AuthorityAccountFence, AuthorityAccountStandingWrite,
+            AuthorityBootAccount, AuthorityCeiling, AuthorityDeviceBinding, AuthorityLocalOrg,
+            AuthorityPolicyInput, AuthoritySeverity, LedgerMeta,
+        },
         subc::ScriptedCatalogResult,
     };
 
@@ -12404,6 +12780,480 @@ mod tests {
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    const DOMAIN_TEST_ORG: &str = "org";
+    const DOMAIN_TEST_ACCOUNT: &str = "account";
+    const DOMAIN_TEST_PEER: &str = "peer-static";
+    const DOMAIN_TEST_LOCAL_GENERATION: u64 = 17;
+    const DOMAIN_TEST_ACCOUNT_GENERATION: u64 = 11;
+    const DOMAIN_TEST_DEVICE_GENERATION: u64 = 13;
+
+    fn authority_domain_fixture(
+        local_severity: AuthoritySeverity,
+        account_severity: AuthoritySeverity,
+        account_conflict: bool,
+        device_present: bool,
+        regression: bool,
+        legacy_unattributed_fence: bool,
+    ) -> Arc<AuthorityDomains> {
+        let authority = Arc::new(AuthorityDomains::default());
+        authority.install_boot_snapshot(AuthorityBootSnapshot {
+            accounts: vec![AuthorityBootAccount {
+                org: DOMAIN_TEST_ORG.to_string(),
+                account: DOMAIN_TEST_ACCOUNT.to_string(),
+                conflict_at_version: account_conflict.then_some(7),
+                severity: account_severity,
+                generation: DOMAIN_TEST_ACCOUNT_GENERATION,
+            }],
+            devices: device_present
+                .then(|| AuthorityDeviceBinding {
+                    peer_static: DOMAIN_TEST_PEER.to_string(),
+                    account: DOMAIN_TEST_ACCOUNT.to_string(),
+                    device_epoch: 1,
+                    generation: DOMAIN_TEST_DEVICE_GENERATION,
+                    last_seen_ms: 1,
+                    retain_until_ms: 2,
+                })
+                .into_iter()
+                .collect(),
+            local_orgs: vec![AuthorityLocalOrg {
+                org: DOMAIN_TEST_ORG.to_string(),
+                membership_epoch: 1,
+                authority_version: 7,
+                authority_version_floor: 7,
+                severity: local_severity,
+                generation: DOMAIN_TEST_LOCAL_GENERATION,
+                fenced_at_ms: (local_severity != AuthoritySeverity::Member).then_some(1),
+            }],
+            org_floors: vec![(DOMAIN_TEST_ORG.to_string(), 7)],
+            regressions: regression
+                .then(|| AuthorityRegressionLatch {
+                    org: DOMAIN_TEST_ORG.to_string(),
+                    observed_version: 6,
+                    required_floor: 7,
+                    latched_at_ms: 1,
+                })
+                .into_iter()
+                .collect(),
+            legacy_unattributed_fence: legacy_unattributed_fence.then_some(1),
+        });
+        authority
+    }
+
+    fn mark_domain_fixture_fresh(authority: &AuthorityDomains, device_present: bool) {
+        assert!(authority.mark_local_fresh(DOMAIN_TEST_ORG, DOMAIN_TEST_LOCAL_GENERATION));
+        assert!(authority.mark_account_fresh(
+            DOMAIN_TEST_ORG,
+            DOMAIN_TEST_ACCOUNT,
+            DOMAIN_TEST_ACCOUNT_GENERATION
+        ));
+        if device_present {
+            assert!(authority.mark_device_fresh(
+                DOMAIN_TEST_PEER,
+                DOMAIN_TEST_ACCOUNT,
+                DOMAIN_TEST_DEVICE_GENERATION
+            ));
+        }
+    }
+
+    fn runtime_authority_policy() -> AuthorityPolicyInput {
+        AuthorityPolicyInput {
+            role: "member".to_string(),
+            ceiling_tier: 3,
+            ceiling_credential: AuthorityCeiling::Allowed,
+            ceiling_financial: AuthorityCeiling::Ask,
+            exposure: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn domain_generation_vocabulary_is_defined_once_without_a_prose_count() {
+        let sources = [
+            include_str!("roster.rs"),
+            include_str!("admission.rs"),
+            include_str!("runtime.rs"),
+        ];
+        let definition = ["pub struct ", "DomainGenerationSet"].concat();
+        assert_eq!(
+            sources
+                .iter()
+                .map(|source| source.matches(&definition).count())
+                .sum::<usize>(),
+            1
+        );
+        for word in ["both", "two", "three", "2", "3"] {
+            let forbidden = format!("{word} generation");
+            assert!(
+                sources
+                    .iter()
+                    .all(|source| !source.to_ascii_lowercase().contains(&forbidden)),
+                "generation vocabulary includes a prose count: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn f12_dispatch_own_generations_and_axis_fences_remain_independent() {
+        let clean = authority_domain_fixture(
+            AuthoritySeverity::Member,
+            AuthoritySeverity::Member,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            clean.local_axis_status(DOMAIN_TEST_ORG),
+            AuthorityAxisStatus::Stale
+        );
+        assert_eq!(
+            clean.account_axis_status(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Stale
+        );
+        assert_eq!(
+            clean.device_axis_status(DOMAIN_TEST_PEER, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Stale
+        );
+        assert_eq!(
+            clean.device_axis_status("absent-peer", DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Missing
+        );
+        assert!(clean
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .is_none());
+
+        assert!(!clean.mark_local_fresh(DOMAIN_TEST_ORG, 18));
+        assert!(!clean.mark_account_fresh(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, 12));
+        assert!(!clean.mark_device_fresh(DOMAIN_TEST_PEER, DOMAIN_TEST_ACCOUNT, 14));
+        mark_domain_fixture_fresh(&clean, true);
+        let admitted = clean
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .expect("clean authority is the positive control");
+        assert_eq!(admitted.org, DOMAIN_TEST_ORG);
+        assert_eq!(
+            admitted.generations,
+            DomainGenerationSet {
+                local_generation: DOMAIN_TEST_LOCAL_GENERATION,
+                account_authority_generation: DOMAIN_TEST_ACCOUNT_GENERATION,
+                device_binding_generation: DOMAIN_TEST_DEVICE_GENERATION,
+            }
+        );
+        let session = AuthoritySnapshot {
+            session_generation: 23,
+            domains: HashMap::from([(admitted.org.clone(), admitted)]),
+        };
+        assert_eq!(session.domains[DOMAIN_TEST_ORG].org, DOMAIN_TEST_ORG);
+
+        let local_fenced = authority_domain_fixture(
+            AuthoritySeverity::Suspended,
+            AuthoritySeverity::Member,
+            false,
+            true,
+            false,
+            false,
+        );
+        mark_domain_fixture_fresh(&local_fenced, true);
+        assert_eq!(
+            local_fenced.local_axis_status(DOMAIN_TEST_ORG),
+            AuthorityAxisStatus::Fenced
+        );
+        assert_eq!(
+            local_fenced.account_axis_status(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Usable
+        );
+        assert_eq!(
+            local_fenced.device_axis_status(DOMAIN_TEST_PEER, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Usable
+        );
+        assert!(local_fenced
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .is_none());
+
+        let account_fenced = authority_domain_fixture(
+            AuthoritySeverity::Member,
+            AuthoritySeverity::Suspended,
+            false,
+            true,
+            false,
+            false,
+        );
+        mark_domain_fixture_fresh(&account_fenced, true);
+        assert_eq!(
+            account_fenced.local_axis_status(DOMAIN_TEST_ORG),
+            AuthorityAxisStatus::Usable
+        );
+        assert_eq!(
+            account_fenced.account_axis_status(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Fenced
+        );
+        assert_eq!(
+            account_fenced.device_axis_status(DOMAIN_TEST_PEER, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Usable
+        );
+        assert!(account_fenced
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .is_none());
+
+        let account_conflicted = authority_domain_fixture(
+            AuthoritySeverity::Member,
+            AuthoritySeverity::Member,
+            true,
+            true,
+            false,
+            false,
+        );
+        mark_domain_fixture_fresh(&account_conflicted, true);
+        assert_eq!(
+            account_conflicted.local_axis_status(DOMAIN_TEST_ORG),
+            AuthorityAxisStatus::Usable
+        );
+        assert_eq!(
+            account_conflicted.account_axis_status(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Fenced
+        );
+        assert_eq!(
+            account_conflicted.device_axis_status(DOMAIN_TEST_PEER, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Usable
+        );
+        assert!(account_conflicted
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .is_none());
+
+        let local_missing = authority_domain_fixture(
+            AuthoritySeverity::Member,
+            AuthoritySeverity::Member,
+            false,
+            true,
+            false,
+            false,
+        );
+        mark_domain_fixture_fresh(&local_missing, true);
+        local_missing
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .local_orgs
+            .remove(DOMAIN_TEST_ORG);
+        assert_eq!(
+            local_missing.local_axis_status(DOMAIN_TEST_ORG),
+            AuthorityAxisStatus::Missing
+        );
+        assert_eq!(
+            local_missing.account_axis_status(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Usable
+        );
+        assert_eq!(
+            local_missing.device_axis_status(DOMAIN_TEST_PEER, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Usable
+        );
+        assert!(local_missing
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .is_none());
+
+        let account_missing = authority_domain_fixture(
+            AuthoritySeverity::Member,
+            AuthoritySeverity::Member,
+            false,
+            true,
+            false,
+            false,
+        );
+        mark_domain_fixture_fresh(&account_missing, true);
+        account_missing
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accounts
+            .remove(&(DOMAIN_TEST_ORG.to_string(), DOMAIN_TEST_ACCOUNT.to_string()));
+        assert_eq!(
+            account_missing.local_axis_status(DOMAIN_TEST_ORG),
+            AuthorityAxisStatus::Usable
+        );
+        assert_eq!(
+            account_missing.account_axis_status(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Missing
+        );
+        assert_eq!(
+            account_missing.device_axis_status(DOMAIN_TEST_PEER, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Usable
+        );
+        assert!(account_missing
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .is_none());
+
+        let device_missing = authority_domain_fixture(
+            AuthoritySeverity::Member,
+            AuthoritySeverity::Member,
+            false,
+            false,
+            false,
+            false,
+        );
+        mark_domain_fixture_fresh(&device_missing, false);
+        assert_eq!(
+            device_missing.local_axis_status(DOMAIN_TEST_ORG),
+            AuthorityAxisStatus::Usable
+        );
+        assert_eq!(
+            device_missing.account_axis_status(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Usable
+        );
+        assert_eq!(
+            device_missing.device_axis_status(DOMAIN_TEST_PEER, DOMAIN_TEST_ACCOUNT),
+            AuthorityAxisStatus::Missing
+        );
+        assert!(device_missing
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .is_none());
+    }
+
+    #[test]
+    fn boot_guards_refuse_individually_and_jointly_with_a_positive_control() {
+        let clean = authority_domain_fixture(
+            AuthoritySeverity::Member,
+            AuthoritySeverity::Member,
+            false,
+            true,
+            false,
+            false,
+        );
+        mark_domain_fixture_fresh(&clean, true);
+        assert!(clean
+            .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+            .is_some());
+        assert_eq!(clean.boot_status(), AuthorityBootStatus::Ready);
+        assert_eq!(clean.org_floor(DOMAIN_TEST_ORG), Some(7));
+
+        for (regression, sentinel) in [(true, false), (false, true), (true, true)] {
+            let authority = authority_domain_fixture(
+                AuthoritySeverity::Member,
+                AuthoritySeverity::Member,
+                false,
+                true,
+                regression,
+                sentinel,
+            );
+            mark_domain_fixture_fresh(&authority, true);
+            assert_eq!(
+                authority.regression_latch(DOMAIN_TEST_ORG).is_some(),
+                regression
+            );
+            assert_eq!(
+                authority.boot_status(),
+                if sentinel {
+                    AuthorityBootStatus::AuthorityLocked
+                } else {
+                    AuthorityBootStatus::Ready
+                }
+            );
+            assert!(authority
+                .snapshot(DOMAIN_TEST_ORG, DOMAIN_TEST_ACCOUNT, DOMAIN_TEST_PEER)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn an_orphan_fence_survives_restart_before_admission_opens() {
+        let root = temp_dir("authority-orphan-restart");
+        let store = FedStore::open(&descriptor(&root)).unwrap();
+        store
+            .authority_write_account_standing(&AuthorityAccountStandingWrite {
+                org: DOMAIN_TEST_ORG.to_string(),
+                account: "good-account".to_string(),
+                membership_epoch: 1,
+                authority_version: 7,
+                authority_version_floor: 7,
+                conflict_at_version: None,
+                severity: AuthoritySeverity::Member,
+                generation: DOMAIN_TEST_ACCOUNT_GENERATION,
+                provenance: Some("a2".to_string()),
+                policy: Some(runtime_authority_policy()),
+                last_verified_ms: Some(1),
+                fenced_at_ms: None,
+                retain_until_ms: Some(2),
+            })
+            .unwrap();
+        store
+            .authority_fence_account(&AuthorityAccountFence {
+                org: DOMAIN_TEST_ORG.to_string(),
+                account: "blocked-account".to_string(),
+                membership_epoch: 1,
+                authority_version: 8,
+                severity: AuthoritySeverity::Suspended,
+                provenance: Some("epoch_push".to_string()),
+                fenced_at_ms: 1,
+                retain_until_ms: Some(2),
+            })
+            .unwrap();
+        store
+            .authority_write_local_org(&AuthorityLocalOrg {
+                org: DOMAIN_TEST_ORG.to_string(),
+                membership_epoch: 1,
+                authority_version: 7,
+                authority_version_floor: 7,
+                severity: AuthoritySeverity::Member,
+                generation: DOMAIN_TEST_LOCAL_GENERATION,
+                fenced_at_ms: None,
+            })
+            .unwrap();
+        store
+            .authority_write_device_binding(&AuthorityDeviceBinding {
+                peer_static: "good-peer".to_string(),
+                account: "good-account".to_string(),
+                device_epoch: 1,
+                generation: DOMAIN_TEST_DEVICE_GENERATION,
+                last_seen_ms: 1,
+                retain_until_ms: 2,
+            })
+            .unwrap();
+        drop(store);
+
+        let store = FedStore::open(&descriptor(&root)).unwrap();
+        let authority = AuthorityDomains::reconstruct(&store);
+        assert_eq!(authority.boot_status(), AuthorityBootStatus::Ready);
+        assert_eq!(authority.org_floor(DOMAIN_TEST_ORG), Some(8));
+        assert!(authority.mark_local_fresh(DOMAIN_TEST_ORG, DOMAIN_TEST_LOCAL_GENERATION));
+        assert!(authority.mark_account_fresh(
+            DOMAIN_TEST_ORG,
+            "good-account",
+            DOMAIN_TEST_ACCOUNT_GENERATION
+        ));
+        assert!(authority.mark_device_fresh(
+            "good-peer",
+            "good-account",
+            DOMAIN_TEST_DEVICE_GENERATION
+        ));
+        assert!(authority
+            .snapshot(DOMAIN_TEST_ORG, "good-account", "good-peer")
+            .is_some());
+
+        assert_eq!(
+            authority.account_axis_status(DOMAIN_TEST_ORG, "blocked-account"),
+            AuthorityAxisStatus::Fenced
+        );
+        {
+            let mut state = authority
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.devices.insert(
+                ("new-peer".to_string(), "blocked-account".to_string()),
+                RuntimeAuthorityAxis::booted(19, true),
+            );
+        }
+        assert!(authority.mark_account_fresh(DOMAIN_TEST_ORG, "blocked-account", 1));
+        assert!(authority.mark_device_fresh("new-peer", "blocked-account", 19));
+        assert_eq!(
+            authority.device_axis_status("new-peer", "blocked-account"),
+            AuthorityAxisStatus::Usable
+        );
+        assert!(authority
+            .snapshot(DOMAIN_TEST_ORG, "blocked-account", "new-peer")
+            .is_none());
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
 
     fn local_catalog(generation: u64) -> LocalCatalog {
         LocalCatalog {
@@ -12436,6 +13286,7 @@ mod tests {
                 store,
                 roster: RosterAuthority::new(),
                 local_membership: LocalMembershipAuthority::new(),
+                authority_domains: AuthorityDomains::ready_for_test(),
                 catalog: CatalogClient::scripted(results),
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
@@ -13377,6 +14228,7 @@ mod tests {
                 store: Arc::clone(&self.store),
                 roster: RosterAuthority::new(),
                 local_membership: LocalMembershipAuthority::new(),
+                authority_domains: AuthorityDomains::ready_for_test(),
                 catalog,
                 catalog_tx: new_catalog_watch(),
                 active_peers: Default::default(),
@@ -13772,7 +14624,7 @@ mod tests {
             mutating: None,
             confirmed_watermark: None,
             peer_mgmt_v1: false,
-            authority_snapshot: AuthoritySnapshot {
+            authority_snapshot: DispatchAuthoritySnapshot {
                 effective_verified: true,
                 org_grant_exposure: None,
                 exposure_indeterminate: false,
@@ -14911,6 +15763,7 @@ mod tests {
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
             local_membership: LocalMembershipAuthority::new(),
+            authority_domains: AuthorityDomains::ready_for_test(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -16949,6 +17802,7 @@ mod tests {
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
             local_membership: LocalMembershipAuthority::new(),
+            authority_domains: AuthorityDomains::ready_for_test(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -17554,6 +18408,7 @@ mod tests {
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
             local_membership: LocalMembershipAuthority::new(),
+            authority_domains: AuthorityDomains::ready_for_test(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -17731,6 +18586,7 @@ mod tests {
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
             local_membership: LocalMembershipAuthority::new(),
+            authority_domains: AuthorityDomains::ready_for_test(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -23414,7 +24270,7 @@ mod tests {
         );
 
         // A pure widening is published only after its CAS and a reassertion
-        // skips the CAS and both generation counters.
+        // skips the CAS and leaves the generation counters unchanged.
         assert!(
             admission
                 .reconcile_exposure(
@@ -23708,6 +24564,7 @@ mod tests {
             store: Arc::clone(&store),
             roster: RosterAuthority::new(),
             local_membership: LocalMembershipAuthority::new(),
+            authority_domains: AuthorityDomains::ready_for_test(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: new_catalog_watch(),
             active_peers: Default::default(),
@@ -24181,7 +25038,7 @@ mod tests {
         assert_eq!(first_exposure_gen, 1);
 
         // Exposure-only widening: {read} → {read, write}. The roster_entry is
-        // unchanged; both generations bump together in the CAS.
+        // unchanged; the generation values bump together in the CAS.
         let commits_before_widen = store.durable_transaction_commit_count();
         assert!(
             admission
@@ -24231,7 +25088,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_after_exposure_only_change_uses_bumped_generations_as_cas_base() {
-        // After an exposure-only change bumps both generations, a restart
+        // After an exposure-only change bumps the generation values, a restart
         // reloads the bumped generations so the first post-restart reconcile
         // compares against the correct persisted baseline (no permanent CAS
         // failure, no stale retry against a reused generation).
@@ -24934,7 +25791,7 @@ mod tests {
         let base = harness.admission.authority_snapshot();
         let local_generation = harness.admission.local_membership.gate().generation;
 
-        let permits = |snapshot: &AuthoritySnapshot, local_gen: u64| {
+        let permits = |snapshot: &DispatchAuthoritySnapshot, local_gen: u64| {
             harness
                 .admission
                 .inbound_permit_with_local_generation(
@@ -24952,7 +25809,7 @@ mod tests {
             "the unmodified authority must permit, or no refusal below means anything"
         );
 
-        // The three generation terms, each drifted alone.
+        // The generation terms, each drifted alone.
         let mut drifted = base.clone();
         drifted.authority_generation = drifted.authority_generation.wrapping_add(1);
         assert!(
@@ -25132,7 +25989,7 @@ mod tests {
         let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
         let snapshot = harness.admission.authority_snapshot();
 
-        let admits = |snapshot: &AuthoritySnapshot| {
+        let admits = |snapshot: &DispatchAuthoritySnapshot| {
             harness
                 .admission
                 .final_start(

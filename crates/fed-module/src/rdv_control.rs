@@ -1805,12 +1805,14 @@ mod tests {
             })
             .unwrap(),
         );
+        let authority_domains = crate::runtime::AuthorityDomains::reconstruct(&store);
         let shared = Arc::new(Shared {
             keypair,
             profile,
             store,
             roster: crate::roster::RosterAuthority::new(),
             local_membership: crate::roster::LocalMembershipAuthority::new(),
+            authority_domains,
             catalog: CatalogClient::new(&root.join("missing-connection.json")),
             catalog_tx: crate::runtime::new_catalog_watch(),
             active_peers: Default::default(),

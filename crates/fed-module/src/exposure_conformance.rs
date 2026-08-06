@@ -128,7 +128,7 @@ fn subset(left: &[ExposeEntry], right: &[ExposeEntry]) -> bool {
 }
 
 fn effective_from_snapshot(
-    snapshot: &AuthoritySnapshot,
+    snapshot: &DispatchAuthoritySnapshot,
     static_expose: &[ExposeEntry],
 ) -> Vec<ExposeEntry> {
     effective_expose(snapshot.org_grant_exposure.as_deref(), static_expose).to_vec()
@@ -155,7 +155,7 @@ fn assert_set(actual: &[ExposeEntry], expected: &[Value], context: &str) {
 }
 
 fn request_allowed(
-    snapshot: &AuthoritySnapshot,
+    snapshot: &DispatchAuthoritySnapshot,
     static_expose: &[ExposeEntry],
     value: &Value,
 ) -> bool {
@@ -183,7 +183,7 @@ fn request_map_for<'a>(vector: &'a TransitionVector, name: &str) -> &'a [Request
 fn assert_requests(
     vector: &TransitionVector,
     point: &str,
-    snapshot: &AuthoritySnapshot,
+    snapshot: &DispatchAuthoritySnapshot,
     static_expose: &[ExposeEntry],
 ) {
     for request in request_map_for(vector, point) {
@@ -204,7 +204,7 @@ fn assert_requests(
 fn served_requests(
     vector: &TransitionVector,
     point: &str,
-    snapshot: &AuthoritySnapshot,
+    snapshot: &DispatchAuthoritySnapshot,
     static_expose: &[ExposeEntry],
 ) -> Vec<ExposeEntry> {
     request_map_for(vector, point)
@@ -257,7 +257,7 @@ fn assert_crash(
     );
 
     let expected_served = entries(&crash.served_requests, "served_requests");
-    let observation_snapshot = AuthoritySnapshot {
+    let observation_snapshot = DispatchAuthoritySnapshot {
         effective_verified: true,
         org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
         exposure_indeterminate: false,
@@ -537,7 +537,7 @@ async fn run_vector(vector: &TransitionVector) {
                 expected_crash(vector, &point.name),
                 &static_expose,
             );
-            let request_snapshot = AuthoritySnapshot {
+            let request_snapshot = DispatchAuthoritySnapshot {
                 effective_verified: true,
                 org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
                 exposure_indeterminate: false,

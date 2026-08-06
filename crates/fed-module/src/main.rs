@@ -23,7 +23,7 @@ use fed_module::rdv_control::{load_credential, spawn_control_client};
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
-    spawn_audit_retention_task, spawn_catalog_hub, HealthState, RendezvousHealth,
+    spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, RendezvousHealth,
     RendezvousRuntime, Shared,
 };
 use fed_module::store::{FedStore, SendLogRow};
@@ -278,6 +278,7 @@ async fn run_module() -> Result<(), String> {
     } else {
         None
     };
+    let authority_domains = AuthorityDomains::reconstruct(&store);
     let shared = Arc::new(Shared {
         keypair: Arc::clone(&keypair),
         catalog: CatalogClient::new(&connection_file),
@@ -292,6 +293,7 @@ async fn run_module() -> Result<(), String> {
         store: Arc::clone(&store),
         roster: fed_module::roster::RosterAuthority::new(),
         local_membership: fed_module::roster::LocalMembershipAuthority::new(),
+        authority_domains,
         profile,
         relay_control,
         health: Arc::clone(&health),
@@ -595,6 +597,19 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn authority_reconstruction_precedes_runtime_construction_and_admission() {
+        let source = include_str!("main.rs");
+        let reconstruct = ["AuthorityDomains::", "reconstruct(&store)"].concat();
+        let reconstruct = source.find(&reconstruct).unwrap();
+        let shared = source.find("let shared = Arc::new(Shared {").unwrap();
+        let catalog = source.find("seed_catalog_hub(&shared)").unwrap();
+        let runtimes = source
+            .find("build_runtimes_with_control(Arc::clone(&shared))")
+            .unwrap();
+        assert!(reconstruct < shared && shared < catalog && catalog < runtimes);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
