@@ -1,4 +1,22 @@
 #![allow(dead_code)]
+//! Daemon-rig scaffolding shared by the three federation e2e harnesses.
+//!
+//! Cargo compiles this module separately into each test binary, so `dead_code`
+//! is expected: every rig uses a different subset, and an unused item here is
+//! not a signal.
+//!
+//! THIS MODULE READS TWO CONSTANTS FROM ITS INCLUDING RIG, and that is
+//! deliberate rather than an artefact of the extraction:
+//!
+//!   const SETUP_TIMEOUT: Duration   // how long to wait for a daemon to come up
+//!   const READ_TIMEOUT: Duration    // how long to wait for a single frame
+//!
+//! The rigs need different values -- the two that build sibling repositories
+//! wait 90s for setup where the loopback rig waits 30s -- so hoisting them here
+//! would silently impose one rig's timeout on the others, and the symptom would
+//! be an intermittent failure in whichever rig got the shorter budget. A rig
+//! that omits either constant fails to compile, which is the intended
+//! enforcement.
 
 use std::{
     path::{Path, PathBuf},
