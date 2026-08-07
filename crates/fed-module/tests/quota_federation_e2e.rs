@@ -13,11 +13,10 @@
 //! known numbers rather than only response shape.
 //!
 //! IGNORED, AND NOT RUN ANYWHERE TODAY. Unlike `two_daemon_e2e` -- which CI
-//! runs with `--ignored` -- this rig needs the `../ai-provider-quota` sibling
-//! repo, which CI neither checks out nor holds a token for
-//! (`.github/workflows/ci.yml` checks out `subconscious` and `commons` only).
-//! Lifting the ignore without adding that checkout produces a job that panics
-//! on a missing sibling.
+//! runs with `--ignored` -- this rig needs the `../insula` sibling repo, which
+//! CI neither checks out nor holds a token for (`.github/workflows/ci.yml`
+//! checks out `subconscious` and `commons` only). Lifting the ignore without
+//! adding that checkout produces a job that panics on a missing sibling.
 //!
 //! Run locally with the sibling present:
 //!   cargo test -p fed-module --test quota_federation_e2e -- --ignored
@@ -46,9 +45,26 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const SUBCONSCIOUS_REL: &str = "../../../subconscious";
-const AI_PROVIDER_QUOTA_REL: &str = "../../../ai-provider-quota";
+/// Directory the quota repo lives in, as a manifest-relative path and as a bare
+/// name. THESE ARE FILESYSTEM PATHS, and neither is the module id below or the
+/// binary this rig builds (`ck-quota`). All three move independently: the
+/// directory was renamed to `insula` while the module id and binary name
+/// stayed.
+///
+/// The two are MUTUALLY SHADOWING, and that is deliberate rather than
+/// redundant: `sibling_repo_root` tries the relative path first and falls back
+/// to resolving the bare name beside the parent repo, which is the branch a
+/// git worktree takes (its manifest sits under a worktree root, so the
+/// relative path misses). Breaking either alone still passes; breaking both
+/// fails with `sibling ../<name> repo must exist`. Update BOTH on a rename, or
+/// the rig keeps working here and breaks for whoever runs it from a worktree.
+const QUOTA_REPO_REL: &str = "../../../insula";
+const QUOTA_REPO_DIR: &str = "insula";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(90);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The id the quota module registers under, which the serving daemon's config
+/// keys on and this rig asserts against. Deliberately still
+/// `ai-provider-quota`: renaming the directory did not rename the module.
 const QUOTA_MODULE_ID: &str = "ai-provider-quota";
 const SYNTHETIC_PROVIDER: &str = "synthetic";
 const SYNTHETIC_PRIMARY_RESET: &str = "2026-07-07T10:00:00Z";
@@ -118,11 +134,7 @@ fn subconscious_root() -> PathBuf {
 }
 
 fn ai_provider_quota_root() -> PathBuf {
-    sibling_repo_root(
-        AI_PROVIDER_QUOTA_REL,
-        "AI_PROVIDER_QUOTA_ROOT",
-        "ai-provider-quota",
-    )
+    sibling_repo_root(QUOTA_REPO_REL, "AI_PROVIDER_QUOTA_ROOT", QUOTA_REPO_DIR)
 }
 
 fn build_subc_binary(name: &str) -> PathBuf {
@@ -519,7 +531,7 @@ async fn start_quota_rig() -> QuotaRig {
 }
 
 #[tokio::test]
-#[ignore = "needs the ../ai-provider-quota sibling repo, which CI does not check out"]
+#[ignore = "needs the ../insula sibling repo, which CI does not check out"]
 async fn quota_management_surface_reexports_usage_get_and_preserves_schema() {
     let rig = start_quota_rig().await;
     let fed_id = format!("fed:{}:{QUOTA_MODULE_ID}", rig.serving_fp);
