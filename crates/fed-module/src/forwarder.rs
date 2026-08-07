@@ -1155,7 +1155,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     PrecommitTransition::Released("fed_cancelled", "cancelled")
                 }
                 () = self.shutdown.cancelled() => {
-                    PrecommitTransition::Released("fed_shutdown", "serving side closing")
+                    PrecommitTransition::Released("fed_shutdown", SESSION_ENDED_MESSAGE)
                 }
                 result = &mut completion_rx => {
                     PrecommitTransition::Completed(result.unwrap_or_else(|_| {
@@ -1214,7 +1214,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             } else if cancel.is_cancelled() {
                 Some(("fed_cancelled", "cancelled"))
             } else if self.shutdown.is_cancelled() {
-                Some(("fed_shutdown", "serving side closing"))
+                Some(("fed_shutdown", SESSION_ENDED_MESSAGE))
             } else {
                 None
             };
@@ -1350,7 +1350,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             } else if cancel.is_cancelled() {
                 Some(("fed_cancelled", "cancelled"))
             } else if self.shutdown.is_cancelled() {
-                Some(("fed_shutdown", "serving side closing"))
+                Some(("fed_shutdown", SESSION_ENDED_MESSAGE))
             } else {
                 None
             };
@@ -1455,7 +1455,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         dispatch.cancel(&module).await;
                         drop(execution_permit.take());
                         let (frame, outcome_code) =
-                            control_terminal(&effect, "fed_shutdown", "serving side closing");
+                            control_terminal(&effect, "fed_shutdown", SESSION_ENDED_MESSAGE);
                         DispatchFrame::Terminal {
                             frame,
                             outcome_code,
@@ -1699,7 +1699,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                         TerminalChoice::Shutdown => {
                             dispatch.cancel(&module).await;
-                            control_terminal(&effect, "fed_shutdown", "serving side closing")
+                            control_terminal(&effect, "fed_shutdown", SESSION_ENDED_MESSAGE)
                         }
                         _ => unreachable!(),
                     };
@@ -1946,6 +1946,19 @@ fn extract_module_error_code(body: &[u8]) -> Option<String> {
     }
     Some(code[..end].to_string())
 }
+
+/// Human-readable text for the `fed_shutdown` terminal.
+///
+/// THE CODE IS MISLEADING AND THE MESSAGE COMPENSATES. `fed_shutdown` reads as
+/// process shutdown; it is not. The token behind it is `Forwarder.shutdown`,
+/// and a `Forwarder` is built per SESSION, so this terminal means one peer
+/// session ended with calls still in flight. The daemon is unaffected.
+///
+/// The code cannot simply be renamed: it travels on the wire and peers match on
+/// it, so every consumer would have to accept a new spelling before any
+/// producer emitted it. The message is free text that nothing matches on, so it
+/// can carry the correction on its own.
+const SESSION_ENDED_MESSAGE: &str = "this peer session ended while the call was in flight";
 
 fn audit_module_error_detail(outcome_code: &str, detail: Option<String>) -> Option<String> {
     if outcome_code == "module_error" {
