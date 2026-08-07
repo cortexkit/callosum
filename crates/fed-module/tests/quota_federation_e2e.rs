@@ -11,6 +11,17 @@
 //! The rig seeds one deterministic provider window through quota's synthetic
 //! provider fetcher so the cross-daemon `usage.get` assertion checks real,
 //! known numbers rather than only response shape.
+//!
+//! IGNORED, AND NOT RUN ANYWHERE TODAY. Unlike `two_daemon_e2e` -- which CI
+//! runs with `--ignored` -- this rig needs the `../ai-provider-quota` sibling
+//! repo, which CI neither checks out nor holds a token for
+//! (`.github/workflows/ci.yml` checks out `subconscious` and `commons` only).
+//! Lifting the ignore without adding that checkout produces a job that panics
+//! on a missing sibling.
+//!
+//! Run locally with the sibling present:
+//!   cargo test -p fed-module --test quota_federation_e2e -- --ignored
+//! or point `AI_PROVIDER_QUOTA_ROOT` at the repo.
 
 use std::{
     net::Ipv4Addr,
@@ -648,7 +659,7 @@ async fn start_quota_rig() -> QuotaRig {
 }
 
 #[tokio::test]
-#[ignore = "builds sibling binaries and binds loopback ports"]
+#[ignore = "needs the ../ai-provider-quota sibling repo, which CI does not check out"]
 async fn quota_management_surface_reexports_usage_get_and_preserves_schema() {
     let rig = start_quota_rig().await;
     let fed_id = format!("fed:{}:{QUOTA_MODULE_ID}", rig.serving_fp);

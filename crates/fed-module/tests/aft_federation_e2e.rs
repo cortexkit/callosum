@@ -5,8 +5,21 @@
 //!
 //! The serving daemon supervises AFT plus fed-module and exposes only AFT's
 //! `read` tool. The origin daemon supervises fed-module only and consumes the
-//! re-exported `fed:<serving-fp>:aft` provider. These tests are ignored by
-//! default because they build sibling binaries and bind real loopback ports.
+//! re-exported `fed:<serving-fp>:aft` provider.
+//!
+//! IGNORED, AND NOT RUN ANYWHERE TODAY. Unlike `two_daemon_e2e` -- which CI
+//! runs with `--ignored` -- this rig needs the `../aft` sibling repo, which
+//! CI neither checks out nor holds a token for (`.github/workflows/ci.yml`
+//! checks out `subconscious` and `commons` only). Lifting the ignore without
+//! adding that checkout produces a job that panics on a missing sibling.
+//!
+//! Run locally with the sibling present:
+//!   cargo test -p fed-module --test aft_federation_e2e -- --ignored
+//! or point `AFT_ROOT` at the repo.
+//!
+//! Worth knowing before deciding this is cheap to enable: these are the only
+//! tests anywhere that drive AFT and federation together, so nothing else
+//! covers that pair.
 
 use std::{
     collections::BTreeMap,
@@ -18,7 +31,6 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
@@ -315,6 +327,13 @@ struct AftRig {
     mutable_file: PathBuf,
     big_file: PathBuf,
     big_bytes: Vec<u8>,
+    /// A text file whose RENDERED reply exceeds the low origin cap.
+    ///
+    /// The PDF fixture cannot serve that purpose any more: an untrusted bind
+    /// receives a one-line attachment summary regardless of the file's size, so
+    /// reading a 513 KB PDF yields an ~84-byte reply and never approaches the
+    /// 8 KiB cap. Only a reply whose TEXT is large can.
+    wide_text_file: PathBuf,
     small_content: String,
     keys_dir: PathBuf,
 }
@@ -345,6 +364,11 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
     let big_bytes = big_pdf_payload();
     let big_file = serving_project.join("big.pdf");
     std::fs::write(&big_file, &big_bytes).unwrap();
+    let wide_text_file = serving_project.join("wide.txt");
+    let wide_text: String = (0..1500)
+        .map(|i| format!("line {i} of the oversize fixture payload\n"))
+        .collect();
+    std::fs::write(&wide_text_file, &wide_text).unwrap();
 
     let serving_key = keys_dir.join("serving.key");
     let origin_key = keys_dir.join("origin.key");
@@ -451,6 +475,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
         mutable_file,
         big_file,
         big_bytes,
+        wide_text_file,
         small_content,
         keys_dir,
     }
@@ -462,10 +487,6 @@ fn big_pdf_payload() -> Vec<u8> {
         bytes.push(b'a' + (i % 26) as u8);
     }
     bytes
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -530,16 +551,27 @@ fn response_value(frame: &subc_protocol::frame::Frame) -> Value {
     })
 }
 
-fn structured_content(frame: &subc_protocol::frame::Frame) -> Value {
-    let value = response_value(frame);
-    value["structuredContent"].clone()
-}
-
+/// Read a federated tool reply's text.
+///
+/// A `fed:*` bind is UNTRUSTED on the serving daemon (its log shows
+/// `trust=untrusted` when binding the route), and an untrusted reply is
+/// TEXT-ONLY: the content arrives in MCP content blocks with the
+/// `structuredContent` sidecar deliberately absent, because an MCP host feeds
+/// that sidecar to a model as a raw JSON dump.
+///
+/// The absence assertion is load-bearing rather than defensive. If the
+/// structured sidecar ever starts reaching untrusted binds, that widens what
+/// federation hands a remote peer, and it should fail here rather than pass
+/// quietly.
 fn aft_text_content(frame: &subc_protocol::frame::Frame) -> String {
-    let structured = structured_content(frame);
-    structured["content"]
+    let value = response_value(frame);
+    assert!(
+        value.get("structuredContent").is_none(),
+        "an untrusted fed bind must receive a text-only reply, got structuredContent: {value}"
+    );
+    value["content"][0]["text"]
         .as_str()
-        .expect("AFT read content must be a string")
+        .unwrap_or_else(|| panic!("reply missing content text: {value}"))
         .to_string()
 }
 
@@ -577,7 +609,7 @@ async fn read_aft_file(
 }
 
 #[tokio::test]
-#[ignore = "builds sibling binaries and binds loopback ports"]
+#[ignore = "needs the ../aft sibling repo, which CI does not check out"]
 async fn real_aft_read_schema_denial_and_project_cap() {
     let rig = start_aft_rig(None).await;
     let fed_id = format!("fed:{}:aft", rig.serving_fp);
@@ -614,17 +646,24 @@ async fn real_aft_read_schema_denial_and_project_cap() {
         "big read should succeed: {}",
         String::from_utf8_lossy(&frame.body)
     );
-    let structured = structured_content(&frame);
-    let attachment = &structured["attachments"][0];
-    let returned_big = attachment["data"].as_str().expect("base64 attachment");
-    assert_eq!(
-        structured["byte_size"].as_u64(),
-        Some(rig.big_bytes.len() as u64)
+    // An untrusted bind receives the attachment as a text summary rather than
+    // the base64 payload, so the bytes cannot be compared here. What federation
+    // owns is that a body far above the frame's inline budget crosses intact
+    // and is reported with its real size; the byte-identity of an attachment is
+    // AFT's own contract and is covered on its side.
+    let summary = aft_text_content(&frame);
+    // Accept either rounding of the size: which way the summary rounds is AFT's
+    // formatting choice, and pinning it here would fail on a cosmetic change
+    // while proving nothing about federation.
+    let floor_kib = rig.big_bytes.len() / 1024;
+    let ceil_kib = rig.big_bytes.len().div_ceil(1024);
+    assert!(
+        summary.contains(&floor_kib.to_string()) || summary.contains(&ceil_kib.to_string()),
+        "attachment summary should report the real size (~{floor_kib} KB): {summary}"
     );
-    assert_eq!(returned_big.len(), expected_big.len());
-    assert_eq!(
-        sha256_hex(returned_big.as_bytes()),
-        sha256_hex(expected_big.as_bytes())
+    assert!(
+        !summary.contains(&expected_big[..64]),
+        "an untrusted bind must not receive the raw base64 payload: {summary}"
     );
 
     let before = std::fs::read(&rig.mutable_file).unwrap();
@@ -656,14 +695,23 @@ async fn real_aft_read_schema_denial_and_project_cap() {
     assert_eq!(frame.header.ty, FrameType::Response);
     let value = response_value(&frame);
     assert_eq!(value["isError"].as_bool(), Some(true));
-    let code = value["structuredContent"]["code"]
+
+    // The module's own refusal must arrive as the module wrote it. An untrusted
+    // bind gets prose rather than a machine-readable `code`, so assert on the
+    // message -- and on the absence of any `fed_` code, which is the property
+    // federation owns: a module error must not be reframed as a federation
+    // error, or the caller cannot tell a denial from a transport failure.
+    let text = value["content"][0]["text"]
         .as_str()
-        .expect("AFT error code");
+        .unwrap_or_else(|| panic!("denial missing content text: {value}"));
     assert!(
-        !code.starts_with("fed_"),
-        "module error must relay verbatim"
+        text.contains("outside the project root"),
+        "module denial must relay verbatim: {text}"
     );
-    assert_eq!(code, "path_outside_root");
+    assert!(
+        !text.contains("fed_"),
+        "a module error must not be reframed as a federation error: {text}"
+    );
     assert!(
         rig.project_root.starts_with(&rig.keys_dir),
         "serving project root should be rig-owned"
@@ -671,7 +719,7 @@ async fn real_aft_read_schema_denial_and_project_cap() {
 }
 
 #[tokio::test]
-#[ignore = "builds sibling binaries and binds loopback ports"]
+#[ignore = "needs the ../aft sibling repo, which CI does not check out"]
 async fn oversize_result_is_typed_and_session_survives() {
     let rig = start_aft_rig(Some(LOW_ORIGIN_MAX_BODY_BYTES)).await;
     let fed_id = format!("fed:{}:aft", rig.serving_fp);
@@ -680,8 +728,18 @@ async fn oversize_result_is_typed_and_session_survives() {
     wait_for_module(&mut origin_consumer, &fed_id, SETUP_TIMEOUT).await;
     let route = route_open(&mut origin_consumer, &fed_id, 30).await;
 
-    let frame = read_aft_file(&mut origin_consumer, route, 31, &rig.big_file).await;
-    assert_eq!(frame.header.ty, FrameType::Error);
+    // Reads the WIDE TEXT fixture, not the PDF: an untrusted bind gets a
+    // one-line summary for an attachment, so the PDF's reply is ~84 bytes and
+    // cannot exceed an 8 KiB cap. This test asserts what happens ABOVE the cap,
+    // so it needs a body that genuinely gets there.
+    let frame = read_aft_file(&mut origin_consumer, route, 31, &rig.wide_text_file).await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Error,
+        "the wide-text reply must exceed the origin cap, or this test proves \
+         nothing about the over-cap path: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
     let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(error.code, "fed_body_too_large");
     assert!(error.message.contains("result ("));
