@@ -451,6 +451,51 @@ mod tests {
         ));
     }
 
+    /// The parser must refuse non-whitespace bytes after the first document.
+    ///
+    /// Without that refusal it returns the first document and silently
+    /// discards the rest of the buffer, so two concatenated documents parse as
+    /// the first one alone. The decoder then disagrees with the framer about
+    /// how much of the buffer was a message: the second document is dropped
+    /// with no error, and a signature covering the first still verifies.
+    ///
+    /// The inputs use no bare numbers. This parser refuses JSON number
+    /// literals outright (rdv-wire carries numbers as decimal strings), so a
+    /// number anywhere in the input would be refused for that reason and the
+    /// test would no longer exercise the trailing-bytes refusal.
+    #[test]
+    fn parse_consumes_exactly_one_document_and_refuses_trailing_bytes() {
+        // Positive control: a lone document with surrounding whitespace is
+        // accepted, so the assertions below cannot pass against a parser that
+        // refuses everything.
+        assert!(parse(b"  {\"a\":\"b\"}  ").is_ok());
+
+        assert!(
+            matches!(parse(br#"{"a":"b"} junk"#), Err(JsonError::Syntax(_))),
+            "trailing bytes after a complete document must be refused"
+        );
+        assert!(
+            matches!(parse(br#"{"a":"b"}{"c":"d"}"#), Err(JsonError::Syntax(_))),
+            "a second concatenated document must be refused, not silently dropped"
+        );
+    }
+
+    /// Every rdv-wire document must be a top-level JSON object.
+    ///
+    /// This refusal admits nothing on its own: an array or a bare string that
+    /// got past it would be handed to `serde_json::from_value`, which rejects
+    /// it one step later. It is kept, and tested, for the error it produces --
+    /// `TopLevelNotObject` names the wire rule, where the deserializer reports
+    /// a Rust type mismatch. The test exists so that error cannot be replaced
+    /// by the vaguer one without something failing.
+    #[test]
+    fn parse_refuses_a_non_object_document_by_name() {
+        assert!(parse(b"{\"a\":\"b\"}").is_ok());
+
+        assert_eq!(parse(br#"["a","b"]"#), Err(JsonError::TopLevelNotObject));
+        assert_eq!(parse(br#""hello""#), Err(JsonError::TopLevelNotObject));
+    }
+
     #[test]
     fn parser_matches_shared_nesting_depth_vectors() {
         #[derive(serde::Deserialize)]
