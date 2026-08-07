@@ -8,7 +8,7 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use fed_core::identity::{verification_code, DeviceKeypair, PublicKey};
+use fed_core::identity::{sync_parent_directory, verification_code, DeviceKeypair, PublicKey};
 use fed_core::profile::Profile;
 use fed_core::rdv::{
     parse_challenge_body, parse_enrollment_response, prove_enroll_context, AccountSigningKeyPin,
@@ -944,7 +944,17 @@ fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
                 temp_path.display()
             ),
         )
-    })
+    })?;
+    sync_parent_directory(path).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "could not sync parent directory for '{}': {e}",
+                path.display()
+            ),
+        )
+    })?;
+    Ok(())
 }
 
 fn read_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
@@ -1360,6 +1370,26 @@ impl ExposureAxis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_replace_writes_expected_content() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "fed-cli-atomic-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("profile.json");
+        let expected = b"{\"profile\":\"updated\"}\n";
+
+        atomic_replace(&path, expected).expect("atomic replacement");
+
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
 
     #[test]
     fn load_profile_keeps_typed_and_editable_peer_keys_on_one_snapshot() {

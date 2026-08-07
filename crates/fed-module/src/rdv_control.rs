@@ -15,7 +15,7 @@ use std::{
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
-    identity::PublicKey,
+    identity::{sync_parent_directory, PublicKey},
     rdv::{
         canonical_json, is_global_unicast, parse_epoch_push_jws, parse_server_message,
         parse_signed_payload_value, prove_hello_context, verify_payload_signature,
@@ -1755,6 +1755,12 @@ pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Resul
             path.display(),
             temp.display()
         )
+    })?;
+    sync_parent_directory(path).map_err(|e| {
+        format!(
+            "could not sync parent directory for '{}': {e}",
+            path.display()
+        )
     })
 }
 
@@ -1882,6 +1888,36 @@ mod tests {
 
     fn test_runtime(tag: &str) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
         test_runtime_with_peer(tag, None)
+    }
+
+    #[test]
+    fn write_credential_writes_expected_content() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "fed-rdv-credential-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("rendezvous.json");
+        let credential = RendezvousCredential {
+            device_token: "device-token".to_string(),
+            account_signing_key: AccountSigningKeyPin {
+                key_id: "account-key".to_string(),
+                ed25519_pubkey_hex: "ab".repeat(32),
+            },
+            device_joined: Vec::new(),
+            acked_device_fingerprints: Vec::new(),
+            tombstones: Vec::new(),
+        };
+        let expected = serde_json::to_vec_pretty(&credential).unwrap();
+
+        write_credential(&path, &credential).expect("credential replacement");
+
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        fs::remove_dir_all(temp_dir).unwrap();
     }
 
     fn org_member(epoch: u64, resync_required: bool) -> RosterEntry {

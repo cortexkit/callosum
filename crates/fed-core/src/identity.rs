@@ -1,6 +1,11 @@
 //! Device identity: X25519 static keypairs and peer fingerprints (fed-wire §4).
 
-use std::{error::Error, fmt, fs, io::Write, path::Path};
+use std::{
+    error::Error,
+    fmt, fs,
+    io::{self, ErrorKind, Write},
+    path::Path,
+};
 
 use ed25519_dalek::SigningKey;
 use rand::random;
@@ -376,8 +381,46 @@ fn write_new_key_file(path: &Path, key_file: &KeyFile) -> Result<(), IdentityErr
         .open(path)
         .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
     file.write_all(contents.as_bytes())
+        .and_then(|_| file.sync_all())
         .map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
     Ok(())
+}
+
+/// Make the directory entry for an atomic replacement durable.
+///
+/// The parent is opened read-only because directory handles are syncable that
+/// way. Opening a directory for writing returns `IsADirectory` on Unix; that
+/// error is intentionally not tolerated. Widening the tolerated error set
+/// until a write-mode open stops failing would make this helper return `Ok`
+/// without syncing anything, leaving every caller with a false durability
+/// signal.
+///
+/// Some filesystems do not support syncing directory handles and report
+/// `Unsupported` or `InvalidInput`. The file bytes were already synced before
+/// the rename, so ignoring only those errors reduces durability but does not
+/// compromise file integrity. Every other error, including genuine I/O
+/// failures, is returned to the caller.
+pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let result = fs::File::open(parent).and_then(|directory| directory.sync_all());
+    finish_directory_sync(result)
+}
+
+fn finish_directory_sync(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::Unsupported | ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn atomic_rewrite_key_file(path: &Path, key_file: &KeyFile) -> Result<(), IdentityError> {
@@ -395,6 +438,7 @@ fn atomic_rewrite_key_file(path: &Path, key_file: &KeyFile) -> Result<(), Identi
     ));
     write_new_key_file(&temp_path, key_file)?;
     fs::rename(&temp_path, path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
     Ok(())
 }
 
@@ -612,6 +656,55 @@ mod tests {
         assert_eq!(upgraded_again.cloud_signing_public_hex(), Some(cloud_pub));
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "fed-identity-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn sync_parent_directory_uses_read_only_syncable_handle() {
+        let dir = unique_test_dir("directory-sync");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("replacement.json");
+        fs::write(&target, b"already synced file bytes").unwrap();
+
+        sync_parent_directory(&target).expect("read-only directory handle is syncable");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_directory_does_not_tolerate_is_a_directory() {
+        let dir = unique_test_dir("is-a-directory");
+        fs::create_dir_all(&dir).unwrap();
+        let error = fs::OpenOptions::new()
+            .write(true)
+            .open(&dir)
+            .expect_err("write-mode directory open must fail");
+        assert_eq!(error.kind(), ErrorKind::IsADirectory);
+
+        let error = finish_directory_sync(Err(error)).expect_err("EISDIR must propagate");
+        assert_eq!(error.kind(), ErrorKind::IsADirectory);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_parent_directory_propagates_missing_parent() {
+        let dir = unique_test_dir("missing-parent");
+        let target = dir.join("replacement.json");
+
+        let error = sync_parent_directory(&target).expect_err("missing parent must fail");
+        assert_eq!(error.kind(), ErrorKind::NotFound);
     }
 
     #[test]
