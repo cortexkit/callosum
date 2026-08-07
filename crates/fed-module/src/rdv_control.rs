@@ -5270,6 +5270,78 @@ mod tests {
             .collect()
     }
 
+    /// Runs the advertisement against THIS MACHINE'S REAL INTERFACES, not a
+    /// fixture.
+    ///
+    /// Every other test here supplies a hand-written interface table, so they
+    /// all verify the FILTERING RULES against what their author believed the
+    /// machine looks like. None of them execute `enumerate_interface_table`,
+    /// which is the half that reads the operating system -- so a change that
+    /// broke real enumeration (a dependency behaving differently, a default
+    /// route that cannot be resolved) would leave all of them green while the
+    /// daemon advertised nothing.
+    ///
+    /// The assertions are deliberately environment-independent, because a test
+    /// that pins this machine's addresses would fail on any other host and be
+    /// deleted rather than fixed. What is asserted is the SHAPE the rules must
+    /// produce whatever the machine looks like:
+    ///   - enumeration succeeds and names a default interface;
+    ///   - the declared port is carried through;
+    ///   - nothing loopback, link-local, or unspecified is ever advertised;
+    ///   - every advertised address is one the machine actually holds.
+    ///
+    /// The last one is the load-bearing assertion: it fails if the builder ever
+    /// synthesises an address rather than reporting a real one.
+    #[test]
+    fn advertisement_against_the_real_interface_table_is_well_formed() {
+        let table = match enumerate_interface_table() {
+            Ok(table) => table,
+            Err(error) => panic!("real interface enumeration must succeed: {error}"),
+        };
+        assert!(
+            !table.default_interface.is_empty(),
+            "a default-route interface must be identified"
+        );
+
+        let held: HashSet<IpAddr> = table
+            .interfaces
+            .iter()
+            .flat_map(|interface| interface.addresses.iter().copied())
+            .collect();
+
+        let (port, lan, public) =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+        assert_eq!(port, 7841, "the declared port must be carried through");
+
+        let advertised: Vec<&str> = lan_addresses(&lan)
+            .into_iter()
+            .chain(public_addresses(&public))
+            .collect();
+
+        for addr in &advertised {
+            let socket: SocketAddr = addr
+                .parse()
+                .unwrap_or_else(|_| panic!("advertised candidate must parse as a socket: {addr}"));
+            assert_eq!(socket.port(), 7841, "advertised port must match: {addr}");
+            let ip = socket.ip();
+            assert!(!ip.is_loopback(), "loopback must never be advertised: {ip}");
+            assert!(
+                !ip.is_unspecified(),
+                "the wildcard must never be advertised: {ip}"
+            );
+            if let IpAddr::V6(v6) = ip {
+                assert!(
+                    !(v6.segments()[0] & 0xffc0 == 0xfe80),
+                    "link-local must never be advertised: {ip}"
+                );
+            }
+            assert!(
+                held.contains(&ip),
+                "advertised an address this machine does not hold: {ip}"
+            );
+        }
+    }
+
     #[test]
     fn wildcard_advertises_only_default_route_private_address() {
         let table = fake_interface_table(
