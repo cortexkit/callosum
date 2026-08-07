@@ -203,7 +203,16 @@ federated-loopback, RTT + ~6 ms across a real WAN.
 Health: `supervisor.health_probe` on `callosum` returns per-peer
 tunnel state (`dialing` / `awaiting_dial` / `established` / `closed:<why>`)
 in the metrics payload; status is `failing` when every peer is down,
-`degraded` when some are.
+`degraded` when some are. Reach it with:
+
+```sh
+~/.local/share/cortexkit/bin/subc-probe \
+  --subc ~/.local/share/cortexkit/run/subc-connection.json \
+  --health-probe callosum
+```
+
+`subc-probe` is NOT on `PATH` — invoke it by full path — and `--subc` is
+mandatory, so the bare `subc-probe --health-probe <id>` form does not run.
 
 ## 6. Partition behavior (what you will see)
 
@@ -308,8 +317,8 @@ to update an existing peer). Open the box's fed port for the direct baseline:
 `iptables -I OUTPUT 1 -p tcp --sport 7841 -j DROP` on the box (ufw won't cut an
 established conntrack flow). The direct session reaps `Stale` after the
 staleness window (~3× the keepalive), then the box (lower-pubkey initiator)
-issues a relay grant and both sides redeem a pipe. `subc-probe --health-probe
-callosum` shows `carrier=relay` once established.
+issues a relay grant and both sides redeem a pipe. The health probe above
+shows `carrier=relay` once established.
 
 1. **Direct → relay fallover** (also the live floor for the G1.5 relay dialer).
    Establish direct (`carrier=direct`), DROP 7841 both directions, watch the
@@ -510,7 +519,7 @@ rendezvous worker unchanged (F3 never touched `workers/`). Box: `ufw allow
 Evidence sources per drill: origin `send_log` (`state`, `peer_ledger_epoch`
 columns), serving `dedup_ledger` + `ledger_meta` (epoch), `peer_epoch_poison`
 table, `fed_audit`, daemon logs (`RUST_LOG=fed_module=debug`), and
-`subc-probe --health-probe callosum` for gate/poison health.
+the health probe in §5 for gate/poison health.
 
 The store lives at `$XDG_DATA_HOME/cortexkit/<module_id>/store.db` (the
 daemon derives the path from the module id and hands it over on HELLO_ACK;
