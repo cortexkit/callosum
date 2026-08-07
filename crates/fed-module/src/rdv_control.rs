@@ -5292,6 +5292,15 @@ mod tests {
     ///
     /// The last one is the load-bearing assertion: it fails if the builder ever
     /// synthesises an address rather than reporting a real one.
+    ///
+    /// KNOWN LIMIT, because this test's strength varies by host: on a machine
+    /// whose only addresses are loopback or link-local the advertised list is
+    /// legitimately empty, and the per-candidate assertions below never
+    /// execute. What still holds everywhere is the part above the loop --
+    /// enumeration succeeds and names a default interface, which is the half
+    /// no fixture test reaches. Do not repair that by asserting a non-empty
+    /// list: that pins an environment rather than a rule, and the next person
+    /// to run this on a container would delete the test instead of fixing it.
     #[test]
     fn advertisement_against_the_real_interface_table_is_well_formed() {
         let table = match enumerate_interface_table() {
