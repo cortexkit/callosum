@@ -2,8 +2,9 @@
 //!
 //! One binary, two roles by argv:
 //! - Serve mode (`--subc <connection-file>`, how subc supervises it): registers
-//!   as `subc-federation`, opens the managed store from HELLO_ACK, loads the
-//!   profile from `FED_PROFILE`, and runs the WAN endpoint + peer runtimes.
+//!   under the id the daemon supplies in `SUBC_MODULE_ID` (falling back to
+//!   [`MODULE_ID`]), opens the managed store from HELLO_ACK, loads the profile
+//!   from `FED_PROFILE`, and runs the WAN endpoint + peer runtimes.
 //! - CLI mode (any invocation without `--subc`): the operator CLI in
 //!   [`fed_module::cli`], reached directly as `ck-callosum <cmd>` or transparently
 //!   through the `ck callosum <cmd>` umbrella dispatch.
@@ -40,7 +41,19 @@ use tokio_util::sync::CancellationToken;
 /// `env` stanza in subc.jsonc).
 const FED_PROFILE_ENV: &str = "FED_PROFILE";
 
-const MODULE_ID: &str = "subc-federation";
+/// Fallback module id, used only when `SUBC_MODULE_ID` is absent.
+///
+/// The supervising daemon sets that variable for every module it spawns, from
+/// the key in its config, so a supervised launch never reads this. It is
+/// reached only by a hand-run `--subc` invocation.
+///
+/// It is nonetheless `callosum` rather than the historical `subc-federation`:
+/// the managed store path is derived from the id a module CLAIMS, so an
+/// unsupervised launch under the old name opens a different store -- silently,
+/// and reporting healthy. Keeping the default aligned with the deployed name
+/// means the two launch paths address the same store, and a test written
+/// against an unsupervised launch cannot assert a name production never uses.
+const MODULE_ID: &str = "callosum";
 const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
 
 #[cfg(test)]
@@ -178,7 +191,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The supervised module: HELLO as `subc-federation`, then run federation.
+/// The supervised module: HELLO under the daemon-supplied id, then run
+/// federation.
 async fn run_module() -> Result<(), String> {
     let connection_file = parse_subc_arg().ok_or("missing --subc <connection-file>")?;
     let module_id = std::env::var("SUBC_MODULE_ID")

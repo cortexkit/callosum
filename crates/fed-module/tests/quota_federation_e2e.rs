@@ -620,7 +620,7 @@ async fn start_quota_rig() -> QuotaRig {
                         "XDG_DATA_HOME": quota_xdg_data
                     }
                 },
-                "subc-federation": {
+                "callosum": {
                     "program": fed_module,
                     "env": { "FED_PROFILE": serving_profile },
                     "reserved": true,
@@ -638,7 +638,7 @@ async fn start_quota_rig() -> QuotaRig {
             "version": 1,
             "storage": { "backend": "sqlite" },
             "modules": {
-                "subc-federation": {
+                "callosum": {
                     "program": fed_module,
                     "env": { "FED_PROFILE": origin_profile },
                     "reserved": true,

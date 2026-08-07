@@ -31,7 +31,14 @@ use subc_transport::{authenticate_client, connection_file, read_frame, write_fra
 use tokio::{net::TcpStream, sync::mpsc, time::Instant};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-const MODULE_ID: &str = "subc-federation";
+/// The federation module's id on the rig, used to open its management surface.
+///
+/// This must match the module key in the rig daemon's config, since that is
+/// what the module registers under. Override for a rig that names it something
+/// else.
+fn module_id() -> String {
+    std::env::var("FED_MODULE_ID").unwrap_or_else(|_| "callosum".to_string())
+}
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set (see file docs)"))
@@ -424,7 +431,7 @@ async fn wan_effect_status() {
         &mut consumer,
         1,
         RouteTarget::ManagementSurface {
-            module_id: MODULE_ID.to_string(),
+            module_id: module_id(),
         },
         "wan-effect-status",
     )

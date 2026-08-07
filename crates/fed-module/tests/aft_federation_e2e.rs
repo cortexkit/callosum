@@ -437,7 +437,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
                     "program": aft,
                     "env": { "AFT_TEST_DISABLE_FILE_WATCHER": "1" }
                 },
-                "subc-federation": {
+                "callosum": {
                     "program": fed_module,
                     "env": { "FED_PROFILE": serving_profile },
                     "reserved": true,
@@ -455,7 +455,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
             "version": 1,
             "storage": { "backend": "sqlite" },
             "modules": {
-                "subc-federation": {
+                "callosum": {
                     "program": fed_module,
                     "env": { "FED_PROFILE": origin_profile },
                     "reserved": true,

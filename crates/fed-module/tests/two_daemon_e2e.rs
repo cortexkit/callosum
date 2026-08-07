@@ -437,7 +437,7 @@ async fn start_fed_rig() -> FedRig {
                         "FAKE_AFT_TOOLCALL_RESULT": "serving-stub-answered"
                     }
                 },
-                "subc-federation": {
+                "callosum": {
                     "program": fed_module,
                     "env": { "FED_PROFILE": serving_profile },
                     "reserved": true,
@@ -456,7 +456,7 @@ async fn start_fed_rig() -> FedRig {
             "version": 1,
             "storage": { "backend": "sqlite" },
             "modules": {
-                "subc-federation": {
+                "callosum": {
                     "program": fed_module,
                     "env": { "FED_PROFILE": origin_profile },
                     "reserved": true,
