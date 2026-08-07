@@ -278,6 +278,13 @@ impl DeviceKeypair {
     }
 
     /// Write the key file with 0600 permissions, refusing to overwrite.
+    ///
+    /// Creating a file publishes a new directory entry, so this needs the same
+    /// parent-directory sync as a rename does: without it the key bytes are on
+    /// disk but the entry naming them may not be, and a power cut leaves a
+    /// device whose key file does not exist despite a successful `keygen`. The
+    /// recovery path for a device key is re-enrolment, so the write is made
+    /// durable rather than left to the filesystem's own flush.
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
         if path.exists() {
             return Err(IdentityError::KeyFileExists);
@@ -285,7 +292,8 @@ impl DeviceKeypair {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         }
-        write_new_key_file(path, &self.key_file())
+        write_new_key_file(path, &self.key_file())?;
+        sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))
     }
 
     /// Append the rdv-wire Ed25519 companion key to an existing device-key file
