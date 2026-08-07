@@ -559,6 +559,123 @@ mod tests {
         );
     }
 
+    /// A record sealed by the fed cloud key for some OTHER purpose must not be
+    /// accepted as a device record.
+    ///
+    /// `typ` is INSIDE the signed payload, so this is not reachable by editing an
+    /// envelope in flight -- it requires an artifact the cloud key actually
+    /// signed. That is exactly the case worth refusing: the check is domain
+    /// separation, and its value appears the moment that key signs a second
+    /// payload shape. Today it signs only device records, so nothing else can
+    /// currently be replayed here; this fences the guard before that stops being
+    /// true, since the failure would otherwise be a valid signature carrying the
+    /// wrong meaning.
+    #[test]
+    fn a_correctly_sealed_record_of_another_type_is_refused() {
+        let mut foreign = record(1_000_000);
+        foreign.typ = "session_grant".to_string();
+        let value = envelope_value(foreign);
+
+        // Precondition, not decoration: assert the artifact's signature VERIFIES,
+        // so the refusal below cannot be a signature failure wearing the right
+        // error's name.
+        let parsed: DeviceRecordEnvelope = serde_json::from_value(value.clone()).unwrap();
+        let digest = canonical_payload_digest(&serde_json::to_value(&parsed.payload).unwrap())
+            .expect("payload must serialize");
+        let signature =
+            Signature::from_slice(&hex::decode(&parsed.sig_hex).unwrap()).expect("signature bytes");
+        key()
+            .pin()
+            .verifying_key()
+            .unwrap()
+            .verify(&digest, &signature)
+            .expect("the foreign-typ record must be genuinely signed by the pinned key");
+
+        assert_eq!(
+            verify_device_record(&value, &key().pin(), 1_000_001),
+            Err(DeviceRecordError::WrongTyp("session_grant".to_string())),
+            "a genuinely sealed record of another type must be refused on typ"
+        );
+
+        // Positive control: the same construction with the real typ is accepted,
+        // so this cannot pass against a verifier that refuses everything.
+        assert!(
+            verify_device_record(&envelope_value(record(1_000_000)), &key().pin(), 1_000_001)
+                .is_ok()
+        );
+    }
+
+    /// The announced algorithm is refused when it is not Ed25519, and its ABSENCE
+    /// is accepted.
+    ///
+    /// `alg` sits OUTSIDE the signed payload (the digest covers `payload` only),
+    /// so it is editable in flight and cannot be trusted. It is also not
+    /// dispatched on: verification is unconditionally Ed25519 against the pinned
+    /// key. So this guard admits nothing on its own -- a record announcing
+    /// another algorithm while genuinely sealed with Ed25519 would still verify
+    /// with the guard gone.
+    ///
+    /// It is fenced anyway because it is the FIRST check in the function, so no
+    /// earlier refusal can answer for it, and because the property it states --
+    /// this verifier accepts Ed25519 records and nothing else -- becomes
+    /// load-bearing the moment `alg` is ever used to select a verifier. Absence
+    /// is accepted deliberately: an omitted claim is not a claim of a different
+    /// algorithm, and the signature check is the real gate either way.
+    #[test]
+    fn the_announced_algorithm_must_be_ed25519_or_absent() {
+        let value = envelope_value(record(1_000_000));
+        let pin = key().pin();
+
+        let mut foreign_alg = value.clone();
+        foreign_alg["alg"] = json!("RS256");
+        assert_eq!(
+            verify_device_record(&foreign_alg, &pin, 1_000_001),
+            Err(DeviceRecordError::UnsupportedAlgorithm("RS256".to_string())),
+            "a record announcing another algorithm must be refused"
+        );
+
+        let mut declared_alg = value.clone();
+        declared_alg["alg"] = json!("Ed25519");
+        assert!(
+            verify_device_record(&declared_alg, &pin, 1_000_001).is_ok(),
+            "an explicit Ed25519 claim must be accepted"
+        );
+
+        assert!(
+            verify_device_record(&value, &pin, 1_000_001).is_ok(),
+            "an omitted alg must be accepted -- absence is not a claim of another algorithm"
+        );
+    }
+
+    /// A record whose validity has not begun is refused, and the skew allowance
+    /// is applied rather than ignored.
+    ///
+    /// Both arms matter and they fail in opposite directions: dropping the guard
+    /// admits a record minted for the future (usable indefinitely before its
+    /// window), while dropping the skew allowance rejects legitimate records
+    /// whenever the signer's clock runs marginally ahead of ours -- an outage on
+    /// the authority path rather than a leak.
+    #[test]
+    fn a_record_that_is_not_yet_valid_is_refused_outside_the_skew_allowance() {
+        let iat_ms = 1_000_000;
+        let value = envelope_value(record(iat_ms));
+
+        // Comfortably before the window, beyond any skew allowance.
+        let now_ms = iat_ms - CLOCK_SKEW_MS - 1;
+        assert_eq!(
+            verify_device_record(&value, &key().pin(), now_ms),
+            Err(DeviceRecordError::NotYetValid { iat_ms, now_ms }),
+            "a record minted for the future must be refused before its window opens"
+        );
+
+        // Inside the skew allowance: still before iat, and accepted. This is the
+        // arm that fails if the allowance is dropped from the comparison.
+        assert!(
+            verify_device_record(&value, &key().pin(), iat_ms - CLOCK_SKEW_MS + 1).is_ok(),
+            "a record within the skew allowance must still be accepted"
+        );
+    }
+
     #[test]
     fn equal_epoch_requires_same_device_payload() {
         let fresh = record(1);
