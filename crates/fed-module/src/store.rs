@@ -7402,23 +7402,13 @@ fn authority_boot_snapshot_conn(
     };
 
     let devices = {
-        let mut statement = conn.prepare(
-            "SELECT peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms
-               FROM device_binding ORDER BY peer_static, account",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {DEVICE_BINDING_COLUMNS}
+               FROM device_binding ORDER BY peer_static, account"
+        ))?;
         let rows = statement
             .query_map([], |row| {
-                let binding = AuthorityDeviceBinding {
-                    peer_static: row.get(0)?,
-                    account: row.get(1)?,
-                    device_epoch: nonnegative_i64(row.get(2)?, "device_epoch")?,
-                    generation: nonnegative_i64(row.get(3)?, "device_binding.generation")?,
-                    last_seen_ms: nonnegative_i64(row.get(4)?, "device_binding.last_seen_ms")?,
-                    retain_until_ms: nonnegative_i64(
-                        row.get(5)?,
-                        "device_binding.retain_until_ms",
-                    )?,
-                };
+                let binding = row_to_authority_device_binding(row)?;
                 validate_authority_boot_key(&binding.peer_static, "device_binding.peer_static")?;
                 validate_authority_boot_key(&binding.account, "device_binding.account")?;
                 Ok(binding)
@@ -7428,28 +7418,12 @@ fn authority_boot_snapshot_conn(
     };
 
     let local_orgs = {
-        let mut statement = conn.prepare(
-            "SELECT org, membership_epoch, authority_version, authority_version_floor,
-                    severity, generation, fenced_at_ms
-               FROM local_org_authority ORDER BY org",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {LOCAL_ORG_AUTHORITY_COLUMNS} FROM local_org_authority ORDER BY org"
+        ))?;
         let rows = statement
             .query_map([], |row| {
-                let local = AuthorityLocalOrg {
-                    org: row.get(0)?,
-                    membership_epoch: nonnegative_i64(row.get(1)?, "local membership_epoch")?,
-                    authority_version: nonnegative_i64(row.get(2)?, "local authority_version")?,
-                    authority_version_floor: nonnegative_i64(
-                        row.get(3)?,
-                        "local authority_version_floor",
-                    )?,
-                    severity: AuthoritySeverity::from_sql(&row.get::<_, String>(4)?)?,
-                    generation: nonnegative_i64(row.get(5)?, "local authority generation")?,
-                    fenced_at_ms: row
-                        .get::<_, Option<i64>>(6)?
-                        .map(|value| nonnegative_i64(value, "local fenced_at_ms"))
-                        .transpose()?,
-                };
+                let local = row_to_authority_local_org(row)?;
                 validate_authority_boot_key(&local.org, "local_org_authority.org")?;
                 Ok(local)
             })?
@@ -7769,27 +7743,70 @@ fn write_authority_account_standing_tx(
     Ok(())
 }
 
+/// Column list for every full read of `device_binding`.
+///
+/// Paired with [`row_to_authority_device_binding`], which reads BY POSITION.
+/// The list and the mapper are one contract and must stay together: a reader
+/// that spells its own column list can transpose two same-typed columns and
+/// produce a silently wrong struct -- no compiler error, no SQL error, and the
+/// write path is unaffected because INSERT names its columns. Keeping both
+/// single-copy means such a mistake changes EVERY read at once, which the
+/// round-trip tests do catch.
+const DEVICE_BINDING_COLUMNS: &str =
+    "peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms";
+
+fn row_to_authority_device_binding(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AuthorityDeviceBinding> {
+    Ok(AuthorityDeviceBinding {
+        peer_static: row.get(0)?,
+        account: row.get(1)?,
+        device_epoch: nonnegative_i64(row.get(2)?, "device_epoch")?,
+        generation: nonnegative_i64(row.get(3)?, "device_binding.generation")?,
+        last_seen_ms: nonnegative_i64(row.get(4)?, "device_binding.last_seen_ms")?,
+        retain_until_ms: nonnegative_i64(row.get(5)?, "device_binding.retain_until_ms")?,
+    })
+}
+
 fn authority_device_binding_conn(
     conn: &rusqlite::Connection,
     peer_static: &str,
     account: &str,
 ) -> rusqlite::Result<Option<AuthorityDeviceBinding>> {
     conn.query_row(
-        "SELECT peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms
-           FROM device_binding WHERE peer_static = ?1 AND account = ?2",
+        &format!(
+            "SELECT {DEVICE_BINDING_COLUMNS}
+               FROM device_binding WHERE peer_static = ?1 AND account = ?2"
+        ),
         rusqlite::params![peer_static, account],
-        |row| {
-            Ok(AuthorityDeviceBinding {
-                peer_static: row.get(0)?,
-                account: row.get(1)?,
-                device_epoch: nonnegative_i64(row.get(2)?, "device_epoch")?,
-                generation: nonnegative_i64(row.get(3)?, "device_binding.generation")?,
-                last_seen_ms: nonnegative_i64(row.get(4)?, "device_binding.last_seen_ms")?,
-                retain_until_ms: nonnegative_i64(row.get(5)?, "device_binding.retain_until_ms")?,
-            })
-        },
+        row_to_authority_device_binding,
     )
     .optional()
+}
+
+/// Column list for every full read of `local_org_authority`.
+///
+/// Kept single-copy with its positional mapper so a second list cannot drift
+/// and silently transpose two same-typed columns; see [`DEVICE_BINDING_COLUMNS`]
+/// for the full rationale. The exposed pair here is `authority_version` and
+/// `authority_version_floor` -- the floor is the regression detector, so a
+/// transposition compares an artifact against the wrong bound and fails OPEN.
+const LOCAL_ORG_AUTHORITY_COLUMNS: &str = "org, membership_epoch, authority_version, \
+     authority_version_floor, severity, generation, fenced_at_ms";
+
+fn row_to_authority_local_org(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuthorityLocalOrg> {
+    Ok(AuthorityLocalOrg {
+        org: row.get(0)?,
+        membership_epoch: nonnegative_i64(row.get(1)?, "local membership_epoch")?,
+        authority_version: nonnegative_i64(row.get(2)?, "local authority_version")?,
+        authority_version_floor: nonnegative_i64(row.get(3)?, "local authority_version_floor")?,
+        severity: AuthoritySeverity::from_sql(&row.get::<_, String>(4)?)?,
+        generation: nonnegative_i64(row.get(5)?, "local authority generation")?,
+        fenced_at_ms: row
+            .get::<_, Option<i64>>(6)?
+            .map(|value| nonnegative_i64(value, "local fenced_at_ms"))
+            .transpose()?,
+    })
 }
 
 fn authority_local_org_conn(
@@ -7797,27 +7814,9 @@ fn authority_local_org_conn(
     org: &str,
 ) -> rusqlite::Result<Option<AuthorityLocalOrg>> {
     conn.query_row(
-        "SELECT org, membership_epoch, authority_version, authority_version_floor,
-                severity, generation, fenced_at_ms
-           FROM local_org_authority WHERE org = ?1",
+        &format!("SELECT {LOCAL_ORG_AUTHORITY_COLUMNS} FROM local_org_authority WHERE org = ?1"),
         [org],
-        |row| {
-            Ok(AuthorityLocalOrg {
-                org: row.get(0)?,
-                membership_epoch: nonnegative_i64(row.get(1)?, "local membership_epoch")?,
-                authority_version: nonnegative_i64(row.get(2)?, "local authority_version")?,
-                authority_version_floor: nonnegative_i64(
-                    row.get(3)?,
-                    "local authority_version_floor",
-                )?,
-                severity: AuthoritySeverity::from_sql(&row.get::<_, String>(4)?)?,
-                generation: nonnegative_i64(row.get(5)?, "local authority generation")?,
-                fenced_at_ms: row
-                    .get::<_, Option<i64>>(6)?
-                    .map(|value| nonnegative_i64(value, "local fenced_at_ms"))
-                    .transpose()?,
-            })
-        },
+        row_to_authority_local_org,
     )
     .optional()
 }
@@ -16448,18 +16447,27 @@ mod tests {
                 .unwrap()
                 .unwrap()
         );
+        // Every field distinct: the reader maps columns BY POSITION, so a row
+        // whose fields all share a value round-trips identically even if two
+        // columns are transposed. `authority_version` and
+        // `authority_version_floor` are the pair that matters -- same SQL type,
+        // adjacent in the column list, and the floor is the regression
+        // detector, so a transposition would compare a stale artifact against
+        // the wrong bound and fail OPEN.
         let local = AuthorityLocalOrg {
             org: "org-a".to_string(),
             membership_epoch: 2,
             authority_version: 8,
-            authority_version_floor: 8,
+            authority_version_floor: 7,
             severity: AuthoritySeverity::Member,
             generation: 4,
             fenced_at_ms: None,
         };
         assert_eq!(store.authority_write_local_org(&local).unwrap(), local);
         assert_eq!(store.authority_local_org("org-a").unwrap(), Some(local));
-        assert_eq!(store.authority_org_floor("org-a").unwrap(), Some(8));
+        // Seeded from the FLOOR, not the version -- distinct values are what
+        // make that observable.
+        assert_eq!(store.authority_org_floor("org-a").unwrap(), Some(7));
         let latch = AuthorityRegressionLatch {
             org: "org-a".to_string(),
             observed_version: 6,
