@@ -1726,10 +1726,25 @@ pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Resul
                 .map_err(|e| format!("could not create '{}': {e}", parent.display()))?;
         }
     }
-    let temp = path.with_extension("tmp-fed-rdv");
+    // Unique per attempt, and refused if it somehow already exists: two writers
+    // sharing one temp path would both truncate it, interleave their bytes, and
+    // both rename it over the credential. The rename stays atomic, so what gets
+    // published atomically is a blend of two files. `create_new` makes the
+    // collision loud rather than silent, and the pid+random name means it does
+    // not fire on a stale temp left by a crashed process.
+    //
+    // Today the only writers are operator commands, which are not run
+    // concurrently. That changes if the daemon ever writes this file itself:
+    // a background writer would then overlap an operator running `login`,
+    // which is precisely when someone reaches for that command.
+    let temp = path.with_extension(format!(
+        "tmp-fed-rdv-{}-{}",
+        std::process::id(),
+        rand::rng().random::<u64>()
+    ));
     {
         let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(true).write(true);
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1917,6 +1932,89 @@ mod tests {
         write_credential(&path, &credential).expect("credential replacement");
 
         assert_eq!(fs::read(&path).unwrap(), expected);
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    /// Concurrent writers must each publish a whole credential, or fail.
+    ///
+    /// A shared temp path breaks this two ways, and the test covers both
+    /// because it requires EVERY write to succeed AND the published bytes to
+    /// equal one writer's whole rendering:
+    ///
+    /// 1. LOST TEMP — writer A renames the shared temp onto the target, then
+    ///    writer B renames the same path and finds nothing there. B's write
+    ///    fails after reporting its earlier steps fine. This is the arm that
+    ///    fires here, deterministically, since the rename window is wide.
+    /// 2. BLEND — both truncate and interleave before either renames, so what
+    ///    is published atomically is a complete-looking document assembled
+    ///    from two, which no writer ever held.
+    ///
+    /// The published-bytes assertion is EQUALITY WITH ONE WHOLE RENDERING
+    /// rather than "parses": two credentials share a structure, so a blend can
+    /// still be valid JSON and a parse check would pass over the corruption at
+    /// issue. Distinct token lengths keep a blend from coincidentally matching.
+    #[test]
+    fn concurrent_credential_writes_never_publish_a_blend() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "fed-rdv-credential-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("rendezvous.json");
+
+        // Distinct lengths, so a blend cannot coincidentally equal either one.
+        let credentials: Vec<RendezvousCredential> = (0..4)
+            .map(|index| RendezvousCredential {
+                device_token: "t".repeat(64 * (index + 1)),
+                account_signing_key: AccountSigningKeyPin {
+                    key_id: format!("account-key-{index}"),
+                    ed25519_pubkey_hex: "ab".repeat(32),
+                },
+                device_joined: Vec::new(),
+                acked_device_fingerprints: Vec::new(),
+                tombstones: Vec::new(),
+            })
+            .collect();
+        let renderings: Vec<Vec<u8>> = credentials
+            .iter()
+            .map(|credential| serde_json::to_vec_pretty(credential).unwrap())
+            .collect();
+
+        for _ in 0..40 {
+            std::thread::scope(|scope| {
+                for credential in &credentials {
+                    let path = path.clone();
+                    scope.spawn(move || {
+                        write_credential(&path, credential).expect("credential replacement");
+                    });
+                }
+            });
+
+            let published = fs::read(&path).unwrap();
+            assert!(
+                renderings.iter().any(|rendering| rendering == &published),
+                "published credential is not byte-identical to any single writer's \
+                 rendering, so concurrent writers blended into one file"
+            );
+        }
+
+        // No temp files survive: every writer either renamed its own away or
+        // failed loudly, so none is left to be mistaken for a credential.
+        let leftovers: Vec<_> = fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "rendezvous.json")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
         fs::remove_dir_all(temp_dir).unwrap();
     }
 
