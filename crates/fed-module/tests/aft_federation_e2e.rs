@@ -553,16 +553,29 @@ fn response_value(frame: &subc_protocol::frame::Frame) -> Value {
 
 /// Read a federated tool reply's text.
 ///
-/// A `fed:*` bind is UNTRUSTED on the serving daemon (its log shows
-/// `trust=untrusted` when binding the route), and an untrusted reply is
-/// TEXT-ONLY: the content arrives in MCP content blocks with the
-/// `structuredContent` sidecar deliberately absent, because an MCP host feeds
-/// that sidecar to a model as a raw JSON dump.
+/// A `fed:*` bind is UNTRUSTED, so its replies are TEXT-ONLY: the content
+/// arrives in MCP content blocks and the `structuredContent` sidecar is
+/// deliberately absent, because an MCP host feeds that sidecar to a model as a
+/// raw JSON dump.
 ///
-/// The absence assertion is load-bearing rather than defensive. If the
-/// structured sidecar ever starts reaching untrusted binds, that widens what
+/// THE POLICY IS OWNED BY THE SERVING MODULE, NOT BY THIS REPO OR THE DAEMON.
+/// Neither the daemon nor the MCP gateway shapes the reply -- the daemon
+/// stamps the principal and trust tier, and the module decides what to emit.
+/// So this assertion guards behaviour that can change in a repository whose
+/// reviews we never see, which is what makes it worth asserting here.
+///
+/// The coupling runs through the ID PREFIX THIS REPO MINTS: re-exports are
+/// named `fed:<fingerprint>:<module>` (see `reexport.rs`), and the serving
+/// module forces any bind whose harness starts with `fed:` to Untrusted. A
+/// change to that prefix would silently promote federated binds to the trusted
+/// tier, which is the direction that widens exposure.
+///
+/// The absence assertion is therefore load-bearing rather than defensive: if
+/// the structured sidecar ever reaches a federated bind, that widens what
 /// federation hands a remote peer, and it should fail here rather than pass
-/// quietly.
+/// quietly. If the policy ever moves into the daemon or the gateway, this test
+/// keeps passing while its subject relocates -- so re-verify the owner before
+/// treating a green run as evidence about the module.
 fn aft_text_content(frame: &subc_protocol::frame::Frame) -> String {
     let value = response_value(frame);
     assert!(
