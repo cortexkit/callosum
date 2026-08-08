@@ -16403,6 +16403,101 @@ mod tests {
         }
     }
 
+    /// A row selected by content hash must be re-verified against the
+    /// candidate's canonical bytes before it is reused.
+    ///
+    /// The shared-exposure table is keyed by a BLAKE3 hash and rows are reused
+    /// by hash hit, so this check is the only thing standing between a hash
+    /// collision -- or a corrupted or tampered payload column whose hash column
+    /// still matches -- and an account silently adopting another account's
+    /// exposure set. Every other test writes well-formed rows, under which the
+    /// verification is unobservable: the write path cannot produce a row that
+    /// fails it, so the check can only be reached by corrupting the table
+    /// directly, which is exactly what a tampered store looks like.
+    #[test]
+    fn a_hash_hit_whose_payload_disagrees_is_refused_rather_than_reused() {
+        let (dir, store) = authority_store("authority-hash-hit-verify");
+
+        // Seed one policy so its exposure row exists and is selectable by hash.
+        store
+            .authority_write_account_standing(&authority_member_write(
+                "org-a",
+                "acct-a",
+                4,
+                7,
+                1,
+                authority_policy("operator"),
+            ))
+            .expect("seed write must succeed");
+
+        // Corrupt the stored payload while leaving the hash column intact, so
+        // the row is still selected by hash but no longer describes the bytes
+        // that produced it.
+        store
+            .store
+            .with_conn(|conn| {
+                let changed = conn.execute(
+                    "UPDATE exposure_set SET payload = ?1",
+                    [b"not the canonical bytes".as_slice()],
+                )?;
+                assert_eq!(changed, 1, "exactly one exposure row must be corrupted");
+                Ok(())
+            })
+            .expect("corruption must apply");
+
+        // A second account presenting the SAME policy hits that row by hash.
+        let error = store
+            .authority_write_account_standing(&authority_member_write(
+                "org-a",
+                "acct-b",
+                4,
+                7,
+                1,
+                authority_policy("operator"),
+            ))
+            .expect_err("a hash hit failing canonical verification must be refused");
+        assert!(
+            format!("{error}").contains("canonical verification"),
+            "refusal must name the failed verification, got: {error}"
+        );
+
+        // Positive control: with the row intact the same write succeeds and
+        // reuses the shared exposure row rather than inserting a second one.
+        // Without this the test would pass against a store that refuses every
+        // write.
+        let (dir_ok, store_ok) = authority_store("authority-hash-hit-reuse");
+        let first = store_ok
+            .authority_write_account_standing(&authority_member_write(
+                "org-a",
+                "acct-a",
+                4,
+                7,
+                1,
+                authority_policy("operator"),
+            ))
+            .expect("first write must succeed");
+        let second = store_ok
+            .authority_write_account_standing(&authority_member_write(
+                "org-a",
+                "acct-b",
+                4,
+                7,
+                1,
+                authority_policy("operator"),
+            ))
+            .expect("second write must succeed");
+        assert_eq!(
+            first.policy.as_ref().map(|policy| policy.exposure_id),
+            second.policy.as_ref().map(|policy| policy.exposure_id),
+            "an identical policy must reuse the shared exposure row"
+        );
+
+        drop(store);
+        drop(store_ok);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir_ok);
+    }
+
     #[test]
     fn authority_accessors_round_trip_every_v26_authority_row() {
         let (dir, store) = authority_store("authority-accessors");
