@@ -890,6 +890,8 @@ pub struct HealthState {
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,
+    #[cfg(test)]
+    sender_catalog_suppression_log_events: AtomicU64,
 }
 
 impl Default for HealthState {
@@ -900,6 +902,8 @@ impl Default for HealthState {
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
+            #[cfg(test)]
+            sender_catalog_suppression_log_events: AtomicU64::new(0),
         }
     }
 }
@@ -948,6 +952,8 @@ pub struct PeerHealthEntry {
     /// Informational reservation capacity; warnings never close the serving gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_capacity: Option<LedgerCapacityHealth>,
+    #[serde(skip)]
+    catalog_sender_suppressed: bool,
 }
 
 impl HealthState {
@@ -990,6 +996,10 @@ impl HealthState {
         let ledger_capacity = peers
             .get(peer_name)
             .and_then(|entry| entry.ledger_capacity.clone());
+        let catalog_sender_suppressed = peers
+            .get(peer_name)
+            .map(|entry| entry.catalog_sender_suppressed)
+            .unwrap_or(false);
         let gate_closed = tunnel != "established";
         peers.insert(
             peer_name.to_string(),
@@ -999,6 +1009,7 @@ impl HealthState {
                 poisoned_ledger_epoch,
                 catalog_refusal_reason,
                 ledger_capacity,
+                catalog_sender_suppressed,
                 tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
@@ -1039,6 +1050,48 @@ impl HealthState {
         if let Some(entry) = peers.get_mut(peer_name) {
             entry.catalog_refusal_reason = reason;
         }
+    }
+
+    fn enter_catalog_sender_suppression(&self, peer_name: &str, reason: String) -> bool {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = peers.get_mut(peer_name) else {
+            return false;
+        };
+        let entering = !entry.catalog_sender_suppressed;
+        entry.catalog_sender_suppressed = true;
+        entry.catalog_refusal_reason = Some(reason);
+        entering
+    }
+
+    fn leave_catalog_sender_suppression(&self, peer_name: &str) -> bool {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = peers.get_mut(peer_name) else {
+            return false;
+        };
+        if !entry.catalog_sender_suppressed {
+            return false;
+        }
+        entry.catalog_sender_suppressed = false;
+        if entry
+            .catalog_refusal_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("catalog_sender_suppression:"))
+        {
+            entry.catalog_refusal_reason = None;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn note_sender_catalog_suppression_log(&self) {
+        self.sender_catalog_suppression_log_events
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn sender_catalog_suppression_log_count(&self) -> u64 {
+        self.sender_catalog_suppression_log_events
+            .load(Ordering::Relaxed)
     }
 
     fn set_ledger_capacity(
@@ -10435,7 +10488,11 @@ impl PeerSession {
 
         // A newly established peer reads the retained value explicitly because
         // watch::Receiver::changed does not report values published before subscribe.
-        let mut last_sent_catalog: Option<(u64, u64)> = None;
+        // Include whether the catalog is suppressed in the deduplication key.
+        // A catalog can become exposable again during the same daemon
+        // generation; without this flag, that transition could be mistaken for
+        // a previously sent empty withdrawal and not be sent.
+        let mut last_sent_catalog: Option<((u64, u64), bool)> = None;
         let initial_catalog = catalog_rx.borrow_and_update().clone();
         if let Some(reason) = self
             .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
@@ -10748,7 +10805,7 @@ impl PeerSession {
     async fn handle_catalog_value(
         &self,
         catalog: CatalogWatchValue,
-        last_sent_catalog: &mut Option<(u64, u64)>,
+        last_sent_catalog: &mut Option<((u64, u64), bool)>,
     ) -> Option<CloseReason> {
         match catalog {
             Some(Ok(local)) => {
@@ -10791,13 +10848,10 @@ impl PeerSession {
     async fn send_snapshot(
         &self,
         local: &LocalCatalog,
-        last_sent_catalog: &mut Option<(u64, u64)>,
+        last_sent_catalog: &mut Option<((u64, u64), bool)>,
     ) {
         let authority = self.link.admission.authority_snapshot();
         let catalog_key = (local.generation, authority.authority_generation);
-        if *last_sent_catalog == Some(catalog_key) {
-            return;
-        }
         let body_value = build_snapshot_with_exposure(
             &local.modules,
             self.peer(),
@@ -10805,7 +10859,59 @@ impl PeerSession {
             authority.org_grant_exposure.as_deref(),
             self.negotiated.peer_supports_mgmt(),
         );
-        let body = serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
+        let full_body =
+            serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
+        // The sender and receiver use the same typed Class-A checker. The
+        // outbound builder produces the wire document, so translating that
+        // document is the shared boundary rather than a second cap walk.
+        let class_a_violation = match translate_snapshot(&full_body) {
+            Ok(modules) => validate_class_a(&modules).err(),
+            Err(error) => panic!("locally built catalog cannot be translated: {error}"),
+        };
+        let suppressed = if let Some(violation) = class_a_violation {
+            let reason = format!("catalog_sender_suppression:{violation}");
+            if self
+                .shared
+                .health
+                .enter_catalog_sender_suppression(&self.peer().name, reason.clone())
+            {
+                #[cfg(test)]
+                self.shared.health.note_sender_catalog_suppression_log();
+                log::warn!(
+                    "peer {} entering sender catalog suppression: {reason}",
+                    self.peer().name
+                );
+            }
+            true
+        } else {
+            if self
+                .shared
+                .health
+                .leave_catalog_sender_suppression(&self.peer().name)
+            {
+                #[cfg(test)]
+                self.shared.health.note_sender_catalog_suppression_log();
+                log::info!(
+                    "peer {} leaving sender catalog suppression",
+                    self.peer().name
+                );
+            }
+            false
+        };
+        if last_sent_catalog
+            .as_ref()
+            .is_some_and(|(sent_key, sent_suppressed)| {
+                *sent_key == catalog_key && *sent_suppressed == suppressed
+            })
+        {
+            return;
+        }
+        let body = if suppressed {
+            serde_json::to_vec(&serde_json::json!({"modules": []}))
+                .expect("empty snapshot serialization cannot fail")
+        } else {
+            full_body
+        };
         let generation = match self.shared.store.next_catalog_generation() {
             Ok(g) => g,
             Err(e) => {
@@ -10827,7 +10933,7 @@ impl PeerSession {
             })
             .await
         {
-            *last_sent_catalog = Some(catalog_key);
+            *last_sent_catalog = Some((catalog_key, suppressed));
         }
     }
 
@@ -12934,7 +13040,7 @@ mod tests {
         identity::DeviceKeypair,
         profile::{DEFAULT_AUDIT_MAX_ROWS, DEFAULT_AUDIT_RETENTION_MS},
         rdv::DecimalString,
-        session::{exchange_hello, FEATURE_EFFECTS_V1},
+        session::{exchange_hello, FEATURE_EFFECTS_V1, FEATURE_MGMT_V1},
         transport::{initiate, respond, NoiseSession, WsCarrier},
     };
     use serde_json::json;
@@ -14405,7 +14511,31 @@ mod tests {
             Arc<ConsumerDispatchShared>,
             Arc<PeerLink>,
         ) {
+            self.peer_session_with_catalog_and_exposure(
+                startup_barrier,
+                startup_buffered,
+                &[ExposeEntry::Tool {
+                    module: "remote".to_string(),
+                    tool: "mutate".to_string(),
+                }],
+                catalog,
+            )
+        }
+
+        fn peer_session_with_catalog_and_exposure(
+            &mut self,
+            startup_barrier: Option<StartupBarrier>,
+            startup_buffered: Option<Arc<Notify>>,
+            exposure: &[ExposeEntry],
+            catalog: CatalogClient,
+        ) -> (
+            PeerSession,
+            mpsc::Receiver<SessionEvent>,
+            Arc<ConsumerDispatchShared>,
+            Arc<PeerLink>,
+        ) {
             let own_keypair = Arc::new(DeviceKeypair::generate().unwrap());
+            let exposure_json = serde_json::to_string(exposure).unwrap();
             let raw_profile = format!(
                 r#"{{
                   "device_key_path": "/tmp/fed-test.key",
@@ -14413,7 +14543,7 @@ mod tests {
                   "peers": [{{
                     "name": "peer",
                     "public_key_hex": "{}",
-                    "expose": [{{"module":"remote","tool":"mutate"}}],
+                    "expose": {},
                     "bind_identity": {{
                       "project_root": ".",
                       "harness": "fed-test",
@@ -14421,7 +14551,8 @@ mod tests {
                     }}
                   }}]
                 }}"#,
-                self.peer_public.to_hex()
+                self.peer_public.to_hex(),
+                exposure_json
             );
             let profile = Profile::parse(&raw_profile, own_keypair.public()).unwrap();
             let peer = Arc::new(
@@ -19745,6 +19876,339 @@ mod tests {
                 "schema": schema,
             }],
         })
+    }
+
+    fn sender_local_module(
+        module_id: String,
+        tool_names: Vec<String>,
+        operation_names: Vec<String>,
+    ) -> fed_core::catalog::LocalModule {
+        fed_core::catalog::LocalModule {
+            module_id,
+            module_version: "1".to_string(),
+            concurrency: (!tool_names.is_empty())
+                .then_some(fed_core::catalog::WireConcurrency::Serial),
+            tools: tool_names
+                .into_iter()
+                .map(|name| fed_core::catalog::LocalTool {
+                    name,
+                    description: None,
+                    execution_mode: WireExecutionMode::Pure,
+                    schema: serde_json::json!({"type": "object"}),
+                })
+                .collect(),
+            management: (!operation_names.is_empty()).then(|| {
+                fed_core::catalog::ManagementSurface {
+                    operations: operation_names
+                        .into_iter()
+                        .map(|name| fed_core::catalog::ManagementOp {
+                            name,
+                            kind: WireOpKind::Query,
+                        })
+                        .collect(),
+                    config_schema: serde_json::json!({"type": "object"}),
+                }
+            }),
+        }
+    }
+
+    fn sender_local_catalog(
+        generation: u64,
+        modules: Vec<fed_core::catalog::LocalModule>,
+    ) -> LocalCatalog {
+        LocalCatalog {
+            generation,
+            modules,
+        }
+    }
+
+    fn catalog_frame(frame: FedFrame) -> (u64, serde_json::Value) {
+        let generation = match frame.header {
+            FedHeader::Catalog { generation } => generation,
+            header => panic!("expected catalog frame, got {header:?}"),
+        };
+        let body = serde_json::from_slice(&frame.body).expect("catalog body is JSON");
+        (generation, body)
+    }
+
+    #[tokio::test]
+    async fn sender_catalog_suppresses_module_cap() {
+        let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+            .map(|index| {
+                sender_local_module(
+                    format!("module-{index}"),
+                    vec!["tool".to_string()],
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let exposure: Vec<_> = modules
+            .iter()
+            .map(|module| ExposeEntry::Tool {
+                module: module.module_id.clone(),
+                tool: "tool".to_string(),
+            })
+            .collect();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, _dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut last_sent = None;
+        session
+            .send_snapshot(&sender_local_catalog(1, modules), &mut last_sent)
+            .await;
+
+        let (generation, body) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let next_generation = session.shared.store.next_catalog_generation().unwrap();
+        assert!(
+            next_generation > generation,
+            "suppression must mint a fresh generation"
+        );
+        assert_eq!(body["modules"].as_array().unwrap().len(), 0);
+        let reason = session.shared.health.snapshot()["peers"]["peer"]["catalog_refusal_reason"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(reason.contains("modules_per_peer"), "reason was {reason}");
+        assert!(reason.contains("observed=65"), "reason was {reason}");
+        assert!(reason.contains("limit=64"), "reason was {reason}");
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn sender_catalog_suppresses_tools_per_module_cap() {
+        let tool_names: Vec<_> = (0..=crate::reexport::CLASS_A_TOOLS_PER_MODULE)
+            .map(|index| format!("tool-{index}"))
+            .collect();
+        let exposure: Vec<_> = tool_names
+            .iter()
+            .map(|tool| ExposeEntry::Tool {
+                module: "remote".to_string(),
+                tool: tool.clone(),
+            })
+            .collect();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, _dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut last_sent = None;
+        session
+            .send_snapshot(
+                &sender_local_catalog(
+                    1,
+                    vec![sender_local_module(
+                        "remote".to_string(),
+                        tool_names,
+                        Vec::new(),
+                    )],
+                ),
+                &mut last_sent,
+            )
+            .await;
+
+        let (generation, body) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let next_generation = session.shared.store.next_catalog_generation().unwrap();
+        assert!(next_generation > generation);
+        assert_eq!(body["modules"].as_array().unwrap().len(), 0);
+        let reason = session.shared.health.snapshot()["peers"]["peer"]["catalog_refusal_reason"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(reason.contains("tools_per_module"), "reason was {reason}");
+        assert!(reason.contains("observed=257"), "reason was {reason}");
+        assert!(reason.contains("limit=256"), "reason was {reason}");
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn sender_catalog_suppresses_operations_per_module_cap() {
+        let operation_names: Vec<_> = (0..=crate::reexport::CLASS_A_OPERATIONS_PER_MODULE)
+            .map(|index| format!("operation-{index}"))
+            .collect();
+        let exposure: Vec<_> = operation_names
+            .iter()
+            .map(|operation| ExposeEntry::Operation {
+                module: "remote".to_string(),
+                operation: operation.clone(),
+            })
+            .collect();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1, FEATURE_MGMT_V1]).await;
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, _dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut last_sent = None;
+        session
+            .send_snapshot(
+                &sender_local_catalog(
+                    1,
+                    vec![sender_local_module(
+                        "remote".to_string(),
+                        Vec::new(),
+                        operation_names,
+                    )],
+                ),
+                &mut last_sent,
+            )
+            .await;
+
+        let (generation, body) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let next_generation = session.shared.store.next_catalog_generation().unwrap();
+        assert!(next_generation > generation);
+        assert_eq!(body["modules"].as_array().unwrap().len(), 0);
+        let reason = session.shared.health.snapshot()["peers"]["peer"]["catalog_refusal_reason"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            reason.contains("operations_per_module"),
+            "reason was {reason}"
+        );
+        assert!(reason.contains("observed=257"), "reason was {reason}");
+        assert!(reason.contains("limit=256"), "reason was {reason}");
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn sender_catalog_resumes_with_a_fresh_full_snapshot_after_suppression() {
+        let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+            .map(|index| {
+                sender_local_module(
+                    format!("module-{index}"),
+                    vec!["tool".to_string()],
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let exposure: Vec<_> = modules
+            .iter()
+            .map(|module| ExposeEntry::Tool {
+                module: module.module_id.clone(),
+                tool: "tool".to_string(),
+            })
+            .collect();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, _dispatch, link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        link.enable_fake_provider_spawn();
+        let mut last_sent = None;
+        session
+            .send_snapshot(&sender_local_catalog(1, modules), &mut last_sent)
+            .await;
+        let (empty_generation, empty_body) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let empty_body_bytes = serde_json::to_vec(&empty_body).unwrap();
+        link.process_catalog(empty_generation, &empty_body_bytes)
+            .await
+            .unwrap();
+
+        let under_cap = sender_local_catalog(
+            1,
+            vec![sender_local_module(
+                "module-0".to_string(),
+                vec!["tool".to_string()],
+                Vec::new(),
+            )],
+        );
+        session.send_snapshot(&under_cap, &mut last_sent).await;
+        let (full_generation, full_body) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        assert!(full_generation > empty_generation);
+        assert_eq!(full_body["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(full_body["modules"][0]["module_id"], "module-0");
+        let full_body_bytes = serde_json::to_vec(&full_body).unwrap();
+        link.process_catalog(full_generation, &full_body_bytes)
+            .await
+            .unwrap();
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(full_generation));
+            assert!(providers.providers.contains_key("module-0"));
+        });
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn sender_catalog_under_cap_is_transmitted_unchanged() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let mut last_sent = None;
+        session
+            .send_snapshot(
+                &sender_local_catalog(
+                    1,
+                    vec![sender_local_module(
+                        "remote".to_string(),
+                        vec!["mutate".to_string()],
+                        Vec::new(),
+                    )],
+                ),
+                &mut last_sent,
+            )
+            .await;
+
+        let (_generation, body) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        assert_eq!(body["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(body["modules"][0]["module_id"], "remote");
+        assert_eq!(body["modules"][0]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["modules"][0]["tools"][0]["name"], "mutate");
+        assert!(
+            session.shared.health.snapshot()["peers"]["peer"]["catalog_refusal_reason"].is_null()
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn sender_catalog_suppression_logs_only_enter_and_leave_edges() {
+        let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+            .map(|index| {
+                sender_local_module(
+                    format!("module-{index}"),
+                    vec!["tool".to_string()],
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let exposure: Vec<_> = modules
+            .iter()
+            .map(|module| ExposeEntry::Tool {
+                module: module.module_id.clone(),
+                tool: "tool".to_string(),
+            })
+            .collect();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, _dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut last_sent = None;
+        let over_cap = sender_local_catalog(1, modules);
+        session.send_snapshot(&over_cap, &mut last_sent).await;
+        let _ = harness.next_peer_frame(Duration::from_secs(1)).await;
+        session.send_snapshot(&over_cap, &mut last_sent).await;
+        assert_eq!(
+            session.shared.health.sender_catalog_suppression_log_count(),
+            1
+        );
+
+        let under_cap = sender_local_catalog(
+            1,
+            vec![sender_local_module(
+                "module-0".to_string(),
+                vec!["tool".to_string()],
+                Vec::new(),
+            )],
+        );
+        session.send_snapshot(&under_cap, &mut last_sent).await;
+        let _ = harness.next_peer_frame(Duration::from_secs(1)).await;
+        session.send_snapshot(&under_cap, &mut last_sent).await;
+        assert_eq!(
+            session.shared.health.sender_catalog_suppression_log_count(),
+            2
+        );
+        harness.cleanup();
     }
 
     #[tokio::test]
