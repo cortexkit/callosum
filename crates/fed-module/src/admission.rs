@@ -309,6 +309,19 @@ impl std::error::Error for OrgBindingRefusal {}
 /// Lookup happens before either artifact can yield a positive result.  This is
 /// intentional: an unavailable, unauthenticated, or stale registry seam can
 /// never degrade into JWT-only admission.
+///
+/// NOT CALLED BY PRODUCTION CODE YET, AND THAT IS DELIBERATE. The admission
+/// path that will call it carries the org membership assertion and the device
+/// record together, and cannot be switched on until the account service can
+/// supply consistent inputs for it. Sequencing and prerequisites are in
+/// `docs/design/f12-authority-domains.md` §12.
+///
+/// Reachability analysis therefore reports this family as dead code. DO NOT
+/// DELETE IT ON THAT REPORT: its tests are what pin the refusal ORDER above,
+/// and they exist before anything depends on that order. Deleting an unwired
+/// check and rewriting it when the caller finally arrives is how a fail-closed
+/// ordering silently becomes fail-open -- the later author writes what the call
+/// site needs, which is not the same as what this predicate must refuse.
 pub fn verify_org_transport_binding(
     inputs: OrgTransportBindingInputs<'_>,
 ) -> Result<OrgTransportAdmission, OrgBindingRefusal> {

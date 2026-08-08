@@ -2252,6 +2252,17 @@ impl RendezvousRuntime {
     /// Run the pure predicate and arm the pending generation atomically from
     /// the caller's perspective. A refusal is held just like an admission so
     /// the final-install boundary cannot accidentally fall back to JWT-only.
+    ///
+    /// Has NO callers, including in tests: the admission path that will use it
+    /// is not implemented yet, because it needs org membership assertions the
+    /// account service cannot yet supply consistently. Sequencing is in
+    /// `docs/design/f12-authority-domains.md` §12.
+    ///
+    /// The predicate it wraps IS covered directly by its own tests. What is
+    /// unproven is this wrapper's atomicity -- and that atomicity is the whole
+    /// reason a refusal cannot degrade into JWT-only admission at the final
+    /// install boundary. Kept rather than deleted because rebuilding it at the
+    /// future call site is exactly where that ordering gets lost.
     pub fn verify_and_hold_org_transport_admission(
         &self,
         pubkey: PublicKey,
