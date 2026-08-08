@@ -3225,6 +3225,19 @@ impl FedStore {
     /// pinned at its start.  The version and enrollment comparison, write, and
     /// version advance share one immediate transaction, so a later downgrade
     /// cannot be overtaken by a stale ceremony.
+    ///
+    /// TEST-ONLY. This checks lineage and version but NO PAIRING WINDOW, so on
+    /// its own it can grant `Local(Verified)` with no live window and no
+    /// ceremony to consume. The shipped grant is
+    /// [`rdv_cli_confirm_pairing_ceremony`], which additionally requires the
+    /// window to exist and still be live at the transaction's own clock
+    /// reading, and consumes the ceremony in the same transaction.
+    ///
+    /// The two also read the pinned lineage from DIFFERENT TABLES -- this one
+    /// from `roster`, the shipped path from `rdv_supersession` -- so they are
+    /// not interchangeable even setting the window aside. This one writes a
+    /// whole `RosterEntry`, which is what the tests below exercise.
+    #[cfg(test)]
     pub fn roster_compare_and_grant(
         &self,
         peer: PublicKey,
