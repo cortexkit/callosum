@@ -69,6 +69,14 @@ import sys
 ALLOWED_MODULE_IDS = {
     "claustrum",
     "insula",
+    # Live locally and exercised by this repository's own wire vectors.
+    "aft",
+    # Served by a peer rather than hosted locally, so neither appears in this
+    # machine's module list. Peers register under these ids and this daemon's
+    # audit rows record them, so a rename would have to reach the vectors that
+    # name them -- which is exactly what filing them as synthetic would prevent.
+    "alfonso-core",
+    "prefrontal-core",
     # Synthetic placeholder used by the producer's bounds and malformed vectors.
     # It deliberately tracks nothing real and must not be renamed with the fleet.
     "fixture-module",
@@ -82,8 +90,16 @@ ALLOWED_MODULE_IDS = {
 # missed rename: a corpus containing only these ids would satisfy the
 # found-something check while never exercising a live id, so the scan below
 # counts live ids separately and refuses that case.
+# Membership here is a claim that no live module answers to the name. Verify it
+# against the running fleet before adding one: a live id filed here is invisible
+# to a rename, which is the failure this scan exists to catch.
+#
+# This is the one error the scan cannot detect. Every other defect shows up as a
+# refusal, but a live id misfiled here just keeps passing -- nothing observes the
+# difference between "correctly synthetic" and "live and wrongly excused". The
+# check is a human one, made when an entry is added, and there is no mutation
+# that would turn it red.
 SYNTHETIC_SCENARIO_IDS = {
-    "aft",
     "quota",
     "legacy",
     "boundary",
@@ -168,11 +184,36 @@ def sweep_ids(raw: str) -> list[str]:
 
 
 def plaintext_ids(raw: str) -> list[str]:
-    """Ids sitting in cleartext JSON, outside any encoded segment."""
+    """Ids sitting in cleartext JSON, outside any encoded segment.
+
+    Handles both whole-file JSON and JSONL. A `.jsonl` file is a sequence of
+    JSON documents, one per line, and is NOT valid JSON as a whole -- decoding
+    the file in one call raises and would return nothing, so every JSONL vector
+    would contribute zero ids while still being counted as scanned. That is the
+    silent-skip this scan exists to refuse, so the per-line pass is not a
+    convenience.
+
+    A single-line JSONL file parses either way, which is why a probe written
+    against one proves nothing about the rest.
+    """
     try:
         return module_ids_in(json.loads(raw))
     except Exception:
-        return []
+        pass
+
+    found: list[str] = []
+    parsed_any = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            document = json.loads(line)
+        except Exception:
+            continue
+        parsed_any = True
+        found.extend(module_ids_in(document))
+    return found if parsed_any else []
 
 
 def build_self_test_tokens() -> tuple[str, str]:
