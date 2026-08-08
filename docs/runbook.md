@@ -885,14 +885,26 @@ passing because the offending token was never VISITED is indistinguishable from
 a clean one. So also assert the walker reached EVERY carrier: count carriers
 independently straight off the raw bytes and require the two counts to agree.
 
-Known limit of the shape-matching approach used here, stated because it is not
-visible from the code: a token-shaped pattern requiring a non-empty third
-segment cannot see an UNSIGNED token (`alg: none`), whose signature segment is
-empty. A retired identifier inside one would be invisible to both this scan and
-a plaintext grep. No such token exists in these corpora -- verified by decoding
-every base64 segment that sits outside a matched token and finding none that
-parse as JSON -- and a producer emitting one would be a contract violation in
-its own right, but the blind spot is real and belongs written down.
+THE TWO COUNTS MUST NOT SHARE A DISCOVERY MECHANISM. If both derive from the
+same pattern, anything that pattern misses is invisible to both: two numbers
+that move together and agree while both are wrong, which is a duplicate wearing
+the costume of a cross-check. Take the first count from the token-shaped walk
+and the second from an unanchored sweep of every base64-looking segment,
+regardless of token shape.
+
+That pairing is load-bearing rather than belt-and-braces. The walk cannot see an
+UNSIGNED token (`alg: none`), whose signature segment is empty and so fails a
+three-non-empty-segment pattern; a retired identifier inside one is invisible to
+both the walk and a plaintext grep. Measured here: for such a token the walk
+reports 0 and the segment sweep reports 1. The sweep covers exactly the walk's
+blind spot, which is the property that makes the second number informative
+rather than confirmatory.
+
+No unsigned token exists in these corpora -- verified by decoding every base64
+segment sitting outside a matched token and finding none that parse as JSON --
+and a producer emitting one into a signed-vector corpus would be a contract
+violation in its own right. The limit is recorded rather than patched: a fix
+aimed at a shape nothing emits adds a code path nothing exercises.
 
 A trap worth stating, because it cost a run here: a hand-built control token
 must have REALISTIC segment lengths. A minimal one whose header and signature
