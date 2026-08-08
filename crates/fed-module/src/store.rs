@@ -1690,15 +1690,27 @@ fn consume_pairing_ceremony_tx(
 }
 
 /// Commit a pairing grant only if the durable roster and current rendezvous
-/// lineage still match the supplied coordinates. This lower-level helper does
-/// not enforce a pairing-window lifetime; CLI confirmation uses
-/// [`rdv_cli_confirm_pairing_ceremony`] so expiry is checked in the grant transaction.
+/// lineage still match the supplied coordinates.
+///
+/// TEST-ONLY, AND IT MUST STAY THAT WAY. This reaches
+/// [`roster_cli_compare_and_grant_tx`] without a pairing window, so it can
+/// grant permanent trust with no live window and no ceremony to consume --
+/// exactly what the window exists to prevent. Production grants go through
+/// [`rdv_cli_confirm_pairing_ceremony`], which checks the window exists, is
+/// still live at the transaction's own clock reading, and matches the pinned
+/// ceremony coordinates, all in one transaction.
+///
+/// It survives only because the coordinate cases below (modern, legacy, moved,
+/// present) are properties of the conditional update itself, and driving them
+/// through the full ceremony would test the ceremony instead. Compiled out of
+/// production builds so no caller can appear by accident.
 ///
 /// A first pairing has no roster row and pins version zero. Modern workers have
 /// already published an enrollment coordinate by then, while legacy workers
 /// have not; both forms may insert the initial verified row only while that
 /// nullable coordinate remains current. Once a roster row exists, every grant
 /// is an exact-version, null-safe conditional update.
+#[cfg(test)]
 pub fn roster_cli_compare_and_grant(
     path: &Path,
     peer_pubkey_hex: &str,

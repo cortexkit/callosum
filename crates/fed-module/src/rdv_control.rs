@@ -1861,7 +1861,8 @@ mod tests {
         roster::{OrgMembership, Provenance, RosterEntry},
         runtime::{build_runtimes_with_control, EpochPushDisposition, HealthState},
         store::{
-            rdv_cli_upsert_pairing_window, roster_cli_compare_and_grant, FaultPoint, FedStore,
+            rdv_cli_begin_pairing_ceremony, rdv_cli_confirm_pairing_ceremony,
+            rdv_cli_upsert_pairing_window, FaultPoint, FedStore, RdvPairingConfirmationOutcome,
         },
         subc::{CatalogClient, ConsumerDispatchShared},
     };
@@ -2884,13 +2885,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pending.roster_version, 1);
-        assert!(roster_cli_compare_and_grant(
+        // Grants trust through the ceremony the operator CLI runs, rather than
+        // through a shortcut that reaches the same conditional update without a
+        // pairing window. A setup helper that can grant permanent trust with no
+        // live window is the thing the ceremony exists to prevent, so the test
+        // tree should not keep one available.
+        rdv_cli_begin_pairing_ceremony(
             &root.join("store.db"),
             &peer.to_hex(),
-            None,
-            pending.roster_version,
+            unix_now_ms().saturating_add(60_000),
         )
-        .unwrap());
+        .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony(&root.join("store.db"), &peer.to_hex()).unwrap(),
+            RdvPairingConfirmationOutcome::Granted,
+        );
 
         let account_key = AccountSigningKeyPair::from_seed("offer-targeted-roster", [19u8; 32]);
         let mut state = SessionState::new();
