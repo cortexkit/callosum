@@ -103,15 +103,19 @@ fn carriage_claim_names_match_ckcred_and_parse_as_federation_exposure() {
 
     let non_empty = parse_federation_exposure(&claim_bytes(case(&fixture, "present_non_empty")))
         .expect("the account service's non-empty federation_exposure claim must parse");
+    // Spelled out rather than read from the fixture: reading the expected ids
+    // out of the file under test would pass for any contents. These must be
+    // LIVE fleet module ids -- a retired id here is a vector that agrees with
+    // itself and tests nothing the producer still emits.
     assert_eq!(
         non_empty,
         vec![
             ExposeEntry::Tool {
-                module: "cortexkit-credentials".into(),
+                module: "claustrum".into(),
                 tool: "credential_get".into(),
             },
             ExposeEntry::Operation {
-                module: "ck-quota".into(),
+                module: "insula".into(),
                 operation: "usage.read".into(),
             },
         ]

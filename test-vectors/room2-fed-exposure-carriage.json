@@ -1,16 +1,24 @@
 {
-  "comment": "Consumer-side vendored copy of CKCRED's a2_ceiling federation_exposure family. The operation entry is copied from cortexkit-account/workers/account/test/fixtures/room2-contract-samples.json (the signed a2_ceiling family). That source currently puts a dotted name in its tool example, which FED's frozen ExposeEntry parser correctly rejects; credential_get is the schema-conformant representative tool case until the cross-seat carriage check resolves the producer drift. The empty and absent cases pin FED's claim-presence semantics. Slice 7 will validate this fixture against CKCRED's live production A2 stamps.",
+  "comment": "Consumer-side vendored copy of the account service's a2_ceiling federation_exposure family. The module ids are the live fleet modules and are copied from the signed a2_ceiling claims in the source below; the tool entry uses credential_get rather than the source's dotted tool name, because FED's frozen ExposeEntry parser rejects dots on the tool axis (they are valid only on the operation axis). The empty and absent cases pin FED's claim-presence semantics: empty is an explicit deny-all withdrawal, absent is not.",
   "source_family": "a2_ceiling",
-  "claim_names": ["federation_exposure"],
+  "source": {
+    "repo": "cortexkit-account",
+    "commit": "52188788fafc0ab4684282d5d88e58e9a234ffe7",
+    "path": "workers/account/test/fixtures/room2-contract-samples.json",
+    "vendored_on": "2026-08-08"
+  },
+  "claim_names": [
+    "federation_exposure"
+  ],
   "cases": {
     "present_non_empty": {
       "federation_exposure": [
         {
-          "module": "cortexkit-credentials",
+          "module": "claustrum",
           "tool": "credential_get"
         },
         {
-          "module": "ck-quota",
+          "module": "insula",
           "operation": "usage.read"
         }
       ]

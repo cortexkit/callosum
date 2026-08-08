@@ -24613,12 +24613,15 @@ mod tests {
             .org_grant_exposure
             .clone()
             .expect("present populated A2 claim is authoritative");
+        // Live fleet module ids, matching the vendored carriage fixture. A
+        // retired id here would still pass against a stale fixture, so both
+        // sides are spelled out rather than derived from one another.
         assert!(populated_set.contains(&ExposeEntry::Tool {
-            module: "cortexkit-credentials".into(),
+            module: "claustrum".into(),
             tool: "credential_get".into(),
         }));
         assert!(populated_set.contains(&ExposeEntry::Operation {
-            module: "ck-quota".into(),
+            module: "insula".into(),
             operation: "usage.read".into(),
         }));
         let static_set = vec![ExposeEntry::Tool {
@@ -24633,13 +24636,13 @@ mod tests {
         assert!(!effective.contains(&static_set[0]));
         let peer_definition = &peer_runtimes[0].peer;
         assert!(peer_definition.exposes_tool(
-            "cortexkit-credentials",
+            "claustrum",
             "credential_get",
             true,
             populated_snapshot.org_grant_exposure.as_deref(),
         ));
         assert!(peer_definition.exposes_operation(
-            "ck-quota",
+            "insula",
             "usage.read",
             true,
             populated_snapshot.org_grant_exposure.as_deref(),
@@ -24665,7 +24668,7 @@ mod tests {
         )
         .is_empty());
         assert!(!peer_definition.exposes_tool(
-            "cortexkit-credentials",
+            "claustrum",
             "credential_get",
             true,
             empty_snapshot.org_grant_exposure.as_deref(),

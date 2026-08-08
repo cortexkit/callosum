@@ -2,10 +2,10 @@
   "comment": "Producer-derived exposure preflight vectors. Vendored VERBATIM from the account service so this repo tests what the producer actually emits rather than what it believes the producer emits. Do not hand-edit: regenerate from source. This family is PURE DATA -- no JWT, no signature, no time semantics, so consumers must NOT pin a clock for it.",
   "source": {
     "repo": "cortexkit-account",
-    "commit": "3282b4149f218f87beb12018b43e7a1f596111cc",
+    "commit": "52188788fafc0ab4684282d5d88e58e9a234ffe7",
     "path": "workers/account/test/fixtures/room2-contract-samples.json",
     "family": "exposure_preflight",
-    "vendored_on": "2026-08-06"
+    "vendored_on": "2026-08-08"
   },
   "contract": "room2-ceilings-taxonomy-quorum.md @ d3cf7487 + Room2 v1.2 exposure validation amendment",
   "cases": {
@@ -2081,11 +2081,11 @@
     "duplicate": {
       "exposure": [
         {
-          "module": "cortexkit-credentials",
+          "module": "claustrum",
           "operation": "credential.get"
         },
         {
-          "module": "cortexkit-credentials",
+          "module": "claustrum",
           "operation": "credential.get"
         }
       ],
