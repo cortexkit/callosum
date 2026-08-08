@@ -14457,6 +14457,93 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Enumerate every place that FORCES `Local(Verified)` -- writes it
+    /// regardless of what the caller supplied -- and assert the set is closed.
+    ///
+    /// Verified is the highest privilege this store grants: it is what makes a
+    /// peer admissible. General writers such as `roster_commit` are out of
+    /// scope because they persist whatever provenance they are handed. The
+    /// dangerous shape is a function that decides ON ITS OWN to write Verified,
+    /// because then whatever gate protects that decision lives entirely inside
+    /// that one function, and a caller cannot supply it.
+    ///
+    /// Each expected entry below states its gate. A NEW ENTRY IS NOT A FAILURE
+    /// TO BE PAPERED OVER BY EXTENDING THE LIST: it means a new way to mint
+    /// trust exists, and the question to answer before touching this test is
+    /// what stops it from running without a live pairing window.
+    #[test]
+    fn every_verified_trust_mint_is_enumerated() {
+        let source = include_str!("store.rs");
+        let boundary = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module boundary");
+        let production = &source[..boundary];
+
+        // Both spellings of a forced mint: the SQL literal, and the typed
+        // assignment that overwrites whatever the caller passed in.
+        let typed_force = "provenance = Provenance::Local(LocalTrust::Verified)";
+        let mut sites: Vec<String> = Vec::new();
+        for (offset, _) in production
+            .match_indices("'local_verified'")
+            .chain(production.match_indices(typed_force))
+        {
+            let line_start = production[..offset].rfind('\n').map_or(0, |n| n + 1);
+            let line = production[line_start..].lines().next().unwrap_or_default();
+            // The schema's CHECK constraint lists every legal provenance value;
+            // enumerating them grants nothing.
+            if line.contains("'local_pending', 'local_verified'") {
+                continue;
+            }
+            let fn_offset = production[..offset]
+                .rfind("fn ")
+                .expect("every mint sits inside a named function");
+            let name: String = production[fn_offset + 3..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            assert!(!name.is_empty(), "could not name the enclosing function");
+            // Skip functions compiled out of production builds. This is not a
+            // convenience: it means REMOVING a `#[cfg(test)]` from a weak mint
+            // makes it appear here and turns this test red, which is the alarm
+            // worth having.
+            let fn_line_start = production[..fn_offset].rfind('\n').map_or(0, |n| n + 1);
+            let test_gated = production[..fn_line_start]
+                .lines()
+                .rev()
+                .take_while(|line| {
+                    let line = line.trim();
+                    line.starts_with('#') || line.starts_with("///") || line.starts_with("//")
+                })
+                .any(|line| line.trim() == "#[cfg(test)]");
+            if test_gated {
+                continue;
+            }
+            if !sites.contains(&name) {
+                sites.push(name);
+            }
+        }
+        sites.sort();
+
+        let mut expected = vec![
+            // The shipped pairing grant's transaction body, reached only through
+            // `rdv_cli_confirm_pairing_ceremony`: that requires the pairing
+            // window to be live at the transaction's own clock reading and
+            // consumes the ceremony in the same transaction.
+            "roster_cli_compare_and_grant_tx".to_string(),
+            // One-shot legacy migration. A durable marker row stops it running
+            // twice, and it mints only for peers the operator had already
+            // marked verified in their own profile.
+            "migrate_profile_verified".to_string(),
+        ];
+        expected.sort();
+
+        assert_eq!(
+            sites, expected,
+            "the set of functions that force Local(Verified) changed; read this test's comment \
+             before editing the expected list"
+        );
+    }
+
     #[test]
     fn typed_admission_source_has_no_aggregate_scan() {
         let source = include_str!("store.rs");
