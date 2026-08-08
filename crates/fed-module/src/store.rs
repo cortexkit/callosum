@@ -30,7 +30,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
 use fed_core::{
-    authority_digest::{digest_authority_payload, digest_exposure_set, AuthorityPayload, Digest},
+    authority_digest::{
+        digest_authority_payload, digest_exposure_set, AuthorityPayload, Digest, ExposureSetDigest,
+    },
     frame::EffectRef,
     identity::PublicKey,
     profile::{parse_federation_exposure, ExposeEntry, DEFAULT_MAX_BODY_BYTES},
@@ -7106,9 +7108,11 @@ fn rederive_authority_payload_hash(
 }
 
 struct PreparedAuthorityPolicy {
-    exposure_hash: Digest,
-    exposure_entry_count: u32,
-    exposure_canonical_bytes: Vec<u8>,
+    /// Held as the typed digest rather than as its three components, so the
+    /// hash-hit comparison below can go through `ExposureSetDigest`'s own
+    /// equality check. Flattening it here would leave two implementations of
+    /// one contract, and the copy that runs would be the untested one.
+    exposure: ExposureSetDigest,
     payload_hash: Digest,
     role: String,
     ceiling_tier: u8,
@@ -7137,9 +7141,7 @@ fn prepare_authority_policy(
     )
     .map_err(|error| StoreError::Backend(format!("invalid authority policy: {error}")))?;
     Ok(PreparedAuthorityPolicy {
-        exposure_hash: *exposure.hash(),
-        exposure_entry_count: exposure.entry_count(),
-        exposure_canonical_bytes: exposure.canonical_bytes().to_vec(),
+        exposure,
         payload_hash: *payload.hash(),
         role: policy.role.clone(),
         ceiling_tier: policy.ceiling_tier,
@@ -7624,11 +7626,12 @@ fn ensure_authority_exposure_set_tx(
     tx: &rusqlite::Transaction<'_>,
     policy: &PreparedAuthorityPolicy,
 ) -> rusqlite::Result<AuthorityPolicyRecord> {
-    if let Some(existing) = authority_exposure_set_by_hash_conn(tx, &policy.exposure_hash)? {
-        if existing.content_hash != policy.exposure_hash
-            || existing.entry_count != policy.exposure_entry_count
-            || existing.canonical_bytes != policy.exposure_canonical_bytes
-        {
+    if let Some(existing) = authority_exposure_set_by_hash_conn(tx, policy.exposure.hash())? {
+        if !policy.exposure.matches_stored(
+            &existing.content_hash,
+            existing.entry_count,
+            &existing.canonical_bytes,
+        ) {
             return Err(authority_corruption(
                 "authority exposure hash hit failed canonical verification",
             ));
@@ -7645,9 +7648,9 @@ fn ensure_authority_exposure_set_tx(
     tx.execute(
         "INSERT INTO exposure_set (content_hash, entry_count, payload) VALUES (?1, ?2, ?3)",
         rusqlite::params![
-            policy.exposure_hash.as_slice(),
-            i64::from(policy.exposure_entry_count),
-            &policy.exposure_canonical_bytes,
+            policy.exposure.hash().as_slice(),
+            i64::from(policy.exposure.entry_count()),
+            policy.exposure.canonical_bytes(),
         ],
     )?;
     let exposure_id = tx.last_insert_rowid();
