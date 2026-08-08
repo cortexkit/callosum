@@ -154,8 +154,8 @@ const AUDIT_MAX_BATCHES_PER_WAKE: usize = 8;
 const _: () = assert!(AUDIT_PRUNE_BATCH_ROWS > 0);
 const _: () = assert!(AUDIT_MAX_BATCHES_PER_WAKE > 0);
 
-const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
-const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
+pub(crate) const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
+pub(crate) const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
 const EFFECT_STATUS_RATE_BURST: f64 = 32.0;
 const STARTUP_BUFFER_OVERFLOW_BYE: &str = "fed_startup_buffer_overflow";
 

@@ -7,18 +7,22 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use futures_util::{stream::FuturesUnordered, StreamExt};
+
 use fed_core::{
     frame::{CallFrameKind, EffectRef, EffectStatusKind},
     session::{effect_status_header, OutboundFrame, SessionHandle},
 };
 use tokio::{
     sync::{oneshot, Mutex, OwnedMutexGuard},
-    time::{sleep, timeout},
+    time::{sleep, timeout, Interval, MissedTickBehavior},
 };
 
 use crate::{
-    runtime::{PeerAdmission, RecoveryOwner},
-    store::{FedStore, SettlementTransition},
+    runtime::{
+        PeerAdmission, RecoveryOwner, EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
+    },
+    store::{FedStore, SendLogRow, SettlementTransition},
 };
 
 const EFFECT_STATUS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -108,6 +112,25 @@ enum StatusQueryError {
     SessionClosed,
 }
 
+struct EffectStatusQueryPacer {
+    interval: Mutex<Interval>,
+}
+
+impl EffectStatusQueryPacer {
+    fn new() -> Self {
+        let mut interval =
+            tokio::time::interval(Duration::from_secs_f64(1.0 / EFFECT_STATUS_RATE_PER_SECOND));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            interval: Mutex::new(interval),
+        }
+    }
+
+    async fn wait(&self) {
+        self.interval.lock().await.tick().await;
+    }
+}
+
 pub(crate) struct RecoveryPermit {
     _guard: OwnedMutexGuard<()>,
 }
@@ -172,6 +195,8 @@ pub(crate) async fn reconcile_peer(
         }
     }
 
+    let query_pacer = EffectStatusQueryPacer::new();
+
     // The highest recorded row is a same-epoch tripwire against false complete misses.
     // Its outcome is already durable locally, so an omitted response body still
     // proves that the peer has the row; recovery never consumes the answer body.
@@ -184,11 +209,13 @@ pub(crate) async fn reconcile_peer(
     };
     if let Some((incarnation, seq)) = sentinel {
         let effect = EffectRef { incarnation, seq };
-        let answer = match query_with_retries(&handle, &pending, &effect, &peer_ledger_epoch).await
-        {
-            Ok(answer) => answer,
-            Err(result) => return result,
-        };
+        let answer =
+            match query_with_retries(&handle, &pending, &query_pacer, &effect, &peer_ledger_epoch)
+                .await
+            {
+                Ok(answer) => answer,
+                Err(result) => return result,
+            };
         if answer.ledger_epoch() != peer_ledger_epoch {
             return ReconcileResult::Incomplete;
         }
@@ -227,70 +254,87 @@ pub(crate) async fn reconcile_peer(
             return ReconcileResult::Incomplete;
         }
     };
-    for row in rows {
-        let effect = EffectRef {
+    let effects = rows
+        .iter()
+        .map(|row| EffectRef {
             incarnation: row.incarnation.clone(),
             seq: row.seq,
-        };
-        let answer = match query_with_retries(&handle, &pending, &effect, &peer_ledger_epoch).await
-        {
-            Ok(answer) => answer,
-            Err(result) => return result,
-        };
-        let answer_epoch_matches = answer.ledger_epoch() == peer_ledger_epoch;
-        let (settled, settlement) = if !answer_epoch_matches {
-            (
-                settle_state(&store, &context.admission, &effect, "ambiguous"),
-                RecoverySettlement::Ambiguous,
+        })
+        .collect::<Vec<_>>();
+    let query_concurrent_limit = EFFECT_STATUS_CONCURRENT_LIMIT;
+    let mut queries = FuturesUnordered::new();
+    let mut next_query = 0;
+    while next_query < effects.len() && queries.len() < query_concurrent_limit {
+        queries.push(query_recovery_effect(
+            &handle,
+            &pending,
+            &query_pacer,
+            effects[next_query].clone(),
+            &peer_ledger_epoch,
+        ));
+        next_query += 1;
+    }
+    let mut answers = HashMap::with_capacity(effects.len());
+
+    // Query completions may arrive in any order, but only the current row's answer
+    // can enter the settlement, delivery, and watermark sequence.
+    for (row, effect) in rows.iter().zip(&effects) {
+        let mut current_query_freed_slot = false;
+        while !answers.contains_key(effect) {
+            let Some((completed_effect, answer)) = queries.next().await else {
+                drop(queries);
+                cancel_pending_status_queries(&pending, &effects).await;
+                return ReconcileResult::Incomplete;
+            };
+            current_query_freed_slot = completed_effect == *effect;
+            answers.insert(completed_effect, answer);
+
+            if !current_query_freed_slot && next_query < effects.len() {
+                queries.push(query_recovery_effect(
+                    &handle,
+                    &pending,
+                    &query_pacer,
+                    effects[next_query].clone(),
+                    &peer_ledger_epoch,
+                ));
+                next_query += 1;
+            }
+        }
+
+        let answer = answers
+            .remove(effect)
+            .expect("the ordered recovery answer must be retained by effect");
+        let settlement = match answer.and_then(|answer| {
+            apply_recovery_answer(
+                &store,
+                &context.admission,
+                &peer_fp,
+                &peer_ledger_epoch,
+                row,
+                effect,
+                answer,
             )
-        } else {
-            match answer {
-                StatusQueryAnswer::Recorded {
-                    kind,
-                    body,
-                    body_omitted: false,
-                    ..
-                } => (
-                    settle_recorded(&store, &context.admission, &effect, kind, &body),
-                    RecoverySettlement::Recorded { kind, body },
-                ),
-                StatusQueryAnswer::Recorded {
-                    body_omitted: true, ..
-                } => return ReconcileResult::Incomplete,
-                StatusQueryAnswer::Expired { .. } => (
-                    settle_state(&store, &context.admission, &effect, "ambiguous"),
-                    RecoverySettlement::Ambiguous,
-                ),
-                StatusQueryAnswer::NotFound {
-                    ledger_complete, ..
-                } => {
-                    if store.is_peer_epoch_poisoned(&peer_fp, &peer_ledger_epoch) {
-                        (
-                            settle_state(&store, &context.admission, &effect, "ambiguous"),
-                            RecoverySettlement::Ambiguous,
-                        )
-                    } else if ledger_complete
-                        && row.peer_ledger_epoch.as_deref() == Some(peer_ledger_epoch.as_str())
-                    {
-                        (
-                            settle_state(&store, &context.admission, &effect, "not_sent"),
-                            RecoverySettlement::NotSent,
-                        )
-                    } else {
-                        (
-                            settle_state(&store, &context.admission, &effect, "ambiguous"),
-                            RecoverySettlement::Ambiguous,
-                        )
-                    }
-                }
-                StatusQueryAnswer::Busy { .. } => return ReconcileResult::Incomplete,
+        }) {
+            Ok(settlement) => settlement,
+            Err(result) => {
+                drop(queries);
+                cancel_pending_status_queries(&pending, &effects).await;
+                return result;
             }
         };
-        if !settled {
-            return ReconcileResult::Incomplete;
+
+        if current_query_freed_slot && next_query < effects.len() {
+            queries.push(query_recovery_effect(
+                &handle,
+                &pending,
+                &query_pacer,
+                effects[next_query].clone(),
+                &peer_ledger_epoch,
+            ));
+            next_query += 1;
         }
         if let Some(owner) = context.owner.as_ref() {
-            owner.deliver(&effect, settlement).await;
+            owner.deliver(effect, settlement).await;
         }
         advance_watermark(&store, &peer_fp, &handle).await;
     }
@@ -309,13 +353,98 @@ pub(crate) async fn reconcile_peer(
     }
 }
 
+async fn query_recovery_effect(
+    handle: &SessionHandle,
+    pending: &PendingStatusQueries,
+    pacer: &EffectStatusQueryPacer,
+    effect: EffectRef,
+    expected_ledger_epoch: &str,
+) -> (EffectRef, Result<StatusQueryAnswer, ReconcileResult>) {
+    let answer = query_with_retries(handle, pending, pacer, &effect, expected_ledger_epoch).await;
+    (effect, answer)
+}
+
+async fn cancel_pending_status_queries(pending: &PendingStatusQueries, effects: &[EffectRef]) {
+    let mut pending = pending.lock().await;
+    for effect in effects {
+        pending.remove(effect);
+    }
+}
+
+fn apply_recovery_answer(
+    store: &FedStore,
+    admission: &PeerAdmission,
+    peer_fp: &str,
+    peer_ledger_epoch: &str,
+    row: &SendLogRow,
+    effect: &EffectRef,
+    answer: StatusQueryAnswer,
+) -> Result<RecoverySettlement, ReconcileResult> {
+    let answer_epoch_matches = answer.ledger_epoch() == peer_ledger_epoch;
+    let (settled, settlement) = if !answer_epoch_matches {
+        (
+            settle_state(store, admission, effect, "ambiguous"),
+            RecoverySettlement::Ambiguous,
+        )
+    } else {
+        match answer {
+            StatusQueryAnswer::Recorded {
+                kind,
+                body,
+                body_omitted: false,
+                ..
+            } => (
+                settle_recorded(store, admission, effect, kind, &body),
+                RecoverySettlement::Recorded { kind, body },
+            ),
+            StatusQueryAnswer::Recorded {
+                body_omitted: true, ..
+            }
+            | StatusQueryAnswer::Busy { .. } => return Err(ReconcileResult::Incomplete),
+            StatusQueryAnswer::Expired { .. } => (
+                settle_state(store, admission, effect, "ambiguous"),
+                RecoverySettlement::Ambiguous,
+            ),
+            StatusQueryAnswer::NotFound {
+                ledger_complete, ..
+            } => {
+                if store.is_peer_epoch_poisoned(peer_fp, peer_ledger_epoch) {
+                    (
+                        settle_state(store, admission, effect, "ambiguous"),
+                        RecoverySettlement::Ambiguous,
+                    )
+                } else if ledger_complete
+                    && row.peer_ledger_epoch.as_deref() == Some(peer_ledger_epoch)
+                {
+                    (
+                        settle_state(store, admission, effect, "not_sent"),
+                        RecoverySettlement::NotSent,
+                    )
+                } else {
+                    (
+                        settle_state(store, admission, effect, "ambiguous"),
+                        RecoverySettlement::Ambiguous,
+                    )
+                }
+            }
+        }
+    };
+    if settled {
+        Ok(settlement)
+    } else {
+        Err(ReconcileResult::Incomplete)
+    }
+}
+
 async fn query_with_retries(
     handle: &SessionHandle,
     pending: &PendingStatusQueries,
+    pacer: &EffectStatusQueryPacer,
     effect: &EffectRef,
     expected_ledger_epoch: &str,
 ) -> Result<StatusQueryAnswer, ReconcileResult> {
     for attempt in 1..=EFFECT_STATUS_BUSY_RETRIES {
+        pacer.wait().await;
         match query_effect_status(handle, pending, effect).await {
             Ok(answer) if answer.ledger_epoch() != expected_ledger_epoch => return Ok(answer),
             Ok(StatusQueryAnswer::Busy { .. }) if attempt < EFFECT_STATUS_BUSY_RETRIES => {
@@ -458,7 +587,12 @@ mod tests {
         },
         transport::{initiate, respond, NoiseSession},
     };
-    use tokio::{io::DuplexStream, time::timeout};
+    use std::collections::VecDeque;
+
+    use tokio::{
+        io::DuplexStream,
+        time::{timeout, Instant},
+    };
 
     const PEER_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
@@ -585,6 +719,50 @@ mod tests {
                 }
                 other => panic!("expected effect_status, got {other:?}"),
             }
+        }
+
+        async fn respond_after_synthetic_rtt(
+            &mut self,
+            query_count: usize,
+            synthetic_rtt: Duration,
+        ) {
+            let mut waiting = VecDeque::new();
+            let mut received = 0;
+            let mut answered = 0;
+            while answered < query_count {
+                let Some((due, _)) = waiting.front() else {
+                    let effect = self.next_status_query().await;
+                    waiting.push_back((Instant::now() + synthetic_rtt, effect));
+                    received += 1;
+                    continue;
+                };
+                let wait = due.saturating_duration_since(Instant::now());
+                if received < query_count && !wait.is_zero() {
+                    if let Ok(effect) = timeout(wait, self.next_status_query()).await {
+                        waiting.push_back((Instant::now() + synthetic_rtt, effect));
+                        received += 1;
+                        continue;
+                    }
+                } else if received == query_count && !wait.is_zero() {
+                    sleep(wait).await;
+                }
+
+                let (_, effect) = waiting.pop_front().unwrap();
+                self.send_status(&effect, EffectStatusKind::NotFound, None, true, vec![])
+                    .await;
+                answered += 1;
+            }
+        }
+
+        async fn wait_until_answer_consumed(&self, effect: &EffectRef) {
+            timeout(Duration::from_secs(1), async {
+                while self.pending.lock().await.contains_key(effect) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("status answer should reach the recovery query");
+            sleep(Duration::from_millis(10)).await;
         }
 
         async fn next_peer_frame(&mut self, within: Duration) -> FedFrame {
@@ -828,6 +1006,313 @@ mod tests {
             vec![]
         )
         .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn effect_status_query_pacer_issues_no_more_than_thirty_two_per_second() {
+        let pacer = EffectStatusQueryPacer::new();
+        let started = Instant::now();
+
+        for _ in 0..=32 {
+            pacer.wait().await;
+        }
+
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn recorded_sentinel_gates_the_unsettled_query_pipeline() {
+        let mut harness = Harness::new().await;
+        let sentinel = harness.insert_unsettled(1);
+        assert!(settle_recorded(
+            &harness.store,
+            &harness.admission,
+            &sentinel,
+            CallFrameKind::Response,
+            b"sentinel"
+        ));
+        let unsettled = harness.insert_unsettled(2);
+        let recovery = harness.spawn_recovery();
+
+        assert_eq!(harness.next_status_query().await, sentinel);
+        assert!(
+            timeout(Duration::from_millis(100), harness.next_status_query())
+                .await
+                .is_err(),
+            "unsettled queries must wait for the sentinel result"
+        );
+        harness
+            .send_status_with_body_omitted(
+                &sentinel,
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                true,
+                true,
+                vec![],
+            )
+            .await;
+
+        assert_eq!(harness.next_status_query().await, unsettled);
+        harness
+            .send_status(&unsettled, EffectStatusKind::NotFound, None, true, vec![])
+            .await;
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&unsettled)
+                .unwrap()
+                .unwrap()
+                .state,
+            "not_sent"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pipelined_reconciliation_settles_in_row_order_after_scrambled_replies() {
+        let mut harness = Harness::new().await;
+        let effects = (1..=3)
+            .map(|seq| harness.insert_unsettled(seq))
+            .collect::<Vec<_>>();
+        let recovery = harness.spawn_recovery();
+
+        let mut queried = Vec::new();
+        for _ in &effects {
+            queried.push(harness.next_status_query().await);
+        }
+        queried.sort_by_key(|effect| effect.seq);
+        assert_eq!(queried, effects);
+
+        harness
+            .send_status(
+                &effects[2],
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                true,
+                b"third".to_vec(),
+            )
+            .await;
+        harness.wait_until_answer_consumed(&effects[2]).await;
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&effects[2])
+                .unwrap()
+                .unwrap()
+                .state,
+            "intent",
+            "the third row must not settle before the first two"
+        );
+
+        harness
+            .send_status(&effects[1], EffectStatusKind::Expired, None, true, vec![])
+            .await;
+        harness.wait_until_answer_consumed(&effects[1]).await;
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&effects[1])
+                .unwrap()
+                .unwrap()
+                .state,
+            "intent",
+            "the second row must not settle before the first"
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&effects[2])
+                .unwrap()
+                .unwrap()
+                .state,
+            "intent"
+        );
+
+        harness
+            .send_status(&effects[0], EffectStatusKind::NotFound, None, true, vec![])
+            .await;
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&effects[0])
+                .unwrap()
+                .unwrap()
+                .state,
+            "not_sent"
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&effects[1])
+                .unwrap()
+                .unwrap()
+                .state,
+            "ambiguous"
+        );
+        let recorded = harness.store.send_log_get(&effects[2]).unwrap().unwrap();
+        assert_eq!(recorded.state, "recorded");
+        assert_eq!(recorded.outcome_body.as_deref(), Some(&b"third"[..]));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pipelined_reconciliation_stops_at_body_omission() {
+        let mut harness = Harness::new().await;
+        let effects = (1..=4)
+            .map(|seq| harness.insert_unsettled(seq))
+            .collect::<Vec<_>>();
+        let recovery = harness.spawn_recovery();
+        for _ in &effects {
+            harness.next_status_query().await;
+        }
+
+        for effect in effects[2..].iter().rev() {
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+            harness.wait_until_answer_consumed(effect).await;
+        }
+        harness
+            .send_status_with_body_omitted(
+                &effects[1],
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                true,
+                true,
+                vec![],
+            )
+            .await;
+        harness.wait_until_answer_consumed(&effects[1]).await;
+        harness
+            .send_status(&effects[0], EffectStatusKind::NotFound, None, true, vec![])
+            .await;
+
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&effects[0])
+                .unwrap()
+                .unwrap()
+                .state,
+            "not_sent",
+            "rows before the omitted body still settle"
+        );
+        for effect in &effects[1..] {
+            assert_eq!(
+                harness.store.send_log_get(effect).unwrap().unwrap().state,
+                "intent",
+                "the omitted body and every later row must remain unsettled"
+            );
+        }
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pipelined_reconciliation_has_multiple_queries_in_flight() {
+        let mut harness = Harness::new().await;
+        let effects = (1..=3)
+            .map(|seq| harness.insert_unsettled(seq))
+            .collect::<Vec<_>>();
+        let recovery = harness.spawn_recovery();
+
+        let first = harness.next_status_query().await;
+        let second = harness.next_status_query().await;
+        assert_ne!(
+            first, second,
+            "a second query must issue before the first reply"
+        );
+        let third = harness.next_status_query().await;
+        for effect in [&first, &second, &third] {
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+        }
+
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        assert!(effects.iter().all(|effect| {
+            harness.store.send_log_get(effect).unwrap().unwrap().state == "not_sent"
+        }));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pipelined_reconciliation_bounds_queries_at_responder_limit() {
+        let mut harness = Harness::new().await;
+        let effects = (1..=20)
+            .map(|seq| harness.insert_unsettled(seq))
+            .collect::<Vec<_>>();
+        let recovery = harness.spawn_recovery();
+
+        let mut first_wave = Vec::new();
+        for _ in 0..EFFECT_STATUS_CONCURRENT_LIMIT {
+            first_wave.push(harness.next_status_query().await);
+        }
+        first_wave.sort_by_key(|effect| effect.seq);
+        assert_eq!(first_wave, effects[..EFFECT_STATUS_CONCURRENT_LIMIT]);
+        assert!(
+            timeout(Duration::from_millis(100), harness.next_status_query())
+                .await
+                .is_err(),
+            "no seventeenth query may issue while sixteen replies are outstanding"
+        );
+
+        for effect in &first_wave {
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+        }
+        let mut second_wave = Vec::new();
+        for _ in EFFECT_STATUS_CONCURRENT_LIMIT..effects.len() {
+            second_wave.push(harness.next_status_query().await);
+        }
+        for effect in &second_wave {
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
+        }
+
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        assert!(effects.iter().all(|effect| {
+            harness.store.send_log_get(effect).unwrap().unwrap().state == "not_sent"
+        }));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pipelined_reconciliation_settles_normal_batch_with_synthetic_rtt() {
+        const ROWS: usize = 8;
+        const SYNTHETIC_RTT: Duration = Duration::from_millis(100);
+
+        let mut harness = Harness::new().await;
+        let effects = (1..=ROWS as u64)
+            .map(|seq| harness.insert_unsettled(seq))
+            .collect::<Vec<_>>();
+        let started = Instant::now();
+        let recovery = harness.spawn_recovery();
+        harness
+            .respond_after_synthetic_rtt(ROWS, SYNTHETIC_RTT)
+            .await;
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "synthetic reconcile: rows={ROWS} rtt_ms={} elapsed_ms={} serial_rtt_floor_ms={}",
+            SYNTHETIC_RTT.as_millis(),
+            elapsed.as_millis(),
+            ROWS as u128 * SYNTHETIC_RTT.as_millis()
+        );
+
+        assert!(
+            elapsed < Duration::from_millis(650),
+            "eight synthetic WAN round trips should overlap instead of taking their 800ms serial floor"
+        );
+        assert!(effects.iter().all(|effect| {
+            harness.store.send_log_get(effect).unwrap().unwrap().state == "not_sent"
+        }));
+        harness.cleanup();
     }
 
     #[tokio::test]
