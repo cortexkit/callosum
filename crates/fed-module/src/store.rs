@@ -12949,6 +12949,70 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A tombstone carrying no supersession generation is PERMANENT: no later
+    /// re-enrollment may lift it.
+    ///
+    /// This is the key-compromise class. An ordinary revocation records the
+    /// generation it superseded, so a genuinely re-enrolled device can overtake
+    /// it and pair again -- that is the recovery path. A compromise carries no
+    /// generation precisely so that path is closed: the transport key itself is
+    /// burned, and re-enrolling the same key must not un-ban it. Recovery is a
+    /// fresh keypair.
+    ///
+    /// The whole distinction rests on one branch in the admission predicate,
+    /// which no other test reaches: every existing tombstone test uses the
+    /// supersedable form, so the permanent arm was unexercised and could be
+    /// removed with the suite green. The failure direction is the bad one --
+    /// a compromised key silently regains admission by re-enrolling.
+    #[test]
+    fn a_permanent_tombstone_is_never_lifted_by_re_enrollment() {
+        let dir = temp_dir("permanent-tombstone");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let burned = DeviceKeypair::generate().unwrap().public();
+        let ordinary = DeviceKeypair::generate().unwrap().public();
+
+        // Compromise: no supersession generation.
+        store
+            .rdv_append_tombstone(&supersession_tombstone(burned, 1, None, "enroll-1"))
+            .unwrap();
+        assert!(
+            store.rdv_is_tombstoned(burned).unwrap(),
+            "a compromise tombstone must fence immediately"
+        );
+
+        // Re-enrollment at a far higher generation: the exact move that lifts
+        // an ordinary revocation.
+        assert!(
+            !store.clear_tombstone(burned, 99, 10).unwrap(),
+            "re-enrollment must not clear a permanent tombstone"
+        );
+        assert!(
+            store.rdv_is_tombstoned(burned).unwrap(),
+            "the peer must remain fenced after re-enrollment"
+        );
+
+        // POSITIVE CONTROL, and the reason this test is not just "everything
+        // stays banned": the supersedable form MUST be liftable by the same
+        // move. Without this the test passes against a predicate that fences
+        // every peer forever, which is a total pairing outage rather than a
+        // working compromise fence.
+        store
+            .rdv_append_tombstone(&supersession_tombstone(ordinary, 1, Some(3), "enroll-1"))
+            .unwrap();
+        assert!(
+            store.rdv_is_tombstoned(ordinary).unwrap(),
+            "an ordinary revocation must fence too"
+        );
+        assert!(
+            store.clear_tombstone(ordinary, 4, 10).unwrap(),
+            "a genuine re-enrollment must lift an ordinary revocation"
+        );
+        assert!(
+            !store.rdv_is_tombstoned(ordinary).unwrap(),
+            "the re-enrolled peer must be admissible again"
+        );
+    }
+
     #[test]
     fn clear_tombstone_is_versioned_and_append_only() {
         let dir = temp_dir("rdv-clear-tombstone");
