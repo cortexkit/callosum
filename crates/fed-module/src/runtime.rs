@@ -69,6 +69,7 @@ use fed_core::{
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
+use futures_util::future::join_all;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use subc_client_rs::{serve_with_handle, ModuleHandle};
 use tokio::{
@@ -11338,6 +11339,14 @@ struct ProviderEntry {
     authority_generation: u64,
 }
 
+struct PendingProviderDrain {
+    remote_id: String,
+    generation: u64,
+    reason: &'static str,
+    replacing: bool,
+    handoff: RemovedProviderGuard,
+}
+
 impl ProviderSet {
     fn new(
         shared: Arc<Shared>,
@@ -11436,6 +11445,28 @@ impl ProviderSet {
             .release_catalog_modules(&self.fingerprint);
     }
 
+    fn begin_provider_drain(
+        &self,
+        remote_id: String,
+        entry: ProviderEntry,
+        reason: &'static str,
+        replacing: bool,
+        handoff: RemovedProviderGuard,
+    ) -> PendingProviderDrain {
+        let generation = entry.authority_generation;
+        self.admission.freeze_provider(generation);
+        drop(entry.handle);
+        entry.task.abort();
+        drop(entry.task);
+        PendingProviderDrain {
+            remote_id,
+            generation,
+            reason,
+            replacing,
+            handoff,
+        }
+    }
+
     /// Apply one translated snapshot (§7.1 generation rule + §7.3 diff).
     async fn reconcile(&mut self, generation: u64, modules: Vec<RemoteModule>) {
         let roster_version = self.admission.roster_version();
@@ -11498,31 +11529,17 @@ impl ProviderSet {
             }
         };
 
-        // Removed modules → GOODBYE (drop the provider connection).
         let removed: Vec<String> = self
             .providers
             .keys()
             .filter(|id| !incoming.contains_key(*id))
             .cloned()
             .collect();
-        for id in removed {
-            let generation = self.providers[&id].authority_generation;
-            let handoff = RemovedProviderGuard::new(Arc::clone(&self.admission), generation);
-            let entry = self
-                .providers
-                .remove(&id)
-                .expect("removed provider must still be present");
-            self.drain_provider(&id, entry, "module gone").await;
-            handoff.commit();
-            log::info!(
-                "re-export fed:{}:{id} withdrawn (module gone)",
-                self.fingerprint
-            );
-        }
-
-        for (id, module) in incoming {
+        let mut replacement_ids = HashSet::new();
+        let mut spawn_ids = HashSet::new();
+        for (id, module) in &incoming {
             let hash = module_hash(module);
-            match self.providers.get(&id) {
+            match self.providers.get(id) {
                 Some(entry)
                     if provider_snapshot_unchanged(
                         entry.modules_hash,
@@ -11553,7 +11570,7 @@ impl ProviderSet {
                         .await
                     {
                         Ok(()) => {
-                            self.providers.get_mut(&id).unwrap().modules_hash = hash;
+                            self.providers.get_mut(id).unwrap().modules_hash = hash;
                             continue;
                         }
                         Err(e) => {
@@ -11561,35 +11578,107 @@ impl ProviderSet {
                                 "catalog.update for fed:{}:{id} failed ({e}); re-HELLO",
                                 self.fingerprint
                             );
-                            // fall through to drain + re-HELLO
                         }
                     }
                 }
-                _ => {}
-            }
-            // New module, frozen-field change, mutability reclassification, or
-            // update failure: freeze the old generation before re-registering.
-            if let Some(generation) = self
-                .providers
-                .get(&id)
-                .map(|entry| entry.authority_generation)
-            {
-                let handoff = RemovedProviderGuard::new(Arc::clone(&self.admission), generation);
-                let old = self
-                    .providers
-                    .remove(&id)
-                    .expect("replacement provider must still be present");
-                let drained = self
-                    .drain_provider(&id, old, "catalog re-registration")
-                    .await;
-                handoff.commit();
-                if !drained {
-                    log::warn!(
-                        "re-export fed:{}:{id} remains deferred until old-generation recovery quiesces",
-                        self.fingerprint
-                    );
+                Some(_) => {}
+                None => {
+                    spawn_ids.insert(id.clone());
                     continue;
                 }
+            }
+            replacement_ids.insert(id.clone());
+            spawn_ids.insert(id.clone());
+        }
+
+        // Remove and freeze every old generation before any drain wait. Otherwise a
+        // later module in this snapshot can keep accepting work during earlier waits.
+        let mut drains = Vec::with_capacity(removed.len() + replacement_ids.len());
+        for id in removed {
+            let generation = self.providers[&id].authority_generation;
+            let handoff = RemovedProviderGuard::new(Arc::clone(&self.admission), generation);
+            let entry = self
+                .providers
+                .remove(&id)
+                .expect("removed provider must still be present");
+            drains.push(self.begin_provider_drain(id, entry, "module gone", false, handoff));
+        }
+        for id in replacement_ids {
+            let generation = self.providers[&id].authority_generation;
+            let handoff = RemovedProviderGuard::new(Arc::clone(&self.admission), generation);
+            let entry = self
+                .providers
+                .remove(&id)
+                .expect("replacement provider must still be present");
+            drains.push(self.begin_provider_drain(
+                id,
+                entry,
+                "catalog re-registration",
+                true,
+                handoff,
+            ));
+        }
+
+        let drain_results = if drains.is_empty() {
+            Vec::new()
+        } else {
+            let graceful_deadline = Instant::now() + PROVIDER_DRAIN_DEADLINE;
+            #[cfg(test)]
+            self.wait_after_provider_drain_started().await;
+            let generations: Vec<_> = drains.iter().map(|drain| drain.generation).collect();
+            drain_provider_requests_batch(
+                &self.admission,
+                &generations,
+                graceful_deadline,
+                PROVIDER_FORCE_CANCEL_SETTLE_BUDGET,
+            )
+            .await
+        };
+
+        for (drain, force_cancelled) in drains.into_iter().zip(drain_results) {
+            let PendingProviderDrain {
+                remote_id,
+                generation,
+                reason,
+                replacing,
+                handoff,
+            } = drain;
+            let drained = match force_cancelled {
+                Some(force_cancelled) => {
+                    if force_cancelled {
+                        log::warn!(
+                            "re-export fed:{}:{remote_id} drain deadline elapsed during {reason}; accepted handlers were force-cancelled",
+                            self.fingerprint
+                        );
+                    }
+                    self.admission.retire_provider(generation)
+                }
+                None => {
+                    defer_provider_replacement(Arc::clone(&self.admission), generation);
+                    false
+                }
+            };
+            handoff.commit();
+
+            if replacing {
+                if !drained {
+                    spawn_ids.remove(&remote_id);
+                    log::warn!(
+                        "re-export fed:{}:{remote_id} remains deferred until old-generation recovery quiesces",
+                        self.fingerprint
+                    );
+                }
+            } else {
+                log::info!(
+                    "re-export fed:{}:{remote_id} withdrawn (module gone)",
+                    self.fingerprint
+                );
+            }
+        }
+
+        for (id, module) in incoming {
+            if !spawn_ids.contains(&id) {
+                continue;
             }
             match self.spawn_provider(&id, module).await {
                 Ok(spawned) => {
@@ -11735,38 +11824,6 @@ impl ProviderSet {
         })
     }
 
-    async fn drain_provider(&self, remote_id: &str, entry: ProviderEntry, reason: &str) -> bool {
-        let generation = entry.authority_generation;
-        let graceful_deadline = Instant::now() + PROVIDER_DRAIN_DEADLINE;
-        self.admission.freeze_provider(generation);
-
-        // Freeze time anchors the absolute drain deadline. Task abort is only a
-        // request; the task-owned Drop acknowledgement records actual teardown.
-        drop(entry.handle);
-        entry.task.abort();
-        drop(entry.task);
-        #[cfg(test)]
-        self.wait_after_provider_drain_started().await;
-        let force_cancelled = drain_provider_requests(
-            &self.admission,
-            generation,
-            graceful_deadline,
-            PROVIDER_FORCE_CANCEL_SETTLE_BUDGET,
-        )
-        .await;
-        if force_cancelled.is_none() {
-            defer_provider_replacement(Arc::clone(&self.admission), generation);
-            return false;
-        }
-        if force_cancelled == Some(true) {
-            log::warn!(
-                "re-export fed:{}:{remote_id} drain deadline elapsed during {reason}; accepted handlers were force-cancelled",
-                self.fingerprint
-            );
-        }
-        self.admission.retire_provider(generation)
-    }
-
     async fn teardown_all(&mut self) {
         for (id, entry) in self.providers.drain() {
             let generation = entry.authority_generation;
@@ -11819,29 +11876,67 @@ fn defer_provider_replacement(admission: Arc<PeerAdmission>, generation: u64) {
     });
 }
 
+/// Drain independent generations against one grace window and one force-cancel window.
+/// Each result is graceful (`Some(false)`), force-cancelled (`Some(true)`), or unacknowledged.
+async fn drain_provider_requests_batch(
+    admission: &Arc<PeerAdmission>,
+    generations: &[u64],
+    graceful_deadline: Instant,
+    forced_budget: Duration,
+) -> Vec<Option<bool>> {
+    let graceful = join_all(generations.iter().map(|&generation| async move {
+        tokio::time::timeout_at(
+            graceful_deadline.into(),
+            admission.wait_provider_fully_quiescent(generation),
+        )
+        .await
+        .is_ok()
+    }))
+    .await;
+
+    let mut results = vec![None; generations.len()];
+    let mut still_live = Vec::new();
+    for (index, completed) in graceful.into_iter().enumerate() {
+        if completed {
+            results[index] = Some(false);
+        } else {
+            still_live.push((index, generations[index]));
+        }
+    }
+    for (_, generation) in &still_live {
+        admission.force_cancel_provider(*generation);
+    }
+
+    let forced_deadline = Instant::now() + forced_budget;
+    let forced = join_all(still_live.iter().map(|&(_, generation)| async move {
+        tokio::time::timeout_at(
+            forced_deadline.into(),
+            admission.wait_provider_fully_quiescent(generation),
+        )
+        .await
+        .is_ok()
+    }))
+    .await;
+    for ((index, _), completed) in still_live.into_iter().zip(forced) {
+        if completed {
+            results[index] = Some(true);
+        }
+    }
+    results
+}
+
+#[cfg(test)]
 async fn drain_provider_requests(
     admission: &Arc<PeerAdmission>,
     generation: u64,
     graceful_deadline: Instant,
     forced_budget: Duration,
 ) -> Option<bool> {
-    if tokio::time::timeout_at(
-        graceful_deadline.into(),
-        admission.wait_provider_fully_quiescent(generation),
-    )
-    .await
-    .is_ok()
-    {
-        return Some(false);
-    }
-    admission.force_cancel_provider(generation);
-    tokio::time::timeout(
-        forced_budget,
-        admission.wait_provider_fully_quiescent(generation),
-    )
-    .await
-    .ok()
-    .map(|()| true)
+    drain_provider_requests_batch(admission, &[generation], graceful_deadline, forced_budget)
+        .await
+        .into_iter()
+        .next()
+        .expect("single provider drain must return one result")
 }
 
 fn provider_modes(
@@ -20873,6 +20968,89 @@ mod tests {
             CLASS_B_TOTAL_MODULES,
             "aggregate refusal must preserve every incumbent reservation"
         );
+    }
+
+    #[tokio::test]
+    async fn catalog_reconcile_shares_one_drain_window_and_freezes_batch_before_waiting() {
+        // The production deadlines use std::time::Instant, so Tokio's paused clock
+        // cannot reliably reproduce the serial per-call windows this test guards.
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let modules: Vec<_> = (0..3)
+            .map(|index| {
+                let mut module = provider_reconcile_test_module();
+                module.module_id = format!("drain-{index}");
+                module
+            })
+            .collect();
+        link.reconcile_providers(1, modules).await;
+
+        let mut generations = Vec::new();
+        link.with_provider_set(|providers| {
+            generations.extend(
+                providers
+                    .providers
+                    .values()
+                    .map(|entry| entry.authority_generation),
+            );
+        });
+        assert_eq!(generations.len(), 3);
+        let permits: Vec<_> = generations
+            .iter()
+            .map(|generation| {
+                harness
+                    .admission
+                    .handler_permit(*generation)
+                    .expect("active provider must admit the held request")
+            })
+            .collect();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        link.set_provider_drain_wait(entered_tx, release_rx);
+        let started = Instant::now();
+        let removal = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.reconcile_providers(2, Vec::new()).await }
+        });
+        entered_rx.await.unwrap();
+        let all_frozen_before_first_wait = harness
+            .admission
+            .provider_lifecycle_count(ProviderLifecycle::Draining)
+            == generations.len();
+        release_tx.send(()).unwrap();
+        removal.await.unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "three-provider catalog drain elapsed {elapsed:?}; all frozen before wait: {all_frozen_before_first_wait}"
+        );
+
+        let single_window = PROVIDER_DRAIN_DEADLINE + PROVIDER_FORCE_CANCEL_SETTLE_BUDGET;
+        assert!(
+            elapsed < single_window.saturating_mul(2),
+            "one reconcile used serial provider drain windows: {elapsed:?}"
+        );
+        assert!(
+            all_frozen_before_first_wait,
+            "every removed generation must be frozen before reconciliation starts waiting"
+        );
+        assert!(
+            permits
+                .iter()
+                .all(|permit| permit.force_cancel.is_cancelled()),
+            "every held provider request must reach force cancellation"
+        );
+
+        drop(permits);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while harness.admission.provider_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("deferred provider retirement did not complete");
+        harness.cleanup();
     }
 
     #[tokio::test]
