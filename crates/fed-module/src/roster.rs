@@ -588,6 +588,90 @@ mod tests {
         assert!(authority.valid_for(replaced));
     }
 
+    /// A hard fence, once latched, must survive every later roster
+    /// publication.
+    ///
+    /// The fence is what a key-compromise remediation sets. Unlike a
+    /// suspension it is deliberately not reversible in band: recovery is a
+    /// fresh keypair, not a friendlier roster row arriving later. `publish`
+    /// runs on ordinary refreshes, so if it recomputed the fence from the
+    /// incoming entry alone, any subsequent healthy-looking row would clear a
+    /// compromise fence -- and the refresh that clears it is routine traffic,
+    /// not an attack that has to be mounted.
+    ///
+    /// The monotone OR in `publish` is the only thing preventing that, and it
+    /// is invisible in a test that publishes a fenced row and stops there.
+    #[test]
+    fn a_hard_fence_survives_every_later_publication() {
+        let authority = LocalMembershipAuthority::new();
+        let compromised = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Tombstoned),
+            roster_version: 1,
+            device_epoch: 1,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(3),
+            grant_ref: Some("epoch-push:3".into()),
+            session_assertion_anchor_ms: None,
+            reenrollment_enrollment_id: None,
+            resync_required: false,
+        };
+        authority
+            .latch_downgrade(compromised.clone(), true)
+            .unwrap();
+        assert!(
+            !authority.allows_new(),
+            "a compromise latch must close admission"
+        );
+
+        // The dangerous input: strictly newer, healthy, and fully verified --
+        // exactly what a legitimate re-grant looks like. Everything about it
+        // says "admit"; only the fence says otherwise.
+        let healthy = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 2,
+            membership_epoch: Some(4),
+            grant_ref: Some("grant-4".into()),
+            session_assertion_anchor_ms: Some(10),
+            ..compromised.clone()
+        };
+        authority.publish_entry(healthy.clone()).unwrap();
+        assert!(
+            !authority.allows_new(),
+            "a healthy newer row must not clear a hard fence"
+        );
+        assert!(
+            authority.gate().hard_fenced,
+            "the fence must still be reported as latched"
+        );
+
+        // Repeat: a fence cleared on the second refresh rather than the first
+        // is the same defect with a longer fuse.
+        authority.publish_entry(healthy).unwrap();
+        assert!(
+            !authority.allows_new(),
+            "the fence must survive repeated healthy publications"
+        );
+
+        // Positive control: without the latch, the same healthy row admits.
+        // Without this, the test passes against an authority that refuses
+        // everything -- a total outage, not a working fence.
+        let fresh = LocalMembershipAuthority::new();
+        let admitted = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 2,
+            membership_epoch: Some(4),
+            grant_ref: Some("grant-4".into()),
+            session_assertion_anchor_ms: Some(10),
+            ..compromised
+        };
+        fresh.publish_entry(admitted).unwrap();
+        assert!(
+            fresh.allows_new(),
+            "an unfenced authority must admit the same healthy row"
+        );
+    }
+
     #[test]
     fn local_membership_gate_matches_full_snapshot_without_cloning_entry() {
         let authority = LocalMembershipAuthority::new();
