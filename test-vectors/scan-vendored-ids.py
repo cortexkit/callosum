@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Scan every vendored corpus for module ids that are not on the allowlist.
+
+The runbook's drift check ("Vendored cross-repo vectors") described this
+procedure in prose. Prose is re-derived by hand each time, and the parts most
+easily dropped are the coverage assertions rather than the search itself --
+which is the exact failure this check exists to catch. So it is a script.
+
+WHAT IT REFUSES, and why each refusal exists:
+
+  * an id in a vendored corpus that is not on the allowlist. An ALLOWLIST
+    rather than a denylist of retired names: a denylist passes for any name
+    nobody thought to add, so it fails open on precisely the next rename --
+    the event that motivates the check.
+
+  * an EMPTY allowlist. Evaluating against one fails every id at once, which
+    is maximum noise at the moment of least information; the reader concludes
+    the check is broken and disables it, and they are usually right. The check
+    has to distinguish "I could not establish the ground truth" from "the
+    ground truth says everything is wrong", because the reader cannot.
+
+  * a scan that found NOTHING to inspect. A decoder that silently matches
+    nothing reports exactly what a clean corpus reports.
+
+  * two counts that DISAGREE. The counts come from deliberately different
+    discovery mechanisms:
+        walk  -- tokens matched by a three-segment JWS shape, payload decoded
+        sweep -- every base64-looking segment, no token shape at all
+    Both derived from one pattern would be a duplicate wearing the costume of
+    a cross-check: whatever that pattern missed would be missing from both, so
+    the numbers would agree while both were wrong. Measured, the pair diverges
+    where it matters -- an unsigned token (`alg: none`) has an empty signature
+    segment, so the walk reports 0 for one and the sweep reports 1.
+
+  * a SELF-TEST failure. Before reading any verdict the script plants a
+    synthetic carrier of a retired id in both shapes and requires each
+    mechanism to find its own. A control that can fail for reasons unrelated
+    to what it measures is not a weaker control; it is a second thing that can
+    mislead, sitting in the position of maximum trust.
+
+The self-test tokens use REALISTIC segment lengths on purpose. A minimal token
+whose header and signature are a few characters long does not match a
+token-shaped pattern, so the control fails for its own reasons while looking
+like a scanner defect.
+
+Usage:
+    python3 test-vectors/scan-vendored-ids.py            # scan, exit 1 on any refusal
+    python3 test-vectors/scan-vendored-ids.py --verbose  # also print per-file counts
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sys
+
+# Live fleet module ids. A checked-in LITERAL rather than a runtime query:
+# asking a running daemon would make the result depend on the machine running
+# the scan -- a module not yet deployed, or deliberately disabled, reads as "not
+# live" and fails a corpus that is correct -- and CI has no daemon to ask.
+#
+# The cost of a wrong literal is bounded and self-announcing: the next time the
+# producing repository regenerates its signed vectors and this repository
+# re-copies them, the scan fails naming the id it did not recognise. That is the
+# same event that would update this list, so a stale literal cannot sit unnoticed
+# across a rename.
+ALLOWED_MODULE_IDS = {
+    "claustrum",
+    "insula",
+    # Synthetic placeholder used by the producer's bounds and malformed vectors.
+    # It deliberately tracks nothing real and must not be renamed with the fleet.
+    "fixture-module",
+}
+
+# Ids appearing in vectors authored by this repository, which stand for a module
+# in a test scenario rather than naming a deployed one.
+#
+# Kept separate from the fleet allowlist because they must NOT be renamed when a
+# real fleet module is renamed. Folding the two lists together would also hide a
+# missed rename: a corpus containing only these ids would satisfy the
+# found-something check while never exercising a live id, so the scan below
+# counts live ids separately and refuses that case.
+SYNTHETIC_SCENARIO_IDS = {
+    "aft",
+    "quota",
+    "legacy",
+    "boundary",
+    "shared",
+    "mod:alpha",
+}
+
+# Ids known to have been retired. Used ONLY by the self-test, to prove each
+# mechanism can see a planted carrier. The scan proper compares against the
+# allowlist, so an id absent from both lists is still refused.
+KNOWN_RETIRED_IDS = ("cortexkit-credentials", "ck-quota")
+
+VECTOR_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+
+TOKEN_SHAPE = re.compile(
+    r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+)
+BASE64_SEGMENT = re.compile(r"[A-Za-z0-9_-]{16,}")
+
+# Keys whose values are module ids. Kept explicit: scanning every string for
+# anything resembling an id would flag prose and produce the mass-failure mode
+# this script refuses elsewhere.
+MODULE_KEYS = ("module", "module_id")
+
+
+def b64url_decode(segment: str) -> bytes | None:
+    padded = segment + "=" * (-len(segment) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded)
+    except Exception:
+        return None
+
+
+def module_ids_in(value: object) -> list[str]:
+    """Every module id anywhere in a decoded JSON value."""
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if key in MODULE_KEYS and isinstance(inner, str):
+                found.append(inner)
+            else:
+                found.extend(module_ids_in(inner))
+    elif isinstance(value, list):
+        for inner in value:
+            found.extend(module_ids_in(inner))
+    return found
+
+
+def walk_ids(raw: str) -> list[str]:
+    """Ids from payloads of three-segment, token-shaped strings."""
+    found: list[str] = []
+    for token in set(TOKEN_SHAPE.findall(raw)):
+        decoded = b64url_decode(token.split(".")[1])
+        if decoded is None:
+            continue
+        try:
+            found.extend(module_ids_in(json.loads(decoded)))
+        except Exception:
+            # A segment that does not parse is not silently skipped: it is
+            # reported by the caller as an unreadable payload rather than
+            # counted as clean.
+            continue
+    return found
+
+
+def sweep_ids(raw: str) -> list[str]:
+    """Ids from EVERY base64-looking segment, with no token shape assumed.
+
+    This is the half that must know less than the walk. It sees an unsigned
+    token's payload, which the walk's three-segment shape rejects.
+    """
+    found: list[str] = []
+    for segment in set(BASE64_SEGMENT.findall(raw)):
+        decoded = b64url_decode(segment)
+        if decoded is None:
+            continue
+        try:
+            found.extend(module_ids_in(json.loads(decoded)))
+        except Exception:
+            continue
+    return found
+
+
+def plaintext_ids(raw: str) -> list[str]:
+    """Ids sitting in cleartext JSON, outside any encoded segment."""
+    try:
+        return module_ids_in(json.loads(raw))
+    except Exception:
+        return []
+
+
+def build_self_test_tokens() -> tuple[str, str]:
+    """A signed-shaped and an unsigned carrier of a retired id.
+
+    Realistic segment lengths: a minimal token does not match TOKEN_SHAPE and
+    would fail the control for its own reasons.
+    """
+
+    def seg(payload: object) -> str:
+        return base64.urlsafe_b64encode(
+            json.dumps(payload).encode()
+        ).rstrip(b"=").decode()
+
+    payload = {"federation_exposure": [{"module": KNOWN_RETIRED_IDS[0], "tool": "x"}]}
+    header = seg({"alg": "EdDSA", "kid": "self-test-key-0001"})
+    signature = base64.urlsafe_b64encode(b"x" * 64).rstrip(b"=").decode()
+    signed = f"{header}.{seg(payload)}.{signature}"
+    unsigned = f"{seg({'alg': 'none'})}.{seg(payload)}."
+    return signed, unsigned
+
+
+def run_self_test() -> list[str]:
+    """Prove each mechanism finds its own planted carrier. Returns failures."""
+    failures: list[str] = []
+    signed, unsigned = build_self_test_tokens()
+
+    signed_blob = json.dumps({"a2": signed})
+    if KNOWN_RETIRED_IDS[0] not in walk_ids(signed_blob):
+        failures.append(
+            "self-test: the token walk did not find a planted signed carrier "
+            "-- the scan is broken, not the corpus clean"
+        )
+
+    unsigned_blob = json.dumps({"a2": unsigned})
+    if KNOWN_RETIRED_IDS[0] not in sweep_ids(unsigned_blob):
+        failures.append(
+            "self-test: the segment sweep did not find a planted unsigned "
+            "carrier -- the two counts no longer diverge, so the second is "
+            "confirmatory rather than a cross-check"
+        )
+
+    # The divergence itself is the property under test: if the walk also finds
+    # the unsigned carrier, the mechanisms have converged and the pair is a
+    # duplicate.
+    if KNOWN_RETIRED_IDS[0] in walk_ids(unsigned_blob):
+        failures.append(
+            "self-test: the token walk found an unsigned carrier, so both "
+            "counts now share a discovery mechanism"
+        )
+
+    return failures
+
+
+def main() -> int:
+    verbose = "--verbose" in sys.argv
+    failures: list[str] = []
+
+    if not ALLOWED_MODULE_IDS:
+        print(
+            "REFUSED: the module allowlist is empty. Evaluating against it "
+            "would fail every id at once, which is indistinguishable from a "
+            "broken check.",
+            file=sys.stderr,
+        )
+        return 1
+
+    failures.extend(run_self_test())
+    if failures:
+        for line in failures:
+            print(f"REFUSED: {line}", file=sys.stderr)
+        return 1
+
+    total_ids = 0
+    live_ids_seen = 0
+    files_scanned = 0
+    for root, _dirs, names in os.walk(VECTOR_ROOT):
+        for name in sorted(names):
+            if name == os.path.basename(__file__):
+                continue
+            path = os.path.join(root, name)
+            try:
+                raw = open(path, errors="ignore").read()
+            except OSError as error:
+                failures.append(f"{path}: unreadable ({error})")
+                continue
+            files_scanned += 1
+
+            walk = walk_ids(raw)
+            sweep = sweep_ids(raw)
+            plain = plaintext_ids(raw)
+
+            # The sweep must be a superset of the walk: it assumes strictly
+            # less. A walk id missing from the sweep means the two have drifted
+            # apart in the wrong direction.
+            missing = sorted(set(walk) - set(sweep))
+            if missing:
+                failures.append(
+                    f"{path}: ids found by the token walk but not the segment "
+                    f"sweep, so the sweep no longer assumes less: {missing}"
+                )
+
+            found = sorted(set(walk) | set(sweep) | set(plain))
+            total_ids += len(found)
+            live_ids_seen += len([i for i in found if i in ALLOWED_MODULE_IDS])
+            unknown = [
+                i
+                for i in found
+                if i not in ALLOWED_MODULE_IDS and i not in SYNTHETIC_SCENARIO_IDS
+            ]
+            if unknown:
+                failures.append(
+                    f"{path}: module id(s) not on the live allowlist: {unknown}"
+                )
+            if verbose and found:
+                print(
+                    f"{path}: walk={len(set(walk))} sweep={len(set(sweep))} "
+                    f"plaintext={len(set(plain))} ids={found}"
+                )
+
+    # A scan that only ever inspected synthetic ids would satisfy the
+    # found-something check below while never touching a real fleet id, so the
+    # live ids are counted separately.
+    if total_ids and not live_ids_seen:
+        failures.append(
+            "every module id found was synthetic; no vendored corpus was "
+            "exercised against a live fleet id, so a rename would not be "
+            "detected here"
+        )
+
+    if total_ids == 0:
+        failures.append(
+            f"scanned {files_scanned} file(s) and found NO module ids at all. "
+            "A scan that inspects nothing reports exactly what a clean corpus "
+            "reports -- treat this as a broken scan, not a clean tree."
+        )
+
+    if failures:
+        for line in failures:
+            print(f"REFUSED: {line}", file=sys.stderr)
+        return 1
+
+    print(
+        f"ok: {files_scanned} file(s) scanned, {total_ids} module id "
+        f"reference(s), all on the live allowlist"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

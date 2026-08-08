@@ -825,6 +825,12 @@ know it skipped the window check.
 
 ## Vendored cross-repo vectors: drift check (2026-08-06)
 
+The scan is executable: `python3 test-vectors/scan-vendored-ids.py` (`--verbose`
+for per-file counts), and CI runs it. The prose below is the reasoning behind
+each of its refusals, not a separate manual procedure -- a checklist re-derived
+by hand loses its coverage assertions first, which is the failure this check
+exists to catch.
+
 Fed vendors test vectors minted by other repositories, because a fixture written
 here encodes what THIS repository believes a producer emits and therefore agrees
 with its own misunderstanding. Vectors minted by the producer disagree out loud.

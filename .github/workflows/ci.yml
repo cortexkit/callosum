@@ -88,6 +88,14 @@ jobs:
       - name: Clippy (release profile)
         run: cargo clippy --workspace --release -- -D warnings
 
+      # Vendored corpora carry module ids inside base64url-encoded signed
+      # tokens, where a text search cannot reach them, so a rename can leave a
+      # retired id in a fixture that every Rust test still passes over. The
+      # scan decodes rather than greps and asserts its own coverage; see
+      # docs/runbook.md, "Vendored cross-repo vectors: drift check".
+      - name: Vendored vector id drift
+        run: python3 test-vectors/scan-vendored-ids.py
+
       # The WAN acceptance driver needs the real cloud test server and stays
       # ignored; the two-daemon e2e is loopback-only and runs here.
       - name: Test
