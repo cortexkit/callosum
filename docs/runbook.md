@@ -850,10 +850,46 @@ silently SKIPS in CI is worse than no test, because it reports coverage it does
 not have. So this is a procedure step rather than a gate, and it is written down
 because that is the only thing keeping it real.
 
+### Enumerate OUR files, never the list we were handed
+
+A producer announcing a re-mint scopes the notice by what it believes we took,
+and it cannot know that. A request naming two corpora arrived once while this
+repository held a third, vendored months earlier from the same fixtures and
+forgotten; it carried the retired identifiers the re-mint existed to remove.
+
+So the first step is always `find test-vectors -type f` and check every file
+carrying a `source` key, INCLUDING any the notice did not name.
+
+### Scan by DECODING, never by grepping
+
+A fixture's values may sit base64url-encoded inside signed tokens, where a text
+search cannot reach them. A plaintext scan over such a corpus reports on the
+population it could see with the confidence of one that saw everything: run
+against two corpora carrying 13 affected tokens, a text search found 2 strings
+and called one of the files clean.
+
+Decode every JWS payload — split on `.`, base64url-decode the middle segment,
+parse it as JSON — and search the decoded claims.
+
+AND NAME SOMETHING THE SCAN MUST FIND BEFORE TRUSTING A ZERO. A decoder that
+silently matches nothing reports exactly what a clean corpus reports. Either
+count the tokens that carry the EXPECTED live values (a nonzero count turns the
+zero into a measurement) or run a synthetic token containing the value being
+hunted and assert the scanner sees it.
+
+A trap worth stating, because it cost a run here: a hand-built control token
+must have REALISTIC segment lengths. A minimal one whose header and signature
+segments are a few characters long will not match a token-shaped pattern, and
+the control then fails for its own reasons while looking like a scanner defect.
+
 ### Run before any release, and after any peer reports a corpus change
 
 For each vendored file under `test-vectors/` that carries a `source` key:
 
+0. Verify the commit you were given is a FULL 40-character hash before using it.
+   A truncated hash that remains a unique prefix resolves silently to the right
+   commit, so the instrument degrades without any signal; git refuses a
+   malformed full-length hash outright, which is the loud failure worth keeping.
 1. Read the `source` block: repo, commit, path, family.
 2. In the sibling repository, compare that family at its current HEAD against the
    vendored copy.
