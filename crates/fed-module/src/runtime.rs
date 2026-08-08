@@ -8372,6 +8372,18 @@ impl ConnectionManager {
     }
 
     async fn run_dormant_turn(&mut self, dormant: DormantPeerState) -> DormantTransition {
+        // Cleared, not Remain: `partition_dormant` has already torn the link
+        // down, so remaining dormant would re-enter a state whose link is gone.
+        //
+        // It is also the only disposition here that reaches a wait.
+        // `new_session_allowed` is strictly stronger than the caller loop's
+        // `membership_refused_with_store` -- it additionally requires assertion
+        // freshness and determinate exposure -- so a peer refused here can pass
+        // that outer check. Returning Remain handed the same state back to a
+        // loop that would call this again with nothing to wait on, and this
+        // refusal sits above the deadline check below, so the state could not
+        // age out of the loop either. Clearing drops to the dial path, which
+        // parks on `accepted_rx` or backs off.
         if !self.runtime.admission.new_session_allowed() {
             self.partition_dormant("membership or assertion freshness refused promotion")
                 .await;
@@ -8543,6 +8555,12 @@ impl ConnectionManager {
         dormant: DormantPeerState,
         raw: RawConnection,
     ) -> DormantTransition {
+        // Cleared for the same reason as the refusal in `run_dormant_turn`:
+        // `partition_dormant` has already torn the link down, so Remain would
+        // preserve a dormant state whose link is gone. This path is reached only
+        // with a connection already in hand, so it cannot produce the no-wait
+        // retry loop that motivated the change there -- and no test
+        // distinguishes Remain from Cleared at this site.
         if !self.runtime.admission.new_session_allowed() {
             self.partition_dormant("membership or assertion freshness refused promotion")
                 .await;
