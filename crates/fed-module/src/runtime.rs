@@ -8375,7 +8375,7 @@ impl ConnectionManager {
         if !self.runtime.admission.new_session_allowed() {
             self.partition_dormant("membership or assertion freshness refused promotion")
                 .await;
-            return DormantTransition::Remain(dormant);
+            return DormantTransition::Cleared;
         }
         log::trace!(
             "peer {} has been dormant for {:?} on incarnation {}",
@@ -8546,7 +8546,7 @@ impl ConnectionManager {
         if !self.runtime.admission.new_session_allowed() {
             self.partition_dormant("membership or assertion freshness refused promotion")
                 .await;
-            return DormantTransition::Remain(dormant);
+            return DormantTransition::Cleared;
         }
         let prepared =
             match tokio::time::timeout_at(dormant.deadline.into(), self.prepare_session(raw)).await
@@ -13634,6 +13634,32 @@ mod tests {
             peer,
             origin: PeerOrigin::StaticProfile,
             admission: PeerAdmission::new(),
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        })
+    }
+
+    fn registry_test_manager_with_reconnect_authority(shared: Arc<Shared>) -> ConnectionManager {
+        let peer = Arc::new(peer_for_tombstone_test(
+            DeviceKeypair::generate().unwrap().public(),
+        ));
+        let admission = PeerAdmission::new_for_peer_with_reconnect_authority(
+            Arc::clone(&shared.store),
+            peer.public_key,
+            Arc::clone(&shared.health),
+            peer.name.clone(),
+            peer.max_body_bytes,
+            Arc::clone(&shared.roster),
+            shared.shutdown.clone(),
+        );
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        ConnectionManager::new(PeerRuntime {
+            shared,
+            peer,
+            origin: PeerOrigin::StaticProfile,
+            admission,
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
             control_rx,
@@ -22461,6 +22487,58 @@ mod tests {
         harness.cleanup();
     }
 
+    fn seed_durable_test_org_member(manager: &ConnectionManager) {
+        let entry = test_org_member_entry(1, unix_now_ms());
+        let peer = manager.peer().public_key;
+        manager
+            .runtime
+            .shared
+            .store
+            .roster_upsert(peer, entry.clone())
+            .unwrap();
+        manager.runtime.shared.roster.publish(peer, entry.clone());
+        manager.runtime.admission.publish_roster_entry(entry);
+        assert!(!PeerAdmission::membership_refused_with_store(
+            &manager.runtime.shared.store,
+            manager.peer(),
+            &manager.runtime.admission,
+        ));
+    }
+
+    #[tokio::test]
+    async fn dormant_reconnect_freshness_refusal_clears_partitioned_state() {
+        let (root, shared) = catalog_test_shared("dormant-reconnect-freshness", Vec::new());
+        let mut manager = registry_test_manager_with_reconnect_authority(Arc::clone(&shared));
+        seed_durable_test_org_member(&manager);
+        assert!(manager.runtime.admission.new_session_allowed());
+        shared.roster.begin_reconnect();
+        assert!(!manager.runtime.admission.new_session_allowed());
+
+        let dormant = dormant_relay_state(&manager, Instant::now() + Duration::from_secs(1));
+        let transition = manager.run_dormant_turn(dormant).await;
+        assert!(matches!(transition, DormantTransition::Cleared));
+
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn dormant_exposure_indeterminate_refusal_clears_partitioned_state() {
+        let (root, shared) = catalog_test_shared("dormant-exposure-indeterminate", Vec::new());
+        let mut manager = registry_test_manager_with_reconnect_authority(Arc::clone(&shared));
+        seed_durable_test_org_member(&manager);
+        assert!(manager.runtime.admission.new_session_allowed());
+        assert!(manager.runtime.admission.mark_exposure_indeterminate());
+        assert!(!manager.runtime.admission.new_session_allowed());
+
+        let dormant = dormant_relay_state(&manager, Instant::now() + Duration::from_secs(1));
+        let transition = manager.run_dormant_turn(dormant).await;
+        assert!(matches!(transition, DormantTransition::Cleared));
+
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[tokio::test]
     async fn dormant_promotion_rechecks_suspended_membership_before_prepare() {
         let (root, shared) = catalog_test_shared("dormant-suspended-boundary", Vec::new());
@@ -22494,7 +22572,7 @@ mod tests {
             demand_gate,
         };
         let transition = manager.run_dormant_turn(dormant).await;
-        assert!(matches!(transition, DormantTransition::Remain(_)));
+        assert!(matches!(transition, DormantTransition::Cleared));
         assert!(manager.runtime.admission.membership_refused());
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
