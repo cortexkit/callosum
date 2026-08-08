@@ -877,12 +877,39 @@ count the tokens that carry the EXPECTED live values (a nonzero count turns the
 zero into a measurement) or run a synthetic token containing the value being
 hunted and assert the scanner sees it.
 
+TWO ASSERTIONS, NOT ONE. "Found something" catches a decoder that matches
+nothing; it does NOT catch one that matches SOME. A walker that skips a subset
+-- because a token's shape or header falls outside what it recognises -- still
+satisfies a found-something control on the tokens it did visit, and a corpus
+passing because the offending token was never VISITED is indistinguishable from
+a clean one. So also assert the walker reached EVERY carrier: count carriers
+independently straight off the raw bytes and require the two counts to agree.
+
+Known limit of the shape-matching approach used here, stated because it is not
+visible from the code: a token-shaped pattern requiring a non-empty third
+segment cannot see an UNSIGNED token (`alg: none`), whose signature segment is
+empty. A retired identifier inside one would be invisible to both this scan and
+a plaintext grep. No such token exists in these corpora -- verified by decoding
+every base64 segment that sits outside a matched token and finding none that
+parse as JSON -- and a producer emitting one would be a contract violation in
+its own right, but the blind spot is real and belongs written down.
+
 A trap worth stating, because it cost a run here: a hand-built control token
 must have REALISTIC segment lengths. A minimal one whose header and signature
 segments are a few characters long will not match a token-shaped pattern, and
 the control then fails for its own reasons while looking like a scanner defect.
+THE CONTROL IS ONLY WORTH HAVING IF A FAILING CONTROL IS DIAGNOSABLE: one that
+can fail for reasons unrelated to what it measures is not a weaker control, it
+is a second thing that can mislead, sitting in the position of maximum trust.
 
 ### Run before any release, and after any peer reports a corpus change
+
+One shape rule for any allowlist this check consults: REFUSE WHEN THE ALLOWLIST
+IS EMPTY rather than evaluating against it. An empty allowlist fails every
+identifier at once -- maximum noise at the moment of least information -- and the
+natural response to a wall of failures is to distrust the check and disable it,
+not to debug the source it read. A check whose failure mode is "everything is
+wrong" gets turned off.
 
 For each vendored file under `test-vectors/` that carries a `source` key:
 
