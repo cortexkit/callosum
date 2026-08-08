@@ -9989,6 +9989,20 @@ fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseCla
                 unreachable!("TCP sessions cannot carry WebSocket dormant close code 4000")
             }
         },
+        // KNOWN GAP, not an exhaustive default: `CloseReason::RekeyNeeded`
+        // falls here. A scheduled key rotation is therefore reported to the
+        // caller as `fed_partition` / "session to origin peer lost before
+        // terminal", telling it the link died when the session in fact rotated
+        // as designed. Mutating effects are still retained for reconciliation
+        // and the re-dial is correct under either classification, so this is a
+        // wrong code to the consumer rather than lost work.
+        //
+        // Not fixed here because it is half of a paired change: the responder
+        // is also supposed to send `bye {code:"fed_rekey_needed"}` before
+        // closing (docs/fed-wire.md 3.5) and does not
+        // (crates/fed-core/src/session.rs, the `needs_rekey` arms), so a peer
+        // cannot distinguish rotation from partition no matter what this arm
+        // returns. Reachable only at REKEY_AFTER_MESSAGES sends on one side.
         _ => SessionCloseClass::Partition,
     }
 }
