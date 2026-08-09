@@ -1155,7 +1155,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     PrecommitTransition::Released("fed_cancelled", "cancelled")
                 }
                 () = self.shutdown.cancelled() => {
-                    PrecommitTransition::Released("fed_shutdown", SESSION_ENDED_MESSAGE)
+                    PrecommitTransition::Released("fed_session_closed", SESSION_ENDED_MESSAGE)
                 }
                 result = &mut completion_rx => {
                     PrecommitTransition::Completed(result.unwrap_or_else(|_| {
@@ -1214,7 +1214,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             } else if cancel.is_cancelled() {
                 Some(("fed_cancelled", "cancelled"))
             } else if self.shutdown.is_cancelled() {
-                Some(("fed_shutdown", SESSION_ENDED_MESSAGE))
+                Some(("fed_session_closed", SESSION_ENDED_MESSAGE))
             } else {
                 None
             };
@@ -1350,7 +1350,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             } else if cancel.is_cancelled() {
                 Some(("fed_cancelled", "cancelled"))
             } else if self.shutdown.is_cancelled() {
-                Some(("fed_shutdown", SESSION_ENDED_MESSAGE))
+                Some(("fed_session_closed", SESSION_ENDED_MESSAGE))
             } else {
                 None
             };
@@ -1455,7 +1455,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         dispatch.cancel(&module).await;
                         drop(execution_permit.take());
                         let (frame, outcome_code) =
-                            control_terminal(&effect, "fed_shutdown", SESSION_ENDED_MESSAGE);
+                            control_terminal(&effect, "fed_session_closed", SESSION_ENDED_MESSAGE);
                         DispatchFrame::Terminal {
                             frame,
                             outcome_code,
@@ -1699,7 +1699,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                         TerminalChoice::Shutdown => {
                             dispatch.cancel(&module).await;
-                            control_terminal(&effect, "fed_shutdown", SESSION_ENDED_MESSAGE)
+                            control_terminal(&effect, "fed_session_closed", SESSION_ENDED_MESSAGE)
                         }
                         _ => unreachable!(),
                     };
@@ -1947,17 +1947,17 @@ fn extract_module_error_code(body: &[u8]) -> Option<String> {
     Some(code[..end].to_string())
 }
 
-/// Human-readable text for the `fed_shutdown` terminal.
+/// Human-readable text for the `fed_session_closed` terminal.
 ///
-/// THE CODE IS MISLEADING AND THE MESSAGE COMPENSATES. `fed_shutdown` reads as
-/// process shutdown; it is not. The token behind it is `Forwarder.shutdown`,
-/// and a `Forwarder` is built per SESSION, so this terminal means one peer
-/// session ended with calls still in flight. The daemon is unaffected.
+/// The terminal means one peer SESSION ended with calls still in flight: the
+/// token behind it is `Forwarder::shutdown`, and a `Forwarder` is built per
+/// session, so the daemon is unaffected. It was previously emitted as
+/// `fed_shutdown`, which read as process shutdown and sent readers to the wrong
+/// subsystem.
 ///
-/// The code cannot simply be renamed: it travels on the wire and peers match on
-/// it, so every consumer would have to accept a new spelling before any
-/// producer emitted it. The message is free text that nothing matches on, so it
-/// can carry the correction on its own.
+/// The message is not redundant with the code. A code can only name a
+/// condition; this says which session and when, which is what a reader needs in
+/// order to stop looking at the process.
 const SESSION_ENDED_MESSAGE: &str = "this peer session ended while the call was in flight";
 
 fn audit_module_error_detail(outcome_code: &str, detail: Option<String>) -> Option<String> {
@@ -3310,7 +3310,7 @@ mod tests {
         dispatch.release_cancel();
         assert_eq!(
             error_code(&loser_rx.recv().await.expect("loser shutdown terminal")),
-            "fed_shutdown"
+            "fed_session_closed"
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         std::fs::remove_dir_all(&dir).ok();
@@ -4414,7 +4414,7 @@ mod tests {
         };
         wait_for_live_reservation(&store, &effect).await;
         forwarder.shutdown();
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_shutdown");
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_session_closed");
         owner.await.unwrap();
         wait_for_orphan_queue(&store).await;
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
@@ -5009,7 +5009,7 @@ mod tests {
         fwd.shutdown();
 
         let frame = rx.recv().await.unwrap();
-        assert_eq!(error_code(&frame), "fed_shutdown");
+        assert_eq!(error_code(&frame), "fed_session_closed");
         std::fs::remove_dir_all(&dir).ok();
     }
 

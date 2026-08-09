@@ -8311,6 +8311,15 @@ fn link_has_live_session_without_manager_owner(
 const DIRECT_CANDIDATE_BUDGET: Duration = Duration::from_secs(2);
 const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
 const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
+/// Sent when the peer RUNTIME is going away, not when a session turns over.
+///
+/// The name is accurate here and must stay. The serving forwarder's per-session
+/// terminal used to share this spelling and no longer does — it emits
+/// `fed_session_closed`, because reading "shutdown" for an ordinary session
+/// turnover sends an operator to the wrong subsystem. A sweep that renames
+/// every `fed_shutdown` would corrupt this site while fixing that one, and
+/// would leave it MORE misleading than before, since it would then disagree
+/// with a name that had been made precise elsewhere.
 const SHUTDOWN_BYE: &str = "fed_shutdown";
 const TOMBSTONE_BYE: &str = "fed_tombstoned";
 const ROSTER_SUSPENDED_BYE: &str = "fed_suspended";
@@ -13017,6 +13026,30 @@ impl ReexportHandler {
             error.code.as_str(),
             "fed_deadline"
                 | "fed_cancelled"
+                // Two spellings, and they are NOT a migration pair — both are
+                // permanent. `fed_session_closed` is a peer SESSION ending with
+                // calls in flight (the serving forwarder's per-session
+                // teardown). `fed_shutdown` is the peer RUNTIME going away, and
+                // is still emitted as a bye code by this daemon's own teardown
+                // (`SHUTDOWN_BYE`), where the name is accurate.
+                //
+                // A peer on an older build also emits `fed_shutdown` for the
+                // session case, so this arm cannot distinguish them — but it
+                // does not need to: neither is an outcome, so an interrupted
+                // call is equally un-settled either way. They differ only in
+                // what they tell a human reading a log.
+                //
+                // Do not delete `fed_shutdown` here as legacy. It has a live
+                // meaning of its own.
+                //
+                // The unknown-code arm of `ledgered_terminal_disposition`
+                // already settles any unrecognised `fed_` code as Ambiguous, so
+                // neither spelling could fabricate a Recorded outcome even if
+                // it were absent here. Listed explicitly anyway: that arm is a
+                // general default someone may reasonably narrow later, and on
+                // that day every seam relying on it fails at once and silently.
+                // An explicit entry fails loudly instead.
+                | "fed_session_closed"
                 | "fed_shutdown"
                 | "fed_dispatch_ambiguous"
                 | fed_core::rdv::FED_SUSPENDED_TERMINAL
@@ -23078,9 +23111,15 @@ mod tests {
 
     #[tokio::test]
     async fn control_advisories_remain_unsettled_for_reconciliation() {
+        // Both spellings are exercised. They are distinct conditions rather
+        // than one renamed: `fed_session_closed` is a session ending mid-call,
+        // `fed_shutdown` is a peer runtime going away (and is still what an
+        // older peer emits for the session case). Settling either as a real
+        // outcome would record a call that may never have run.
         for code in [
             "fed_deadline",
             "fed_cancelled",
+            "fed_session_closed",
             "fed_shutdown",
             "fed_dispatch_ambiguous",
         ] {
