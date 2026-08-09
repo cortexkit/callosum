@@ -148,6 +148,21 @@ where
 
 /// The account-JWKS verifier seam.  The worker's JwksVerifier is the concrete
 /// implementation; fed only consumes this already-verified result.
+///
+/// UNWIRED: no production code implements or calls this. It is reserved for a
+/// service-principal flow that does not exist yet.
+///
+/// Before enabling it, check its verification behaviour against the account
+/// service's signing-key arrangement AS IT STANDS AT THAT TIME — which keys are
+/// published, how many are valid at once during a rotation, and how a key is
+/// selected for a given token. Those are the properties a verifier can silently
+/// disagree with, and the disagreement surfaces as refused-but-valid tokens,
+/// which on an authorization path fails toward locking legitimate callers out.
+///
+/// The account-JWT and epoch-push paths are separately conformant against that
+/// arrangement. That says nothing about this seam: it is a different consumer
+/// with its own claim schema (`ServiceJwtClaims` below), so it can diverge on
+/// exactly the points those paths never exercise.
 pub trait AccountJwksVerifier: Send + Sync {
     fn verify(&self, compact_jws: &str) -> Result<ServiceJwtClaims, JwtVerificationError>;
 }
