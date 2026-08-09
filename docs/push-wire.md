@@ -151,6 +151,27 @@ Both failures are silent, and the second is nastier: every component behaves
 correctly, the retraction that does the killing is itself correct, and the result
 is a notification that never appears.
 
+### 4.3a The platform realisation is specified elsewhere, and that is deliberate
+
+This document specifies the SUBMISSION contract: what a caller states, what this
+endpoint enforces, and what it refuses. It says nothing about how those fields
+become a platform payload — which JSON envelope carries the sealed blob, which
+key holds it, or which flag causes the receiving device to run its decryption
+extension at all.
+
+That is not an omission to be filled in here. This endpoint enforces a byte cap
+and nothing else, precisely so the surface does not become shaped around one
+platform; naming a vendor's dictionary keys in this document would undo that.
+The realisation belongs in one place and it is the payload specification, which
+the composer and the device both consume.
+
+**But the pointer belongs here**, because a reader of this document would
+otherwise conclude there is nothing to know. There is: the realisation carries
+at least one element whose absence produces a notification that ARRIVES, DISPLAYS
+CORRECTLY, AND NEVER DECRYPTS — a failure that reads as a rendering choice rather
+than a broken pipe, and which would send an investigator at the encryption, the
+part with tests.
+
 ### 4.4 Alerting is a required field
 
 Every submission states explicitly whether it alerts or wakes silently. **There
