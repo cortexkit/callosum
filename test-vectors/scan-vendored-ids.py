@@ -51,6 +51,7 @@ Usage:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -113,6 +114,37 @@ SYNTHETIC_SCENARIO_IDS = {
 KNOWN_RETIRED_IDS = ("cortexkit-credentials", "ck-quota")
 
 VECTOR_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(VECTOR_ROOT)
+
+# Files whose BYTES are authored in another repository and copied here verbatim.
+#
+# Everything under test-vectors/ is locally authored -- derived vectors, our own
+# signing keys, generator scripts. This table is the exception list, and it is
+# deliberately outside the tree above: the one foreign file does not live in
+# test-vectors/ at all, so a scan rooted there covers 22 files we wrote and
+# misses the only file that can silently disagree with its source.
+#
+# A digest is the only provenance check a CONSUMER can run. The producer can
+# regenerate from its generator and assert byte-identity; we hold just the
+# artifact, so recording the source commit and the expected digest is the whole
+# of what is available. Without it, a producer re-mint leaves our tests passing
+# against bytes nobody publishes any more, and the failure surfaces as a
+# contract disagreement -- sending the first hour of debugging to the contract,
+# which is the part that is correct.
+# DIRECTION MATTERS, and a digest comparison cannot see it. Three other files
+# here are byte-identical to files in a sibling repository
+# (test-vectors/rdv-wire/device-record-key.json and signing-key.json, copied
+# into the Swift client's fixtures). Those are OUTBOUND -- we author the bytes
+# and they hold the copy -- so a divergence is theirs to detect, and adding them
+# here would pin our own generator against a stale copy of our own output.
+# Only inbound copies belong in this table.
+VENDORED_FILES = {
+    "workers/rendezvous/test/fixtures/link-token-sample.json": {
+        "sha256": "04de30bf5fbe309f432cdc6ba467df6f64a4f9aee53e3f64bb097c956ea3171c",
+        "source_repo": "cortexkit-account",
+        "source_path": "workers/account/test/fixtures/link-token-sample.json",
+    },
+}
 
 TOKEN_SHAPE = re.compile(
     r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
@@ -268,6 +300,43 @@ def run_self_test() -> list[str]:
     return failures
 
 
+def check_vendored_digests() -> list[str]:
+    """Refuse when a vendored file's bytes no longer match the recorded digest.
+
+    Refuses just as loudly when the file is MISSING: a vendored copy that was
+    deleted or moved reads as "nothing to check" to a digest comparison, which
+    is the silent-skip this whole scan exists to refuse.
+    """
+    failures: list[str] = []
+    if not VENDORED_FILES:
+        return [
+            "the vendored-file table is empty. If every vendored copy were "
+            "genuinely removed this is correct, but an empty table also "
+            "describes a check that was disabled -- state which, or restore it."
+        ]
+    for relative, expected in sorted(VENDORED_FILES.items()):
+        path = os.path.join(REPO_ROOT, relative)
+        if not os.path.isfile(path):
+            failures.append(
+                f"{relative}: vendored file is missing. Either it was removed "
+                f"(drop it from VENDORED_FILES and say why) or it moved (update "
+                f"the path) -- a missing file must not read as a passing check."
+            )
+            continue
+        digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        if digest != expected["sha256"]:
+            failures.append(
+                f"{relative}: bytes differ from the vendored copy.\n"
+                f"    recorded: {expected['sha256']}\n"
+                f"    on disk:  {digest}\n"
+                f"    source:   {expected['source_repo']}:{expected['source_path']}\n"
+                f"    If the producer re-minted, re-copy the file and update the "
+                f"digest. If this repository edited a vendored file, that is the "
+                f"defect -- vendored bytes are not ours to change."
+            )
+    return failures
+
+
 def main() -> int:
     verbose = "--verbose" in sys.argv
     failures: list[str] = []
@@ -281,6 +350,7 @@ def main() -> int:
         )
         return 1
 
+    failures.extend(check_vendored_digests())
     failures.extend(run_self_test())
     if failures:
         for line in failures:
