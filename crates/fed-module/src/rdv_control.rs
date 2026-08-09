@@ -1478,6 +1478,19 @@ where
     W::Error: fmt::Display,
 {
     let (listen_port, lan_candidates, public_candidates) = local_candidate_advertisement(shared);
+    // The only local record that this node advertised anything. What we publish is
+    // built here and handed straight to the socket, so nothing durable holds it:
+    // `rdv_candidates` stores what PEERS sent us, and the rendezvous registry that
+    // receives this lives in the cloud. Without this line, "published three
+    // addresses" and "published none" are indistinguishable from this machine, and
+    // an empty advertisement is exactly the failure this path once had — a wildcard
+    // bind address passes no publication predicate, so both vectors came out empty
+    // while everything else looked healthy.
+    log::debug!(
+        "publishing candidate advertisement: port {listen_port}, {} lan, {} public",
+        lan_candidates.len(),
+        public_candidates.len()
+    );
     let update = ClientMessage::CandidateUpdate(CandidateUpdate {
         seq: state.next_seq()?,
         listen_port: DecimalString::new(listen_port.to_string()).map_err(ControlError::Message)?,
