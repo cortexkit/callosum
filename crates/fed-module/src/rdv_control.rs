@@ -1486,11 +1486,31 @@ where
     // an empty advertisement is exactly the failure this path once had — a wildcard
     // bind address passes no publication predicate, so both vectors came out empty
     // while everything else looked healthy.
+    // Counts stay SEPARATE rather than summed: a partial failure — one vector
+    // populated and the other empty — is only visible if the two are distinct, and
+    // a sum collapses exactly the case a future investigation would care about.
+    // The addresses themselves are logged at trace, because a count cannot
+    // distinguish three reachable addresses from three that are syntactically
+    // valid and unroutable, which is a live hazard here: a VM bridge interface
+    // passes every publication predicate and then silently times out on dial.
     log::debug!(
         "publishing candidate advertisement: port {listen_port}, {} lan, {} public",
         lan_candidates.len(),
         public_candidates.len()
     );
+    if log::log_enabled!(log::Level::Trace) {
+        log::trace!(
+            "candidate advertisement addresses: lan {:?}, public {:?}",
+            lan_candidates
+                .iter()
+                .map(|c| c.addr.as_str())
+                .collect::<Vec<_>>(),
+            public_candidates
+                .iter()
+                .map(|c| c.addr.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
     let update = ClientMessage::CandidateUpdate(CandidateUpdate {
         seq: state.next_seq()?,
         listen_port: DecimalString::new(listen_port.to_string()).map_err(ControlError::Message)?,
