@@ -8542,10 +8542,11 @@ impl PeerLink {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         if !PeerAdmission::catalog_session_current_locked(&state, session_generation) {
-            // Installing the degraded set while holding the same authority lock used
-            // by bind_session makes epoch refusal and provider-set publication one
-            // linearized decision. Drains and in-place updates are intentionally kept;
-            // the replacement session's catalog replay reconstructs the full set.
+            // The shared local-membership barrier and admission-state lock are
+            // acquired in the same order as `bind_session`, so epoch refusal and
+            // provider-set publication are one linearized decision. Drains and
+            // in-place updates are intentionally kept; the replacement session's
+            // catalog replay reconstructs the full set.
             providers.commit();
             drop(state);
             #[cfg(test)]
@@ -8576,9 +8577,11 @@ impl PeerLink {
             ));
         }
         let result = providers.providers_mut().commit_staged_reconcile(staged);
-        // The provider-set slot is published before releasing the admission lock.
-        // A concurrent bind_session therefore observes either the old epoch and its
-        // committed providers, or the new epoch and a refused stale commit.
+        // `_local_barrier` is the load-bearing exclusion against `bind_session`,
+        // which acquires the same barrier before the admission-state lock. Keep it
+        // through provider-set publication. Publishing before dropping `state` is
+        // defense in depth: if either path ever stops sharing the barrier, the state
+        // lock ordering must still prevent a new epoch from preceding this commit.
         providers.commit();
         drop(state);
         self.admission.changed.notify_waiters();
@@ -22774,6 +22777,20 @@ mod tests {
             .expect("provider commit did not reach its epoch linearization point")
             .unwrap();
 
+        let local_membership = Arc::clone(&harness.admission.local_membership);
+        let (barrier_acquired_tx, barrier_acquired_rx) = std::sync::mpsc::channel();
+        let barrier_thread = std::thread::spawn(move || {
+            let _barrier = local_membership.admission_barrier();
+            barrier_acquired_tx.send(()).unwrap();
+        });
+        assert!(
+            matches!(
+                barrier_acquired_rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "the commit pause must remain inside the shared local-membership barrier"
+        );
+
         let admission = Arc::clone(&harness.admission);
         let handle = harness.handle.clone();
         let negotiated = harness.negotiated.clone();
@@ -22791,9 +22808,13 @@ mod tests {
             "bind_session must block while the old epoch publishes its provider set"
         );
         commit_release_tx.send(()).unwrap();
-        tokio::task::spawn_blocking(move || bind_thread.join().unwrap())
-            .await
-            .unwrap();
+        tokio::task::spawn_blocking(move || {
+            barrier_thread.join().unwrap();
+            bind_thread.join().unwrap();
+        })
+        .await
+        .unwrap();
+        barrier_acquired_rx.recv().unwrap();
         assert!(bind_done_rx.recv().unwrap().is_some());
         link.wait_for_provider_reconcile_quiescence().await;
 
