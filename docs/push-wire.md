@@ -1,0 +1,244 @@
+# push-wire — the CortexKit notification delivery surface (v1 draft)
+
+**Status:** r1 — DRAFT, unimplemented. Companion to `rdv-wire.md`; runs on the
+same rendezvous worker and shares its identity material, authority model, and
+refusal shapes. Blocked on an APNs auth key that does not yet exist.
+
+**Companion documents.** The *payload* format is specified separately in
+`subconscious:docs/specs/push-sealed-payload.md`, and this document deliberately
+does not restate it. The two halves are owned by different parties because they
+are enforced by different parties: the payload is opaque here by construction,
+so nothing in it is checkable at this surface.
+
+---
+
+## 1. What this surface is for
+
+A device holding an unanswered question should learn about it without polling.
+That is the whole feature.
+
+**It matters more than it looks, because of who consumes it.** The iOS client is
+a deliberately lazy peer: it has no standing control connection, and on a home
+network it connects to its daemon directly and opens no cloud connection at all.
+So this endpoint is not an accelerant on an existing channel the way it would be
+for a resident daemon — **it is that device's only unsolicited channel from the
+cloud plane**. Anything the cloud ever needs to tell a phone has exactly one
+route, and this is it.
+
+That fact is load-bearing in the other direction too, and is recorded here so a
+future reader does not weaken it by accident: the laziness is safe *only* because
+revocation is enforced server-side and unconditionally, at every dial, from the
+serving daemon's own durable tombstone store. **A revoked device learning of its
+revocation is a courtesy, not a control.** If enforcement ever moved to trusting
+a peer's own view of its status, that client's design would silently become
+unsafe with nothing changing in its repository.
+
+## 2. Trust boundary
+
+Three parties, and each holds exactly one thing:
+
+| party | holds | cannot |
+| --- | --- | --- |
+| composing daemon | plaintext, recipient public key | — |
+| this surface | sealed bytes, route table | read the payload |
+| device | private key | — |
+
+**This surface enforces a byte cap and nothing else about payload content.** Not
+a schema, not a version, not a field list. That is a design choice rather than a
+gap: the payload is sealed to the device, so any check here would require the
+cloud to hold a key that would make the sealing pointless.
+
+The consequence must be stated wherever a rule about payload *contents* appears:
+**a content rule is enforceable only at composition and at consumption, never in
+the middle.** Two such rules exist (§6), and both are the daemon's and the
+device's to keep.
+
+## 3. Routes
+
+A route is `(account, device) → {platform, token}`.
+
+### 3.1 Registration
+
+Device-authenticated, using the same device bearer token as every other
+control-plane route (`rdv-wire.md` §2). Registration is **idempotent**: repeat
+registration of an identical `(device, token)` is a no-op success, never a
+duplicate rejection.
+
+**Registration MUST fire on enrollment completion, not only on app launch.** On a
+fresh install the launch-triggered registration runs *before* the device
+credential exists: it succeeds, it registers nothing, and it reports success —
+an operation that ran, cannot have had an effect, and says so nowhere. The
+resulting state is an enrolled, permitted device that receives nothing until the
+next launch.
+
+### 3.2 Route death
+
+**A route dies in the same transaction that tombstones the device.** Not
+afterwards, not by a sweep, not by a cross-service call.
+
+This is the reason the surface lives on the rendezvous worker rather than beside
+the account service: revocation here is already a single durable transaction —
+it consumes the mutation token, fans out the tombstone, marks the device removed,
+and deletes its queued messages. Route deletion is one more statement inside a
+transaction that already exists. Anywhere else it would be a cross-service call
+at revocation time, and a call can time out.
+
+### 3.3 Route restoration is asymmetric with route death
+
+Death is immediate and unilateral. **Restoration requires the device to
+re-register**, which it does on every launch and every foreground, and which no
+server-side action can trigger — only the device can obtain a platform token.
+
+So a restored grant does not restore delivery until the app next runs. The window
+is bounded by the app running, not by a launch, and is near zero in practice.
+
+**A prompt to re-register is deliberately NOT specified.** It could only reach a
+device that already has a connection, and such a device re-registers on its own.
+Adding it would make this surface's correctness depend on a message arriving,
+where today the property is unconditional: *the app re-registers whenever it
+runs*. An unconditional weak rule beats a conditional strong one here, because
+the conditional form invites a later reader to make the unconditional half
+depend on the conditional half.
+
+## 4. Submit
+
+Daemon-authenticated, rate-limited, size-capped. The payload is opaque.
+
+### 4.1 Size
+
+The normative cap is **2048 bytes of plaintext, measured before sealing**, and it
+is specified in the payload document rather than here.
+
+**This surface cannot enforce the normative cap.** It sees only sealed bytes, so
+its cap is necessarily a *derived* number — currently 2112 bytes, which is 2048
+plus the sealing overhead of the primitives in force.
+
+**Therefore this surface's cap MUST be a function of the payload version byte,
+not a frozen constant.** A derived constant ages: if the payload format changes
+its overhead, a frozen number is silently wrong in one direction (refusing valid
+messages) or the other (accepting messages the platform will drop). The version
+byte is the only input available here that can carry that change.
+
+Over-size is **rejected, never truncated**, naming the limit and the observed
+size. Truncation is not a degraded delivery: the authentication tag covers the
+whole ciphertext, so a truncated blob fails to open entirely and renders as the
+generic pre-decrypt placeholder — indistinguishable on a lock screen from a phone
+that has not been unlocked since boot.
+
+### 4.2 Ordering
+
+Submissions carry a monotonic per-question sequence, so a retraction cannot be
+overtaken by the notification it retracts.
+
+**The sequence MUST be read from durable state, not from a counter in memory.** A
+counter re-derived at start reintroduces the inversion under a different name and
+passes every test in which nothing restarts.
+
+### 4.3 Collapse key
+
+A submission carries a collapse key so a retraction can clear a notification
+already delivered to the device.
+
+**The key is per-*asking*, not per-*question*.** Deriving it from the question's
+identity is the obvious implementation and is wrong in both directions:
+
+- reused across askings, a stale retraction kills the notification for a
+  *re-asked* live question;
+- absent, a retraction cannot clear what is already on the screen. Withdrawal is
+  a common outcome rather than an edge case, so this is the ordinary path.
+
+Both failures are silent, and the second is nastier: every component behaves
+correctly, the retraction that does the killing is itself correct, and the result
+is a notification that never appears.
+
+### 4.4 Alerting is a required field
+
+Every submission states explicitly whether it alerts or wakes silently. **There
+is no default.**
+
+A retraction MUST be silent. Unstated, the natural implementation sends a
+withdrawal exactly like a notification, and every withdrawal becomes an
+interruption announcing that nothing needs the user. That is not a degraded
+feature; it is the feature inverted, and no component is misbehaving when it
+happens.
+
+The retract wake MUST be attempted on **every** retraction, not only when the
+sender believes the app is backgrounded — that is guessing device state from the
+wrong side of the network.
+
+### 4.5 What this surface promises
+
+**A delivery attempt, not a withdrawal.** Silent wakes are best-effort on iOS and
+may be dropped under low power, so a retraction cannot be guaranteed by push at
+all.
+
+The device's reconciliation on open is the guarantee; push is the fast path. This
+is stated because reading the retract endpoint as authoritative produces exactly
+the UI this feature exists to prevent — a notification for a question that is
+already dead.
+
+## 5. Gating
+
+**Route existence is the grant.** Registering a route requires the calling
+device's grant; revoking the grant deletes the route in the transaction that
+already runs (§3.2).
+
+A second permission check at submit time is deliberately *not* specified.
+Permission-to-call and permission-to-receive look identical today and diverge at
+exactly the moment that matters — a grant revoked while a route survives. One
+fact that cannot disagree with itself beats two facts that must be kept in sync.
+
+## 6. Content rules the sender and receiver must keep
+
+Both are unenforceable here (§2). They are recorded because the surface is where
+someone will look for them.
+
+### 6.1 Question-identifier-only
+
+**The payload may carry only values that are useless without a lookup the device
+performs itself.**
+
+Stated as a rule rather than a field list, because a rule answers "may I add this
+field?" and a list answers with silence.
+
+The reasoning inverts the usual intuition. Nothing stops an attacker crafting a
+notification; the defence is that tapping it loads the *real* question by
+identifier from the user's own machine, so a fabricated identifier dead-ends. But
+a *real* agent-session identifier resolves to a legitimate agent, and the
+fabricated question then renders under its name with every component behaving
+correctly. **A forged payload becomes more convincing the more true information
+it carries.**
+
+Excluded: session identifiers, agent names, project names, workspace paths.
+
+### 6.2 Version discriminant
+
+The payload carries its own format version, because this surface cannot carry one
+for it. If the format changes, submissions keep succeeding here and the failure
+surfaces on the device at decrypt time.
+
+## 7. Threat model for this surface
+
+| threat | mitigation | enforced by |
+| --- | --- | --- |
+| forged notification | question-identifier-only payload; tap resolves against the user's own machine | daemon + device (§6.1) |
+| payload read in transit or at rest in the cloud | sealed to the device; opaque here | payload spec |
+| revoked device keeps receiving | route dies in the tombstone transaction | this surface (§3.2) |
+| retraction overtaken by its own notification | durable monotonic sequence | this surface (§4.2) |
+| stale notification survives its question | per-asking collapse key + device reconcile on open | both (§4.3, §4.5) |
+| oversized payload silently truncated | reject, naming limit and observed size | this surface (§4.1) |
+
+## 8. Open items
+
+1. **The APNs auth key does not exist.** It will be a vault record in the account
+   service with a capability handle for the signer. Before work starts, its class
+   must be confirmed — a similar-looking Apple key already exists on the client
+   side and cannot serve this purpose. An announcement without that check starts
+   work that fails at the signing step, against the wrong gateway, looking
+   correct until it does not.
+2. **The derived size cap** (§4.1) needs its version-to-overhead mapping written
+   down once the payload format is frozen.
+3. **Android** is unspecified. Nothing here is iOS-specific by intent — the
+   plaintext cap is derived from observed question sizes rather than from any
+   platform's payload limit, precisely so this surface does not become an
+   Apple-shaped hole. Confirm rather than assume when a second platform lands.
