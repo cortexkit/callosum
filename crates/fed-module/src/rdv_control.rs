@@ -849,15 +849,21 @@ async fn run_control_session(
         x25519_proof_hex: proof.x25519_proof_hex,
     });
     send_client_message(&mut ws, &hello).await?;
-    send_candidate_update(&mut ws, &shared, &mut state).await?;
+    let advertised = send_candidate_update(&mut ws, &shared, &mut state).await?;
     // The generation backstop was installed before handshaking. Do not accept
     // freshness messages or report Connected until its durable half commits.
     commit_reconnect_resync(&runtime, reconnect_generation).await?;
     shared.health.set_rendezvous(RendezvousHealth::Connected);
+    // The count is what this node SENT, returned by send_candidate_update.
+    // `state.local_candidates` is NOT that: it is the service's mirror of us,
+    // assigned only from the registry row matching our own key, which arrives
+    // later in the message loop. Reading it here printed 0 unconditionally on
+    // every connect regardless of what was advertised — a mislabelled read that
+    // agreed with a real defect while being unable to observe it.
     log::info!(
         "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
         claims.account_id,
-        state.local_candidates.len()
+        advertised
     );
 
     let mut pending_relay = PendingRelayGrants::new();
@@ -871,7 +877,11 @@ async fn run_control_session(
         tokio::select! {
             _ = candidate_refresh.tick() => {
                 pending_relay.prune_expired();
-                send_candidate_update(&mut ws, &shared, &mut state).await?;
+                // Deliberately not logged per refresh: this fires on an interval
+                // for the life of the session, and the connect-time line already
+                // reports the count. A change here would show up as a differing
+                // count at the next reconnect.
+                let _advertised = send_candidate_update(&mut ws, &shared, &mut state).await?;
             }
             _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() || state.server_cursor.legacy => {
                 pending_relay.prune_expired();
@@ -1333,6 +1343,20 @@ where
             runtime
                 .apply_live_candidates(pubkey, offer.candidates.clone())
                 .await;
+            // The candidates below come from `state.local_candidates`, which is
+            // populated ONLY by our own row in the registry snapshot (see the
+            // assignment in `apply_registry_row`). It is empty until that row
+            // arrives, so an accept sent before it would advertise nothing and
+            // the peer would have no address to dial.
+            //
+            // That cannot happen today, for three reasons: the sequence cursor
+            // refuses to process any frame before the snapshot, the rendezvous
+            // service places the snapshot in the session's first sequence slot,
+            // and the snapshot carries every live device including this one.
+            // NONE OF THE THREE WAS BUILT FOR THIS PATH — they exist for sequence
+            // integrity, replay correctness, and registry completeness — and the
+            // last two are service behaviour rather than anything this crate
+            // controls. The correctness here is a by-product.
             let accept = ClientMessage::ConnectAccept(ConnectAccept {
                 seq: state.next_seq()?,
                 offer_nonce: offer.offer_nonce,
@@ -1435,6 +1459,11 @@ where
     let pubkey = PublicKey::from_hex(&row.x25519_pubkey_hex)
         .map_err(|e| ControlError::Protocol(format!("registry row has invalid public key: {e}")))?;
     if pubkey == shared.keypair.public() {
+        // Load-bearing beyond bookkeeping: this is the ONLY writer of
+        // `local_candidates`, and a ConnectAccept advertises that field to the
+        // peer. If the registry snapshot ever stopped carrying this device's own
+        // row, the field would stay empty for the whole session and every accept
+        // would offer the peer no address to dial — with nothing here failing.
         state.local_candidates = row.candidates;
         return Ok(());
     }
@@ -1468,11 +1497,14 @@ where
     Ok(())
 }
 
+/// Sends this node's candidate advertisement and returns HOW MANY candidates it
+/// carried, so callers can report what was actually sent rather than reading a
+/// field that holds something else.
 async fn send_candidate_update<W>(
     ws: &mut W,
     shared: &Arc<Shared>,
     state: &mut SessionState,
-) -> Result<(), ControlError>
+) -> Result<usize, ControlError>
 where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
@@ -1517,7 +1549,12 @@ where
         lan_candidates,
         public_candidates,
     });
-    send_client_message(ws, &update).await
+    let ClientMessage::CandidateUpdate(ref sent) = update else {
+        unreachable!("candidate update was just constructed")
+    };
+    let advertised = sent.lan_candidates.len() + sent.public_candidates.len();
+    send_client_message(ws, &update).await?;
+    Ok(advertised)
 }
 
 const MAX_LAN_CANDIDATES: usize = 4;
