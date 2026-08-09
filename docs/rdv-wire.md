@@ -171,11 +171,26 @@ x25519_proof = HMAC-SHA256(
     msg = context_hash )
 ```
 
-Contexts per surface (all fields required, all strings):
+Contexts per surface (all strings; all fields required unless marked optional):
 
 - `enroll` — `{domain:"rdv-v1/enroll", account_id, challenge_id, nonce,
   server_eph_x25519_pubkey, x25519_pubkey_hex, ed25519_pubkey_hex,
-  device_name, platform}`
+  device_name, platform}`, plus `push_seal_pubkey_hex` **when and only when the
+  device supplied one on the challenge**.
+  Canonicalization is over PRESENT keys sorted by UTF-8 byte order and the key
+  names are inside the hashed bytes, so the optional member needs no position
+  and a name mismatch fails at the first enrollment rather than at first use.
+  Two rules that are not derivable from the field list:
+  1. **The server builds this context from the STORED CHALLENGE, never from the
+     completion request.** A client that sends the field to a server not yet
+     storing it therefore produces a different context and is refused, which is
+     what makes accept-before-bind structural rather than procedural.
+  2. **The client MUST bind the value IT SENT, never a value echoed back by the
+     server** — and the challenge response deliberately does not echo it. If the
+     client bound an echo, a server that substituted a key would have both sides
+     binding the substituted value: the proof verifies, and the binding
+     authenticates the server's copy rather than the device's own, which is the
+     substitution this context exists to prevent.
 - `hello` — `{domain:"rdv-v1/hello", account_id, token_id,
   token_version, challenge_id, nonce, server_eph_x25519_pubkey,
   x25519_pubkey_hex}`
