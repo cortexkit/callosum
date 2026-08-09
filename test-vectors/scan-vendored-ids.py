@@ -144,6 +144,12 @@ VENDORED_FILES = {
         "source_repo": "cortexkit-account",
         "source_path": "workers/account/test/fixtures/link-token-sample.json",
     },
+    "workers/rendezvous/test/fixtures/two-key-overlap-samples.json": {
+        "sha256": "5c5d919962fa4c2621e4da7933f9f080142f10998cf987ca26121fced14fa32c",
+        "source_repo": "cortexkit-account",
+        "source_path": "workers/account/test/fixtures/two-key-overlap-samples.json",
+        "source_commit": "d846a733e49b33bb11fcd4a5a9cd21ca441b5d8f",
+    },
 }
 
 TOKEN_SHAPE = re.compile(
