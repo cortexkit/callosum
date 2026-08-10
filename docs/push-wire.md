@@ -109,8 +109,21 @@ indistinguishable at every layer from several unrelated causes.
 currently holds, and a mismatch MUST be refused loudly rather than repaired
 silently.**
 
-Two reasons this belongs at registration specifically, and neither is
-convenience:
+**The FIRST verification is better placed at ENROLLMENT, and better performed
+by possession than by comparison.** At enrollment both halves exist at the same
+moment: the device holds its keypair and the server is writing its copy. A
+device that seals a probe payload to its own key and opens it again proves it
+HOLDS the secret, where comparing stored hex proves only that two renderings of
+a value agree — a wrong-but-well-formed key passes the comparison and fails the
+round trip. Possession is the stronger check and it needs no read path at all.
+
+That demotes the stored-key read from a prerequisite to a convenience: it is
+needed for PERIODIC re-verification, not for the initial one. Which is worth
+stating because the read path is the expensive part and the initial check is the
+one that matters for a device that never diverges.
+
+Registration-time comparison remains required for the DIVERGENCE case, and two
+reasons it belongs there specifically, neither of them convenience:
 1. **Registration is the only frequent path.** The self-healing operation is the
    only one that runs often enough to detect the non-self-healing one. Any check
    placed on the enrollment path runs once, at the moment both copies are
