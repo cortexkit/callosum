@@ -1,8 +1,22 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r1 — DRAFT, unimplemented. Companion to `rdv-wire.md`; runs on the
-same rendezvous worker and shares its identity material, authority model, and
-refusal shapes. Blocked on an APNs auth key that does not yet exist.
+**Status:** r1 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
+requirement here is stated in the present tense because that is how a
+specification reads, and NONE of it is running: there is no route table, no
+registration handler, no submit endpoint. The one part of this feature that
+exists is the enrollment-time storage of the device's sealing key, which is
+live on the rendezvous worker and is described in `rdv-wire.md` rather than
+here.
+
+This is stated first, and in these words, because a mechanism described in
+enough detail to reason about is indistinguishable in a summary from one that
+exists — detail reads as existence. A reader who lands mid-document has no
+other signal: the requirements are written exactly as they will be written once
+they ship.
+
+Companion to `rdv-wire.md`; runs on the same rendezvous worker and shares its
+identity material, authority model, and refusal shapes. Blocked on an APNs auth
+key that does not yet exist.
 
 **Companion documents.** The *payload* format is specified separately in
 `subconscious:docs/specs/push-sealed-payload.md`, and this document deliberately
