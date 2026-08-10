@@ -71,6 +71,50 @@ an operation that ran, cannot have had an effect, and says so nowhere. The
 resulting state is an enrolled, permitted device that receives nothing until the
 next launch.
 
+### 3.1a Registration carries a sealing-key fingerprint, and the comparison happens here
+
+The cloud holds two values for a device, and they have OPPOSITE refresh
+characteristics:
+
+| value | written | refreshed |
+| --- | --- | --- |
+| platform push token | route registration | every launch and every foreground, unconditionally |
+| sealing public key | enrollment ceremony | **never** |
+
+So a stale token self-heals on the next launch, and **a stale sealing key never
+does.** The device can regenerate its keypair without re-enrolling — a keychain
+wipe, a reinstall, any path that resets device storage while the enrollment
+record survives — after which the stored key is wrong permanently.
+
+Sealing to a key the device no longer holds produces a notification that ARRIVES
+AND NEVER OPENS. Nothing errors: the submission succeeds, the platform accepts
+it, the device displays its pre-decrypt placeholder, and the failure is
+indistinguishable at every layer from several unrelated causes.
+
+**Therefore registration MUST carry a fingerprint of the sealing key the device
+currently holds, and a mismatch MUST be refused loudly rather than repaired
+silently.**
+
+Two reasons this belongs at registration specifically, and neither is
+convenience:
+1. **Registration is the only frequent path.** The self-healing operation is the
+   only one that runs often enough to detect the non-self-healing one. Any check
+   placed on the enrollment path runs once, at the moment both copies are
+   trivially in agreement.
+2. **At send time there is nothing to compare against.** The device is not in the
+   conversation, so the only available detector is a failed decrypt on the user's
+   phone — an observation that cannot be attributed to a cause.
+
+The natural build order gets this wrong, which is why it is stated rather than
+left to implementation: registration reads as plumbing and submission reads as
+the feature, so the comparison arrives last — by which time the divergence has
+had the whole deployment to happen in.
+
+**These are two tables with two writers and two lifecycles, not one registry.**
+The sealing key rides the enrollment ceremony's device record; the push token
+rides the route table. Referring to them collectively as "the registry" hides
+exactly the property that makes them capable of disagreeing.
+
 ### 3.2 Route death
 
 **A route dies in the same transaction that tombstones the device.** Not
