@@ -119,6 +119,18 @@ convenience:
    conversation, so the only available detector is a failed decrypt on the user's
    phone — an observation that cannot be attributed to a cause.
 
+**A prerequisite, learned the first time it was needed: the stored key must be
+READABLE before any of this is buildable.** On the first live device the
+comparison above was requested by two parties and could not be performed — there
+is no production route that returns a device row's sealing key, and the only
+reader anywhere is a test helper. The debug surface is compiled out of the
+production bundle by design, verified as a 404 against the live origin.
+
+So a registration-time fingerprint check is unbuildable and untestable until a
+read path exists, and the natural build order puts that read last, because
+nothing needs it until something has already gone wrong. The absence of an
+instrument is invisible until someone tries to use it.
+
 The natural build order gets this wrong, which is why it is stated rather than
 left to implementation: registration reads as plumbing and submission reads as
 the feature, so the comparison arrives last — by which time the divergence has
