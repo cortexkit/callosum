@@ -430,6 +430,30 @@ There is no two-valid-token window (design [#10]).
     state but is outside the server_seq domain (its server_seq field,
     if present, MUST be ignored for cursor purposes; only a control-WS
     barrier snapshot seeds the cursor).
+
+    **A consumer MUST NOT require that field's PRESENCE either.** The
+    server emits `"server_seq": "0"` here today, and that zero is a
+    placeholder rather than a baseline — it is not a sequence number,
+    it does not name a position, and nothing may be derived from it.
+    Two independent implementations of this reply have each built a
+    guard around it: one reading it as a cursor seed, one asserting it
+    is present and numeric as a "documented shape" check. Both encode
+    the EMISSION rather than this document.
+
+    Consequently the field is being retired, and the order is fixed by
+    which side refuses first: **every consumer must first accept its
+    ABSENCE, that build must reach every device, and only then may the
+    server stop emitting it.** A server that drops it while a consumer
+    still requires it turns every enrollment into a hard failure. Until
+    a consumer confirms it tolerates absence, the server MUST keep
+    emitting `"0"` — the retirement is blocked on the consumers, not on
+    the emitter.
+
+    **The general rule this instance is an example of:** a field a
+    specification says MUST be ignored is a field consumers will build
+    on anyway, because a signed payload carrying a plausible value is
+    indistinguishable from one carrying a meaningful one. Prefer not
+    emitting it to documenting that it means nothing.
   - GAP: on `server_seq > expected_next`, verify the signature FIRST;
     if valid, do not act on the frame or any subsequent non-snapshot,
     close, reconnect, and reconcile the fresh session's barrier
