@@ -942,6 +942,7 @@ mod tests {
     fn catalog_entry_maps_management_only_modules_without_concurrency() {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "quota".to_string(),
+            module_version: None,
             roles: vec![management_role()],
             control_ops: vec![],
         })
@@ -965,6 +966,7 @@ mod tests {
     fn catalog_entry_merges_tool_and_management_roles() {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "quota".to_string(),
+            module_version: None,
             roles: vec![tool_role(), management_role()],
             control_ops: vec![],
         })
@@ -980,6 +982,7 @@ mod tests {
     fn catalog_entry_drops_non_federated_role_only_modules() {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "pipeline".to_string(),
+            module_version: None,
             roles: vec![ProviderRole::PipelineStage {
                 stage: PipelineStageKind::Transform,
                 applies_to: PipelineAppliesTo {
