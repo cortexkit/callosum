@@ -406,7 +406,7 @@ impl Drop for QuotaRig {
 async fn start_quota_rig() -> QuotaRig {
     let subc_core = build_subc_binary("ck-subc");
     let quota_module = build_quota_binary();
-    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_fed-module"));
+    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
     let synthetic_server = SyntheticServer::start().await;
 
     let keys_dir = unique_temp_dir("fed-quota-e2e-keys");

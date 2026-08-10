@@ -14,7 +14,7 @@ modules it will expose. Build from the pinned commits:
 # in subconscious/
 cargo build --release --bin subc-core            # both machines
 # in callosum/
-cargo build --release -p fed-module --bin fed-module   # both machines
+cargo build --release -p fed-module --bin ck-callosum   # both machines
 
 # One binary, two roles by argv: subc supervises it with `--subc` (serve mode);
 # any other invocation is the operator CLI. Install it to the fleet bin dir

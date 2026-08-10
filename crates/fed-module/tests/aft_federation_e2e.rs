@@ -207,7 +207,7 @@ impl Drop for AftRig {
 async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
     let subc_core = build_subc_binary("ck-subc");
     let aft = build_aft_binary();
-    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_fed-module"));
+    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
 
     let keys_dir = unique_temp_dir("fed-aft-e2e-keys");
     std::fs::create_dir_all(&keys_dir).unwrap();

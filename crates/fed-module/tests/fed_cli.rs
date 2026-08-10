@@ -20,9 +20,9 @@ use fed_module::store::FedStore;
 
 // The operator CLI is now the same binary subc supervises: `ck-callosum <cmd>` with
 // no `--subc` runs in CLI mode. The Cargo bin name stays `fed-module`, so the
-// harness locates it via CARGO_BIN_EXE_fed-module.
+// harness locates it via CARGO_BIN_EXE_ck-callosum.
 fn fed_cli() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_fed-module"))
+    PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"))
 }
 
 struct TempDir {

@@ -11,11 +11,15 @@ path = "src/lib.rs"
 
 # One binary for both roles: subc supervises it with `--subc` (serve mode);
 # any other invocation is the operator CLI (`ck-callosum <cmd>`, or `ck callosum <cmd>`
-# via the umbrella dispatch). Installed to the fleet bin dir as `ck-callosum`; the
-# Cargo bin name stays `fed-module` because CARGO_BIN_EXE_fed-module is
-# load-bearing in the e2e/WAN test harnesses.
+# via the umbrella dispatch). The Cargo bin name matches the deployed name, so
+# `target/release/ck-callosum` is the artefact that gets copied to the fleet bin
+# dir — a build output whose name differs from the installed one invites a deploy
+# that copies the wrong file, and invites a probe that reads the wrong artefact.
+# The PACKAGE and directory stay `fed-module`: renaming those moves every
+# `fed_module::` path and the workspace member list, which is churn on a crate
+# whose exactly-once machinery has no test coverage for its own build identity.
 [[bin]]
-name = "fed-module"
+name = "ck-callosum"
 path = "src/main.rs"
 
 [features]

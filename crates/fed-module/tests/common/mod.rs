@@ -102,7 +102,7 @@ pub(crate) async fn start_daemon(subc_core: &Path, label: &str, subc_jsonc: Valu
 
 /// Run `ck-callosum keygen` and return (public_key_hex, fingerprint).
 pub(crate) fn fed_init(key_path: &Path) -> (String, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fed-module"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ck-callosum"))
         .args(["keygen"])
         .arg(key_path)
         .output()
