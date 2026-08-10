@@ -122,6 +122,17 @@ needed for PERIODIC re-verification, not for the initial one. Which is worth
 stating because the read path is the expensive part and the initial check is the
 one that matters for a device that never diverges.
 
+**The enrollment check also fails closed in a way a submit-time check cannot,
+and this is the stronger argument for its placement.** At enrollment both halves
+are present in one exchange, so a mismatch is unambiguous AND the device is
+still in the conversation to be told about it. At submit, a mismatch is
+discovered by a service the device is not talking to, and the only available
+action is to not send — which reaches the user as a notification that silently
+never arrives, indistinguishable from every other silent failure on that path.
+
+So the two placements do not merely differ in convenience: one can REPORT and
+the other can only DECLINE.
+
 Registration-time comparison remains required for the DIVERGENCE case, and two
 reasons it belongs there specifically, neither of them convenience:
 1. **Registration is the only frequent path.** The self-healing operation is the
