@@ -1037,6 +1037,21 @@ Everything else from a device is `bad_request`/`4008`.
 
 ## 10. fed-wire r5 companion changes (land with fed-module slice F1)
 
+**`connection_attempt_id` is OPTIONAL AND LOAD-BEARING, which is the opposite
+of the cursor-inert placeholder in §5.5 and must not be confused with it.**
+Audited at source: it is minted only on the outbound TCP dial path and left
+absent on inbound and relay-redemption paths, so absence is the NORMAL case for
+a peer that did not dial. `choose_session_winner` reads it as the primary
+tiebreak and falls through to pubkey order when either side lacks it, and no
+consumer treats absence as an error.
+
+So the two optional fields need opposite treatment: this one MUST keep being
+emitted where it is minted (dropping it silently degrades arbitration to pubkey
+order, which is correct but coarser), and MUST NOT be required, because the
+majority of sessions legitimately carry no value. **Optional-and-meaningless
+and optional-and-load-bearing look identical in a schema; only the consumer
+tells them apart.**
+
 1. `hello` gains optional `connection_attempt_id` (16B hex, minted per
    dial attempt). **Precedence order for session arbitration (Oracle
    13), replacing any wall-clock or "newer" notion:** (1) rekey
