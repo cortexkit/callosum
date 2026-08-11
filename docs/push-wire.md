@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r3 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
+**Status:** r4 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
 requirement here is stated in the present tense because that is how a
 specification reads, and NONE of it is running: there is no route table, no
 registration handler, no submit endpoint. The one part of this feature that
@@ -306,9 +306,57 @@ is closed and each entry names what the caller may do about it:
 | unknown version byte | `unknown_version`, naming the observed value | none — this surface has no measured cap for it |
 | caller not authorised for this device | `not_permitted` | none |
 | delivery disabled pending re-enrollment | `key_mismatch` | the device must re-enroll (§3.1a) |
-| the platform rejected the token as invalid | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
+| the platform reports the token inactive for this topic, AND the route has not been re-registered since | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
+| the platform rejects the token WITHOUT proving it dead | `token_rejected`, NOT retryable and NOT deleting | none automatic — see below |
 | the platform failed transiently or was unreachable | `upstream_unavailable`, retryable | retry with backoff; the route is NOT deleted |
 | this surface failed internally | `internal`, retryable, leaking nothing | retry |
+
+#### The platform's rejections are THREE classes, not two, and the third is the dangerous one
+
+An earlier revision of this table had only permanent-delete and transient-retry.
+That is wrong, and wrong in the direction that unsubscribes healthy devices.
+Checked against the vendor's own documentation rather than inferred:
+
+1. **DELETE.** Only `410 Unregistered`, and only subject to the timestamp rule
+   below. The documented meaning is "inactive for the specified topic" — not
+   that the device is gone.
+2. **RETRY.** `429` with a delay, and `5xx` after roughly fifteen minutes with
+   backoff. The route is untouched.
+3. **NEITHER — and this class had no row.** `400 BadDeviceToken` and
+   `400 DeviceTokenNotForTopic` are explicitly not-retryable, and the vendor
+   does NOT say they prove the token is dead. `BadDeviceToken` is what a
+   perfectly healthy token returns **when it is sent to the wrong environment**,
+   and it is also what a malformed or stale token returns — the response cannot
+   distinguish them.
+
+**Classifying class 3 as DELETE produces a self-sustaining outage that reads as
+churn:** on an environment mismatch every route is deleted, each device
+re-registers with the identical token, the next submission fails identically,
+and the routes are deleted again. Nothing errors, the loop looks like devices
+flapping, and the actual cause is one configuration value. This is the
+environment hazard from §8.1 arriving through a different door.
+
+So class 3 is refused, recorded, and **left alone**. Deletion requires positive
+evidence of death; "not retryable" is not that evidence.
+
+#### The 410 timestamp rule, which is a race this design would otherwise lose
+
+A `410` carries a timestamp: when the platform confirmed the token was no longer
+valid. **The route MUST NOT be deleted if it was re-registered after that
+moment.** The device may have obtained a fresh token and registered it while the
+submission was in flight; deleting on a stale `410` throws away a route that is
+currently correct, and the device will not re-register again until it next runs.
+
+**This imposes a schema requirement**: the route table MUST carry the wall-clock
+time of its last registration, and the comparison happens in the same
+transaction as the delete. Equality, clock skew, and a missing timestamp are
+undocumented by the vendor and MUST be treated as "do not delete" — the
+conservative direction here costs one undeliverable notification, and the other
+direction costs a silent unsubscribe.
+
+**Route identity therefore includes the environment**, because a token is only
+meaningful against the environment that issued it. A route keyed on the token
+alone cannot represent the case that produces `BadDeviceToken`.
 
 **There is deliberately no `route_dead`.** An earlier revision had one, and it
 contradicted §3.2: death is immediate and unilateral, so a dead route is DELETED
@@ -521,6 +569,13 @@ surfaces on the device at decrypt time.
      in any log this project owns to distinguish it from a quiet week. The
      environment was confirmed by exercising both gateways and reading which
      one refuses by name — it is operator testimony until someone does that.
+
+     **This hazard has a SECOND exit that §4.1a closes**: an environment
+     mismatch also makes healthy tokens return `BadDeviceToken`, so a surface
+     that treats that as proof of death deletes every route, watches each device
+     re-register the same token, and deletes them again. The first exit is
+     silence; the second looks like device churn. Same single wrong value,
+     two unrelated-looking symptoms, neither naming the cause.
 2. ~~**The derived size cap** (§4.1) needs its version-to-overhead mapping written
    down once the payload format is frozen.~~ **RESOLVED** — the format is frozen
    and the mapping is measured, not derived on paper. See §4.1.
