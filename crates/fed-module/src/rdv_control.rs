@@ -95,6 +95,13 @@ struct RequestedConnect {
     seq: u64,
 }
 
+/// The service expires a candidate 24h after it was observed, so a registry row
+/// whose device has not been seen for longer than that is guaranteed to carry no
+/// candidates whatever the device is doing. Past this age an empty candidate list
+/// reports absence rather than reachability, which is the only local signal that
+/// separates a departed device from a quiet one.
+const REGISTRY_ROW_STALE_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+
 struct SessionState {
     seq: u64,
     local_candidates: Vec<Candidate>,
@@ -1530,12 +1537,48 @@ where
         .find(|peer| peer.public_key == pubkey)
         .map(|peer| peer.name.as_str())
         .unwrap_or("unconfigured");
-    log::info!(
-        "rendezvous discovered peer {peer_name} ({}…, fp {}…) with {} candidate(s)",
-        &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
-        &pubkey.fingerprint()[..8],
-        row.candidates.len()
-    );
+    // A registry row with no candidates has two very different causes, and the
+    // row alone does not separate them: a peer that is merely quiet, or a peer
+    // that LEFT THIS ACCOUNT and whose row is a permanent phantom. Device
+    // identity is a keypair while the registry is partitioned by account, so a
+    // device can enroll elsewhere and its row here survives forever — nothing
+    // prunes it, because "left" is not an event this account can observe.
+    //
+    // `last_seen_ms` separates the two without any cross-account view. The
+    // service expires candidates after CANDIDATE_TTL_MS (24h), so a row whose
+    // device has not been seen for longer than that is GUARANTEED candidate-less
+    // whatever the device is doing: it carries no information about
+    // reachability, only about absence. Below that age, empty means quiet.
+    //
+    // Worth the words because the ambiguity cost a two-day outage: a phantom row
+    // reads as a live sibling that publishes nothing, which is exactly what a
+    // healthy phone looks like, so the stale row was unfalsifiable and four
+    // hypotheses died against it before anyone doubted the premise.
+    let last_seen = row.last_seen_ms.as_str().parse::<u64>().ok();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let stale_hours = last_seen
+        .filter(|seen| now_ms.saturating_sub(*seen) > REGISTRY_ROW_STALE_AFTER_MS)
+        .map(|seen| now_ms.saturating_sub(seen) / (60 * 60 * 1000));
+    match stale_hours {
+        Some(hours) if row.candidates.is_empty() => log::warn!(
+            "rendezvous peer {peer_name} ({}…, fp {}…) has no candidates and has not been \
+             seen for {hours}h; past the {}h candidate lifetime this row cannot become \
+             dialable on its own, so the device may have enrolled into another account \
+             — which this account cannot observe",
+            &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
+            &pubkey.fingerprint()[..8],
+            REGISTRY_ROW_STALE_AFTER_MS / (60 * 60 * 1000),
+        ),
+        _ => log::info!(
+            "rendezvous discovered peer {peer_name} ({}…, fp {}…) with {} candidate(s)",
+            &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
+            &pubkey.fingerprint()[..8],
+            row.candidates.len()
+        ),
+    }
     match persistence {
         RegistryRowPersistence::PerRow => {
             if let Err(error) = runtime
