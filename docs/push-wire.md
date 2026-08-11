@@ -204,8 +204,22 @@ The normative cap is **2048 bytes of plaintext, measured before sealing**, and i
 is specified in the payload document rather than here.
 
 **This surface cannot enforce the normative cap.** It sees only sealed bytes, so
-its cap is necessarily a *derived* number — currently 2112 bytes, which is 2048
-plus the sealing overhead of the primitives in force.
+its cap is necessarily a *derived* number.
+
+**Version `0x01`: the derived cap is 2097 bytes.** Overhead is **49 bytes**,
+MEASURED against the shipped sealer at three plaintext sizes (1 → 50, 100 → 149,
+2048 → 2097) rather than computed from the primitives on paper. It is constant
+across sizes because the mode is unauthenticated-sender HPKE with a fixed-length
+encapsulated key: 1 version byte + 32 encapsulated key + 16 AEAD tag = 49, with
+the version byte carried as associated data rather than as additional ciphertext.
+
+An earlier revision of this section said 2112 and 64 bytes of overhead. That was
+an estimate written before the format froze, and it was wrong in the permissive
+direction — it would have accepted 15 bytes of plaintext past the normative cap,
+which is exactly the direction that produces a message the platform drops rather
+than one this surface refuses. **The number is only correct because it was
+measured; recompute it the same way at every version bump rather than deriving
+it from a primitive table.**
 
 **Therefore this surface's cap MUST be a function of the payload version byte,
 not a frozen constant.** A derived constant ages: if the payload format changes
@@ -351,8 +365,9 @@ surfaces on the device at decrypt time.
    side and cannot serve this purpose. An announcement without that check starts
    work that fails at the signing step, against the wrong gateway, looking
    correct until it does not.
-2. **The derived size cap** (§4.1) needs its version-to-overhead mapping written
-   down once the payload format is frozen.
+2. ~~**The derived size cap** (§4.1) needs its version-to-overhead mapping written
+   down once the payload format is frozen.~~ **RESOLVED** — the format is frozen
+   and the mapping is measured, not derived on paper. See §4.1.
 3. **Android** is unspecified. Nothing here is iOS-specific by intent — the
    plaintext cap is derived from observed question sizes rather than from any
    platform's payload limit, precisely so this surface does not become an
