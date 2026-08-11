@@ -1,6 +1,10 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r7 — PARTLY BUILT, NOT DEPLOYED. Every requirement here is stated in
+**Status:** r8 — PARTLY BUILT, NOT DEPLOYED. **Two prerequisites block §4
+(submit) and both are stated where they are contradicted: §3.2's route deletion
+is not in the revocation transaction, and §3.1a's exit re-enables a route before
+anything re-proves it.** Building submit before either is fixed ships a surface
+that notifies revoked devices, with this document's own reasoning as cover. Every requirement here is stated in
 the present tense because that is how a specification reads, so the build state
 is given per section rather than inferred:
 
@@ -186,6 +190,25 @@ repair for it is worse than the problem: refusing the call is the obvious readin
 of "refuse loudly", and the obvious fix for THAT is to save the token anyway —
 which quietly restores the undeliverable path.
 
+**The exit as built re-enables the route BEFORE anything proves the repair, and
+that is a defect in the shipped code.** Re-enrollment writes a new sealing key
+and clears `delivery_disabled` in the same transaction — but the route row still
+carries the FINGERPRINT and TOKEN stored by the registration that failed. So the
+moment the flag clears, submit will treat that row as deliverable, seal to the
+new key, and send to a route whose recorded fingerprint nothing has re-checked.
+The window closes on the device's next registration, which is soon — but "soon"
+is not "before the route is usable", and the fence exists precisely because a
+sealing key and a route can disagree.
+
+**The correct exit clears the fence and the STALE EVIDENCE together:** clearing
+`delivery_disabled` must also clear the recorded fingerprint, so the route cannot
+be deliverable again until a registration supplies a matching one. An exit that
+re-enables without re-proving is the fence's own bypass.
+
+Until that lands, the shipped exit is safe only because §4 does not exist — there
+is no submit path to exploit the window. **It must be fixed before §4, alongside
+§3.2's route deletion.**
+
 **The FIRST verification is better placed at ENROLLMENT, and better performed
 by possession than by comparison.** At enrollment both halves exist at the same
 moment: the device holds its keypair and the server is writing its copy. A
@@ -338,6 +361,22 @@ and deletes its queued messages. Route deletion is one more statement inside a
 transaction that already exists. Anywhere else it would be a cross-service call
 at revocation time, and a call can time out.
 
+> **NOT BUILT, AND §5 DEPENDS ON IT.** `revokeDevice` does not touch
+> `push_routes` today — no `DELETE FROM push_routes` exists anywhere in the
+> worker. The registration half shipped without its counterpart, so a revoked
+> device's route currently SURVIVES revocation.
+>
+> **Therefore §4 (submit) MUST NOT be implemented until this statement is inside
+> the revocation transaction.** §5 argues that route existence IS the
+> receive-side grant and needs no second permission check at submit; that
+> argument is sound only if revocation destroys the route. Building submit first
+> would ship a surface that notifies revoked devices and looks correct, with the
+> specification's own reasoning as cover.
+>
+> This ordering constraint is recorded here rather than only in a build plan
+> because the two halves read as independent features and are not: registration
+> is safe alone, submit is not.
+
 ### 3.3 Route restoration is asymmetric with route death
 
 Death is immediate and unilateral. **Restoration requires the device to
@@ -416,7 +455,24 @@ is closed and each entry names what the caller may do about it:
 | the platform reports the token inactive for this topic, AND the route has not been re-registered since | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
 | the platform rejects the token WITHOUT proving it dead | `token_rejected`, NOT retryable and NOT deleting | none automatic — see below |
 | the platform failed transiently or was unreachable | `upstream_unavailable`, retryable | retry with backoff; the route is NOT deleted |
+| the route exists but delivery is disabled | `key_mismatch` | the device must re-enroll (§3.1a) |
+| any other platform rejection, including auth and provider-token failures, payload-too-large, and unrecognised statuses | `upstream_rejected`, naming the observed status, NOT retryable and NOT deleting | operator investigation |
+| the platform call timed out or the outcome is unknown | `upstream_indeterminate`, retryable | retry; the submission may or may not have been delivered |
 | this surface failed internally | `internal`, retryable, leaking nothing | retry |
+
+**The catch-all row is the load-bearing one and it is deliberately the DEFAULT.**
+An earlier revision called this table closed. It is not closeable: the platform's
+refusal set is the vendor's to change, and any response this surface has not
+enumerated must land somewhere. **The only safe default is refuse-without-
+deleting** — deletion requires positive evidence of death, and an unrecognised
+status is not evidence of anything. A table that silently treats unknowns as
+deletable unsubscribes healthy devices the first time the vendor adds a status
+code.
+
+**`upstream_indeterminate` is not a variant of failure.** A timed-out submission
+may have been delivered. Reporting it as failure invites a retry that duplicates
+a notification; reporting it as success claims a delivery nobody observed. It is
+its own outcome and callers must treat a retry as possibly-duplicate.
 
 #### The platform's rejections are THREE classes, not two, and the third is the dangerous one
 
@@ -456,10 +512,39 @@ currently correct, and the device will not re-register again until it next runs.
 
 **This imposes a schema requirement**: the route table MUST carry the wall-clock
 time of its last registration, and the comparison happens in the same
-transaction as the delete. Equality, clock skew, and a missing timestamp are
-undocumented by the vendor and MUST be treated as "do not delete" — the
-conservative direction here costs one undeliverable notification, and the other
-direction costs a silent unsubscribe.
+transaction as the delete. Equality, an unparsable timestamp, and a missing
+timestamp MUST be treated as "do not delete".
+
+**The timestamp is NOT sufficient on its own, and a timestamp-only rule loses the
+race it was written to win.** Two clocks are involved — the platform's and ours —
+and nothing bounds their relationship, so "detect clock skew and decline" is not
+implementable as an instruction. Worse, a delayed death notice for an OLD token
+can carry a timestamp later than the registration that REPLACED it, and a
+timestamp-only predicate then deletes the replacement.
+
+**So the delete predicate MUST compare route IDENTITY, not only time.** The
+submission carries the exact route it used; the delete applies only if the stored
+row is still that same route — same environment AND same platform token — with
+the timestamp comparison as a second condition rather than the only one. Identity
+is a local, single-clock fact; time is a cross-clock guess. **Where a local
+comparison and a cross-clock comparison can answer the same question, the local
+one is the predicate and the clock is at most a tiebreak.**
+
+With identity in the predicate, the conservative direction genuinely costs one
+undeliverable notification, and the other direction still costs a silent
+unsubscribe.
+
+**A do-not-delete outcome MUST still return a named refusal** rather than
+success. The submission did not deliver, and reporting it as delivered is the
+silent-success shape this document exists to prevent.
+
+**Known residual, stated rather than closed:** a route whose token is genuinely
+dead can persist when the device re-registers the SAME token (an idempotent
+re-registration does not advance the timestamp, by §3.1's rule) or when
+re-enrollment clears the disabled flag without a registration. Nothing then
+reclaims it until a route-changing registration arrives. That is a leak of one
+stale row per departed device, not a delivery defect — submissions against it
+refuse — and closing it needs a reclamation path that does not exist yet.
 
 **Route identity therefore includes the environment**, because a token is only
 meaningful against the environment that issued it. A route keyed on the token
