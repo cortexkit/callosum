@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r1 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
+**Status:** r2 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
 requirement here is stated in the present tense because that is how a
 specification reads, and NONE of it is running: there is no route table, no
 registration handler, no submit endpoint. The one part of this feature that
@@ -58,9 +58,28 @@ Three parties, and each holds exactly one thing:
 | device | private key | — |
 
 **This surface enforces a byte cap and nothing else about payload content.** Not
-a schema, not a version, not a field list. That is a design choice rather than a
-gap: the payload is sealed to the device, so any check here would require the
-cloud to hold a key that would make the sealing pointless.
+a schema, not a field list, not any interpretation of the sealed bytes. That is
+a design choice rather than a gap: the payload is sealed to the device, so any
+check here would require the cloud to hold a key that would make the sealing
+pointless.
+
+**The one exception, stated here so §4.1 does not contradict this section:** the
+leading VERSION BYTE is read, and only to select which byte cap applies. It is
+not parsed, not validated against a schema, and nothing else is derived from it.
+
+That exception needs a guard, because the byte is chosen by the SENDER and this
+surface cannot verify it — the version is authenticated as associated data
+INSIDE the seal, which means the DEVICE detects a lie and this surface cannot.
+So a sender that declares a version with larger overhead buys itself more
+accepted bytes. **Therefore an unknown version byte MUST be refused, naming the
+observed value.** Reject-unknown is what bounds the lie to versions this surface
+has a measured cap for; without it, the version-derived cap is a hole rather
+than a refinement.
+
+The residual is accepted and small: a sender may still declare a KNOWN version
+other than its true one, buying at most the difference between two known caps.
+That is bounded by the table, and closing it entirely would require parsing the
+payload, which is the thing this section exists to forbid.
 
 The consequence must be stated wherever a rule about payload *contents* appears:
 **a content rule is enforceable only at composition and at consumption, never in
@@ -108,6 +127,29 @@ indistinguishable at every layer from several unrelated causes.
 **Therefore registration MUST carry a fingerprint of the sealing key the device
 currently holds, and a mismatch MUST be refused loudly rather than repaired
 silently.**
+
+**Three things must exist before that MUST is implementable, and shipping the
+refusal without them converts a silent failure into a permanent one:**
+
+1. **A server-side read of the stored sealing key.** There is no production route
+   that returns it today, verified as a 404 against the live origin. The read
+   need not be a public route — the registration handler reads the column
+   directly — but it must exist before the comparison can be written at all.
+2. **A distinct, client-actionable refusal** (`key_mismatch`, §4.1a) that names
+   re-enrollment as the repair. Without it the device sees a generic failure and
+   retries forever, and a refusal that cannot be acted on is indistinguishable
+   from an outage.
+3. **Confirmation that refusing registration does not also kill push-token
+   refresh.** The token self-heals ONLY by riding this same call. If one
+   registration carries both values and the whole call is refused, the
+   self-healing property dies with it — the failure stops being "loud" and
+   becomes **loud once, then silent forever**. Either the token update commits
+   before the fingerprint check, or the refusal must state that token refresh is
+   deliberately sacrificed and why.
+
+The third is the one that would have been missed: refusing the call is the
+obvious reading of "refuse loudly", and it silently removes the only mechanism
+that repairs the OTHER value.
 
 **The FIRST verification is better placed at ENROLLMENT, and better performed
 by possession than by comparison.** At enrollment both halves exist at the same
@@ -186,6 +228,12 @@ server-side action can trigger — only the device can obtain a platform token.
 So a restored grant does not restore delivery until the app next runs. The window
 is bounded by the app running, not by a launch, and is near zero in practice.
 
+**"Every launch and every foreground" must be read to include the platform's own
+token-refresh callback**, which fires without either. Reading the trigger list
+narrowly leaves a device whose token rotated in place — it has a live app, a
+valid grant, and a route pointing at a token the platform has retired, and
+nothing in the launch/foreground wording says to re-register.
+
 **A prompt to re-register is deliberately NOT specified.** It could only reach a
 device that already has a connection, and such a device re-registers on its own.
 Adding it would make this surface's correctness depend on a message arriving,
@@ -232,6 +280,35 @@ size. Truncation is not a degraded delivery: the authentication tag covers the
 whole ciphertext, so a truncated blob fails to open entirely and renders as the
 generic pre-decrypt placeholder — indistinguishable on a lock screen from a phone
 that has not been unlocked since boot.
+
+### 4.1a Submit MUST distinguish its refusals, and MUST NOT report success for
+work it knows cannot happen
+
+Every condition this surface can OBSERVE is a distinct, named refusal. The list
+is closed and each entry names what the caller may do about it:
+
+| condition | refusal | caller's repair |
+| --- | --- | --- |
+| no route for the device | `no_route` | none at this surface — the device must re-register (§3.3) |
+| route exists but is dead | `route_dead` | same; the route is deleted, not retried |
+| sealed bytes over the derived cap | `too_large`, naming the cap and the observed size | compose a smaller payload |
+| unknown version byte | `unknown_version`, naming the observed value | none — this surface has no measured cap for it |
+| caller not authorised for this device | `not_permitted` | none |
+| sealing-key fingerprint mismatch on record | `key_mismatch` | the device must re-enroll (§3.1a) |
+
+**A submission that returns success when no route exists is the defect this
+section exists to prevent**, and it is the worst shape available here: the
+caller believes a notification is in flight, the device receives nothing, and
+nothing anywhere records a failure. It also MASKS BROKEN REVOCATION — if route
+deletion ever stopped working, a success-shaped no-route submit is exactly what
+would hide it.
+
+**The boundary is what this surface can KNOW.** Delivery is best-effort past this
+point: the platform may drop a silent wake, the device may fail to decrypt, the
+user may never look. Those are non-promises and belong in §4.5 — they must NOT be
+laundered into an API success that means "accepted" when the caller will read it
+as "delivered". **A surface that cannot distinguish its own refusals from the
+platform's drops has no observable behaviour at all.**
 
 ### 4.2 Ordering
 
@@ -316,6 +393,28 @@ A second permission check at submit time is deliberately *not* specified.
 Permission-to-call and permission-to-receive look identical today and diverge at
 exactly the moment that matters — a grant revoked while a route survives. One
 fact that cannot disagree with itself beats two facts that must be kept in sync.
+
+**That argument holds ONLY under conditions this section must state, because it
+is a claim about a transaction rather than about a policy.** If any of these
+fail, the design has not eliminated the synchronisation bug — it has renamed it:
+
+1. **Route deletion and grant revocation are ONE durable commit.** Not a delete
+   plus a best-effort call, not a delete plus a sweep, not a background reaper.
+   A reaper reintroduces exactly the window this rule claims to close, and it
+   does so invisibly because the reaper's own logs look healthy.
+2. **Nothing else writes the route table.** A second writer can recreate a route
+   after revocation, at which point route existence is no longer evidence of
+   anything.
+3. **Registration stays grant-gated.** Route existence is only equivalent to a
+   grant if a route cannot be created without one.
+
+**What this rule does NOT cover, stated because the wording invites the wrong
+reading:** it removes the RECEIVE-side check only. It does not authorise an
+unauthenticated or wrongly-scoped SENDER. A caller must still be authorised for
+the account and device it is submitting for (`not_permitted`, §4.1a) — "route
+existence is the grant" is about the recipient's permission to receive, never
+about the sender's permission to send. Reading it as both would let any
+authenticated daemon notify any device with a route.
 
 ## 6. Content rules the sender and receiver must keep
 
