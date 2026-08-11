@@ -831,6 +831,94 @@ fn fed_cli_verify_code_detects_swapped_keys() {
 }
 
 #[test]
+fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
+    let temp = TempDir::new("roster");
+    let local_key = temp.path.join("local.key");
+    let profile_path = temp.path.join("profile.json");
+    let store_path = temp.path.join("store.db");
+    let (_local_pub, _) = keygen(&local_key);
+    let (configured_peer_hex, _) = keygen(&temp.path.join("configured-peer.key"));
+    let (retired_peer_hex, _) = keygen(&temp.path.join("retired-peer.key"));
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "configured",
+        "--pubkey",
+        &configured_peer_hex,
+    ]);
+    initialize_store(&store_path);
+    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    let configured_peer = PublicKey::from_hex(&configured_peer_hex).unwrap();
+    let retired_peer = PublicKey::from_hex(&retired_peer_hex).unwrap();
+    let configured = store
+        .roster_commit(configured_peer, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    let retired = store
+        .roster_commit(retired_peer, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+
+    let list = run_with_store_and_profile(&["roster", "list"], &store_path, &profile_path);
+    assert!(list.status.success());
+    let list_stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(list_stdout.contains(&format!(
+        "peer_pubkey_hex={retired_peer_hex} provenance=local_verified roster_version={} profile_peer=no",
+        retired.roster_version
+    )));
+    assert!(list_stdout.contains(&format!(
+        "peer_pubkey_hex={configured_peer_hex} provenance=local_verified roster_version={} profile_peer=yes",
+        configured.roster_version
+    )));
+
+    let configured_version = configured.roster_version.to_string();
+    let still_configured = run_with_store_and_profile(
+        &[
+            "roster",
+            "retire",
+            "--pubkey",
+            &configured_peer_hex,
+            "--expect-version",
+            &configured_version,
+        ],
+        &store_path,
+        &profile_path,
+    );
+    assert_eq!(still_configured.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&still_configured.stderr).contains("still configured"));
+
+    let retired_version = retired.roster_version.to_string();
+    let retired_result = run_with_store_and_profile(
+        &[
+            "roster",
+            "retire",
+            "--pubkey",
+            &retired_peer_hex,
+            "--expect-version",
+            &retired_version,
+        ],
+        &store_path,
+        &profile_path,
+    );
+    assert!(retired_result.status.success());
+    assert!(String::from_utf8_lossy(&retired_result.stdout)
+        .contains(&format!("retired {retired_peer_hex}")));
+
+    let after = run_with_store_and_profile(&["roster", "list"], &store_path, &profile_path);
+    assert!(after.status.success());
+    let after_stdout = String::from_utf8_lossy(&after.stdout);
+    assert!(!after_stdout.contains(&retired_peer_hex));
+    assert!(after_stdout.contains(&configured_peer_hex));
+
+    let unavailable = run_with_store(&["roster", "list"], &store_path);
+    assert!(unavailable.status.success());
+    assert!(String::from_utf8_lossy(&unavailable.stdout)
+        .contains("profile_peer=unavailable (FED_PROFILE is not set)"));
+}
+
+#[test]
 fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
     let temp = TempDir::new("reenrollment-pair");
     let local_key = temp.path.join("local.key");
@@ -1044,6 +1132,20 @@ fn run(args: &[&str]) -> std::process::Output {
 fn run_with_store(args: &[&str], store_path: &Path) -> std::process::Output {
     Command::new(fed_cli())
         .env("FED_STORE_PATH", store_path)
+        .env_remove("FED_PROFILE")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn run_with_store_and_profile(
+    args: &[&str],
+    store_path: &Path,
+    profile_path: &Path,
+) -> std::process::Output {
+    Command::new(fed_cli())
+        .env("FED_STORE_PATH", store_path)
+        .env("FED_PROFILE", profile_path)
         .args(args)
         .output()
         .unwrap()

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -19,10 +20,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
+use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
     rdv_cli_begin_pairing_ceremony, rdv_cli_confirm_pairing_ceremony,
     rdv_cli_delete_pairing_window, rdv_cli_join_notices, rdv_cli_request_join_acks,
-    roster_cli_effective_verified, roster_cli_reenrolled_pending, RdvPairingConfirmationOutcome,
+    rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_effective_verified,
+    roster_cli_reenrolled_pending, RdvPairingConfirmationOutcome, RosterRetirementOutcome,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -30,6 +33,7 @@ const EXIT_UNVERIFIED: u8 = 2;
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:7841";
 const DEFAULT_HARNESS: &str = "fed";
 const FED_STORE_PATH_ENV: &str = "FED_STORE_PATH";
+const FED_PROFILE_ENV: &str = "FED_PROFILE";
 
 pub fn run_from_env() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -45,7 +49,7 @@ pub fn run_from_env() -> ExitCode {
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     let Some(command) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|enroll|login|devices|pair> ...",
+            "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|enroll|login|devices|pair|roster> ...",
         ));
     };
     match string_arg(command, "command")?.as_str() {
@@ -59,8 +63,9 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "login" => cmd_login(&args[1..]),
         "devices" => cmd_devices(&args[1..]),
         "pair" => cmd_pair(&args[1..]),
+        "roster" => cmd_roster(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, verify-code, enroll, login, devices, or pair)"
+            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, verify-code, enroll, login, devices, pair, or roster)"
         ))),
     }
 }
@@ -665,6 +670,163 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
         println!("previously removed device re-enrolling — re-pair required: {fingerprint}");
     }
     Ok(())
+}
+
+fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
+    let Some(subcommand) = args.first() else {
+        return Err(CliError::usage(
+            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>]",
+        ));
+    };
+    match string_arg(subcommand, "roster subcommand")?.as_str() {
+        "list" => cmd_roster_list(&args[1..]),
+        "retire" => cmd_roster_retire(&args[1..]),
+        other => Err(CliError::usage(format!(
+            "unknown roster subcommand '{other}' (expected list or retire)"
+        ))),
+    }
+}
+
+fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum roster list [--store <store-path>]";
+    let mut store_path = None;
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "roster list flag")?.as_str() {
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' ({usage})"
+                )))
+            }
+        }
+    }
+    let store_path = resolve_store_path(store_path).ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("roster list requires --store <store-path> or {FED_STORE_PATH_ENV}"),
+        )
+    })?;
+    let configured_peers = configured_profile_peers()?;
+    for (peer, entry) in rdv_cli_roster_list(&store_path)
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("roster list failed: {error}")))?
+    {
+        let profile_peer = match &configured_peers {
+            Some(peers) if peers.contains(&peer) => "yes".to_string(),
+            Some(_) => "no".to_string(),
+            None => format!("unavailable ({FED_PROFILE_ENV} is not set)"),
+        };
+        println!(
+            "peer_pubkey_hex={} provenance={} roster_version={} profile_peer={profile_peer}",
+            peer.to_hex(),
+            roster_provenance_name(entry.provenance),
+            entry.roster_version,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>]";
+    let mut pubkey = None;
+    let mut expect_version = None;
+    let mut store_path = None;
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "roster retire flag")?.as_str() {
+            "--pubkey" => pubkey = Some(parse_string_flag(args, &mut i, "--pubkey")?),
+            "--expect-version" => {
+                expect_version = Some(parse_string_flag(args, &mut i, "--expect-version")?)
+            }
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' ({usage})"
+                )))
+            }
+        }
+    }
+    let peer = PublicKey::from_hex(&require_flag(pubkey, "--pubkey")?).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("peer public key must be a real X25519 public key: {error}"),
+        )
+    })?;
+    let expected_roster_version = require_flag(expect_version, "--expect-version")?
+        .parse::<u64>()
+        .map_err(|_| CliError::usage("--expect-version must be a decimal roster version"))?;
+    let store_path = resolve_store_path(store_path).ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("roster retire requires --store <store-path> or {FED_STORE_PATH_ENV}"),
+        )
+    })?;
+    let configured_peers = configured_profile_peers()?.ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "roster retire requires {FED_PROFILE_ENV} so it can refuse a key that is still configured"
+            ),
+        )
+    })?;
+    match rdv_cli_retire_roster_entry(
+        &store_path,
+        &peer.to_hex(),
+        expected_roster_version,
+        configured_peers.contains(&peer),
+    )
+    .map_err(|error| CliError::new(EXIT_FAILURE, format!("roster retire failed: {error}")))?
+    {
+        RosterRetirementOutcome::Retired => {
+            println!("retired {}", peer.to_hex());
+            Ok(())
+        }
+        RosterRetirementOutcome::NoSuchRow => Err(CliError::new(
+            EXIT_FAILURE,
+            format!("no roster row exists for {}; run roster list first", peer.to_hex()),
+        )),
+        RosterRetirementOutcome::VersionMismatch { expected, actual } => Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "roster version mismatch for {}: expected {expected}, current {actual}; run roster list and retry",
+                peer.to_hex()
+            ),
+        )),
+        RosterRetirementOutcome::StillConfigured => Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "refusing to retire {} because it is still configured in {FED_PROFILE_ENV}; remove it from the profile before retiring its trust grant",
+                peer.to_hex()
+            ),
+        )),
+    }
+}
+
+fn configured_profile_peers() -> Result<Option<BTreeSet<PublicKey>>, CliError> {
+    let Some(profile_path) = std::env::var_os(FED_PROFILE_ENV) else {
+        return Ok(None);
+    };
+    let loaded = load_profile(Path::new(&profile_path))?;
+    Ok(Some(
+        loaded
+            .profile
+            .peers
+            .into_iter()
+            .map(|peer| peer.public_key)
+            .collect(),
+    ))
+}
+
+fn roster_provenance_name(provenance: Provenance) -> &'static str {
+    match provenance {
+        Provenance::Local(LocalTrust::Pending) => "local_pending",
+        Provenance::Local(LocalTrust::Verified) => "local_verified",
+        Provenance::Local(LocalTrust::Revoked) => "local_revoked",
+        Provenance::OrgGrant(OrgMembership::Member) => "org_member",
+        Provenance::OrgGrant(OrgMembership::Suspended) => "org_suspended",
+        Provenance::OrgGrant(OrgMembership::Dissolved) => "org_dissolved",
+        Provenance::OrgGrant(OrgMembership::Tombstoned) => "org_tombstoned",
+    }
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {

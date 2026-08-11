@@ -792,6 +792,32 @@ No restart is required. The roster poller re-reads durable rows every
 peer starts admitting within about 15 seconds. Other peers are untouched, which
 is the reason to do this rather than wipe and re-migrate.
 
+### Retire the old key after re-keying
+
+After step 1, the old key is no longer in the profile. Once the new key has
+paired successfully, list the durable roster with the profile path available to
+the CLI:
+
+```
+FED_PROFILE=<profile> ck callosum roster list --store <store.db>
+```
+
+Copy the old key's full `peer_pubkey_hex` and its `roster_version` from that
+output. The `profile_peer` column must say `no` for the key being retired. Then
+retire that exact row with the version you just inspected:
+
+```
+FED_PROFILE=<profile> ck callosum roster retire \
+    --pubkey <old-peer_pubkey_hex> --expect-version <roster_version> \
+    --store <store.db>
+```
+
+The pinned version makes a stale listing refuse if a concurrent pairing changed
+the row. Run `roster list` again and retry only after confirming the replacement
+row is still the retired key and is not configured. Retirement removes the roster
+row and its supersession watermark together, but intentionally leaves any
+rendezvous tombstone in place because a permanent ban is not a trust grant.
+
 ### Do not hand-write the roster row
 
 A re-key is structurally a first contact: no roster row for the new key, no
@@ -817,9 +843,9 @@ know it skipped the window check.
 - `ck callosum devices --store` lists re-enrolled-pending peers (the T1
   re-pair-required set), not all local peers. A locally-verified peer is
   deliberately absent.
-- The stale roster row for the old key can be left in place. It is keyed by a
-  public key that will never connect again, so it is inert, and it records the
-  lineage.
+- The stale roster row for the old key can be left in place temporarily. Use
+  `ck callosum roster retire` after the key is absent from the profile when the
+  standing local trust grant should be removed.
 - The verify code is derived from both keys, so it changes when the peer re-keys.
   A cached code from the previous identity will not match.
 

@@ -1383,6 +1383,16 @@ pub fn rdv_cli_upsert_pairing_window(
 }
 
 /// Delete one peer's pairing window from the separate CLI process.
+/// List roster rows from a separate CLI process without taking the daemon's
+/// single-writer lease. The daemon applies migrations before operators use this
+/// command, so this deliberately reads the durable schema as it stands.
+pub fn rdv_cli_roster_list(path: &Path) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    roster_entries_conn(&conn)
+        .map_err(|error| StoreError::Backend(format!("read roster list: {error}")))
+}
+
 pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Result<(), StoreError> {
     let conn = rusqlite::Connection::open(path)
         .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
@@ -1428,6 +1438,20 @@ pub enum RdvPairingConfirmationOutcome {
     Stale,
     /// Either the pairing window or its associated ceremony was absent.
     Missing,
+}
+
+/// Result of retiring a local roster entry after verifying that its roster
+/// version still matches the version supplied by the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RosterRetirementOutcome {
+    /// The roster row and any matching supersession watermark were removed.
+    Retired,
+    /// No roster row exists for the supplied public key.
+    NoSuchRow,
+    /// The listing version no longer names the current roster row.
+    VersionMismatch { expected: u64, actual: u64 },
+    /// The key remains in the configured profile peers list.
+    StillConfigured,
 }
 
 /// Pin the authoritative enrollment and roster version when a pairing window
@@ -1667,6 +1691,74 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     transaction
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit pairing confirmation: {error}")))?;
+    Ok(outcome)
+}
+
+/// Retire one local roster row only when the operator pins its listed version.
+///
+/// The profile is outside SQLite, so the CLI resolves `peer_is_configured` from
+/// one profile snapshot before this transaction begins. The version comparison
+/// is inside the immediate transaction: a concurrent re-pair changes the row's
+/// version and makes a stale retirement refuse rather than deleting fresh trust.
+pub fn rdv_cli_retire_roster_entry(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    expected_roster_version: u64,
+    peer_is_configured: bool,
+) -> Result<RosterRetirementOutcome, StoreError> {
+    let expected_roster_version = decimal_sql_value(expected_roster_version, "roster_version")?;
+    let mut conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(format!("begin roster retirement: {error}")))?;
+    let current_version: Option<i64> = transaction
+        .query_row(
+            "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| StoreError::Backend(format!("read roster retirement row: {error}")))?;
+    let outcome = match current_version {
+        None => RosterRetirementOutcome::NoSuchRow,
+        Some(current_version) => {
+            let actual = nonnegative_i64(current_version, "roster_version").map_err(|error| {
+                StoreError::Backend(format!("read roster retirement row: {error}"))
+            })?;
+            let expected = u64::try_from(expected_roster_version).map_err(|_| {
+                StoreError::Backend("roster_version exceeds unsigned integer range".into())
+            })?;
+            if actual != expected {
+                RosterRetirementOutcome::VersionMismatch { actual, expected }
+            } else if peer_is_configured {
+                RosterRetirementOutcome::StillConfigured
+            } else {
+                transaction
+                    .execute(
+                        "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
+                        rusqlite::params![peer_pubkey_hex],
+                    )
+                    .map_err(|error| {
+                        StoreError::Backend(format!("delete retired roster row: {error}"))
+                    })?;
+                // A supersession watermark for a key with no roster row is an
+                // orphan that no later pairing or roster operation will clean up.
+                transaction
+                    .execute(
+                        "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+                        rusqlite::params![peer_pubkey_hex],
+                    )
+                    .map_err(|error| {
+                        StoreError::Backend(format!("delete retired supersession row: {error}"))
+                    })?;
+                RosterRetirementOutcome::Retired
+            }
+        }
+    };
+    transaction
+        .commit()
+        .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
     Ok(outcome)
 }
 
@@ -2810,61 +2902,12 @@ impl FedStore {
     }
 
     /// Load every durable roster row in a stable order for the startup replay
-    /// barrier.  The full entry is returned so runtime publication cannot lose
+    /// barrier. The full entry is returned so runtime publication cannot lose
     /// provenance or version information.
     pub fn roster_entries(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
         #[cfg(test)]
         self.roster_entries_reads.fetch_add(1, Ordering::SeqCst);
-        self.store.with_conn(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT peer_pubkey_hex, provenance, roster_version, device_epoch,
-                        org, account, membership_epoch, grant_ref,
-                        session_assertion_anchor_ms, reenrollment_enrollment_id,
-                        resync_required
-                 FROM roster ORDER BY peer_pubkey_hex ASC",
-            )?;
-            let rows = statement
-                .query_map([], |row| {
-                    let peer_hex: String = row.get(0)?;
-                    let provenance: String = row.get(1)?;
-                    let roster_version = nonnegative_i64(row.get(2)?, "roster_version")?;
-                    let device_epoch = nonnegative_i64(row.get(3)?, "device_epoch")?;
-                    let membership_epoch = row
-                        .get::<_, Option<i64>>(6)?
-                        .map(|value| nonnegative_i64(value, "membership_epoch"))
-                        .transpose()?;
-                    let session_assertion_anchor_ms = row
-                        .get::<_, Option<i64>>(8)?
-                        .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
-                        .transpose()?;
-                    let entry = decode_roster_entry(
-                        &provenance,
-                        roster_version,
-                        device_epoch,
-                        row.get(4)?,
-                        row.get(5)?,
-                        membership_epoch,
-                        row.get(7)?,
-                        session_assertion_anchor_ms,
-                        row.get(9)?,
-                        row.get::<_, i64>(10)? != 0,
-                    )
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                    Ok((peer_hex, entry))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
-                .map(|(peer_hex, entry)| {
-                    PublicKey::from_hex(&peer_hex)
-                        .map(|peer| (peer, entry))
-                        .map_err(|error| {
-                            rusqlite::Error::ToSqlConversionFailure(Box::new(StoreError::Backend(
-                                format!("roster peer key {peer_hex}: {error}"),
-                            )))
-                        })
-                })
-                .collect()
-        })
+        self.store.with_conn(roster_entries_conn)
     }
 
     /// Load one peer's current roster projection.
@@ -7941,6 +7984,59 @@ fn authority_fault_after_regression_write(_store: &FedStore) -> rusqlite::Result
         ));
     }
     Ok(())
+}
+
+fn roster_entries_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<(PublicKey, RosterEntry)>> {
+    let mut statement = conn.prepare(
+        "SELECT peer_pubkey_hex, provenance, roster_version, device_epoch,
+                org, account, membership_epoch, grant_ref,
+                session_assertion_anchor_ms, reenrollment_enrollment_id,
+                resync_required
+         FROM roster ORDER BY peer_pubkey_hex ASC",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            let peer_hex: String = row.get(0)?;
+            let provenance: String = row.get(1)?;
+            let roster_version = nonnegative_i64(row.get(2)?, "roster_version")?;
+            let device_epoch = nonnegative_i64(row.get(3)?, "device_epoch")?;
+            let membership_epoch = row
+                .get::<_, Option<i64>>(6)?
+                .map(|value| nonnegative_i64(value, "membership_epoch"))
+                .transpose()?;
+            let session_assertion_anchor_ms = row
+                .get::<_, Option<i64>>(8)?
+                .map(|value| nonnegative_i64(value, "session_assertion_anchor_ms"))
+                .transpose()?;
+            let entry = decode_roster_entry(
+                &provenance,
+                roster_version,
+                device_epoch,
+                row.get(4)?,
+                row.get(5)?,
+                membership_epoch,
+                row.get(7)?,
+                session_assertion_anchor_ms,
+                row.get(9)?,
+                row.get::<_, i64>(10)? != 0,
+            )
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            Ok((peer_hex, entry))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(peer_hex, entry)| {
+            PublicKey::from_hex(&peer_hex)
+                .map(|peer| (peer, entry))
+                .map_err(|error| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(StoreError::Backend(format!(
+                        "roster peer key {peer_hex}: {error}"
+                    ))))
+                })
+        })
+        .collect()
 }
 
 fn roster_entry_conn(
@@ -13518,6 +13614,135 @@ mod tests {
             current.reenrollment_enrollment_id.as_deref(),
             Some("enrollment-b")
         );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn roster_retirement_removes_roster_and_supersession_and_supports_list_cycle() {
+        let dir = temp_dir("roster-retirement-cycle");
+        let path = dir.join("store.db");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        store
+            .rdv_record_supersession(peer, 7, "enrollment-a", 11)
+            .unwrap();
+        drop(store);
+        rdv_cli_begin_pairing_ceremony(
+            &path,
+            &peer.to_hex(),
+            now_unix_ms().checked_add(60_000).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony(&path, &peer.to_hex()).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let granted = store.roster_get(peer).unwrap().unwrap();
+
+        let listed = rdv_cli_roster_list(&path).unwrap();
+        assert_eq!(listed, vec![(peer, granted.clone())]);
+        assert_eq!(
+            rdv_cli_retire_roster_entry(&path, &peer.to_hex(), granted.roster_version, false)
+                .unwrap(),
+            RosterRetirementOutcome::Retired
+        );
+        assert!(rdv_cli_roster_list(&path).unwrap().is_empty());
+        assert!(store.roster_get(peer).unwrap().is_none());
+        assert!(store.rdv_supersession_for(peer).unwrap().is_none());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn roster_retirement_version_mismatch_preserves_row() {
+        let dir = temp_dir("roster-retirement-version");
+        let path = dir.join("store.db");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let original = store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+
+        assert_eq!(
+            rdv_cli_retire_roster_entry(&path, &peer.to_hex(), original.roster_version + 1, false)
+                .unwrap(),
+            RosterRetirementOutcome::VersionMismatch {
+                expected: original.roster_version + 1,
+                actual: original.roster_version,
+            }
+        );
+        assert_eq!(store.roster_get(peer).unwrap(), Some(original));
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn roster_retirement_still_configured_preserves_row() {
+        let dir = temp_dir("roster-retirement-configured");
+        let path = dir.join("store.db");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let original = store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        store
+            .rdv_record_supersession(peer, 3, "enrollment-a", 5)
+            .unwrap();
+
+        assert_eq!(
+            rdv_cli_retire_roster_entry(&path, &peer.to_hex(), original.roster_version, true)
+                .unwrap(),
+            RosterRetirementOutcome::StillConfigured
+        );
+        assert_eq!(store.roster_get(peer).unwrap(), Some(original));
+        assert!(store.rdv_supersession_for(peer).unwrap().is_some());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn roster_retirement_reports_no_such_row() {
+        let dir = temp_dir("roster-retirement-missing");
+        let path = dir.join("store.db");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+
+        assert_eq!(
+            rdv_cli_retire_roster_entry(&path, &peer.to_hex(), 1, false).unwrap(),
+            RosterRetirementOutcome::NoSuchRow
+        );
+        assert!(store.roster_get(peer).unwrap().is_none());
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn roster_retirement_preserves_tombstone() {
+        let dir = temp_dir("roster-retirement-tombstone");
+        let path = dir.join("store.db");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let original = store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        let tombstone = supersession_tombstone(peer, 5, None, "enrollment-a");
+        store.rdv_append_tombstone(&tombstone).unwrap();
+
+        assert_eq!(
+            rdv_cli_retire_roster_entry(&path, &peer.to_hex(), original.roster_version, false)
+                .unwrap(),
+            RosterRetirementOutcome::Retired
+        );
+        assert!(store.roster_get(peer).unwrap().is_none());
+        assert_eq!(store.rdv_tombstone_for(peer).unwrap(), Some(tombstone));
+        assert!(store.rdv_is_tombstoned(peer).unwrap());
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();
