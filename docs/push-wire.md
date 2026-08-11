@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r5 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
+**Status:** r6 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
 requirement here is stated in the present tense because that is how a
 specification reads, and NONE of it is running: there is no route table, no
 registration handler, no submit endpoint. The one part of this feature that
@@ -94,8 +94,22 @@ A route is `(account, device) → {platform, token}`.
 
 Device-authenticated, using the same device bearer token as every other
 control-plane route (`rdv-wire.md` §2). Registration is **idempotent**: repeat
-registration of an identical `(device, token)` is a no-op success, never a
-duplicate rejection.
+registration of an identical `(device, environment, token)` is a no-op success,
+never a duplicate rejection.
+
+**Idempotent means the row does not change — INCLUDING its timestamp.** That is
+not a free choice, because §4.1a's rule reads `registered_at_ms` to decide
+whether a death notice is stale. If an unchanged re-registration advanced the
+timestamp, a device that merely re-launched would look newer than every death
+notice and its route could never be reclaimed.
+
+The converse constrains the UPDATE path: a registration that genuinely changes
+the row MUST advance the timestamp **strictly**, even when the wall clock has
+not moved or has gone backwards. A same-millisecond rotation that left the value
+equal would be indistinguishable from no registration at all, which is the case
+§4.1a explicitly treats as do-not-delete — safe in that direction, but it would
+also mean the route can never be reclaimed after a genuine death. Take
+`max(now, stored + 1)`.
 
 **Registration MUST fire on enrollment completion, not only on app launch.** On a
 fresh install the launch-triggered registration runs *before* the device
@@ -255,6 +269,20 @@ alone would make each registration silently overwrite the other.
 **`delivery_disabled` is set, never cleared, by this surface.** It clears only
 when enrollment writes a new sealing key, which is the repair §3.1a names. A
 surface that could clear its own fence would let a retry loop clear it.
+
+**That clearing is a REQUIRED obligation on the enrollment path, and until it
+exists the fence is a one-way door.** A device that trips the mismatch is
+disabled permanently: it re-enrolls, writes a fresh sealing key, registers a
+matching fingerprint — and the flag set by the earlier mismatch is still there,
+so submit keeps refusing `key_mismatch` forever with no path back.
+
+The ordering is deliberate and must stay this way: **the fence is safe to ship
+before its clearing, and the clearing is NOT safe to ship before the fence.** A
+fence with no exit costs one device its notifications until the exit lands and
+is visible the moment anyone tries the documented repair; an exit with no fence
+is a clearing path for a condition nothing can set, which is untestable and
+reads as complete. Ship in this order, and treat the clearing as owed rather
+than optional.
 
 **The token is NOT part of the primary key.** Re-registration with a fresh token
 is an UPDATE of an existing row, so `registered_at_ms` advances and the 410 rule
