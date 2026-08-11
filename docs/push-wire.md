@@ -1,12 +1,22 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r7 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
-requirement here is stated in the present tense because that is how a
-specification reads, and NONE of it is running: there is no route table, no
-registration handler, no submit endpoint. The one part of this feature that
-exists is the enrollment-time storage of the device's sealing key, which is
-live on the rendezvous worker and is described in `rdv-wire.md` rather than
-here.
+**Status:** r7 — PARTLY BUILT, NOT DEPLOYED. Every requirement here is stated in
+the present tense because that is how a specification reads, so the build state
+is given per section rather than inferred:
+
+| section | state |
+| --- | --- |
+| §3.1 registration, §3.1a fingerprint refusal, §3.1b route table | **MERGED** on master, **NOT DEPLOYED** — verified absent from production (404) |
+| §3.1a's exit: re-enrollment clears `delivery_disabled` | **MERGED** on master, **NOT DEPLOYED** |
+| §3.2 route death, §3.3 restoration | not built |
+| §4 submit, in every part | not built — no endpoint, no platform call, no response classification |
+| §5 gating, §6 content rules, §7 threat model | not built |
+| enrollment-time storage of the sealing key | **LIVE in production**, described in `rdv-wire.md` rather than here |
+
+**Merged is not deployed and neither is running.** The registration route exists
+on master and returns 404 in production, deliberately: nothing calls it yet, so
+deploying would gain no observable behaviour and its first real exercise would
+be unattributable.
 
 This is stated first, and in these words, because a mechanism described in
 enough detail to reason about is indistinguishable in a summary from one that
@@ -15,8 +25,7 @@ other signal: the requirements are written exactly as they will be written once
 they ship.
 
 Companion to `rdv-wire.md`; runs on the same rendezvous worker and shares its
-identity material, authority model, and refusal shapes. Blocked on an APNs auth
-key that does not yet exist.
+identity material, authority model, and refusal shapes.
 
 **Companion documents.** The *payload* format is specified separately in
 `subconscious:docs/specs/push-sealed-payload.md`, and this document deliberately
