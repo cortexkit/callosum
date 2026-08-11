@@ -14,6 +14,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use fed_core::rdv::message::CandidateKind;
 use fed_core::{
     identity::{sync_parent_directory, PublicKey},
     rdv::{
@@ -97,6 +98,12 @@ struct RequestedConnect {
 struct SessionState {
     seq: u64,
     local_candidates: Vec<Candidate>,
+    /// Whether any registry row in this session matched this device's own key.
+    /// Absence is the silent failure the `local_candidates` comment describes:
+    /// the field stays empty for the whole session, every accept offers the peer
+    /// nothing to dial, and no code path errors. Tracking it lets the snapshot
+    /// boundary say so out loud.
+    saw_self_row: bool,
     requested: HashMap<PublicKey, RequestedConnect>,
     inflight_seq: HashMap<u64, PublicKey>,
     connect_retries: VecDeque<PublicKey>,
@@ -152,6 +159,7 @@ impl SessionState {
         Self {
             seq: 0,
             local_candidates: Vec::new(),
+            saw_self_row: false,
             requested: HashMap::new(),
             inflight_seq: HashMap::new(),
             connect_retries: VecDeque::new(),
@@ -1275,6 +1283,8 @@ where
                 .filter(|peer| *peer != shared.keypair.public())
                 .collect::<HashSet<_>>();
             state.replace_authoritative_peers(authoritative_peers);
+            state.saw_self_row = false;
+            let row_count = snapshot.devices.len();
             for row in snapshot.devices {
                 apply_registry_row(
                     ws,
@@ -1286,6 +1296,19 @@ where
                     server_seq,
                 )
                 .await?;
+            }
+            if !state.saw_self_row {
+                // The barrier snapshot is authoritative and carries every live
+                // device, so this device's absence from it means the service is
+                // not holding a row for us at all. Nothing downstream fails:
+                // `local_candidates` simply stays empty and every ConnectAccept
+                // offers the peer no address, which presents to the far end as a
+                // peer that cannot be dialled rather than as an error here.
+                log::warn!(
+                    "registry snapshot carried {row_count} row(s) and none was this device; \
+                     the rendezvous service is holding no row for us, so peers will be \
+                     offered no address to dial"
+                );
             }
         }
         SignedPayload::RegistryDelta(delta) => {
@@ -1464,7 +1487,32 @@ where
         // peer. If the registry snapshot ever stopped carrying this device's own
         // row, the field would stay empty for the whole session and every accept
         // would offer the peer no address to dial — with nothing here failing.
+        //
+        // This log is the ONLY view anyone has of what the rendezvous service
+        // STORED for this device, as distinct from what this device SENT. The
+        // two are logged separately and deliberately: the send count comes from
+        // `send_candidate_update`, this comes back from the service, and a
+        // discrepancy between them is invisible without both. During a relay
+        // outage the send count was the only number available, and it could not
+        // distinguish "we published nothing" from "we published and the service
+        // kept nothing" — the two failures with completely different owners.
+        let kinds = row
+            .candidates
+            .iter()
+            .map(|candidate| match candidate.kind {
+                CandidateKind::Lan => "lan",
+                CandidateKind::Public => "public",
+                CandidateKind::Relay => "relay",
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        log::info!(
+            "rendezvous mirror of this device: {} candidate(s) [{}]",
+            row.candidates.len(),
+            if kinds.is_empty() { "none" } else { &kinds }
+        );
         state.local_candidates = row.candidates;
+        state.saw_self_row = true;
         return Ok(());
     }
     log::info!(
