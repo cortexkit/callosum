@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r2 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
+**Status:** r3 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
 requirement here is stated in the present tense because that is how a
 specification reads, and NONE of it is running: there is no route table, no
 registration handler, no submit endpoint. The one part of this feature that
@@ -139,17 +139,29 @@ refusal without them converts a silent failure into a permanent one:**
    re-enrollment as the repair. Without it the device sees a generic failure and
    retries forever, and a refusal that cannot be acted on is indistinguishable
    from an outage.
-3. **Confirmation that refusing registration does not also kill push-token
-   refresh.** The token self-heals ONLY by riding this same call. If one
-   registration carries both values and the whole call is refused, the
-   self-healing property dies with it — the failure stops being "loud" and
-   becomes **loud once, then silent forever**. Either the token update commits
-   before the fingerprint check, or the refusal must state that token refresh is
-   deliberately sacrificed and why.
+3. **A resolution for the fact that the push token self-heals ONLY by riding
+   this same call.** If the whole call is refused, the self-healing property
+   dies with it — the failure stops being "loud" and becomes **loud once, then
+   silent forever**.
 
-The third is the one that would have been missed: refusing the call is the
-obvious reading of "refuse loudly", and it silently removes the only mechanism
-that repairs the OTHER value.
+   **The resolution is NOT to commit the token first.** That was the obvious
+   escape and it is wrong twice over: it leaves a USABLE route pointing at a
+   device whose stored sealing key is known-stale, so the surface would go on
+   accepting submissions and producing unopenable notifications — the exact
+   outcome §3.1a exists to prevent — and it makes the call partially succeed,
+   which contradicts §4.1a's requirement that outcomes be distinguishable.
+
+   **Instead: on mismatch, DISABLE DELIVERY AND RECORD THE REASON, atomically,
+   in the same commit that refuses the registration.** The token may be stored;
+   what must not survive is a route that submit will treat as deliverable.
+   Submit then refuses `key_mismatch` by reading that durable flag (§4.1a), and
+   the flag clears only on re-enrollment. Nothing is half-applied: the call
+   refuses, delivery is off, and both halves land together.
+
+The third precondition is the one that would have been missed, and the first
+repair for it is worse than the problem: refusing the call is the obvious reading
+of "refuse loudly", and the obvious fix for THAT is to save the token anyway —
+which quietly restores the undeliverable path.
 
 **The FIRST verification is better placed at ENROLLMENT, and better performed
 by possession than by comparison.** At enrollment both halves exist at the same
@@ -290,11 +302,33 @@ is closed and each entry names what the caller may do about it:
 | condition | refusal | caller's repair |
 | --- | --- | --- |
 | no route for the device | `no_route` | none at this surface — the device must re-register (§3.3) |
-| route exists but is dead | `route_dead` | same; the route is deleted, not retried |
 | sealed bytes over the derived cap | `too_large`, naming the cap and the observed size | compose a smaller payload |
 | unknown version byte | `unknown_version`, naming the observed value | none — this surface has no measured cap for it |
 | caller not authorised for this device | `not_permitted` | none |
-| sealing-key fingerprint mismatch on record | `key_mismatch` | the device must re-enroll (§3.1a) |
+| delivery disabled pending re-enrollment | `key_mismatch` | the device must re-enroll (§3.1a) |
+| the platform rejected the token as invalid | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
+| the platform failed transiently or was unreachable | `upstream_unavailable`, retryable | retry with backoff; the route is NOT deleted |
+| this surface failed internally | `internal`, retryable, leaking nothing | retry |
+
+**There is deliberately no `route_dead`.** An earlier revision had one, and it
+contradicted §3.2: death is immediate and unilateral, so a dead route is DELETED
+rather than retained in a dead state. A surviving-but-dead route is a state this
+model does not have, and naming a refusal for it would have invited an
+implementer to create it.
+
+**`key_mismatch` at submit reads PERSISTED state, not a comparison.** Submit has
+no device to compare against — that is §3.1a's whole argument for putting the
+comparison at registration. So the flag must be written durably when registration
+detects the mismatch, and submit merely reads it. A submit-time refusal with no
+persisted state behind it is unreachable, which is worse than absent: it reads as
+coverage.
+
+**The two platform outcomes must not collapse into one.** A token the platform
+calls invalid is permanent and deletes the route; an unreachable platform is
+transient and MUST NOT. Treating them alike in either direction is a real defect:
+deleting on a transient failure silently unsubscribes a healthy device, and
+retrying a permanent rejection burns quota forever against a token that will
+never work.
 
 **A submission that returns success when no route exists is the defect this
 section exists to prevent**, and it is the worst shape available here: the
@@ -407,6 +441,21 @@ fail, the design has not eliminated the synchronisation bug — it has renamed i
    anything.
 3. **Registration stays grant-gated.** Route existence is only equivalent to a
    grant if a route cannot be created without one.
+4. **Grant validation and route creation SERIALIZE with revocation.** This is
+   the condition the other three do not imply, and without it the argument
+   fails on its own terms: a registration that validated a live grant, then lost
+   the race to a revocation, will CREATE A ROUTE AFTER the revocation committed.
+   Route existence then means "a grant was live a moment ago", which is not what
+   this section claims it means.
+
+   The device need not be malicious or even aware — it is simply a device that
+   had not yet learned it was revoked, which is the normal case, since §1 states
+   that a revoked device learning of its revocation is a courtesy rather than a
+   control. **So the racing registration is the EXPECTED behaviour of a
+   well-behaved client, not an edge case.**
+
+   Conditions 1-3 are necessary and are not sufficient. This one closes the
+   window; the first three only ensure there is a single window to close.
 
 **What this rule does NOT cover, stated because the wording invites the wrong
 reading:** it removes the RECEIVE-side check only. It does not authorise an
