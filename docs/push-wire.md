@@ -359,12 +359,20 @@ surfaces on the device at decrypt time.
 
 ## 8. Open items
 
-1. **The APNs auth key does not exist.** It will be a vault record in the account
-   service with a capability handle for the signer. Before work starts, its class
-   must be confirmed — a similar-looking Apple key already exists on the client
-   side and cannot serve this purpose. An announcement without that check starts
-   work that fails at the signing step, against the wrong gateway, looking
-   correct until it does not.
+1. ~~**The APNs auth key does not exist.**~~ **RESOLVED** — the key exists, is of
+   the right class, and has been exercised against the live platform gateway.
+   Two facts from standing it up are worth keeping, because both were nearly
+   got wrong:
+   - **The signer holds the key bytes, not a capability handle.** The original
+     plan was a vault record with a handle, which fails here: the vault has no
+     inbound network surface, so a worker cannot reach it. **Consequently
+     revoking the handle does nothing** — killing this key means revoking it at
+     the platform AND rotating the worker secret.
+   - **The key carries no environment marker.** A sandbox key against a
+     production build is accepted at submit and silently dropped, with nothing
+     in any log this project owns to distinguish it from a quiet week. The
+     environment was confirmed by exercising both gateways and reading which
+     one refuses by name — it is operator testimony until someone does that.
 2. ~~**The derived size cap** (§4.1) needs its version-to-overhead mapping written
    down once the payload format is frozen.~~ **RESOLVED** — the format is frozen
    and the mapping is measured, not derived on paper. See §4.1.
