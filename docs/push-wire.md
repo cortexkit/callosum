@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r4 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
+**Status:** r5 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
 requirement here is stated in the present tense because that is how a
 specification reads, and NONE of it is running: there is no route table, no
 registration handler, no submit endpoint. The one part of this feature that
@@ -218,6 +218,49 @@ had the whole deployment to happen in.
 The sealing key rides the enrollment ceremony's device record; the push token
 rides the route table. Referring to them collectively as "the registry" hides
 exactly the property that makes them capable of disagreeing.
+
+### 3.1b The route table
+
+Written here rather than left to implementation, because every column below is
+required by a rule stated elsewhere in this document, and a schema invented at
+the keyboard would omit the ones whose absence is silent.
+
+```sql
+CREATE TABLE IF NOT EXISTS push_routes (
+  device_pubkey        TEXT NOT NULL,
+  environment          TEXT NOT NULL,   -- which platform issued the token
+  platform_token       TEXT NOT NULL,
+  registered_at_ms     TEXT NOT NULL,   -- wall clock, for the 410 rule
+  registered_at_ms_int INTEGER NOT NULL,-- indexed mirror; see below
+  seal_key_fingerprint TEXT NOT NULL,
+  delivery_disabled    INTEGER NOT NULL DEFAULT 0,
+  disabled_reason      TEXT,
+  PRIMARY KEY (device_pubkey, environment)
+);
+```
+
+| column | required by | what its absence costs |
+| --- | --- | --- |
+| `environment` in the KEY | §4.1a class 3 | a token is only meaningful against its issuing environment; keyed on the token alone, the table cannot represent the case that produces `BadDeviceToken` |
+| `registered_at_ms` | §4.1a's 410 rule | without it the timestamp comparison is unperformable, and every stale death notice deletes a route that is currently correct |
+| `registered_at_ms_int` | this repository's own history | the string is the value of record; the integer is what an index can order. Six prior queries in this worker were rewritten to add exactly this mirror after full-table `CAST` scans showed up in production |
+| `seal_key_fingerprint` | §3.1a | the comparison at registration has nothing to compare against without a stored previous value |
+| `delivery_disabled` + `disabled_reason` | §3.1a precondition 3, §4.1a `key_mismatch` | the mismatch refusal at submit reads this flag; with no persisted state the refusal is unreachable, which reads as coverage while being absent |
+
+**One row per (device, environment), not per device.** A device that moves
+between environments — a developer build replaced by a production one — holds a
+different token in each, and both may be momentarily live. Keying on the device
+alone would make each registration silently overwrite the other.
+
+**`delivery_disabled` is set, never cleared, by this surface.** It clears only
+when enrollment writes a new sealing key, which is the repair §3.1a names. A
+surface that could clear its own fence would let a retry loop clear it.
+
+**The token is NOT part of the primary key.** Re-registration with a fresh token
+is an UPDATE of an existing row, so `registered_at_ms` advances and the 410 rule
+sees it. Keying on the token would make every rotation insert a new row and
+leave the old one behind, which is a route that no device will ever re-register
+and nothing will ever delete.
 
 ### 3.2 Route death
 
