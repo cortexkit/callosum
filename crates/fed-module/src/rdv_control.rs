@@ -1515,9 +1515,25 @@ where
         state.saw_self_row = true;
         return Ok(());
     }
+    // Name the peer, not only its fingerprint. The fingerprint is a hash of the
+    // public key, so it matches NOTHING an operator can grep for: the profile
+    // lists peers by name and by `public_key_hex`, and neither is a substring of
+    // it. During a relay outage I read this line, compared its fingerprint
+    // against the profile's key prefixes, and reported the peer as unrecognised
+    // — it was the phone. That cost another seat a build. A diagnostic that
+    // prints an identifier absent from every configuration file invites exactly
+    // that comparison.
+    let peer_name = shared
+        .profile
+        .peers
+        .iter()
+        .find(|peer| peer.public_key == pubkey)
+        .map(|peer| peer.name.as_str())
+        .unwrap_or("unconfigured");
     log::info!(
-        "rendezvous discovered peer {} with {} candidate(s)",
-        pubkey.fingerprint(),
+        "rendezvous discovered peer {peer_name} ({}…, fp {}…) with {} candidate(s)",
+        &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
+        &pubkey.fingerprint()[..8],
         row.candidates.len()
     );
     match persistence {
