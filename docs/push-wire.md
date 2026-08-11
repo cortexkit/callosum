@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r6 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
+**Status:** r7 — DRAFT. **Nothing in sections 3 through 7 is built.** Every
 requirement here is stated in the present tense because that is how a
 specification reads, and NONE of it is running: there is no route table, no
 registration handler, no submit endpoint. The one part of this feature that
@@ -283,6 +283,33 @@ is visible the moment anyone tries the documented repair; an exit with no fence
 is a clearing path for a condition nothing can set, which is untestable and
 reads as complete. Ship in this order, and treat the clearing as owed rather
 than optional.
+
+**The clearing rule, stated precisely because each clause is a decision:**
+
+> When enrollment persists a NON-NULL sealing key for a device, it MUST clear
+> `delivery_disabled` and `disabled_reason` for every route of that device, in
+> the SAME transaction that writes the key.
+
+1. **Non-null only.** An enrollment that writes NO sealing key leaves the device
+   with nothing to seal to, and §4.1a already treats an absent stored key as a
+   mismatch. Clearing the flag there would announce a repair that did not
+   happen; the next registration would re-set it, so the flag would oscillate
+   and its history would read as flapping rather than as one unrepaired device.
+2. **Unconditionally, not only when the key CHANGED.** A device re-enrolling
+   with the key it already holds re-establishes agreement just as well — the
+   fence is about DISAGREEMENT between the two copies, not about novelty. A
+   change-detecting clear would strand exactly the device whose stored key was
+   corrupted rather than stale.
+3. **Every route of the device, across environments.** Routes are keyed
+   `(device, environment)` per §3.1b and the sealing key is per-DEVICE, so one
+   mismatch disables each environment's route independently and one enrollment
+   repairs all of them. Clearing only the row that tripped would leave a device
+   half-repaired, with the surviving disabled row invisible until someone
+   submits against that environment.
+4. **Same transaction as the key write.** A clear that commits separately can
+   land without the key, re-enabling delivery against the old stored key —
+   which is the undeliverable state the fence exists to prevent, reached by the
+   mechanism meant to repair it.
 
 **The token is NOT part of the primary key.** Re-registration with a fresh token
 is an UPDATE of an existing row, so `registered_at_ms` advances and the 410 rule
