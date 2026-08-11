@@ -1,18 +1,17 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r8 — PARTLY BUILT, NOT DEPLOYED. **Two prerequisites block §4
-(submit) and both are stated where they are contradicted: §3.2's route deletion
-is not in the revocation transaction, and §3.1a's exit re-enables a route before
-anything re-proves it.** Building submit before either is fixed ships a surface
-that notifies revoked devices, with this document's own reasoning as cover. Every requirement here is stated in
-the present tense because that is how a specification reads, so the build state
-is given per section rather than inferred:
+**Status:** r9 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
+fingerprint fence and safe re-enrollment exit, and transactional route death are
+merged on master. §4 (submit) remains not built. Every requirement here is
+stated in the present tense because that is how a specification reads, so the
+build state is given per section rather than inferred:
 
 | section | state |
 | --- | --- |
 | §3.1 registration, §3.1a fingerprint refusal, §3.1b route table | **MERGED** on master, **NOT DEPLOYED** — verified absent from production (404) |
-| §3.1a's exit: re-enrollment clears `delivery_disabled` | **MERGED** on master, **NOT DEPLOYED** |
-| §3.2 route death, §3.3 restoration | not built |
+| §3.1a's exit: re-enrollment clears the fence and stale fingerprint | **MERGED** on master, **NOT DEPLOYED** |
+| §3.2 route death | **MERGED** on master, **NOT DEPLOYED** |
+| §3.3 restoration | not built |
 | §4 submit, in every part | not built — no endpoint, no platform call, no response classification |
 | §5 gating, §6 content rules, §7 threat model | not built |
 | enrollment-time storage of the sealing key | **LIVE in production**, described in `rdv-wire.md` rather than here |
@@ -190,24 +189,13 @@ repair for it is worse than the problem: refusing the call is the obvious readin
 of "refuse loudly", and the obvious fix for THAT is to save the token anyway —
 which quietly restores the undeliverable path.
 
-**The exit as built re-enables the route BEFORE anything proves the repair, and
-that is a defect in the shipped code.** Re-enrollment writes a new sealing key
-and clears `delivery_disabled` in the same transaction — but the route row still
-carries the FINGERPRINT and TOKEN stored by the registration that failed. So the
-moment the flag clears, submit will treat that row as deliverable, seal to the
-new key, and send to a route whose recorded fingerprint nothing has re-checked.
-The window closes on the device's next registration, which is soon — but "soon"
-is not "before the route is usable", and the fence exists precisely because a
-sealing key and a route can disagree.
-
-**The correct exit clears the fence and the STALE EVIDENCE together:** clearing
-`delivery_disabled` must also clear the recorded fingerprint, so the route cannot
-be deliverable again until a registration supplies a matching one. An exit that
-re-enables without re-proving is the fence's own bypass.
-
-Until that lands, the shipped exit is safe only because §4 does not exist — there
-is no submit path to exploit the window. **It must be fixed before §4, alongside
-§3.2's route deletion.**
+**The shipped exit clears the fence and the STALE EVIDENCE together.**
+Re-enrollment writes a new sealing key and, in that same transaction, sets
+`delivery_disabled = 0`, clears `disabled_reason`, and sets the recorded
+fingerprint to `NULL`. The old platform token may remain for a later refresh,
+but it no longer carries evidence that it matches the new sealing key. A route
+cannot be deliverable again until registration supplies a matching fingerprint;
+clearing the flag alone would re-enable delivery against unchecked evidence.
 
 **The FIRST verification is better placed at ENROLLMENT, and better performed
 by possession than by comparison.** At enrollment both halves exist at the same
@@ -278,7 +266,7 @@ CREATE TABLE IF NOT EXISTS push_routes (
   platform_token       TEXT NOT NULL,
   registered_at_ms     TEXT NOT NULL,   -- wall clock, for the 410 rule
   registered_at_ms_int INTEGER NOT NULL,-- indexed mirror; see below
-  seal_key_fingerprint TEXT NOT NULL,
+  seal_key_fingerprint TEXT, -- NULL after re-enrollment invalidates prior evidence
   delivery_disabled    INTEGER NOT NULL DEFAULT 0,
   disabled_reason      TEXT,
   PRIMARY KEY (device_pubkey, environment)
@@ -290,7 +278,7 @@ CREATE TABLE IF NOT EXISTS push_routes (
 | `environment` in the KEY | §4.1a class 3 | a token is only meaningful against its issuing environment; keyed on the token alone, the table cannot represent the case that produces `BadDeviceToken` |
 | `registered_at_ms` | §4.1a's 410 rule | without it the timestamp comparison is unperformable, and every stale death notice deletes a route that is currently correct |
 | `registered_at_ms_int` | this repository's own history | the string is the value of record; the integer is what an index can order. Six prior queries in this worker were rewritten to add exactly this mirror after full-table `CAST` scans showed up in production |
-| `seal_key_fingerprint` | §3.1a | the comparison at registration has nothing to compare against without a stored previous value |
+| `seal_key_fingerprint` | §3.1a | the comparison at registration has nothing to compare against without a stored previous value; `NULL` marks stale evidence cleared by re-enrollment |
 | `delivery_disabled` + `disabled_reason` | §3.1a precondition 3, §4.1a `key_mismatch` | the mismatch refusal at submit reads this flag; with no persisted state the refusal is unreachable, which reads as coverage while being absent |
 
 **One row per (device, environment), not per device.** A device that moves
@@ -302,25 +290,25 @@ alone would make each registration silently overwrite the other.
 when enrollment writes a new sealing key, which is the repair §3.1a names. A
 surface that could clear its own fence would let a retry loop clear it.
 
-**That clearing is a REQUIRED obligation on the enrollment path, and until it
-exists the fence is a one-way door.** A device that trips the mismatch is
-disabled permanently: it re-enrolls, writes a fresh sealing key, registers a
-matching fingerprint — and the flag set by the earlier mismatch is still there,
-so submit keeps refusing `key_mismatch` forever with no path back.
+**That clearing is a REQUIRED obligation on the enrollment path, and it is
+shipped.** A device that trips the mismatch re-enrolls with a fresh sealing key;
+the enrollment transaction clears the fence and invalidates its old fingerprint.
+The following matching registration supplies fresh evidence before the route can
+be deliverable again.
 
-The ordering is deliberate and must stay this way: **the fence is safe to ship
-before its clearing, and the clearing is NOT safe to ship before the fence.** A
-fence with no exit costs one device its notifications until the exit lands and
-is visible the moment anyone tries the documented repair; an exit with no fence
-is a clearing path for a condition nothing can set, which is untestable and
-reads as complete. Ship in this order, and treat the clearing as owed rather
-than optional.
+The ordering remains deliberate: **the fence is safe to ship before its
+clearing, and the clearing is NOT safe to ship before the fence.** A fence with
+no exit costs one device its notifications until the exit lands and is visible
+the moment anyone tries the documented repair; an exit with no fence is a
+clearing path for a condition nothing can set, which is untestable and reads as
+complete. Keep that ordering when evolving the surface.
 
 **The clearing rule, stated precisely because each clause is a decision:**
 
 > When enrollment persists a NON-NULL sealing key for a device, it MUST clear
-> `delivery_disabled` and `disabled_reason` for every route of that device, in
-> the SAME transaction that writes the key.
+> `delivery_disabled` and `disabled_reason` and set `seal_key_fingerprint` to
+> `NULL` for every route of that device, in the SAME transaction that writes the
+> key.
 
 1. **Non-null only.** An enrollment that writes NO sealing key leaves the device
    with nothing to seal to, and §4.1a already treats an absent stored key as a
@@ -361,21 +349,11 @@ and deletes its queued messages. Route deletion is one more statement inside a
 transaction that already exists. Anywhere else it would be a cross-service call
 at revocation time, and a call can time out.
 
-> **NOT BUILT, AND §5 DEPENDS ON IT.** `revokeDevice` does not touch
-> `push_routes` today — no `DELETE FROM push_routes` exists anywhere in the
-> worker. The registration half shipped without its counterpart, so a revoked
-> device's route currently SURVIVES revocation.
->
-> **Therefore §4 (submit) MUST NOT be implemented until this statement is inside
-> the revocation transaction.** §5 argues that route existence IS the
-> receive-side grant and needs no second permission check at submit; that
-> argument is sound only if revocation destroys the route. Building submit first
-> would ship a surface that notifies revoked devices and looks correct, with the
-> specification's own reasoning as cover.
->
-> This ordering constraint is recorded here rather than only in a build plan
-> because the two halves read as independent features and are not: registration
-> is safe alone, submit is not.
+> **SHIPPED:** `revokeDevice` deletes `push_routes` with the device public key
+> inside its existing transaction, alongside device removal and queued-message
+> disposal. The key scopes the delete to that device while removing every
+> environment row. A rollback restores the routes with the rest of revocation,
+> and a committed revocation cannot leave a receive-side route behind.
 
 ### 3.3 Route restoration is asymmetric with route death
 
