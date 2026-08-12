@@ -785,6 +785,14 @@ async fn run_audit_retention_wake(
     // successful prune was indistinguishable from a worker that never ran. The
     // checkpoint table shows THAT it happened and never WHEN or how much, which
     // is the wrong half for anyone watching the first run on real data.
+    // Deliberately unfenced by any test: these feed a log line only, and the
+    // wake function returns whether to re-arm rather than what it deleted. A
+    // test could assert the totals only by capturing log output or by widening
+    // the return type to carry counters no caller consumes — the first tests
+    // the logging framework, the second changes a hot-path signature to make an
+    // observation testable. The engine's own counts ARE fenced, in
+    // `fed_audit_prune_batch`'s thirteen tests; this accumulates what that
+    // function already returns and already proves.
     let mut wake_deleted_rows: u64 = 0;
     let mut wake_sealed_row_id: Option<i64> = None;
     for _ in 0..max_batches_per_wake {
