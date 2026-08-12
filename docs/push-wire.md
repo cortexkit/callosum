@@ -682,6 +682,41 @@ existence is the grant" is about the recipient's permission to receive, never
 about the sender's permission to send. Reading it as both would let any
 authenticated daemon notify any device with a route.
 
+### 5.1 Who may call submit, and why it is not "any authenticated device"
+
+The sender presents **its own device token**, the same credential every other
+authenticated route on this worker takes. There is no separate submit
+credential: a second credential is a second thing to rotate, revoke, and get
+wrong, and the device token already carries the account binding this check
+needs.
+
+**The rule: a caller may submit only to devices in ITS OWN ACCOUNT.** The
+account is read from the verified token, never from the request body. Anything
+else is `not_permitted`.
+
+**Account scope is the whole boundary, and that is a deliberate choice rather
+than an omission.** Within one account, any device may notify any other. That is
+correct for what this account IS — one person's own machines, which already
+federate, hold each other's registry rows, and can call each other's tools. A
+device that can execute a tool on your laptop is not meaningfully restrained by
+being unable to make it buzz.
+
+**What the boundary must stop is the cross-account case**, and it is not
+hypothetical: an account id is a caller-supplied string on this surface, the
+Durable Object materialises storage for ANY id it is handed, and a device key
+can exist in two accounts at once with neither able to see the other. So a
+submit that trusted a body-supplied account would let any enrolled device on the
+platform notify any other — phishing delivered through a channel the recipient
+has every reason to trust, since notifications from this surface are
+indistinguishable at the device from ones their own machines sent.
+
+**Therefore the check is: verified token → account → route lookup scoped to that
+account.** The route lookup being account-scoped is what makes it structural: a
+caller cannot name a device outside its account, because the lookup cannot see
+one. **Do NOT implement this as a comparison between a token account and a body
+account** — that is a check someone can later "simplify" by trusting the body,
+whereas a scoped lookup has no body field to trust in the first place.
+
 ## 6. Content rules the sender and receiver must keep
 
 Both are unenforceable here (§2). They are recorded because the surface is where
