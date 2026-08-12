@@ -779,6 +779,14 @@ async fn run_audit_retention_wake(
     }
 
     let mut hit_batch_ceiling = true;
+    // Totals for the one summary line this wake emits. A prune deletes tens of
+    // thousands of rows and advances the tamper-evident seal; before this, it
+    // did so with no record at all — the worker logged only on error, so a
+    // successful prune was indistinguishable from a worker that never ran. The
+    // checkpoint table shows THAT it happened and never WHEN or how much, which
+    // is the wrong half for anyone watching the first run on real data.
+    let mut wake_deleted_rows: u64 = 0;
+    let mut wake_sealed_row_id: Option<i64> = None;
     for _ in 0..max_batches_per_wake {
         if shutdown.is_cancelled() {
             return false;
@@ -804,12 +812,28 @@ async fn run_audit_retention_wake(
                 return false;
             }
         };
+        wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
+        if let Some(sealed) = outcome.sealed_row_id {
+            wake_sealed_row_id = Some(sealed);
+        }
         if outcome.deleted_rows == 0 || outcome.target_exhausted {
             hit_batch_ceiling = false;
             break;
         }
         // Let appends and other store users run between bounded transactions.
         tokio::task::yield_now().await;
+    }
+
+    // Only when work actually happened. The worker wakes every 30s for the life
+    // of the process, so logging an idle wake would bury the real event under
+    // thousands of lines saying nothing occurred.
+    if wake_deleted_rows > 0 {
+        log::info!(
+            "audit retention pruned {wake_deleted_rows} row(s); seal now at row {}",
+            wake_sealed_row_id
+                .map(|row| row.to_string())
+                .unwrap_or_else(|| "unchanged".to_string()),
+        );
     }
 
     if !hit_batch_ceiling || shutdown.is_cancelled() {
