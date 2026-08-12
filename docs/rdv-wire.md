@@ -638,6 +638,23 @@ runs the ladder atomically with the mutation it admits.
 
 ### 5.6 `candidate_update` (device→DO — Oracle 14)
 
+**Optional per device, and a device that never sends one is conforming.**
+Publication is what makes a device DIALLABLE; a client that only ever dials has
+nothing to publish and correctly publishes nothing. The iOS client is exactly
+that and sends no `candidate_update` at all — its address changes with every
+network it joins, it is unreachable from outside its NAT, and on cellular it has
+no useful LAN address, so a published value would be stale within hours and
+actionable by nobody.
+
+Stated because the absence reads as a defect from the service side: a registry
+row carrying only the DO-minted `relay` candidate looks like a device that
+failed to publish, and it is a device that was never going to. **The row for a
+dial-only client is COMPLETE at one relay candidate.**
+
+A device that later needs to be dialled must publish, and per-network scoping
+with a short expiry belongs with that change — a mobile client's LAN address is
+worth minutes rather than the 24 h this section grants a stationary one.
+
 ```jsonc
 {
   "type": "candidate_update",

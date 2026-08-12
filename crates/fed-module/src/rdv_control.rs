@@ -1550,6 +1550,20 @@ where
     // whatever the device is doing: it carries no information about
     // reachability, only about absence. Below that age, empty means quiet.
     //
+    // THIRD CASE, and the reason this warns rather than errors: a DIAL-ONLY
+    // client never publishes candidates at all. The iOS client sends no
+    // candidate_update by design — a mobile device's address changes with every
+    // network, is unreachable outside its NAT, and is absent on cellular — so
+    // its row is COMPLETE at the one relay candidate the service mints. Such a
+    // peer is healthy and unreachable-by-us simultaneously, which is the normal
+    // and intended state for a client that only ever dials outward.
+    //
+    // The warning therefore means "this peer cannot be dialled and has been
+    // absent long enough that its candidates could not have expired into this
+    // state", NOT "something is wrong". For a dial-only peer that has been away
+    // more than the TTL it will fire and be correct about the facts while
+    // implying a fault that does not exist.
+    //
     // Worth the words because the ambiguity cost a two-day outage: a phantom row
     // reads as a live sibling that publishes nothing, which is exactly what a
     // healthy phone looks like, so the stale row was unfalsifiable and four
