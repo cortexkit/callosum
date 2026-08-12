@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r10 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
+**Status:** r11 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
 fingerprint fence and safe re-enrollment exit, and transactional route death are
 merged on master. §4 (submit) remains not built. Every requirement here is
 stated in the present tense because that is how a specification reads, so the
@@ -396,13 +396,32 @@ hex, which would have produced a re-encoding step nobody asked for.
 string, since base64 inflates by a third and a cap applied to the encoded form is
 silently 25% stricter than the one specified.
 
-**The cap must cover the WHOLE emitted payload, not only the sealed blob.** The
-alert title and body ride in the same platform payload and are currently
-unbounded, so an oversized alert passes every local check, reaches the platform,
-and is refused there — landing in `upstream_rejected`, whose documented repair is
-"operator investigation" for something the caller could have fixed by sending
-less. That also violates §4.1a's own sequencing rule: a request that was always
-going to be refused should never reach the network.
+**The cap must cover the WHOLE emitted payload, not only the sealed blob — and
+now does.** Apple's documented limit is **4096 bytes over the entire uncompressed
+JSON body** of an alert notification: `aps`, custom top-level keys, key names and
+JSON syntax all count, so the sealed blob's own cap cannot bound it. (VoIP pushes
+are allowed 5120; this surface sends only alert pushes.)
+
+That budget is not generous once a large blob is present. A maximum-size v1 blob
+base64s to 2796 bytes and the JSON skeleton takes 69, leaving roughly 1.2 KB for
+title and body — reachable in any script, and reached three times sooner outside
+Latin.
+
+**Two properties of the check are load-bearing:**
+1. **The payload is serialized ONCE, then both measured and sent.** A size
+   computed from a reconstruction can disagree with what actually travels, and
+   the disagreement is invisible until the platform refuses a request this
+   surface passed.
+2. **Measured in UTF-8 bytes, not string length.** JavaScript string length
+   counts UTF-16 code units and undercounts every non-ASCII character — the
+   permissive direction, which produces a notification that silently never
+   arrives.
+
+**The platform's own refusal is classified as well** (413 `PayloadTooLarge` →
+`too_large`), as defence in depth rather than as the primary bound. Reaching it
+means the local cap disagreed with the platform, which is not hypothetical: the
+sealed-blob cap was wrong by 15 bytes once, permissively. That refusal quotes no
+cap, because ours is the number that just proved wrong.
 
 The normative cap is **2048 bytes of plaintext, measured before sealing**, and it
 is specified in the payload document rather than here.
