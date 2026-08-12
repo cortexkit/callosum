@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r9 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
+**Status:** r10 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
 fingerprint fence and safe re-enrollment exit, and transactional route death are
 merged on master. §4 (submit) remains not built. Every requirement here is
 stated in the present tense because that is how a specification reads, so the
@@ -396,6 +396,14 @@ hex, which would have produced a re-encoding step nobody asked for.
 string, since base64 inflates by a third and a cap applied to the encoded form is
 silently 25% stricter than the one specified.
 
+**The cap must cover the WHOLE emitted payload, not only the sealed blob.** The
+alert title and body ride in the same platform payload and are currently
+unbounded, so an oversized alert passes every local check, reaches the platform,
+and is refused there — landing in `upstream_rejected`, whose documented repair is
+"operator investigation" for something the caller could have fixed by sending
+less. That also violates §4.1a's own sequencing rule: a request that was always
+going to be refused should never reach the network.
+
 The normative cap is **2048 bytes of plaintext, measured before sealing**, and it
 is specified in the payload document rather than here.
 
@@ -440,7 +448,7 @@ is closed and each entry names what the caller may do about it:
 | no route for the device | `no_route` | none at this surface — the device must re-register (§3.3) |
 | sealed bytes over the derived cap | `too_large`, naming the cap and the observed size | compose a smaller payload |
 | unknown version byte | `unknown_version`, naming the observed value | none — this surface has no measured cap for it |
-| caller not authorised for this device | `not_permitted` | none |
+| caller not authorised for this device | `not_permitted` — **not reachable on the submit path; see below** | none |
 | delivery disabled pending re-enrollment | `key_mismatch` | the device must re-enroll (§3.1a) |
 | the platform reports the token inactive for this topic, AND the route has not been re-registered since | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
 | the platform rejects the token WITHOUT proving it dead | `token_rejected`, NOT retryable and NOT deleting | none automatic — see below |
@@ -448,6 +456,15 @@ is closed and each entry names what the caller may do about it:
 | any other platform rejection, including auth and provider-token failures, payload-too-large, and unrecognised statuses | `upstream_rejected`, naming the observed status, NOT retryable and NOT deleting | operator investigation |
 | the platform call timed out or the outcome is unknown | `upstream_indeterminate`, retryable | retry; the submission may or may not have been delivered |
 | this surface failed internally | `internal`, retryable, leaking nothing | retry |
+
+**`not_permitted` is unreachable on the submit path, and that is correct
+behaviour with wrong documentation.** A caller naming a device outside its
+account gets `no_route`, because §5.1's scoped lookup cannot see that device at
+all — there is no state in which the surface knows the target exists and refuses
+it. Returning `no_route` is also the better answer: distinguishing "not your
+device" from "no route" would confirm the existence of a device in another
+account to a caller who cannot otherwise learn it. The refusal stays in this
+table because the registration path can still produce it.
 
 **The catch-all row is the load-bearing one and it is deliberately the DEFAULT.**
 An earlier revision called this table closed. It is not closeable: the platform's
@@ -707,11 +724,31 @@ account is read from the verified token, never from the request body. Anything
 else is `not_permitted`.
 
 **Account scope is the whole boundary, and that is a deliberate choice rather
-than an omission.** Within one account, any device may notify any other. That is
-correct for what this account IS — one person's own machines, which already
-federate, hold each other's registry rows, and can call each other's tools. A
-device that can execute a tool on your laptop is not meaningfully restrained by
-being unable to make it buzz.
+than an omission.** Within one account, any device may notify any other. Adding
+a second receive-side grant would reintroduce exactly the synchronisation bug §5
+refuses, so the conclusion stands.
+
+**The argument that reached it does not, and the correction matters more than
+the conclusion.** I justified it by saying a device that can execute a tool on
+your laptop is not meaningfully restrained by being unable to make it buzz.
+That dominates along the DEVICE-TO-DEVICE axis and says nothing about the
+DEVICE-TO-HUMAN one, which tool execution does not reach at all. A notification
+renders attacker-chosen text on a lock screen, in the operating system's own
+voice, at a moment the reader has no context — and this document's own sentence
+about notifications being "indistinguishable at the device" from ones your own
+machines sent is just as true WITHIN an account as across one.
+
+**Two properties of the built surface make that concrete rather than
+philosophical:** the alert title and body are caller-supplied plaintext
+forwarded verbatim, and nothing identifying the submitting device travels with
+the submission or is persisted. So one compromised device can render arbitrary
+unattributable text on every sibling's lock screen, indefinitely, and no record
+would say which device did it.
+
+**The repair is attribution and rate limiting, not a second grant.** Neither
+exists yet: no submission audit record and no per-caller limit appear anywhere
+on this surface. Both are owed before this is used for anything a person acts on
+without opening the app.
 
 **What the boundary must stop is the cross-account case**, and it is not
 hypothetical: an account id is a caller-supplied string on this surface, the
@@ -728,6 +765,30 @@ caller cannot name a device outside its account, because the lookup cannot see
 one. **Do NOT implement this as a comparison between a token account and a body
 account** — that is a check someone can later "simplify" by trusting the body,
 whereas a scoped lookup has no body field to trust in the first place.
+
+#### The condition that makes a token-borne account id trustworthy
+
+Everything above reduces to one unstated assumption, and stating it is not
+pedantry: **the account id inside a verified device token was not chosen by its
+holder.** If enrollment let a caller name its own account, the scoped lookup
+would work perfectly and hand that caller another account's devices — the
+boundary would be structurally sound and completely bypassed.
+
+So this is a numbered condition, exactly as §5 numbers its four:
+
+1. **Enrollment fixes `account_id` from a signed account credential**, never
+   from the enrolling client's request. Verified in this worker: the account JWT
+   is signature-checked against the account service's JWKS with the issuer and
+   audience pinned, and `account_id` is read from that signed payload.
+2. **Enrolling into an existing account requires that account's authorisation**,
+   which is the same credential — a caller cannot mint one for an account it
+   does not control.
+
+**Condition 1's enforcement lives in another repository.** The account service
+issues those credentials; this surface only verifies them. That makes it a
+cross-repo invariant rather than a local one, and the kind that breaks silently
+when the other side changes — so it is written here as a dependency rather than
+assumed as a property.
 
 ## 6. Content rules the sender and receiver must keep
 
