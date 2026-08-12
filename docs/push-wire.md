@@ -433,7 +433,6 @@ is closed and each entry names what the caller may do about it:
 | the platform reports the token inactive for this topic, AND the route has not been re-registered since | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
 | the platform rejects the token WITHOUT proving it dead | `token_rejected`, NOT retryable and NOT deleting | none automatic — see below |
 | the platform failed transiently or was unreachable | `upstream_unavailable`, retryable | retry with backoff; the route is NOT deleted |
-| the route exists but delivery is disabled | `key_mismatch` | the device must re-enroll (§3.1a) |
 | any other platform rejection, including auth and provider-token failures, payload-too-large, and unrecognised statuses | `upstream_rejected`, naming the observed status, NOT retryable and NOT deleting | operator investigation |
 | the platform call timed out or the outcome is unknown | `upstream_indeterminate`, retryable | retry; the submission may or may not have been delivered |
 | this surface failed internally | `internal`, retryable, leaking nothing | retry |
