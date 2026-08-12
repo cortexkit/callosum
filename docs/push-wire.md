@@ -384,6 +384,18 @@ Daemon-authenticated, rate-limited, size-capped. The payload is opaque.
 
 ### 4.1 Size
 
+**The sealed blob arrives base64-encoded, and travels onward base64-encoded.**
+The payload document specifies `cks` as base64, so taking it in any other
+encoding would put a conversion at this boundary — a place to corrupt bytes with
+nothing gained, on a value this surface is otherwise forbidden to interpret.
+Stated here because it is the one property of an opaque blob this surface must
+agree on with both ends, and it was got wrong once: an implementation brief said
+hex, which would have produced a re-encoding step nobody asked for.
+
+**The size cap below is measured on the DECODED bytes**, not on the encoded
+string, since base64 inflates by a third and a cap applied to the encoded form is
+silently 25% stricter than the one specified.
+
 The normative cap is **2048 bytes of plaintext, measured before sealing**, and it
 is specified in the payload document rather than here.
 
