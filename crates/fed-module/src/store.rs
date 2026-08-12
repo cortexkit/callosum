@@ -1879,26 +1879,27 @@ fn roster_cli_compare_and_grant_tx(
     } else if row_present {
         transaction
             .execute(
-                // The org-grant columns are NOT cleared here, and the insert
-                // arm eleven lines below writes them as explicit NULLs. That
-                // asymmetry is the whole hazard: this arm updates a row that
-                // already exists, so a peer holding an org grant keeps its
-                // `account`, `org`, `membership_epoch` and `grant_ref` while its
-                // provenance flips to local.
+                // The org-grant columns are cleared, matching the insert arm
+                // below, which writes them as explicit NULLs. Without this the
+                // two arms disagree: this one updates a row that already
+                // exists, so a peer holding an org grant would keep its
+                // `account`, `org`, `membership_epoch` and `grant_ref` while
+                // its provenance flipped to local.
                 //
                 // Local trust is account-indifferent by design — it is why a
                 // device that moves between rendezvous accounts keeps its
-                // pairing — and a local row carrying an account id silently
-                // breaks that, surfacing later as an admission refusal with no
+                // pairing — and a local row carrying an account id breaks that
+                // silently, surfacing later as an admission refusal with no
                 // visible cause.
                 //
-                // Unreachable while the org plane is unshipped, since no
-                // OrgGrant row exists to pair over. It becomes reachable the day
-                // per-org authority activates, and the fix belongs with that
-                // work: clear these columns here AND add a schema CHECK, since
-                // a type-level fix cannot reach either arm — both are raw SQL
-                // against columns and neither builds a RosterEntry.
-                "UPDATE roster SET provenance = 'local_verified', roster_version = ?1
+                // Unreachable today only because the org plane is unshipped and
+                // no OrgGrant row exists to pair over; it would become reachable
+                // the day per-org authority activates. A schema CHECK tying
+                // provenance to a NULL account is still owed as defence in
+                // depth — a type-level fix cannot reach either arm, since both
+                // are raw SQL against columns and neither builds a RosterEntry.
+                "UPDATE roster SET provenance = 'local_verified', roster_version = ?1,
+                        org = NULL, account = NULL, membership_epoch = NULL, grant_ref = NULL
                  WHERE peer_pubkey_hex = ?2
                    AND reenrollment_enrollment_id IS ?3
                    AND roster_version = ?4",
@@ -15065,6 +15066,70 @@ mod tests {
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pairing_a_peer_that_holds_an_org_grant_clears_its_org_columns() {
+        let dir = temp_dir("pairing-clears-org-columns");
+        let path = dir.join("store.db");
+        let peer = DeviceKeypair::generate().unwrap().public();
+
+        // A peer holding a live org grant: the normal shape for an org member,
+        // and the row an operator would pair over.
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        store
+            .roster_commit(
+                peer,
+                RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Member),
+                    roster_version: 4,
+                    device_epoch: 7,
+                    org: Some("org-alpha".into()),
+                    account: Some("account-alpha".into()),
+                    membership_epoch: Some(2),
+                    grant_ref: Some("grant-alpha".into()),
+                    session_assertion_anchor_ms: Some(10),
+                    reenrollment_enrollment_id: None,
+                    resync_required: false,
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), 1_000).unwrap();
+        let ceremony = rdv_cli_pairing_ceremony(&path, &peer.to_hex())
+            .unwrap()
+            .unwrap();
+        assert!(roster_cli_compare_and_grant(
+            &path,
+            &peer.to_hex(),
+            ceremony.expected_enrollment_id.as_deref(),
+            ceremony.expected_roster_version,
+        )
+        .unwrap());
+
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let granted = store.roster_entry(peer).unwrap().unwrap();
+
+        // The grant took effect: without this the assertions below pass against
+        // a ceremony that refused and left an untouched org row.
+        assert!(
+            matches!(granted.provenance, Provenance::Local(LocalTrust::Verified)),
+            "the ceremony must actually grant local trust"
+        );
+        assert_eq!(granted.roster_version, 5);
+
+        // Local trust is account-indifferent: it is why a device that moves
+        // between rendezvous accounts keeps its pairing. A local row carrying
+        // the previous grant's account would break that silently, surfacing
+        // later as an admission refusal with no visible cause.
+        assert_eq!(granted.org, None, "pairing must not inherit the org");
+        assert_eq!(
+            granted.account, None,
+            "pairing must not inherit the account"
+        );
+        assert_eq!(granted.membership_epoch, None);
+        assert_eq!(granted.grant_ref, None);
     }
 
     #[test]
