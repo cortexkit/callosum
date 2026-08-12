@@ -760,6 +760,21 @@ never as a retroactive lifetime count.
 
 ## Re-keying a paired local peer (2026-07-25)
 
+**A re-key is a machine rename, and nothing in this system can tell otherwise.**
+The Noise static key IS the per-machine identity here — there is no durable
+object that outlives it and says "same machine, new key". Two things look like
+one and neither is: `fed_identity.incarnation` is a property of the STORE (it
+dies on a store recreation and survives a genuine re-provision, wrong in both
+directions), and `device_binding` is keyed on the static itself.
+
+So **only the operator can assert continuity across a rotation.** The old and
+new keys have no cryptographic or durable relation, which is why the procedure
+below is a ceremony rather than an automatic migration, and why any external
+system binding an identifier to a machine here must take an operator action to
+rebind it after a key change. That is a design cornerstone rather than a
+limitation to engineer around: an automatic rebind would be a system asserting
+something it cannot know.
+
 A device that regenerates its identity — an app reinstall clearing the iOS
 Keychain, a wiped store, a fresh keygen — becomes a **different peer**. Editing
 `public_key_hex` in the profile is necessary but not sufficient: the profile is
