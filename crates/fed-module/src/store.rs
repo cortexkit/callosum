@@ -1879,6 +1879,25 @@ fn roster_cli_compare_and_grant_tx(
     } else if row_present {
         transaction
             .execute(
+                // The org-grant columns are NOT cleared here, and the insert
+                // arm eleven lines below writes them as explicit NULLs. That
+                // asymmetry is the whole hazard: this arm updates a row that
+                // already exists, so a peer holding an org grant keeps its
+                // `account`, `org`, `membership_epoch` and `grant_ref` while its
+                // provenance flips to local.
+                //
+                // Local trust is account-indifferent by design — it is why a
+                // device that moves between rendezvous accounts keeps its
+                // pairing — and a local row carrying an account id silently
+                // breaks that, surfacing later as an admission refusal with no
+                // visible cause.
+                //
+                // Unreachable while the org plane is unshipped, since no
+                // OrgGrant row exists to pair over. It becomes reachable the day
+                // per-org authority activates, and the fix belongs with that
+                // work: clear these columns here AND add a schema CHECK, since
+                // a type-level fix cannot reach either arm — both are raw SQL
+                // against columns and neither builds a RosterEntry.
                 "UPDATE roster SET provenance = 'local_verified', roster_version = ?1
                  WHERE peer_pubkey_hex = ?2
                    AND reenrollment_enrollment_id IS ?3
