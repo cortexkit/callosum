@@ -102,6 +102,22 @@ struct RequestedConnect {
 /// separates a departed device from a quiet one.
 const REGISTRY_ROW_STALE_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// Whether a registry row belongs to a peer that only ever dials outward.
+///
+/// The relay candidate is minted by the rendezvous service itself, so a row
+/// carrying nothing else means the device contributed no addresses — there is
+/// no publication that could have expired, and the row is COMPLETE rather than
+/// degraded. The iOS client is exactly this by design: a mobile address changes
+/// with every network, is unreachable outside its NAT, and is absent on
+/// cellular, so publishing one would store a value stale within hours and
+/// actionable by nobody.
+///
+/// A property of the row rather than a list of devices, so it needs no
+/// configuration and cannot drift out of date.
+fn is_dial_only_row(candidates: &[Candidate]) -> bool {
+    matches!(candidates, [only] if only.kind == CandidateKind::Relay)
+}
+
 struct SessionState {
     seq: u64,
     local_candidates: Vec<Candidate>,
@@ -1573,7 +1589,18 @@ where
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    // A row whose ONLY candidate is the service-minted relay marker is
+    // dial-only BY CONSTRUCTION: the service mints that marker itself, so the
+    // device contributed nothing, and there is no publication that could have
+    // expired. Such a row cannot go stale in the sense this warning means, and
+    // warning about it every night on a healthy phone is how a signal stops
+    // being read — including on the night it is right.
+    //
+    // A property of the row rather than a list of devices, so it needs no
+    // configuration and cannot drift out of date.
+    let dial_only = is_dial_only_row(&row.candidates);
     let stale_hours = last_seen
+        .filter(|_| !dial_only)
         .filter(|seen| now_ms.saturating_sub(*seen) > REGISTRY_ROW_STALE_AFTER_MS)
         .map(|seen| now_ms.saturating_sub(seen) / (60 * 60 * 1000));
     match stale_hours {
@@ -2393,6 +2420,35 @@ mod tests {
             &bytes,
         )
         .await
+    }
+
+    #[test]
+    fn only_a_service_minted_relay_candidate_marks_a_row_dial_only() {
+        let relay = registry_candidate(CandidateKind::Relay, None, 1);
+        let lan = registry_candidate(CandidateKind::Lan, Some("192.168.1.44:7841"), 1);
+        let public = registry_candidate(CandidateKind::Public, Some("203.0.113.7:7841"), 1);
+
+        // The case this exists for: a mobile client that publishes nothing, so
+        // the service's own relay marker is the whole row.
+        assert!(
+            is_dial_only_row(std::slice::from_ref(&relay)),
+            "a lone relay candidate is the complete row of a peer that only dials"
+        );
+
+        // A peer that published anything is not dial-only, even while its
+        // published addresses sit beside the relay marker the service always
+        // adds. Without these, the predicate would exempt every peer.
+        assert!(!is_dial_only_row(&[relay.clone(), lan.clone()]));
+        assert!(!is_dial_only_row(&[relay, public]));
+        assert!(!is_dial_only_row(std::slice::from_ref(&lan)));
+
+        // An empty row is NOT dial-only: it is the departed-or-expired case the
+        // staleness warning exists to report, and exempting it would silence
+        // the signal entirely.
+        assert!(
+            !is_dial_only_row(&[]),
+            "an empty row must stay eligible for the staleness warning"
+        );
     }
 
     fn registry_candidate(kind: CandidateKind, addr: Option<&str>, generation: u64) -> Candidate {
