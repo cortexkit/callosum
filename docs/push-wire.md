@@ -469,6 +469,7 @@ is closed and each entry names what the caller may do about it:
 | unknown version byte | `unknown_version`, naming the observed value | none — this surface has no measured cap for it |
 | caller not authorised for this device | `not_permitted` — **not reachable on the submit path; see below** | none |
 | delivery disabled pending re-enrollment | `key_mismatch` | the device must re-enroll (§3.1a) |
+| submission rate limit reached | `rate_limited`, retryable | retry later |
 | the platform reports the token inactive for this topic, AND the route has not been re-registered since | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
 | the platform rejects the token WITHOUT proving it dead | `token_rejected`, NOT retryable and NOT deleting | none automatic — see below |
 | the platform failed transiently or was unreachable | `upstream_unavailable`, retryable | retry with backoff; the route is NOT deleted |
@@ -757,17 +758,18 @@ voice, at a moment the reader has no context — and this document's own sentenc
 about notifications being "indistinguishable at the device" from ones your own
 machines sent is just as true WITHIN an account as across one.
 
-**Two properties of the built surface make that concrete rather than
+**Two properties of the original surface made that concrete rather than
 philosophical:** the alert title and body are caller-supplied plaintext
-forwarded verbatim, and nothing identifying the submitting device travels with
-the submission or is persisted. So one compromised device can render arbitrary
-unattributable text on every sibling's lock screen, indefinitely, and no record
-would say which device did it.
+forwarded verbatim, and it persisted nothing identifying the submitting device.
+So one compromised device could render arbitrary unattributable text on every
+sibling's lock screen, indefinitely, and no record would say which device did
+it.
 
-**The repair is attribution and rate limiting, not a second grant.** Neither
-exists yet: no submission audit record and no per-caller limit appear anywhere
-on this surface. Both are owed before this is used for anything a person acts on
-without opening the app.
+**The repair is attribution and rate limiting, not a second grant.** Submit
+persists a bounded audit record naming the verified submitting device and target
+for every platform submission, and enforces per-submitter and per-target hourly
+limits. This lets a person identify a recent sender while keeping a compromised
+device from notifying siblings indefinitely.
 
 **What the boundary must stop is the cross-account case**, and it is not
 hypothetical: an account id is a caller-supplied string on this surface, the
