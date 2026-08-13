@@ -4583,10 +4583,29 @@ impl FedStore {
     }
 
     /// Audit row count (observability/test helper).
+    ///
+    /// This derives an exact count from the row-id endpoints while `row_id`
+    /// remains contiguous: `INTEGER PRIMARY KEY AUTOINCREMENT` makes appends
+    /// strictly monotonic and never reuses values, and the only production
+    /// delete (`fed_audit_prune_batch`) removes `row_id <= K_batch`, a prefix.
+    /// A future non-prefix production delete must change this implementation,
+    /// because it would make the endpoint subtraction over-count.
+    ///
+    /// Keep these as two statements. SQLite optimizes a lone `MIN` or `MAX`
+    /// endpoint lookup, but `MAX(row_id) - MIN(row_id) + 1` in one statement
+    /// scans: on the 495,834-row live store that took 15.3 ms, versus 0.0126 ms
+    /// for these lookups together and 4.953 ms for `COUNT(*)`.
     pub fn audit_len(&self) -> Result<u64, StoreError> {
         self.store.with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM fed_audit", [], |r| {
-                r.get::<_, i64>(0).map(|v| v as u64)
+            let min_row_id: Option<i64> =
+                conn.query_row("SELECT MIN(row_id) FROM fed_audit", [], |row| row.get(0))?;
+            let max_row_id: Option<i64> =
+                conn.query_row("SELECT MAX(row_id) FROM fed_audit", [], |row| row.get(0))?;
+
+            Ok(match (min_row_id, max_row_id) {
+                (Some(min_row_id), Some(max_row_id)) => (max_row_id - min_row_id + 1) as u64,
+                (None, None) => 0,
+                _ => unreachable!("MIN and MAX disagree about whether fed_audit is empty"),
             })
         })
     }
@@ -17764,6 +17783,17 @@ mod tests {
         }
     }
 
+    fn honest_audit_len(store: &FedStore) -> u64 {
+        store
+            .store
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM fed_audit", [], |row| {
+                    row.get::<_, i64>(0).map(|count| count as u64)
+                })
+            })
+            .unwrap()
+    }
+
     fn append_audit_with_hash_version(store: &FedStore, event: &AuditEvent, hash_version: i64) {
         store
             .store
@@ -17799,6 +17829,58 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn audit_len_matches_count_after_prefix_prune() {
+        let dir = temp_dir("audit-len-prefix-prune");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 7, 1_000);
+
+        assert_eq!(store.audit_len().unwrap(), 7);
+        assert_eq!(
+            store.audit_len().unwrap(),
+            honest_audit_len(&store),
+            "endpoint count must agree with COUNT before pruning"
+        );
+
+        let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 3).unwrap();
+        assert_eq!(outcome.deleted_rows, 3, "pruning removes the oldest prefix");
+        assert_eq!(store.audit_len().unwrap(), 4);
+        assert_eq!(
+            store.audit_len().unwrap(),
+            honest_audit_len(&store),
+            "endpoint count must agree with COUNT after prefix pruning"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_len_is_zero_for_empty_table_before_and_after_full_prune() {
+        let dir = temp_dir("audit-len-empty");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+
+        assert_eq!(store.audit_len().unwrap(), 0);
+        assert_eq!(
+            store.audit_len().unwrap(),
+            honest_audit_len(&store),
+            "endpoint count must agree with COUNT for a new empty table"
+        );
+
+        append_audit_rows(&store, 3, 1_000);
+        let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 3).unwrap();
+        assert_eq!(outcome.deleted_rows, 3, "full prune removes every row");
+        assert_eq!(store.audit_len().unwrap(), 0);
+        assert_eq!(
+            store.audit_len().unwrap(),
+            honest_audit_len(&store),
+            "endpoint count must agree with COUNT after a full prune"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// T2 (bounded batch): 5×batch_rows age-eligible rows -> each call deletes
