@@ -4835,6 +4835,9 @@ struct AdmissionSession {
     generation: u64,
     authority: AuthoritySnapshot,
     facts: SessionFacts,
+    /// Current-session serving admission. This can close independently of the
+    /// transport fence so a terminal BYE can still be written.
+    serving_admission_open: bool,
     fence: CancellationToken,
 }
 
@@ -6023,6 +6026,7 @@ impl PeerAdmission {
                 peer_effects_v1: negotiated.peer_supports_effects(),
                 peer_max_body: negotiated.peer_max_body_bytes,
             },
+            serving_admission_open: false,
             fence: fence.clone(),
         });
         debug_assert!(state.session.as_ref().is_some_and(|session| {
@@ -6089,6 +6093,11 @@ impl PeerAdmission {
         // inbound dispatch, so the new primary and its capacity linearize once.
         execution_budget.resize(max_in_flight);
         state.gate = MutationGateState::Open;
+        state
+            .session
+            .as_mut()
+            .expect("validated session disappeared")
+            .serving_admission_open = true;
         state.generations.entry(generation).or_default().minting = true;
         slot.install(exact_handle);
         let gate = state.gate.clone();
@@ -6142,6 +6151,21 @@ impl PeerAdmission {
     fn close(&self, reason: &str) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         Self::close_locked(&mut state, reason);
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
+    /// Close new origin mutations and serving dispatches without fencing the
+    /// session handle. Already-started dispatches keep their guards and settle;
+    /// the caller can still enqueue a terminal BYE on the writable transport.
+    fn close_session_admission(&self, reason: &str) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        Self::close_gate_locked(&mut state, reason);
+        if let Some(session) = state.session.as_mut() {
+            session.serving_admission_open = false;
+        }
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
@@ -6265,7 +6289,9 @@ impl PeerAdmission {
         let local = self.local_membership.gate();
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         let session_valid = state.session.as_ref().is_some_and(|session| {
-            session.generation == snapshot.session_generation && !session.fence.is_cancelled()
+            session.generation == snapshot.session_generation
+                && session.serving_admission_open
+                && !session.fence.is_cancelled()
         });
         if state.tombstoned
             // Provably implied by `effective_verified_locked` below, which opens
@@ -7174,6 +7200,7 @@ impl PeerAdmission {
             && !state.membership_latched
             && !state.exposure_indeterminate
             && session.generation == generation
+            && session.serving_admission_open
             && !session.fence.is_cancelled()
             && !state.tombstone_token.is_cancelled())
         .then(|| InboundAdmissionPermit {
@@ -7512,6 +7539,7 @@ impl InboundAdmissionPermit {
             && state.session.as_ref().is_some_and(|session| {
                 session.generation == self.generation
                     && session.generation == self.snapshot.session_generation
+                    && session.serving_admission_open
                     && !session.fence.is_cancelled()
             })
             && !state.tombstone_token.is_cancelled();
@@ -8694,6 +8722,7 @@ const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
 /// would leave it MORE misleading than before, since it would then disagree
 /// with a name that had been made precise elsewhere.
 const SHUTDOWN_BYE: &str = "fed_shutdown";
+const SNAPSHOT_ABSENT_BYE: &str = "fed_rdv_snapshot_absent";
 const TOMBSTONE_BYE: &str = "fed_tombstoned";
 const ROSTER_SUSPENDED_BYE: &str = "fed_suspended";
 
@@ -10298,9 +10327,12 @@ impl ConnectionManager {
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
+        self.link
+            .admission
+            .close_session_admission(SNAPSHOT_ABSENT_BYE);
         if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
-            let _ = active.handle.bye("fed_rdv_snapshot_absent").await;
+            let _ = active.handle.bye(SNAPSHOT_ABSENT_BYE).await;
             let reason = active
                 .task
                 .await
@@ -15686,6 +15718,19 @@ mod tests {
                 .unwrap();
         }
 
+        async fn wait_for_peer_bye(&mut self, expected: &str, within: Duration) {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = self.next_peer_frame(remaining).await;
+                match frame.header {
+                    FedHeader::Bye { code, .. } if code == expected => return,
+                    FedHeader::Keepalive { .. } => continue,
+                    other => panic!("expected bye {expected}, got {other:?}"),
+                }
+            }
+        }
+
         async fn send_mutating_call(&mut self, effect: &EffectRef) {
             let header = call_header(
                 &effect.incarnation,
@@ -15738,6 +15783,118 @@ mod tests {
             self.driver_task.abort();
             std::fs::remove_dir_all(&self.root).ok();
         }
+    }
+
+    fn hold_first_call_event(
+        mut driver_events: mpsc::Receiver<SessionEvent>,
+    ) -> (
+        mpsc::Receiver<SessionEvent>,
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (session_events_tx, session_events_rx) = mpsc::channel(64);
+        let (queued_tx, queued_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let bridge = tokio::spawn(async move {
+            let mut queued_tx = Some(queued_tx);
+            let mut release_rx = Some(release_rx);
+            while let Some(event) = driver_events.recv().await {
+                if queued_tx.is_some()
+                    && matches!(
+                        &event,
+                        SessionEvent::Frame(FedFrame {
+                            header: FedHeader::Call { .. },
+                            ..
+                        })
+                    )
+                {
+                    let _ = queued_tx.take().unwrap().send(());
+                    let _ = release_rx.take().unwrap().await;
+                }
+                if session_events_tx.send(event).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (session_events_rx, queued_rx, release_tx, bridge)
+    }
+
+    fn snapshot_runtime_for_test(
+        shared: Arc<Shared>,
+        peer: &Arc<Peer>,
+        admission: Arc<PeerAdmission>,
+        control_tx: mpsc::Sender<PeerControl>,
+    ) -> RendezvousRuntime {
+        let runtime = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        runtime
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                peer.public_key,
+                RendezvousPeerEntry {
+                    admission,
+                    control: PeerControlHandle { tx: control_tx },
+                    origin: PeerOrigin::StaticProfile,
+                },
+            );
+        runtime
+    }
+
+    fn snapshot_manager_for_test(
+        runtime: PeerRuntime,
+        handle: SessionHandle,
+        negotiated: NegotiatedSession,
+        task: tokio::task::JoinHandle<CloseReason>,
+    ) -> (ConnectionManager, Option<ActivePeerSession>) {
+        let initiator_pubkey = runtime.shared.keypair.public();
+        runtime.shared.register_active_peer(&runtime.peer);
+        let manager = ConnectionManager::new(runtime);
+        let active = Some(ActivePeerSession {
+            candidate: SessionCandidate {
+                is_rekey_replacement: false,
+                connection_attempt_id_hex: None,
+                initiator_pubkey,
+            },
+            handle,
+            task,
+            carrier: CarrierKind::Tcp,
+            negotiated,
+        });
+        (manager, active)
+    }
+
+    fn snapshot_registry_row(peer: PublicKey) -> RegistryRow {
+        RegistryRow {
+            x25519_pubkey_hex: peer.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: "peer".to_string(),
+            platform: "test".to_string(),
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(1),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: String::new(),
+            supersession_generation: None,
+        }
+    }
+
+    async fn apply_one_snapshot_control(
+        mut manager: ConnectionManager,
+        mut active: Option<ActivePeerSession>,
+    ) -> bool {
+        let command = manager
+            .runtime
+            .control_rx
+            .recv()
+            .await
+            .expect("snapshot control channel closed");
+        manager.apply_control(command, &mut active, &mut None).await;
+        active.is_none()
     }
 
     struct CountingPureDispatch {
@@ -22187,6 +22344,206 @@ mod tests {
             "a Class A violation must not apply a truncated candidate"
         );
         link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn snapshot_withdrawal_drops_queued_mutation_without_ledger_row() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, driver_events, dispatch, _link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let (session_events, queued, release, bridge) = hold_first_call_event(driver_events);
+        let session_task = harness.spawn_production_session(session, session_events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let snapshot_runtime = snapshot_runtime_for_test(
+            Arc::clone(&shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 41,
+        };
+
+        harness.send_mutating_call(&effect).await;
+        timeout(Duration::from_secs(1), queued)
+            .await
+            .expect("the driver did not decode the queued mutation")
+            .unwrap();
+        assert!(snapshot_runtime.apply_registry_snapshot(&[], 1).await);
+        harness
+            .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(1))
+            .await;
+        release.send(()).unwrap();
+
+        assert!(timeout(Duration::from_secs(1), manager_task)
+            .await
+            .expect("snapshot withdrawal did not close the session")
+            .unwrap());
+        bridge.await.unwrap();
+        assert_eq!(
+            harness
+                .store
+                .ledger_lookup(&harness.peer_fp, &effect)
+                .unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            "a call decoded before withdrawal but dispatched after it must never execute"
+        );
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn authoritative_snapshot_withdrawal_sends_bye_and_closes_session() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let snapshot_runtime = snapshot_runtime_for_test(
+            Arc::clone(&shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+
+        assert!(snapshot_runtime.apply_registry_snapshot(&[], 1).await);
+        harness
+            .wait_for_peer_bye(SNAPSHOT_ABSENT_BYE, Duration::from_secs(1))
+            .await;
+        assert!(timeout(Duration::from_secs(1), manager_task)
+            .await
+            .expect("snapshot withdrawal left the session task running")
+            .unwrap());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn authoritative_snapshot_present_peer_keeps_serving_and_ledgers_mutation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let snapshot_runtime = snapshot_runtime_for_test(
+            Arc::clone(&session.shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 42,
+        };
+
+        assert!(
+            snapshot_runtime
+                .apply_registry_snapshot(&[snapshot_registry_row(peer.public_key)], 1)
+                .await
+        );
+        assert!(
+            control_rx.try_recv().is_err(),
+            "a present peer must not receive snapshot-withdrawal control"
+        );
+
+        let reachability = Arc::new(LedgerReachability::new(
+            Arc::clone(&session.shared.store),
+            harness.peer_fp.clone(),
+        ));
+        let ledger_admission: Arc<dyn EffectAdmission> =
+            Arc::new(LedgerAdmission::with_reachability(
+                Arc::clone(&session.shared.store),
+                peer.max_ledger_rows_per_peer,
+                peer.max_ledger_bytes_per_peer,
+                reachability,
+                Arc::clone(&link.pure_dedup),
+            ));
+        let dispatch = Arc::new(CountingPureDispatch {
+            calls: AtomicUsize::new(0),
+        });
+        let (out, mut terminals) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
+            Arc::clone(&dispatch),
+            ledger_admission,
+            Arc::clone(&session.shared.store),
+            harness.peer_fp.clone(),
+            Arc::clone(&link.execution_budget),
+            Duration::from_millis(peer.ledger_dispatch_max_ms),
+            true,
+            session.negotiated.peer_max_body_bytes,
+            Some(Arc::clone(&harness.admission)),
+            out,
+        ));
+        let permit = harness
+            .admission
+            .inbound_permit(session.admission_generation, session.authority_generation)
+            .expect("present peer retains inbound admission");
+        let _dispatch_guard = permit
+            .admit_dispatch()
+            .expect("present peer retains dispatch admission");
+        forwarder
+            .on_call(
+                &peer,
+                InboundCall {
+                    effect: effect.clone(),
+                    module: "remote".to_string(),
+                    surface: CallSurface::Tool,
+                    mutating: Some(true),
+                    confirmed_watermark: None,
+                    peer_mgmt_v1: false,
+                    authority_snapshot: permit.snapshot.clone(),
+                    deadline_ms: 30_000,
+                    body: call_body("mutate"),
+                },
+            )
+            .await;
+        timeout(Duration::from_secs(1), terminals.recv())
+            .await
+            .expect("the present peer's mutation did not produce a terminal")
+            .expect("the present peer's terminal channel closed");
+
+        assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(matches!(
+            harness.store.ledger_lookup(&harness.peer_fp, &effect),
+            Ok(LedgerAnswer::Recorded { .. })
+        ));
+        forwarder.shutdown();
         harness.cleanup();
     }
 
