@@ -758,6 +758,34 @@ look right is unnecessary.
 Read `device_epoch` as "re-enrollments observed by epoch-aware code",
 never as a retroactive lifetime count.
 
+## Verifying the audit chain (2026-08-12)
+
+`scripts/verify-audit-chain.py` walks the `fed_audit` hash chain in a live store
+and reports link breaks. It is a SECOND implementation, written from the schema,
+deliberately not sharing code with the daemon's own `verify_audit_chain`: a
+verifier that shares the writer's bug agrees with itself, and one implementation
+agreeing with itself is not evidence.
+
+    python3 scripts/verify-audit-chain.py              # deployed daemon's store
+    python3 scripts/verify-audit-chain.py /path/to/store.db
+
+Exit codes: `0` chain intact, `1` link breaks found, `2` REFUSED — the script
+could not prove it is able to detect a break, so it makes no claim either way.
+
+**Run it before the first retention prune.** The prune seals a boundary hash and
+roots all later verification at that seal, so a break below the boundary becomes
+permanently undetectable once it runs. That window closes exactly once.
+
+**The positive control is built in and cannot be skipped.** The script injects a
+break into an in-memory copy of the real rows and requires the walker to report
+it; if it does not, the script exits 2 rather than printing a verdict. A checker
+reporting "0 breaks" is otherwise indistinguishable from one that cannot detect
+breaks at all.
+
+Reading a copied store requires all sidecars (`-wal`, `-shm`) — see the WAL
+warning in Drill E2. The script opens `mode=ro`, which fails loudly on an
+incomplete copy instead of silently reporting a truncated row count.
+
 ## Re-keying a paired local peer (2026-07-25)
 
 **A re-key is a machine rename, and nothing in this system can tell otherwise.**
