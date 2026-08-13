@@ -23906,6 +23906,19 @@ mod tests {
     }
 
     #[test]
+    fn module_hash_changes_for_version_only_upgrade() {
+        let old = provider_reconcile_test_module();
+        let mut upgraded = old.clone();
+        upgraded.module_version = "2.0.0".to_string();
+
+        assert_ne!(
+            module_hash(&old),
+            module_hash(&upgraded),
+            "a version-only catalog upgrade must re-register the provider"
+        );
+    }
+
+    #[test]
     fn mixed_module_hash_covers_both_surfaces() {
         fn mixed_module(kind: WireOpKind) -> RemoteModule {
             RemoteModule {

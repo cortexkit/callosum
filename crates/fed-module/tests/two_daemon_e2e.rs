@@ -520,6 +520,13 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
     let fed_id = format!("fed:{}:modeflip", rig.serving_fp);
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
     wait_for_tool_mode(&mut consumer, &fed_id, "pure", SETUP_TIMEOUT).await;
+    let reexport = catalog_modules(&mut consumer, 25_000)
+        .await
+        .into_iter()
+        .find(|module| module["module_id"].as_str() == Some(fed_id.as_str()))
+        .expect("re-export must remain in the origin catalog");
+    assert_eq!(reexport["module_version"], "1.0.0");
+
     let pure_route = route_open(&mut consumer, &fed_id, 30_000).await;
     let pure = tool_call(&mut consumer, pure_route, 30_001, "write").await;
     assert_eq!(pure.header.ty, FrameType::Response);
