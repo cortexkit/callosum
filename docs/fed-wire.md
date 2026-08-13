@@ -527,6 +527,9 @@ Settlement (any of recorded/not_sent/ambiguous) advances the origin's settlement
   3. **Serving duties:** for NON-ledgered in-flight inbound effects, send loopback CANCEL, close the peer's loopback consumer routes, drop (effect↔corr) state. **Ledgered dispatches are NOT cancelled by session loss (r6):** session teardown detaches wire delivery only — a live ledgered dispatch keeps running to its module terminal or `ledger_dispatch_max` bound, its outcome row is persisted as normal (a later `effect_status` serves the truth), and it retains its §8.7 execution permit until that resolution. The (effect↔corr) mapping for those dispatches survives the session.
   4. If this side is the dialer: begin redial backoff (§2.1). On reconnect, hello + full catalog snapshots re-establish everything; unsettled ledgered effects resolve via §8.8 recovery reconciliation.
 - `bye` (`{"type":"bye","code":…,"message":…}`) is the graceful variant: receiver stops sending new calls, in-flight effects settle or fail with `fed_shutdown`, then teardown as above without the staleness wait.
+- Terminal revocation codes identify their subject and MUST NOT be conflated:
+  - `fed_tombstoned` means the **recipient** peer was revoked/tombstoned. The sender emits it when that remote peer's tombstone becomes authoritative, after synchronously closing new origin and serving admission.
+  - `fed_local_membership_fenced` means the **sender's** own organization membership was hard-fenced (for example, because it was compromised). The recipient is healthy; the sender emits this code after synchronously closing new origin and serving admission.
 
 ## 10. Limits and DoS posture (consolidated)
 

@@ -1,8 +1,8 @@
 # fed-wire test vectors
 
 `headers.jsonl` pins every peer-protocol header a fed-wire implementation must
-parse, with exact field names, generated from the production builders in
-`crates/fed-core/src/session.rs`.
+parse, with exact field names and contracted terminal codes, generated from the
+production builders in `crates/fed-core/src/session.rs`.
 
 Consumed by `crates/fed-core/tests/rdv_wire.rs`
 (`fed_wire_header_vectors_pin_every_field_name`), which rebuilds each header
@@ -27,3 +27,5 @@ So the fixture has to pin the *names*, not only the shapes.
 Add the header to `headers.jsonl` and to the `built` map in the consumer, then
 bump the pinned count. The count is asserted deliberately: a truncated or
 partially written file must fail loudly rather than silently testing less.
+Terminal code entries must use `bye_header`, the same builder used by the live
+session driver; do not hand-author a parallel wire shape.

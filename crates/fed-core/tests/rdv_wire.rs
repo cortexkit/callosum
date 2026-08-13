@@ -1800,8 +1800,9 @@ fn epoch_push_number_and_string_forms_produce_identical_claims() {
 fn fed_wire_header_vectors_pin_every_field_name() {
     use fed_core::frame::{CallFrameKind, CallSurface, EffectRef, EffectStatusKind};
     use fed_core::session::{
-        call_cancel_header, call_frame_header, call_header, catalog_header, effect_status_header,
-        effect_status_result_header, keepalive_header,
+        bye_header, call_cancel_header, call_frame_header, call_header, catalog_header,
+        effect_status_header, effect_status_result_header, keepalive_header,
+        RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE,
     };
 
     #[derive(serde::Deserialize)]
@@ -1824,7 +1825,7 @@ fn fed_wire_header_vectors_pin_every_field_name() {
         .collect();
     assert_eq!(
         vectors.len(),
-        15,
+        17,
         "vector count is pinned so a truncated file fails loudly"
     );
 
@@ -1837,6 +1838,14 @@ fn fed_wire_header_vectors_pin_every_field_name() {
         ("keepalive_bare", keepalive_header(None)),
         ("keepalive_watermark", keepalive_header(Some(&watermark))),
         ("catalog", catalog_header(7)),
+        (
+            "bye_recipient_tombstoned",
+            bye_header(RECIPIENT_TOMBSTONED_BYE, ""),
+        ),
+        (
+            "bye_sender_membership_fenced",
+            bye_header(SENDER_MEMBERSHIP_FENCED_BYE, ""),
+        ),
         (
             "call_tool_mutating",
             call_header(
