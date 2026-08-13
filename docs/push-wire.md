@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r11 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
+**Status:** r12 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
 fingerprint fence and safe re-enrollment exit, and transactional route death are
 merged on master. §4 (submit) remains not built. Every requirement here is
 stated in the present tense because that is how a specification reads, so the
@@ -470,6 +470,21 @@ is closed and each entry names what the caller may do about it:
 | caller not authorised for this device | `not_permitted` — **not reachable on the submit path; see below** | none |
 | delivery disabled pending re-enrollment | `key_mismatch` | the device must re-enroll (§3.1a) |
 | submission rate limit reached | `rate_limited`, retryable | retry later |
+
+**Both buckets are debited or neither is.** The source bucket is consumed before
+the target bucket can refuse, so a target-denied attempt would otherwise still
+cost the caller one of its own tokens. Since this refusal is RETRYABLE, a client
+following the documented repair would spend budget on every retry for a delivery
+that never happened, and could lock itself out of targets with plenty of
+headroom — penalising a client for obeying the contract. The partial debit is
+rolled back with the admission transaction.
+
+**A storage failure during admission must NOT be reported as a rate limit.** The
+rollback is implemented by throwing out of the transaction, so the handler has to
+tell its own denial sentinel apart from a real fault. Reporting a fault as
+`rate_limited` sends a well-behaved client into a retry loop against a broken
+surface, which is the same failure shape one level up: a refusal whose documented
+repair cannot work.
 | the platform reports the token inactive for this topic, AND the route has not been re-registered since | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
 | the platform rejects the token WITHOUT proving it dead | `token_rejected`, NOT retryable and NOT deleting | none automatic — see below |
 | the platform failed transiently or was unreachable | `upstream_unavailable`, retryable | retry with backoff; the route is NOT deleted |
