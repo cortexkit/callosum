@@ -1499,32 +1499,23 @@ impl<D: LocalDispatch> Forwarder<D> {
                     pure_dedup.release_ambiguous(&reservation);
                 }
 
-                let audit_events = [
-                    AuditEvent {
-                        ts_unix_ms: now_unix_ms(),
-                        peer_fingerprint: peer_fingerprint.clone(),
-                        incarnation: effect.incarnation.clone(),
-                        seq: effect.seq,
-                        module: module.clone(),
-                        tool: call_name.clone(),
-                        decision: "allowed".to_string(),
-                        outcome: None,
-                        duration_ms: None,
-                        detail: None,
-                    },
-                    AuditEvent {
-                        ts_unix_ms: now_unix_ms(),
-                        peer_fingerprint: peer_fingerprint.clone(),
-                        incarnation: effect.incarnation.clone(),
-                        seq: effect.seq,
-                        module: module.clone(),
-                        tool: call_name.clone(),
-                        decision: "settled".to_string(),
-                        outcome: Some(outcome_code.to_string()),
-                        duration_ms: Some(started.elapsed().as_millis() as u64),
-                        detail,
-                    },
-                ];
+                // Pure calls now append their terminal-complete audit in one row. Historical
+                // pure calls have an `allowed` row plus a `settled` row, so counts of
+                // `decision = 'settled'` change at this deployment boundary. Counting
+                // `decision = 'allowed'` remains a correct per-call count across both eras,
+                // since every call has had exactly one allowed row throughout.
+                let audit_events = [AuditEvent {
+                    ts_unix_ms: now_unix_ms(),
+                    peer_fingerprint,
+                    incarnation: effect.incarnation.clone(),
+                    seq: effect.seq,
+                    module,
+                    tool: call_name,
+                    decision: "allowed".to_string(),
+                    outcome: Some(outcome_code.to_string()),
+                    duration_ms: Some(started.elapsed().as_millis() as u64),
+                    detail,
+                }];
                 let audit_store = Arc::clone(&store);
                 // Pure-effect ownership is already settled above, and audit is
                 // fail-open observability. No authority accounting follows this
@@ -3421,6 +3412,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_pure_and_ledgered_audits_keep_chain_intact() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"result".to_vec(),
+        )));
+        let (store, dir) = temp_store("mixed-audit-chain");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+
+        fwd.on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        fwd.on_call(peer, effects_call(2, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+
+        assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
+        assert_eq!(
+            audit_decisions(&dir, &effect(2)),
+            vec!["allowed", "settled"]
+        );
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            crate::store::AuditChainState::Intact
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn ledgered_module_error_records_code_and_relays_verbatim() {
         let profile = test_peer();
         let peer = &profile.peers[0];
@@ -3458,7 +3485,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exposed_call_dispatches_and_relays_response() {
+    async fn pure_call_writes_one_terminal_complete_allowed_audit() {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
@@ -3474,14 +3501,13 @@ mod tests {
         assert_eq!(frame.body, b"result");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
 
-        // Audit remains before terminal delivery, with both rows in one commit.
+        // Audit remains before terminal delivery in one batch commit.
         assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
         let records = audit_records(&dir, &effect(1));
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0], ("allowed".to_string(), None, None));
-        assert_eq!(records[1].0, "settled");
-        assert_eq!(records[1].1.as_deref(), Some("response"));
-        assert!(records[1].2.is_some());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "allowed");
+        assert_eq!(records[0].1.as_deref(), Some("response"));
+        assert!(records[0].2.is_some());
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             crate::store::AuditChainState::Intact
@@ -3554,7 +3580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unexposed_tool_is_refused_with_zero_dispatch_calls() {
+    async fn unexposed_pure_tool_writes_refusal_audit_without_dispatch() {
         // The charter's phase-1 refusal acceptance, at the unit boundary:
         // fed_not_exposed AND the dispatch was never touched.
         let profile = test_peer();
@@ -3570,6 +3596,14 @@ mod tests {
             dispatch.calls.load(Ordering::SeqCst),
             0,
             "refused call must never touch local dispatch"
+        );
+        assert_eq!(
+            audit_records(&dir, &effect(1)),
+            vec![(
+                "fed_not_exposed".to_string(),
+                Some("fed_not_exposed".to_string()),
+                None,
+            )]
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4607,7 +4641,7 @@ mod tests {
         );
         assert_eq!(
             audit_details(&dir, &effect(1)),
-            vec![None, Some("tool_failed".to_string())]
+            vec![Some("tool_failed".to_string())]
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4630,7 +4664,7 @@ mod tests {
             .expect("malformed body still gets a terminal");
         assert_eq!(frame.kind, "error");
         assert_eq!(frame.body, module_error);
-        assert_eq!(audit_details(&dir, &effect(1)), vec![None, None]);
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4652,7 +4686,7 @@ mod tests {
             .expect("code-less body still gets a terminal");
         assert_eq!(frame.kind, "error");
         assert_eq!(frame.body, module_error);
-        assert_eq!(audit_details(&dir, &effect(1)), vec![None, None]);
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4674,7 +4708,7 @@ mod tests {
             .expect("non-string code still gets a terminal");
         assert_eq!(frame.kind, "error");
         assert_eq!(frame.body, module_error);
-        assert_eq!(audit_details(&dir, &effect(1)), vec![None, None]);
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4700,7 +4734,7 @@ mod tests {
         assert_eq!(frame.body, module_error);
         assert_eq!(
             audit_details(&dir, &effect(1)),
-            vec![None, Some("x".repeat(AUDIT_DETAIL_MAX_BYTES))]
+            vec![Some("x".repeat(AUDIT_DETAIL_MAX_BYTES))]
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4726,7 +4760,7 @@ mod tests {
             .expect("multibyte code still gets a terminal");
         assert_eq!(
             audit_details(&dir, &effect(1)),
-            vec![None, Some("x".repeat(AUDIT_DETAIL_MAX_BYTES - 1))]
+            vec![Some("x".repeat(AUDIT_DETAIL_MAX_BYTES - 1))]
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4769,7 +4803,7 @@ mod tests {
             !text.contains("config_divergence") && !text.contains("/Users"),
             "local detail leaked over the wire: {text}"
         );
-        assert_eq!(audit_details(&dir, &effect(1)), vec![None, None]);
+        assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
