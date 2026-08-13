@@ -9987,6 +9987,8 @@ impl ConnectionManager {
             #[cfg(test)]
             snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
+            snapshot_build_attempts: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
             session_loop_task_id: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
@@ -10861,6 +10863,8 @@ struct PeerSession {
     #[cfg(test)]
     snapshot_send_attempts: Arc<AtomicU64>,
     #[cfg(test)]
+    snapshot_build_attempts: Arc<AtomicU64>,
+    #[cfg(test)]
     session_loop_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
     #[cfg(test)]
     terminal_delivery_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
@@ -11097,10 +11101,6 @@ impl PeerSession {
 
         // A newly established peer reads the retained value explicitly because
         // watch::Receiver::changed does not report values published before subscribe.
-        // Include whether the catalog is suppressed in the deduplication key.
-        // A catalog can become exposable again during the same daemon
-        // generation; without this flag, that transition could be mistaken for
-        // a previously sent empty withdrawal and not be sent.
         let mut last_sent_catalog: Option<((u64, u64), bool)> = None;
         let initial_catalog = catalog_rx.borrow_and_update().clone();
         if let Some(reason) = self
@@ -11468,6 +11468,22 @@ impl PeerSession {
     ) {
         let authority = self.link.admission.authority_snapshot();
         let catalog_key = (local.generation, authority.authority_generation);
+        if last_sent_catalog
+            .as_ref()
+            .is_some_and(|(sent_key, _)| *sent_key == catalog_key)
+        {
+            // The catalog daemon mints a fresh generation for every catalog
+            // change. `suppressed` is determined only by the peer-filtered
+            // snapshot, whose remaining inputs are immutable session data or
+            // authority fields that advance `authority_generation`. An unchanged
+            // key therefore has the same suppression verdict, so skipping its
+            // computation is safe. If that daemon contract weakens, this check
+            // and the pre-existing post-build deduplication below both become
+            // unsound together.
+            return;
+        }
+        #[cfg(test)]
+        self.snapshot_build_attempts.fetch_add(1, Ordering::Relaxed);
         let body_value = build_snapshot_with_exposure(
             &local.modules,
             self.peer(),
@@ -15387,6 +15403,7 @@ mod tests {
                 startup_buffered,
                 snapshot_send_failures: Arc::new(AtomicU64::new(0)),
                 snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
+                snapshot_build_attempts: Arc::new(AtomicU64::new(0)),
                 session_loop_task_id: Arc::new(StdMutex::new(None)),
                 terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
                 session_close_task_id: Arc::new(StdMutex::new(None)),
@@ -20874,8 +20891,11 @@ mod tests {
         .unwrap();
         link.wait_for_provider_reconcile_quiescence().await;
 
+        // Distinct daemon catalogs always have distinct generations; this
+        // transition must therefore use a new generation rather than fabricate
+        // an unreachable same-generation content change.
         let under_cap = sender_local_catalog(
-            1,
+            2,
             vec![sender_local_module(
                 "module-0".to_string(),
                 vec!["tool".to_string()],
@@ -20938,6 +20958,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sender_catalog_skips_rebuild_when_dedup_key_is_unchanged() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let catalog = sender_local_catalog(
+            1,
+            vec![sender_local_module(
+                "remote".to_string(),
+                vec!["mutate".to_string()],
+                Vec::new(),
+            )],
+        );
+        let mut last_sent = None;
+
+        session.send_snapshot(&catalog, &mut last_sent).await;
+        let _ = harness.next_peer_frame(Duration::from_secs(1)).await;
+        session.send_snapshot(&catalog, &mut last_sent).await;
+
+        assert_eq!(
+            session.snapshot_build_attempts.load(Ordering::Relaxed),
+            1,
+            "a repeated dedup key must skip snapshot construction"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn sender_catalog_changed_key_rebuilds_and_sends() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let modules = vec![sender_local_module(
+            "remote".to_string(),
+            vec!["mutate".to_string()],
+            Vec::new(),
+        )];
+        let mut last_sent = None;
+
+        session
+            .send_snapshot(&sender_local_catalog(1, modules.clone()), &mut last_sent)
+            .await;
+        let (first_generation, _) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        session
+            .send_snapshot(&sender_local_catalog(2, modules), &mut last_sent)
+            .await;
+        let (second_generation, _) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+
+        assert_eq!(session.snapshot_build_attempts.load(Ordering::Relaxed), 2);
+        assert!(second_generation > first_generation);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
     async fn sender_catalog_suppression_logs_only_enter_and_leave_edges() {
         let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
             .map(|index| {
@@ -20969,8 +21042,11 @@ mod tests {
             1
         );
 
+        // Distinct daemon catalogs always have distinct generations; this
+        // transition must therefore use a new generation rather than fabricate
+        // an unreachable same-generation content change.
         let under_cap = sender_local_catalog(
-            1,
+            2,
             vec![sender_local_module(
                 "module-0".to_string(),
                 vec!["tool".to_string()],
