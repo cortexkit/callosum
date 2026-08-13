@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r12 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
+**Status:** r13 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
 fingerprint fence and safe re-enrollment exit, and transactional route death are
 merged on master. §4 (submit) remains not built. Every requirement here is
 stated in the present tense because that is how a specification reads, so the
@@ -590,6 +590,22 @@ refuse — and closing it needs a reclamation path that does not exist yet.
 **Route identity therefore includes the environment**, because a token is only
 meaningful against the environment that issued it. A route keyed on the token
 alone cannot represent the case that produces `BadDeviceToken`.
+
+**Registration MUST refuse an environment no gateway recognises** (`400
+bad_environment`), rather than storing whatever string it is given. An
+unrecognised value — `prod` for `production`, or a capitalised spelling — would
+otherwise register successfully and then fail EVERY submission at the gateway
+lookup with `internal`, which is retryable: the client retries forever against a
+route that can never work, spending rate-limit tokens on each attempt, having
+been told at registration that everything was fine. Registration is the only
+point where the caller can still act on it.
+
+This is the third instance of one shape on this surface, and it is worth naming
+because it will recur: **a refusal whose documented repair cannot possibly
+succeed.** The other two were a retryable rate limit charged for a delivery that
+never happened, and a storage fault reported as a rate limit. Whenever a refusal
+is marked retryable, ask what the client does next and whether that can ever
+work.
 
 **There is deliberately no `route_dead`.** An earlier revision had one, and it
 contradicted §3.2: death is immediate and unilateral, so a dead route is DELETED
