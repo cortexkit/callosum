@@ -1,6 +1,6 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r13 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
+**Status:** r14 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
 fingerprint fence and safe re-enrollment exit, and transactional route death are
 merged on master. §4 (submit) remains not built. Every requirement here is
 stated in the present tense because that is how a specification reads, so the
@@ -796,11 +796,49 @@ So one compromised device could render arbitrary unattributable text on every
 sibling's lock screen, indefinitely, and no record would say which device did
 it.
 
-**The repair is attribution and rate limiting, not a second grant.** Submit
-persists a bounded audit record naming the verified submitting device and target
-for every platform submission, and enforces per-submitter and per-target hourly
-limits. This lets a person identify a recent sender while keeping a compromised
-device from notifying siblings indefinitely.
+**The repair is attribution and rate limiting, not a second grant.**
+
+**Server-side**, submit persists a bounded audit record naming the verified
+submitting device and target for every platform submission, and enforces
+per-submitter and per-target hourly limits. That answers "which device did this"
+AFTER THE FACT, TO AN OPERATOR — it is not readable by the person holding the
+phone, and describing it as letting a person identify a sender overclaims it.
+
+**User-visible attribution** is the half that reaches the reader: the submitting
+device's attested name is PREPENDED to the alert title, composed here from the
+submitter's own device row. Three properties make it sound, each verified rather
+than assumed:
+
+1. **The name is bound into the enrollment proof.** `EnrollPopContext` carries
+   `device_name` among its fields and the proof covers their canonical
+   serialization, so a device cannot enroll under a name it did not sign for.
+2. **A compromised device cannot change it.** Renaming requires re-enrollment,
+   and both enrollment routes demand an ACCOUNT credential — a device token
+   reaches neither. The name's trust ceiling is therefore account-level
+   compromise, strictly above the threat this defends against. The name is
+   self-chosen at enrollment, so that ceiling is the honest limit and is stated
+   here rather than left implied by the word "attested".
+3. **PREPENDED, and the order is the security property.** The rest of the title
+   is caller-supplied plaintext, so a compromised device can author a string
+   that imitates an attribution. Appending the real name to a title of
+   `Alex's phone: tap now` yields `Alex's phone: tap now — EvilDevice`, where a reader takes
+   the FIRST name as the source; prepending yields `EvilDevice: Alex's phone: tap now`,
+   where the attested name leads and the forged one is visibly inside the
+   message. Same bytes, opposite outcome.
+
+**It belongs in the ALERT rather than a custom field**, because the alert is what
+survives when the device cannot decrypt the sealed payload — locked since boot, a
+superseded sealing key, a payload from a newer build. Those are exactly the
+moments a reader has least information, and a field the extension must read is
+absent precisely when it can read nothing.
+
+**The name is bounded before it enters the payload** (48 characters, ellipsis
+marked). The submitter did not choose it, so an over-long name would otherwise
+push a legitimate submission past the whole-body cap and produce a `too_large`
+refusal whose documented repair — send less — the caller cannot perform, because
+the bytes it cannot shrink are not its own. Truncation is safe here in a way it
+is not for a payload: the name is identifying text for a human, not a value
+anything compares.
 
 **What the boundary must stop is the cross-account case**, and it is not
 hypothetical: an account id is a caller-supplied string on this surface, the
