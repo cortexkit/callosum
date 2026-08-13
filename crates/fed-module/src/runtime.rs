@@ -11101,7 +11101,7 @@ impl PeerSession {
 
         // A newly established peer reads the retained value explicitly because
         // watch::Receiver::changed does not report values published before subscribe.
-        let mut last_sent_catalog: Option<((u64, u64), bool)> = None;
+        let mut last_sent_catalog: Option<(u64, u64)> = None;
         let initial_catalog = catalog_rx.borrow_and_update().clone();
         if let Some(reason) = self
             .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
@@ -11421,7 +11421,7 @@ impl PeerSession {
     async fn handle_catalog_value(
         &self,
         catalog: CatalogWatchValue,
-        last_sent_catalog: &mut Option<((u64, u64), bool)>,
+        last_sent_catalog: &mut Option<(u64, u64)>,
     ) -> Option<CloseReason> {
         match catalog {
             Some(Ok(local)) => {
@@ -11464,22 +11464,18 @@ impl PeerSession {
     async fn send_snapshot(
         &self,
         local: &LocalCatalog,
-        last_sent_catalog: &mut Option<((u64, u64), bool)>,
+        last_sent_catalog: &mut Option<(u64, u64)>,
     ) {
         let authority = self.link.admission.authority_snapshot();
         let catalog_key = (local.generation, authority.authority_generation);
-        if last_sent_catalog
-            .as_ref()
-            .is_some_and(|(sent_key, _)| *sent_key == catalog_key)
-        {
-            // The catalog daemon mints a fresh generation for every catalog
-            // change. `suppressed` is determined only by the peer-filtered
-            // snapshot, whose remaining inputs are immutable session data or
-            // authority fields that advance `authority_generation`. An unchanged
-            // key therefore has the same suppression verdict, so skipping its
-            // computation is safe. If that daemon contract weakens, this check
-            // and the pre-existing post-build deduplication below both become
-            // unsound together.
+        if last_sent_catalog.is_some_and(|sent_key| sent_key == catalog_key) {
+            // This is the sole snapshot deduplication point. The catalog daemon
+            // mints a fresh generation for every catalog change; `suppressed` is
+            // determined only by the peer-filtered snapshot, whose remaining
+            // inputs are immutable session data or authority fields that advance
+            // `authority_generation`. An unchanged key therefore has the same
+            // suppression verdict, so skipping its computation is safe. If the
+            // daemon generation contract weakens, this check has no fallback.
             return;
         }
         #[cfg(test)]
@@ -11530,14 +11526,6 @@ impl PeerSession {
             }
             false
         };
-        if last_sent_catalog
-            .as_ref()
-            .is_some_and(|(sent_key, sent_suppressed)| {
-                *sent_key == catalog_key && *sent_suppressed == suppressed
-            })
-        {
-            return;
-        }
         let body = if suppressed {
             serde_json::to_vec(&serde_json::json!({"modules": []}))
                 .expect("empty snapshot serialization cannot fail")
@@ -11565,7 +11553,7 @@ impl PeerSession {
             })
             .await
         {
-            *last_sent_catalog = Some((catalog_key, suppressed));
+            *last_sent_catalog = Some(catalog_key);
         }
     }
 
