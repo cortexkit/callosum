@@ -468,8 +468,13 @@ is closed and each entry names what the caller may do about it:
 | sealed bytes over the derived cap | `too_large`, naming the cap and the observed size | compose a smaller payload |
 | unknown version byte | `unknown_version`, naming the observed value | none — this surface has no measured cap for it |
 | caller not authorised for this device | `not_permitted` — **not reachable on the submit path; see below** | none |
-| delivery disabled pending re-enrollment | `key_mismatch` | the device must re-enroll (§3.1a) |
+| delivery FENCED because registration proved a key mismatch, or UNPROVEN because re-enrollment cleared stale evidence | `key_mismatch` | re-enroll when FENCED (§3.1a); re-register after re-enrollment when UNPROVEN |
 | submission rate limit reached | `rate_limited`, retryable | retry later |
+
+**FENCED and UNPROVEN deliberately share `key_mismatch`.** Both mean that the
+route has no evidence authorising delivery; the device's local enrollment and
+registration state already identifies whether it must re-enroll or re-register,
+so separate wire codes would add no actionable information.
 
 **Both buckets are debited or neither is.** The source bucket is consumed before
 the target bucket can refuse, so a target-denied attempt would otherwise still
