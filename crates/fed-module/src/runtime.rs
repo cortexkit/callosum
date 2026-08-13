@@ -10839,6 +10839,12 @@ struct StartupBarrier {
     pending_status: PendingStatusQueries,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerSessionState {
+    Active,
+    Closing,
+}
+
 struct PeerSession {
     shared: Arc<Shared>,
     peer: Arc<Peer>,
@@ -11085,6 +11091,7 @@ impl PeerSession {
             fwd_out_tx,
         ));
 
+        let mut state = PeerSessionState::Active;
         let mut buffered_events = StartupEventQueue::with_policy(
             self.startup_buffer_policy,
             Arc::clone(&self.shared.startup_buffer_budget),
@@ -11118,9 +11125,12 @@ impl PeerSession {
         prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
+            if state == PeerSessionState::Closing {
+                buffered_events.clear();
+            }
             if let Some(event) = buffered_events.pop_front() {
                 if let Some(reason) = self
-                    .handle_session_event(Some(event), &forwarder, &retention)
+                    .handle_session_event(Some(event), &forwarder, &retention, &mut state)
                     .await
                 {
                     close_reason = reason;
@@ -11131,7 +11141,7 @@ impl PeerSession {
             tokio::select! {
                 event = events.recv() => {
                     if let Some(reason) = self
-                        .handle_session_event(event, &forwarder, &retention)
+                        .handle_session_event(event, &forwarder, &retention, &mut state)
                         .await
                     {
                         close_reason = reason;
@@ -11380,13 +11390,16 @@ impl PeerSession {
         event: Option<SessionEvent>,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
+        state: &mut PeerSessionState,
     ) -> Option<CloseReason> {
         Self::clear_pending_on_session_end(&event, &self.link.pending_status).await;
         match event {
+            Some(SessionEvent::Frame(_)) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::Frame(frame)) => {
-                self.on_frame(frame, forwarder, retention).await;
+                *state = self.on_frame(frame, forwarder, retention).await;
                 None
             }
+            Some(SessionEvent::Watermark(_)) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::Watermark(watermark)) => {
                 let admitted = self
                     .link
@@ -11591,12 +11604,19 @@ impl PeerSession {
             .await;
     }
 
+    async fn begin_protocol_close(&self) -> PeerSessionState {
+        // Keep the composition loop alive until the driver consumes this command;
+        // returning or fencing here would abort the driver before the BYE is written.
+        let _ = self.handle.bye("fed_protocol_violation").await;
+        PeerSessionState::Closing
+    }
+
     async fn on_frame(
         &self,
         frame: FedFrame,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
-    ) {
+    ) -> PeerSessionState {
         match frame.header {
             FedHeader::Call {
                 effect,
@@ -11611,8 +11631,7 @@ impl PeerSession {
                         "peer {} omitted mutating on an effects-v1 call",
                         self.peer().name
                     );
-                    let _ = self.handle.bye("fed_protocol_violation").await;
-                    return;
+                    return self.begin_protocol_close().await;
                 }
                 let Some(permit) = self.link.admission.inbound_permit_with_local_generation(
                     self.admission_generation,
@@ -11629,7 +11648,7 @@ impl PeerSession {
                     } else {
                         let _ = self.handle.bye("fed_admission_fenced").await;
                     }
-                    return;
+                    return PeerSessionState::Active;
                 };
                 // Linearize publication versus watermark use and dispatch under the authority.
                 let Some(_dispatch_guard) = permit.admit_dispatch() else {
@@ -11643,7 +11662,7 @@ impl PeerSession {
                     } else {
                         let _ = self.handle.bye("fed_admission_fenced").await;
                     }
-                    return;
+                    return PeerSessionState::Active;
                 };
                 let ledgered =
                     self.negotiated.peer_supports_effects() && matches!(mutating, Some(true));
@@ -11694,11 +11713,12 @@ impl PeerSession {
                 // non-terminal frames are dropped here; §8.5 keeps them
                 // legal on the wire for phase-2 streaming.
                 if !kind.is_terminal() {
-                    return;
+                    return PeerSessionState::Active;
                 }
                 let mut pending = self.link.outbound.lock().await;
                 let Some(entry) = pending.remove(&effect) else {
-                    return; // late frame after settle: dropped (§8.4/§8.5)
+                    // The caller already settled, so this late frame cannot change its outcome.
+                    return PeerSessionState::Active;
                 };
                 drop(pending);
                 #[cfg(test)]
@@ -11721,7 +11741,7 @@ impl PeerSession {
                     .await
                 {
                     log::warn!("peer snapshot rejected: {error}");
-                    let _ = self.handle.bye("fed_protocol_violation").await;
+                    return self.begin_protocol_close().await;
                 }
             }
             FedHeader::EffectStatus { effect } => {
@@ -11753,6 +11773,7 @@ impl PeerSession {
             }
             FedHeader::Unknown { .. } => {}
         }
+        PeerSessionState::Active
     }
 
     async fn on_effect_status(&self, effect: EffectRef) {
@@ -15700,6 +15721,19 @@ mod tests {
                 .unwrap();
         }
 
+        fn spawn_production_session(
+            &self,
+            session: PeerSession,
+            events: mpsc::Receiver<SessionEvent>,
+        ) -> tokio::task::JoinHandle<CloseReason> {
+            let driver_abort = self.driver_task.abort_handle();
+            tokio::spawn(async move {
+                let reason = session.run(events).await;
+                driver_abort.abort();
+                reason
+            })
+        }
+
         fn cleanup(self) {
             self.driver_task.abort();
             std::fs::remove_dir_all(&self.root).ok();
@@ -15990,12 +16024,14 @@ mod tests {
         };
         let commits_before = harness.store.durable_transaction_commit_count();
         let (session, forwarder, retention, _incoming) = serving_path(&mut harness);
+        let mut state = PeerSessionState::Active;
 
         assert!(session
             .handle_session_event(
                 Some(SessionEvent::Watermark(watermark)),
                 &forwarder,
                 &retention,
+                &mut state,
             )
             .await
             .is_none());
@@ -22172,26 +22208,39 @@ mod tests {
     /// owns the handle that can send `bye` and close. A forwarder-layer refusal
     /// would be the wrong code AND structurally unable to close the session.
     #[tokio::test]
-    async fn effects_call_without_mutating_sends_protocol_violation_bye() {
+    async fn effects_violation_drops_queued_call_but_sends_bye_and_closes() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
-        let session_task = tokio::spawn(session.run(events));
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let session_task = harness.spawn_production_session(session, events);
+        let queued_effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 2,
+        };
 
-        // Built as raw header JSON rather than through a typed builder: the
-        // point is a wire document with no `mutating` member at all, which a
-        // typed builder cannot express without inventing a value.
-        let header = serde_json::to_vec(&serde_json::json!({
+        // Build the violating header directly so the wire document has no
+        // `mutating` member, then place a valid mutation in the same driver read.
+        let violating_header = serde_json::to_vec(&serde_json::json!({
             "type": "call",
             "effect": {"incarnation": INC_B, "seq": 1},
-            "module": "stub",
+            "module": "remote",
             "surface": "tool",
             "deadline_ms": 30_000,
         }))
         .unwrap();
-        let frame = encode_frame(&header, &call_body("mutate"));
+        let queued_header = call_header(
+            &queued_effect.incarnation,
+            queued_effect.seq,
+            "remote",
+            Some(&CallSurface::Tool),
+            Some(true),
+            None,
+            30_000,
+        );
+        let mut frames = encode_frame(&violating_header, &call_body("mutate"));
+        frames.extend_from_slice(&encode_frame(&queued_header, &call_body("mutate")));
         harness
             .peer_noise
-            .send_all(&mut harness.peer_stream, &frame)
+            .send_all(&mut harness.peer_stream, &frames)
             .await
             .unwrap();
 
@@ -22201,13 +22250,83 @@ mod tests {
                 frame.header,
                 FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation"
             ),
-            "an effects-v1 call omitting `mutating` must be a fail-loud protocol \
-             violation, not a call that proceeds as pure: {:?}",
+            "an effects-v1 call omitting `mutating` must send the fail-loud bye: {:?}",
             frame.header
         );
         timeout(Duration::from_secs(1), session_task)
             .await
             .expect("the protocol violation did not close the peer session")
+            .unwrap();
+        assert_eq!(
+            harness
+                .store
+                .ledger_lookup(&harness.peer_fp, &queued_effect)
+                .unwrap(),
+            crate::store::LedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            "a mutation queued after a protocol violation must have no dedup-ledger row"
+        );
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn back_to_back_valid_calls_both_execute() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let session_task = harness.spawn_production_session(session, events);
+        let first = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 11,
+        };
+        let second = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 12,
+        };
+        let mut frames = encode_frame(
+            &call_header(
+                &first.incarnation,
+                first.seq,
+                "remote",
+                Some(&CallSurface::Tool),
+                Some(true),
+                None,
+                30_000,
+            ),
+            &call_body("mutate"),
+        );
+        frames.extend_from_slice(&encode_frame(
+            &call_header(
+                &second.incarnation,
+                second.seq,
+                "remote",
+                Some(&CallSurface::Tool),
+                Some(true),
+                None,
+                30_000,
+            ),
+            &call_body("mutate"),
+        ));
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frames)
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(1), async {
+            while dispatch.dispatched_calls() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both valid back-to-back calls were not dispatched");
+        assert_eq!(dispatch.dispatched_calls(), 2);
+
+        harness.send_peer_bye("test_complete").await;
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("the positive-control session did not close")
             .unwrap();
         harness.cleanup();
     }
