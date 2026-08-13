@@ -287,14 +287,16 @@ different token in each, and both may be momentarily live. Keying on the device
 alone would make each registration silently overwrite the other.
 
 **`delivery_disabled` is set, never cleared, by this surface.** It clears only
-when enrollment writes a new sealing key, which is the repair §3.1a names. A
+when enrollment writes a non-null sealing key, which is the repair §3.1a names. A
 surface that could clear its own fence would let a retry loop clear it.
 
-**That clearing is a REQUIRED obligation on the enrollment path, and it is
-shipped.** A device that trips the mismatch re-enrolls with a fresh sealing key;
-the enrollment transaction clears the fence and invalidates its old fingerprint.
-The following matching registration supplies fresh evidence before the route can
-be deliverable again.
+**Clearing stale evidence is a separate REQUIRED obligation on every
+re-enrollment path, and it is shipped.** Re-enrollment always invalidates every
+route fingerprint, whether it persists a replacement sealing key or none: evidence
+is about the old key, and the new enrollment supersedes that key regardless of what
+replaced it. A non-null replacement also clears the mismatch fence; the following
+matching registration supplies fresh evidence before the route can be deliverable
+again.
 
 The ordering remains deliberate: **the fence is safe to ship before its
 clearing, and the clearing is NOT safe to ship before the fence.** A fence with
@@ -303,33 +305,37 @@ the moment anyone tries the documented repair; an exit with no fence is a
 clearing path for a condition nothing can set, which is untestable and reads as
 complete. Keep that ordering when evolving the surface.
 
-**The clearing rule, stated precisely because each clause is a decision:**
+**The invalidation and fence-clearing rules, stated precisely because each
+clause is a decision:**
 
-> When enrollment persists a NON-NULL sealing key for a device, it MUST clear
-> `delivery_disabled` and `disabled_reason` and set `seal_key_fingerprint` to
-> `NULL` for every route of that device, in the SAME transaction that writes the
-> key.
+> Every re-enrollment MUST set `seal_key_fingerprint` to `NULL` for every route
+> of that device, in the SAME transaction that writes the device row. Evidence is
+> about a key; a new enrollment supersedes the old key regardless of what replaced
+> it. When that enrollment persists a NON-NULL sealing key, it MUST ALSO clear
+> `delivery_disabled` and `disabled_reason` for those routes.
 
-1. **Non-null only.** An enrollment that writes NO sealing key leaves the device
-   with nothing to seal to, and §4.1a already treats an absent stored key as a
-   mismatch. Clearing the flag there would announce a repair that did not
-   happen; the next registration would re-set it, so the flag would oscillate
-   and its history would read as flapping rather than as one unrepaired device.
-2. **Unconditionally, not only when the key CHANGED.** A device re-enrolling
-   with the key it already holds re-establishes agreement just as well — the
-   fence is about DISAGREEMENT between the two copies, not about novelty. A
-   change-detecting clear would strand exactly the device whose stored key was
-   corrupted rather than stale.
+1. **Fingerprint invalidation is unconditional.** An enrollment that writes NO
+   sealing key leaves the device with nothing to seal to, so an old route
+   fingerprint cannot remain evidence of anything. §4.1a treats that absent
+   stored key as a mismatch, and `NULL` prevents submit from treating the old
+   fingerprint as permission.
+2. **Fence clearing is non-null only and not change-detecting.** A non-null key
+   gives a mismatched route a fresh chance to prove a match. With no key,
+   clearing the flag would announce a repair that did not happen and discard the
+   operator-visible reason; the route remains undeliverable through its `NULL`
+   fingerprint either way. A device re-enrolling with the key it already holds
+   also gets that fresh chance: the fence is about disagreement between the two
+   copies, not key novelty.
 3. **Every route of the device, across environments.** Routes are keyed
    `(device, environment)` per §3.1b and the sealing key is per-DEVICE, so one
    mismatch disables each environment's route independently and one enrollment
    repairs all of them. Clearing only the row that tripped would leave a device
    half-repaired, with the surviving disabled row invisible until someone
    submits against that environment.
-4. **Same transaction as the key write.** A clear that commits separately can
-   land without the key, re-enabling delivery against the old stored key —
-   which is the undeliverable state the fence exists to prevent, reached by the
-   mechanism meant to repair it.
+4. **Same transaction as the key write.** A fence clear that commits separately
+   can land without the replacement key, re-enabling delivery against the old
+   stored key — the undeliverable state the fence exists to prevent, reached by
+   the mechanism meant to repair it.
 
 **The token is NOT part of the primary key.** Re-registration with a fresh token
 is an UPDATE of an existing row, so `registered_at_ms` advances and the 410 rule
