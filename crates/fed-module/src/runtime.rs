@@ -8246,6 +8246,15 @@ impl PeerLink {
     }
 
     #[cfg(test)]
+    fn disable_fake_provider_spawn(&self) {
+        self.with_provider_set(|providers| {
+            providers
+                .fake_provider_spawn
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[cfg(test)]
     fn provider_registration_attempts(&self) -> usize {
         let mut attempts = 0;
         self.with_provider_set(|providers| {
@@ -12256,6 +12265,7 @@ impl<F> Drop for ProviderServeTask<F> {
 
 struct ProviderEntry {
     modules_hash: u64,
+    module_version: String,
     handle: Option<ModuleHandle>,
     task: tokio::task::JoinHandle<()>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
@@ -12493,23 +12503,35 @@ impl ProviderSet {
                     continue;
                 }
                 Some(entry)
-                    if module.concurrency == entry.concurrency
+                    if module.module_version == entry.module_version
+                        && module.concurrency == entry.concurrency
                         && provider_modes_unchanged(
                             &entry.tool_modes,
                             &entry.ops_modes,
                             module,
                         ) =>
                 {
-                    // Mutable descriptions/schema can update in place only while every
-                    // captured tool and management-operation mutability stays unchanged.
+                    // catalog.update can carry descriptions and schemas, but not a
+                    // module version. Versions and captured mutability must therefore
+                    // stay unchanged for an in-place update.
                     let provides = reexport_manifest(&self.fingerprint, module).provides;
-                    match entry
-                        .handle
-                        .as_ref()
-                        .expect("registered provider must have a module handle")
-                        .catalog_update(provides)
-                        .await
-                    {
+                    let update = match entry.handle.as_ref() {
+                        Some(handle) => handle
+                            .catalog_update(provides)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        None => {
+                            #[cfg(test)]
+                            {
+                                Ok(())
+                            }
+                            #[cfg(not(test))]
+                            {
+                                panic!("registered provider must have a module handle")
+                            }
+                        }
+                    };
+                    match update {
                         Ok(()) => {
                             self.providers.get_mut(id).unwrap().modules_hash = hash;
                             continue;
@@ -12675,6 +12697,7 @@ impl ProviderSet {
         module: &RemoteModule,
     ) -> Result<SpawnedProvider, String> {
         let manifest = reexport_manifest(&self.fingerprint, module);
+        let registered_module_version = manifest.module_version.clone();
         let (tool_modes, ops_modes) = provider_modes(module);
         let local_membership_generation = self
             .admission
@@ -12714,6 +12737,7 @@ impl ProviderSet {
             return Ok(SpawnedProvider {
                 entry: ProviderEntry {
                     modules_hash: module_hash(module),
+                    module_version: registered_module_version.clone(),
                     handle: None,
                     task,
                     concurrency: module.concurrency,
@@ -12775,6 +12799,7 @@ impl ProviderSet {
         Ok(SpawnedProvider {
             entry: ProviderEntry {
                 modules_hash: module_hash(module),
+                module_version: registered_module_version,
                 handle: Some(handle),
                 task,
                 concurrency: module.concurrency,
@@ -24244,17 +24269,127 @@ mod tests {
         successful_harness.cleanup();
     }
 
-    #[test]
-    fn module_hash_changes_for_version_only_upgrade() {
+    #[tokio::test]
+    async fn version_only_upgrade_re_registers_provider_with_new_manifest_version() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
         let old = provider_reconcile_test_module();
-        let mut upgraded = old.clone();
-        upgraded.module_version = "2.0.0".to_string();
+        link.reconcile_providers(1, vec![old.clone()]).await;
+        let old_authority_generation = link.provider_snapshot()[0].1;
 
-        assert_ne!(
-            module_hash(&old),
-            module_hash(&upgraded),
-            "a version-only catalog upgrade must re-register the provider"
+        let mut upgraded = old;
+        upgraded.module_version = "2.0.0".to_string();
+        let upgraded_hash = module_hash(&upgraded);
+        link.reconcile_providers(2, vec![upgraded]).await;
+
+        assert_eq!(
+            link.provider_registration_attempts(),
+            2,
+            "a version-only upgrade must register a replacement provider"
         );
+        link.with_provider_set(|providers| {
+            let entry = &providers.providers["registration-race"];
+            assert_ne!(
+                entry.authority_generation, old_authority_generation,
+                "the upgraded manifest must belong to a replacement provider"
+            );
+            assert_eq!(entry.module_version, "2.0.0");
+            assert_eq!(entry.modules_hash, upgraded_hash);
+            assert_eq!(providers.last_applied_generation, Some(2));
+        });
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn description_only_update_stays_in_place_without_provider_drain() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let old = provider_reconcile_test_module();
+        link.reconcile_providers(1, vec![old.clone()]).await;
+        let old_authority_generation = link.provider_snapshot()[0].1;
+
+        let mut described = old;
+        described.tools[0].description = Some("updated description".to_string());
+        let described_hash = module_hash(&described);
+        link.reconcile_providers(2, vec![described]).await;
+
+        assert_eq!(
+            link.provider_registration_attempts(),
+            1,
+            "a description-only update must not register a replacement provider"
+        );
+        link.with_provider_set(|providers| {
+            let entry = &providers.providers["registration-race"];
+            assert_eq!(
+                entry.authority_generation, old_authority_generation,
+                "an in-place update must retain the active provider generation"
+            );
+            assert_eq!(entry.module_version, "1");
+            assert_eq!(entry.modules_hash, described_hash);
+            assert_eq!(providers.last_applied_generation, Some(2));
+        });
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Draining),
+            0,
+            "a description-only update must not drain its provider"
+        );
+        link.teardown_providers().await;
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn failed_version_replacement_does_not_cache_upgraded_snapshot() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let old = provider_reconcile_test_module();
+        link.reconcile_providers(1, vec![old.clone()]).await;
+
+        let mut upgraded = old;
+        upgraded.module_version = "2.0.0".to_string();
+        let upgraded_hash = module_hash(&upgraded);
+        link.disable_fake_provider_spawn();
+        link.reconcile_providers(2, vec![upgraded.clone()]).await;
+
+        assert_eq!(link.provider_registration_attempts(), 2);
+        link.with_provider_set(|providers| {
+            assert_eq!(
+                providers.last_applied_generation,
+                Some(1),
+                "a failed replacement must leave the upgraded snapshot unapplied"
+            );
+            assert!(
+                providers.providers.is_empty(),
+                "a failed replacement must not publish a cached upgraded entry"
+            );
+        });
+
+        link.enable_fake_provider_spawn();
+        link.reconcile_providers(2, vec![upgraded]).await;
+        assert_eq!(
+            link.provider_registration_attempts(),
+            3,
+            "the identical upgraded snapshot must retry registration after failure"
+        );
+        link.with_provider_set(|providers| {
+            let entry = &providers.providers["registration-race"];
+            assert_eq!(entry.module_version, "2.0.0");
+            assert_eq!(entry.modules_hash, upgraded_hash);
+            assert_eq!(providers.last_applied_generation, Some(2));
+        });
+        link.teardown_providers().await;
+        harness.cleanup();
     }
 
     #[test]
