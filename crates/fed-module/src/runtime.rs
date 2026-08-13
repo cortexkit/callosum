@@ -727,6 +727,12 @@ struct AuditRetentionStatus {
     age_prefix_remains: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuditRetentionWakeOutcome {
+    continuation_target: Option<i64>,
+    self_reschedule: bool,
+}
+
 fn audit_low_water(max_rows: u64) -> u64 {
     max_rows.saturating_mul(3) / 4
 }
@@ -762,23 +768,32 @@ async fn run_audit_retention_wake(
     max_rows: u64,
     shutdown: &CancellationToken,
     max_batches_per_wake: usize,
-) -> bool {
+    continuation_target: Option<i64>,
+) -> AuditRetentionWakeOutcome {
     assert!(max_batches_per_wake > 0);
 
     let low_water = audit_low_water(max_rows);
     let cutoff_unix_ms = audit_cutoff_unix_ms(retention_ms);
-    let status = match read_audit_retention_status(store, cutoff_unix_ms).await {
-        Ok(status) => status,
-        Err(error) => {
-            log::error!("audit retention status read failed: {error}");
-            return false;
+    let mut continuation_target = continuation_target;
+    if continuation_target.is_none() {
+        let status = match read_audit_retention_status(store, cutoff_unix_ms).await {
+            Ok(status) => status,
+            Err(error) => {
+                log::error!("audit retention status read failed: {error}");
+                return AuditRetentionWakeOutcome {
+                    continuation_target: None,
+                    self_reschedule: false,
+                };
+            }
+        };
+        if status.count <= max_rows && !status.age_prefix_remains {
+            return AuditRetentionWakeOutcome {
+                continuation_target: None,
+                self_reschedule: false,
+            };
         }
-    };
-    if status.count <= max_rows && !status.age_prefix_remains {
-        return false;
     }
 
-    let mut hit_batch_ceiling = true;
     // Totals for the one summary line this wake emits. A prune deletes tens of
     // thousands of rows and advances the tamper-evident seal; before this, it
     // did so with no record at all — the worker logged only on error, so a
@@ -790,22 +805,26 @@ async fn run_audit_retention_wake(
     // test could assert the totals only by capturing log output or by widening
     // the return type to carry counters no caller consumes — the first tests
     // the logging framework, the second changes a hot-path signature to make an
-    // observation testable. The engine's own counts ARE fenced, in
-    // `fed_audit_prune_batch`'s thirteen tests; this accumulates what that
-    // function already returns and already proves.
+    // observation testable. Store-level prune tests already verify each batch's
+    // returned counts; this code only aggregates those values for observability.
     let mut wake_deleted_rows: u64 = 0;
     let mut wake_sealed_row_id: Option<i64> = None;
     for _ in 0..max_batches_per_wake {
         if shutdown.is_cancelled() {
-            return false;
+            return AuditRetentionWakeOutcome {
+                continuation_target,
+                self_reschedule: false,
+            };
         }
         let batch_store = Arc::clone(store);
+        let incoming_target = continuation_target;
         let outcome = tokio::task::spawn_blocking(move || {
             batch_store.fed_audit_prune_batch(
                 cutoff_unix_ms,
                 max_rows,
                 low_water,
                 AUDIT_PRUNE_BATCH_ROWS,
+                incoming_target,
             )
         })
         .await;
@@ -813,19 +832,26 @@ async fn run_audit_retention_wake(
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => {
                 log::error!("audit retention prune batch failed: {error}");
-                return false;
+                return AuditRetentionWakeOutcome {
+                    continuation_target,
+                    self_reschedule: false,
+                };
             }
             Err(error) => {
                 log::error!("audit retention prune batch task failed: {error}");
-                return false;
+                return AuditRetentionWakeOutcome {
+                    continuation_target,
+                    self_reschedule: false,
+                };
             }
         };
         wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
         if let Some(sealed) = outcome.sealed_row_id {
             wake_sealed_row_id = Some(sealed);
         }
+        continuation_target = outcome.target_row_id;
         if outcome.deleted_rows == 0 || outcome.target_exhausted {
-            hit_batch_ceiling = false;
+            continuation_target = None;
             break;
         }
         // Let appends and other store users run between bounded transactions.
@@ -844,19 +870,9 @@ async fn run_audit_retention_wake(
         );
     }
 
-    if !hit_batch_ceiling || shutdown.is_cancelled() {
-        return false;
-    }
-
-    // A wake that consumed its full batch budget re-arms only while there is
-    // actual work left. This keeps a large backlog moving without turning an
-    // already-drained table into a spin loop.
-    match read_audit_retention_status(store, cutoff_unix_ms).await {
-        Ok(status) => status.count > low_water || status.age_prefix_remains,
-        Err(error) => {
-            log::error!("audit retention self-reschedule check failed: {error}");
-            false
-        }
+    AuditRetentionWakeOutcome {
+        continuation_target,
+        self_reschedule: continuation_target.is_some() && !shutdown.is_cancelled(),
     }
 }
 
@@ -873,6 +889,7 @@ async fn run_audit_retention_task(
     max_batches_per_wake: usize,
 ) {
     assert!(max_batches_per_wake > 0);
+    let mut continuation_target: Option<i64> = None;
 
     loop {
         let notified = wake.notified();
@@ -882,15 +899,17 @@ async fn run_audit_retention_task(
             () = notified => {},
         }
 
-        if run_audit_retention_wake(
+        let outcome = run_audit_retention_wake(
             &store,
             retention_ms,
             max_rows,
             &shutdown,
             max_batches_per_wake,
+            continuation_target,
         )
-        .await
-        {
+        .await;
+        continuation_target = outcome.continuation_target;
+        if outcome.self_reschedule {
             // Notify coalescing makes this a near-term self-reschedule without
             // allocating another timer for every bounded batch.
             wake.notify_one();
@@ -16496,6 +16515,177 @@ mod tests {
         ))
     }
 
+    async fn run_audit_retention_to_quiescence(
+        store: &Arc<FedStore>,
+        retention_ms: u64,
+        max_rows: u64,
+        max_batches_per_wake: usize,
+    ) -> usize {
+        let shutdown = CancellationToken::new();
+        let mut continuation_target = None;
+        for wake_count in 1..=100 {
+            let outcome = run_audit_retention_wake(
+                store,
+                retention_ms,
+                max_rows,
+                &shutdown,
+                max_batches_per_wake,
+                continuation_target,
+            )
+            .await;
+            continuation_target = outcome.continuation_target;
+            if !outcome.self_reschedule {
+                assert!(
+                    continuation_target.is_none(),
+                    "a quiescent worker must not retain an unfinished target"
+                );
+                return wake_count;
+            }
+        }
+        panic!("audit retention did not quiesce within 100 wakes");
+    }
+
+    fn audit_row_span(root: &Path) -> (Option<i64>, Option<i64>, u64) {
+        let connection = rusqlite::Connection::open(root.join("store.db")).unwrap();
+        connection
+            .query_row(
+                "SELECT MIN(row_id), MAX(row_id), COUNT(*) FROM fed_audit",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64)),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn audit_retention_cap_cycle_carries_target_to_low_water_without_new_appends() {
+        const MAX_ROWS: u64 = 4_000;
+        const LOW_WATER: u64 = 3_000;
+        const TOTAL_ROWS: usize = 4_001;
+        const ROWS_TO_DELETE: u64 = TOTAL_ROWS as u64 - LOW_WATER;
+
+        let root = temp_dir("audit-retention-cap-continuation");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, TOTAL_ROWS, unix_now_ms().saturating_add(60_000));
+
+        let wakes = run_audit_retention_to_quiescence(&store, u64::MAX, MAX_ROWS, 1).await;
+        let expected_batches = ROWS_TO_DELETE.div_ceil(AUDIT_PRUNE_BATCH_ROWS);
+        assert_eq!(
+            wakes, expected_batches as usize,
+            "one-batch wakes must match the exact number of bounded batches"
+        );
+        assert_eq!(
+            store.audit_prune_target_selection_count(),
+            1,
+            "continuation batches must reuse the cap target selected by the first batch"
+        );
+        assert_eq!(store.audit_len().unwrap(), LOW_WATER);
+
+        let (min_row_id, max_row_id, count) = audit_row_span(&root);
+        assert_eq!(count, LOW_WATER);
+        assert_eq!(
+            max_row_id.unwrap() - min_row_id.unwrap() + 1,
+            count as i64,
+            "the retained suffix must remain contiguous"
+        );
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_retention_continuation_keeps_age_target_below_cap() {
+        const TOTAL_ROWS: usize = 1_025;
+        let root = temp_dir("audit-retention-age-continuation");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, TOTAL_ROWS, 1);
+
+        let wakes = run_audit_retention_to_quiescence(&store, 0, 10_000, 1).await;
+        assert_eq!(
+            wakes,
+            (TOTAL_ROWS as u64).div_ceil(AUDIT_PRUNE_BATCH_ROWS) as usize
+        );
+        assert_eq!(
+            store.audit_prune_target_selection_count(),
+            1,
+            "age-driven continuation must retain its initial logical target"
+        );
+        assert_eq!(store.audit_len().unwrap(), 0);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::CheckpointOnly
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_retention_below_low_water_is_idle_without_self_reschedule() {
+        let root = temp_dir("audit-retention-idle-positive-control");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, 100, unix_now_ms().saturating_add(60_000));
+
+        let wakes = run_audit_retention_to_quiescence(&store, u64::MAX, 1_000, 1).await;
+        assert_eq!(wakes, 1, "an idle worker must not self-reschedule");
+        assert_eq!(store.audit_len().unwrap(), 100);
+        assert_eq!(
+            store.audit_prune_target_selection_count(),
+            0,
+            "the idle status check must not start a drain cycle"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_retention_wake_never_exceeds_eight_batches() {
+        const MAX_ROWS: u64 = 4_000;
+        const LOW_WATER: u64 = 3_000;
+        const TOTAL_ROWS: usize = 8_200;
+        const FIRST_WAKE_DELETES: u64 = AUDIT_PRUNE_BATCH_ROWS * AUDIT_MAX_BATCHES_PER_WAKE as u64;
+
+        let root = temp_dir("audit-retention-eight-batch-ceiling");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, TOTAL_ROWS, unix_now_ms().saturating_add(60_000));
+        let shutdown = CancellationToken::new();
+
+        let first_wake = run_audit_retention_wake(
+            &store,
+            u64::MAX,
+            MAX_ROWS,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            None,
+        )
+        .await;
+        assert!(first_wake.self_reschedule);
+        assert!(first_wake.continuation_target.is_some());
+        assert_eq!(
+            store.audit_len().unwrap(),
+            TOTAL_ROWS as u64 - FIRST_WAKE_DELETES,
+            "one wake must stop after exactly eight bounded batches"
+        );
+
+        let second_wake = run_audit_retention_wake(
+            &store,
+            u64::MAX,
+            MAX_ROWS,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            first_wake.continuation_target,
+        )
+        .await;
+        assert!(!second_wake.self_reschedule);
+        assert_eq!(second_wake.continuation_target, None);
+        assert_eq!(store.audit_len().unwrap(), LOW_WATER);
+        assert_eq!(store.audit_prune_target_selection_count(), 1);
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[tokio::test]
     async fn audit_retention_worker_failure_is_fail_open_and_recovers() {
         let root = temp_dir("audit-retention-fail-open");
@@ -16575,22 +16765,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn audit_retention_worker_self_reschedules_without_new_appends() {
+        const MAX_ROWS: u64 = 4_000;
+        const LOW_WATER: u64 = 3_000;
         let root = temp_dir("audit-retention-self-reschedule");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
-        append_audit_retention_rows(&store, 5_000, 1);
+        append_audit_retention_rows(&store, 4_001, unix_now_ms().saturating_add(60_000));
         let wake = Arc::new(Notify::new());
         let shutdown = CancellationToken::new();
         let worker = spawn_test_audit_retention_worker(
             Arc::clone(&store),
-            3_600_000,
-            1_000,
+            u64::MAX,
+            MAX_ROWS,
             shutdown.clone(),
             Arc::clone(&wake),
             Duration::from_secs(60),
             1,
         );
         wake.notify_one();
-        wait_for_audit_count(&store, 750).await;
+        wait_for_audit_count(&store, LOW_WATER).await;
+        assert_eq!(store.audit_len().unwrap(), LOW_WATER);
+        assert_eq!(store.audit_prune_target_selection_count(), 1);
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
         shutdown.cancel();
         worker.await.unwrap();
