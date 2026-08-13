@@ -49,6 +49,11 @@ pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
 pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
 pub const SUPPORTED_FEATURES: &[&str] = &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1];
 
+/// The recipient peer was tombstoned; the sender remains healthy.
+pub const RECIPIENT_TOMBSTONED_BYE: &str = "fed_tombstoned";
+/// The sender's own organization membership was hard-fenced; the recipient remains healthy.
+pub const SENDER_MEMBERSHIP_FENCED_BYE: &str = "fed_local_membership_fenced";
+
 /// Frame-assembly wall-clock budget (fed-wire §9).
 pub const ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -707,12 +712,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         code: &str,
         message: &str,
     ) -> Result<(), TransportError> {
-        let header = serde_json::to_vec(&serde_json::json!({
-            "type": "bye",
-            "code": code,
-            "message": message,
-        }))
-        .expect("bye serialization cannot fail");
+        let header = bye_header(code, message);
         let bytes = encode_frame(&header, &[]);
         self.send_bytes(&bytes).await
     }
@@ -806,6 +806,16 @@ async fn noise_recv<S: AsyncRead + AsyncWrite + Unpin>(
     let plaintext = noise.decrypt_message(&ciphertext)?;
     out.extend_from_slice(&plaintext);
     Ok(plaintext.len())
+}
+
+/// Build the header used by every production `bye` emission.
+pub fn bye_header(code: &str, message: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "bye",
+        "code": code,
+        "message": message,
+    }))
+    .expect("bye header serialization cannot fail")
 }
 
 /// Build a keepalive header.

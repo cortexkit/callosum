@@ -65,7 +65,7 @@ use fed_core::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
         effect_status_result_header, exchange_hello, CloseReason, HelloParams, NegotiatedSession,
         OutboundFrame, SessionClosed, SessionDriver, SessionEvent, SessionHandle,
-        SUPPORTED_FEATURES,
+        RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -1402,6 +1402,21 @@ impl PeerControlHandle {
     fn try_send(&self, command: PeerControl) {
         let _ = self.tx.try_send(command);
     }
+
+    /// Terminal controls cannot be dropped after their synchronous admission
+    /// barrier, because the manager must write the peer-visible reason before
+    /// publishing the authority fence that stops the session driver.
+    fn send_terminal(&self, command: PeerControl) {
+        match self.tx.try_send(command) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(command).await;
+                });
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1610,7 +1625,7 @@ impl AcceptRouter {
         }
     }
 
-    fn publish_tombstone_and_admission(
+    fn publish_tombstone_and_close_admission(
         &self,
         pubkey: PublicKey,
         supersession_generation: Option<u64>,
@@ -1620,7 +1635,7 @@ impl AcceptRouter {
         let gate = self.tombstone_gate(pubkey);
         let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.publish_tombstone_locked(pubkey, supersession_generation, enrollment_id);
-        admission.publish_tombstone();
+        admission.close_tombstone_admission();
     }
 
     fn confirm_tombstone_durable(
@@ -2225,7 +2240,11 @@ impl RendezvousRuntime {
             admission.publish_local_membership_downgrade(hard_fence);
         }
         for (_, control) in peers {
-            control.try_send(PeerControl::LocalMembershipChanged { hard_fence });
+            if hard_fence {
+                control.send_terminal(PeerControl::LocalMembershipChanged { hard_fence });
+            } else {
+                control.try_send(PeerControl::LocalMembershipChanged { hard_fence });
+            }
         }
     }
 
@@ -2397,19 +2416,20 @@ impl RendezvousRuntime {
                 supersession_generation,
                 enrollment_id,
             } => {
-                let admission = self
+                let target = self
                     .peers
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get(&pubkey)
-                    .map(|peer| Arc::clone(&peer.admission));
-                if let Some(admission) = admission {
-                    self.router.publish_tombstone_and_admission(
+                    .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+                if let Some((admission, control)) = target {
+                    self.router.publish_tombstone_and_close_admission(
                         pubkey,
                         supersession_generation,
                         &enrollment_id,
                         &admission,
                     );
+                    control.send_terminal(PeerControl::Tombstone);
                 } else {
                     self.router
                         .publish_tombstone(pubkey, supersession_generation, &enrollment_id);
@@ -2420,15 +2440,16 @@ impl RendezvousRuntime {
                     "tombstone history validation failed for {}: {reason}; refusal remains active",
                     pubkey.fingerprint()
                 );
-                let admission = self
+                let target = self
                     .peers
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get(&pubkey)
-                    .map(|peer| Arc::clone(&peer.admission));
-                if let Some(admission) = admission {
+                    .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+                if let Some((admission, control)) = target {
                     self.router
-                        .publish_tombstone_and_admission(pubkey, None, "", &admission);
+                        .publish_tombstone_and_close_admission(pubkey, None, "", &admission);
+                    control.send_terminal(PeerControl::Tombstone);
                 } else {
                     self.router.publish_tombstone(pubkey, None, "");
                 }
@@ -3911,12 +3932,14 @@ fn reconcile_tombstone_inner(
                 "tombstone reconciliation lookup for {} failed: {error}; refusal remains active",
                 pubkey.fingerprint()
             );
-            if let Some(peer) = peers
+            if let Some((admission, control)) = peers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&pubkey)
+                .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()))
             {
-                peer.admission.publish_tombstone();
+                admission.close_tombstone_admission();
+                control.send_terminal(PeerControl::Tombstone);
             }
             return;
         }
@@ -3999,10 +4022,11 @@ async fn apply_tombstone_inner(
         .get(&pubkey)
         .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
     if let Some((admission, _)) = target.as_ref() {
-        // Publish directly so startup-buffered calls are revoked even if the
-        // best-effort control wake is dropped. The per-peer tombstone gate
-        // linearizes this publication with compare-and-clear reconciliation.
-        router.publish_tombstone_and_admission(
+        // Publish refusal directly so startup-buffered calls cannot execute
+        // while the terminal control waits for channel capacity. The per-peer
+        // lock prevents reconciliation from clearing the refusal until matching
+        // pending tombstones are durably accounted for.
+        router.publish_tombstone_and_close_admission(
             pubkey,
             supersession_generation,
             &record.enrollment_id,
@@ -4040,9 +4064,9 @@ async fn apply_tombstone_inner(
     };
 
     if let Some((_, control)) = target {
-        // This wake is best-effort because the durability disposition and peer
-        // refusal are already established before control-channel delivery.
-        control.try_send(PeerControl::Tombstone);
+        // Admission is already closed, but the terminal control must eventually
+        // reach the manager so the peer receives its reason before the fence.
+        control.send_terminal(PeerControl::Tombstone);
     }
     durable
 }
@@ -4086,7 +4110,7 @@ fn spawn_tombstone_retry(
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .get(&pubkey)
                     {
-                        peer.control.try_send(PeerControl::Tombstone);
+                        peer.control.send_terminal(PeerControl::Tombstone);
                     }
                     log::info!(
                         "rendezvous tombstone retry persisted {} generation {}",
@@ -6162,10 +6186,7 @@ impl PeerAdmission {
     /// the caller can still enqueue a terminal BYE on the writable transport.
     fn close_session_admission(&self, reason: &str) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
-        Self::close_gate_locked(&mut state, reason);
-        if let Some(session) = state.session.as_mut() {
-            session.serving_admission_open = false;
-        }
+        Self::close_session_admission_locked(&mut state, reason);
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
@@ -6237,7 +6258,7 @@ impl PeerAdmission {
         }
         if hard_fence {
             state.membership_token.cancel();
-            Self::close_locked(&mut state, "fed_tombstoned");
+            Self::close_locked(&mut state, RECIPIENT_TOMBSTONED_BYE);
         } else {
             Self::close_gate_locked(&mut state, FED_SUSPENDED_BYE);
         }
@@ -6258,7 +6279,7 @@ impl PeerAdmission {
             provider.lifecycle = ProviderLifecycle::Draining;
         }
         if hard_fence {
-            Self::close_locked(&mut state, "fed_tombstoned");
+            Self::close_session_admission_locked(&mut state, SENDER_MEMBERSHIP_FENCED_BYE);
         } else {
             Self::close_gate_locked(&mut state, FED_SUSPENDED_BYE);
         }
@@ -6404,11 +6425,23 @@ impl PeerAdmission {
             .clone()
     }
 
+    /// Refuse new work immediately while leaving the established transport able
+    /// to carry its terminal. The full tombstone is published after that write.
+    fn close_tombstone_admission(&self) {
+        let mut state = self.state.lock().expect("peer admission lock poisoned");
+        state.tombstoned = true;
+        Self::close_session_admission_locked(&mut state, RECIPIENT_TOMBSTONED_BYE);
+        let gate = state.gate.clone();
+        drop(state);
+        self.mirror_gate(&gate);
+        self.changed.notify_waiters();
+    }
+
     fn publish_tombstone(&self) {
         let mut state = self.state.lock().expect("peer admission lock poisoned");
         state.tombstoned = true;
         state.tombstone_token.cancel();
-        Self::close_locked(&mut state, "peer tombstoned");
+        Self::close_locked(&mut state, RECIPIENT_TOMBSTONED_BYE);
         let gate = state.gate.clone();
         drop(state);
         self.mirror_gate(&gate);
@@ -7376,6 +7409,13 @@ impl PeerAdmission {
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
         log::debug!("peer admission session fenced: {reason}");
+    }
+
+    fn close_session_admission_locked(state: &mut PeerAdmissionState, reason: &str) {
+        Self::close_gate_locked(state, reason);
+        if let Some(session) = state.session.as_mut() {
+            session.serving_admission_open = false;
+        }
     }
 
     /// Close only the mutation gate. The session remains alive so admitted
@@ -8723,7 +8763,6 @@ const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
 /// with a name that had been made precise elsewhere.
 const SHUTDOWN_BYE: &str = "fed_shutdown";
 const SNAPSHOT_ABSENT_BYE: &str = "fed_rdv_snapshot_absent";
-const TOMBSTONE_BYE: &str = "fed_tombstoned";
 const ROSTER_SUSPENDED_BYE: &str = "fed_suspended";
 
 impl ConnectionManager {
@@ -10307,7 +10346,6 @@ impl ConnectionManager {
                 }
             }
             PeerControl::Tombstone => {
-                self.link.admission.publish_tombstone();
                 self.close_active_for_tombstone(active, dormant).await;
                 let name = self.peer().name.clone();
                 self.runtime.shared.health.set(&name, "closed:tombstoned");
@@ -10391,20 +10429,28 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
-        self.link.admission.publish_tombstone();
+        self.link
+            .admission
+            .close_session_admission(RECIPIENT_TOMBSTONED_BYE);
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
         if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
-            let _ = active.handle.bye(TOMBSTONE_BYE).await;
+            let _ = active.handle.bye(RECIPIENT_TOMBSTONED_BYE).await;
             let reason = active
                 .task
                 .await
                 .unwrap_or_else(|e| CloseReason::Transport {
                     what: format!("session task failed: {e}"),
                 });
+            // The session task observes the driver's Closed event only after
+            // send_bye has finished writing, so token cancellation cannot abort
+            // a queued terminal once this await completes.
+            self.link.admission.publish_tombstone();
             self.after_session_close(&reason, carrier).await;
+        } else {
+            self.link.admission.publish_tombstone();
         }
     }
 
@@ -10413,20 +10459,29 @@ impl ConnectionManager {
         active: &mut Option<ActivePeerSession>,
         dormant: &mut Option<DormantPeerState>,
     ) {
+        self.link
+            .admission
+            .close_session_admission(SENDER_MEMBERSHIP_FENCED_BYE);
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
-        self.link.admission.fence_session(TOMBSTONE_BYE);
         if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
-            let _ = active.handle.bye(TOMBSTONE_BYE).await;
+            let _ = active.handle.bye(SENDER_MEMBERSHIP_FENCED_BYE).await;
             let reason = active
                 .task
                 .await
                 .unwrap_or_else(|e| CloseReason::Transport {
                     what: format!("session task failed: {e}"),
                 });
+            self.link
+                .admission
+                .fence_session(SENDER_MEMBERSHIP_FENCED_BYE);
             self.after_session_close(&reason, carrier).await;
+        } else {
+            self.link
+                .admission
+                .fence_session(SENDER_MEMBERSHIP_FENCED_BYE);
         }
     }
 
@@ -11247,7 +11302,7 @@ impl PeerSession {
                 }
                 () = self.tombstone_token.cancelled() => {
                     close_reason = CloseReason::LocalBye {
-                        code: TOMBSTONE_BYE.to_string(),
+                        code: RECIPIENT_TOMBSTONED_BYE.to_string(),
                     };
                     break;
                 }
@@ -15052,7 +15107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_hard_fence_closes_real_session_without_remote_tombstone() {
+    async fn local_hard_fence_closes_admission_without_remote_tombstone_before_terminal() {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (generation, authority_generation) = {
             let state = harness
@@ -15080,7 +15135,9 @@ mod tests {
             .expect("peer admission lock poisoned")
             .session
             .as_ref()
-            .is_some_and(|session| session.fence.is_cancelled()));
+            .is_some_and(|session| {
+                !session.serving_admission_open && !session.fence.is_cancelled()
+            }));
         assert!(!harness.admission.is_tombstoned());
         assert!(permit.admit_dispatch().is_none());
         assert!(harness
@@ -17029,19 +17086,23 @@ mod tests {
             ));
         }
         assert!(matches!(
-            control_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
+            timeout(Duration::from_secs(1), control_rx.recv())
+                .await
+                .expect("the terminal control was dropped behind a full channel"),
+            Some(PeerControl::Tombstone)
         ));
 
+        harness.handle.bye(RECIPIENT_TOMBSTONED_BYE).await.unwrap();
+        harness
+            .wait_for_peer_bye(RECIPIENT_TOMBSTONED_BYE, Duration::from_secs(1))
+            .await;
         let _ = barrier_tx.send(());
-        // A call buffered by the real startup barrier remains refused even when
-        // the best-effort tombstone wake is dropped from the saturated channel.
-        sleep(Duration::from_millis(100)).await;
-        assert_eq!(dispatch.dispatched_calls(), 0);
         timeout(Duration::from_secs(1), session_task)
             .await
             .expect("tombstoned peer session did not close")
             .unwrap();
+        harness.admission.publish_tombstone();
+        assert_eq!(dispatch.dispatched_calls(), 0);
         harness.cleanup();
     }
 
@@ -22345,6 +22406,90 @@ mod tests {
         );
         link.teardown_providers().await;
         harness.cleanup();
+    }
+
+    async fn assert_terminal_fence_reaches_wire_and_refuses_queued_call(
+        command: PeerControl,
+        expected_bye: &'static str,
+        effect_seq: u64,
+    ) {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, driver_events, dispatch, _link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let (session_events, queued, release, bridge) = hold_first_call_event(driver_events);
+        let session_task = harness.spawn_production_session(session, session_events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: effect_seq,
+        };
+
+        harness.send_mutating_call(&effect).await;
+        timeout(Duration::from_secs(1), queued)
+            .await
+            .expect("the driver did not decode the queued mutation")
+            .unwrap();
+        control.send(command).await;
+        harness
+            .wait_for_peer_bye(expected_bye, Duration::from_secs(1))
+            .await;
+        release.send(()).unwrap();
+
+        assert!(timeout(Duration::from_secs(1), manager_task)
+            .await
+            .expect("terminal fence did not close the session")
+            .unwrap());
+        bridge.await.unwrap();
+        assert_eq!(
+            harness
+                .store
+                .ledger_lookup(&harness.peer_fp, &effect)
+                .unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            "a call queued behind terminal admission closure must never execute"
+        );
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn remote_tombstone_bye_reaches_wire_before_fence_and_refuses_queued_call() {
+        assert_terminal_fence_reaches_wire_and_refuses_queued_call(
+            PeerControl::Tombstone,
+            RECIPIENT_TOMBSTONED_BYE,
+            43,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn local_membership_fence_bye_reaches_wire_and_refuses_queued_call() {
+        assert_terminal_fence_reaches_wire_and_refuses_queued_call(
+            PeerControl::LocalMembershipChanged { hard_fence: true },
+            SENDER_MEMBERSHIP_FENCED_BYE,
+            44,
+        )
+        .await;
     }
 
     #[tokio::test]
