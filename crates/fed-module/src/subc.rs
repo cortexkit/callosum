@@ -369,6 +369,11 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         return None;
     }
 
+    let module_id = entry.module_id;
+    let module_version = entry.module_version.unwrap_or_else(|| {
+        // `None` means an older daemon predates the module-version field.
+        "unversioned".to_string()
+    });
     let mut concurrency = None;
     let mut tools = Vec::new();
     let mut management = None;
@@ -419,8 +424,8 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
     }
 
     Some(LocalModule {
-        module_id: entry.module_id,
-        module_version: "unversioned".to_string(),
+        module_id,
+        module_version,
         concurrency,
         tools,
         management,
@@ -976,6 +981,32 @@ mod tests {
         assert_eq!(module.tools.len(), 1);
         assert_eq!(module.tools[0].name, "read");
         assert!(module.management.is_some());
+    }
+
+    #[test]
+    fn catalog_entry_preserves_present_module_version() {
+        let module = local_module_from_catalog_entry(CatalogEntry {
+            module_id: "quota".to_string(),
+            module_version: Some("1.0.0".to_string()),
+            roles: vec![tool_role()],
+            control_ops: vec![],
+        })
+        .expect("tool module should survive catalog mapping");
+
+        assert_eq!(module.module_version, "1.0.0");
+    }
+
+    #[test]
+    fn catalog_entry_uses_unversioned_for_daemon_predating_module_version() {
+        let module = local_module_from_catalog_entry(CatalogEntry {
+            module_id: "quota".to_string(),
+            module_version: None,
+            roles: vec![tool_role()],
+            control_ops: vec![],
+        })
+        .expect("tool module should survive catalog mapping");
+
+        assert_eq!(module.module_version, "unversioned");
     }
 
     #[test]
