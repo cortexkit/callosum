@@ -1152,8 +1152,12 @@ pub struct AuditPruneOutcome {
     /// The `row_id` the checkpoint was sealed to (the batch boundary row), or
     /// `None` when the batch was a no-op that did not touch the checkpoint.
     pub sealed_row_id: Option<i64>,
+    /// The logical target selected for this drain cycle or supplied by its
+    /// caller. Callers pass this target into the next bounded batch until
+    /// `target_exhausted` becomes true.
+    pub target_row_id: Option<i64>,
     /// True when no rows remain at or below the logical prune target after this
-    /// batch — the caller can stop draining this target until it recomputes.
+    /// batch. The caller must then clear the carried target.
     pub target_exhausted: bool,
 }
 
@@ -2218,6 +2222,8 @@ pub struct FedStore {
     #[cfg(test)]
     roster_entry_reads: AtomicUsize,
     #[cfg(test)]
+    audit_prune_target_selections: AtomicUsize,
+    #[cfg(test)]
     authority_byte_limit: std::sync::atomic::AtomicU64,
 }
 
@@ -2337,6 +2343,8 @@ impl FedStore {
             roster_entries_reads: AtomicUsize::new(0),
             #[cfg(test)]
             roster_entry_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            audit_prune_target_selections: AtomicUsize::new(0),
             #[cfg(test)]
             authority_byte_limit: std::sync::atomic::AtomicU64::new(MAX_AUTHORITY_BYTES),
         })
@@ -4348,6 +4356,11 @@ impl FedStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn audit_prune_target_selection_count(&self) -> usize {
+        self.audit_prune_target_selections.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
     pub(crate) fn ledger_row_reachable_stamps(
         &self,
         peer_fp: &str,
@@ -4627,9 +4640,10 @@ impl FedStore {
     /// worker calls; it is fail-open by construction (a plain store method
     /// returning `Result`, never joined to a ledger or append transaction).
     ///
-    /// One immediate transaction computes two *logical* prune targets, combines
-    /// them, then deletes only the oldest `batch_rows` rows at or below that
-    /// target — never the whole target in one `DELETE`:
+    /// A new drain cycle passes `None` for `continuation_target`. Its first
+    /// immediate transaction computes two logical prune targets and returns the
+    /// combined target. Later batches pass that target back, avoiding the
+    /// `COUNT` and cap-boundary scan until the target is exhausted:
     ///
     /// - `K_age` (age target): the greatest existing row strictly below the
     ///   earliest within-window row (`ts_unix_ms >= cutoff`). A within-window
@@ -4656,6 +4670,7 @@ impl FedStore {
         max_rows: u64,
         low_water: u64,
         batch_rows: u64,
+        continuation_target: Option<i64>,
     ) -> Result<AuditPruneOutcome, StoreError> {
         // A zero batch size cannot make progress and would loop forever in a
         // self-rescheduling worker, so reject it loudly rather than no-op.
@@ -4674,83 +4689,104 @@ impl FedStore {
         let low_water_i64 = decimal_sql_value(low_water, "low_water")?;
 
         with_audit_write_transaction(self, |transaction| {
-            // --- K_age: greatest existing row strictly below the earliest
-            // within-window row. The COALESCE shape covers every case:
-            //   empty table            -> no row -> None
-            //   all within window      -> min_in = first row -> row_id < first empty -> None
-            //   none within window     -> min_in NULL -> row_id < MAX+1 -> newest row
-            //   gap before min_in      -> DESC LIMIT 1 picks the greatest existing
-            //                            row below the gap, never the hole.
-            let k_age: Option<i64> = transaction
-                .query_row(
-                    "WITH w AS (SELECT MIN(row_id) AS min_in
-                                   FROM fed_audit
-                                  WHERE ts_unix_ms >= ?1)
-                     SELECT row_id
-                       FROM fed_audit
-                      WHERE row_id < COALESCE((SELECT min_in FROM w),
-                                              (SELECT MAX(row_id) FROM fed_audit) + 1)
-                      ORDER BY row_id DESC
-                      LIMIT 1",
-                    rusqlite::params![cutoff_unix_ms],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let k_target = if let Some(target) = continuation_target {
+                target
+            } else {
+                #[cfg(test)]
+                self.audit_prune_target_selections
+                    .fetch_add(1, Ordering::SeqCst);
 
-            // --- K_cap: when the table exceeds max_rows, the oldest existing
-            // row such that pruning <= K_cap leaves low_water rows. The OFFSET
-            // is (count - low_water - 1), which is >= 0 only when count >
-            // low_water; when the table is at/below low_water there is no cap
-            // target. COUNT is read inside this same transaction.
-            let count: i64 =
-                transaction.query_row("SELECT COUNT(*) FROM fed_audit", [], |row| row.get(0))?;
-            let k_cap: Option<i64> = if count > max_rows_i64 && count > low_water_i64 {
-                let offset = count - low_water_i64 - 1;
-                transaction
+                // --- K_age: greatest existing row strictly below the earliest
+                // within-window row. The COALESCE shape covers every case:
+                //   empty table            -> no row -> None
+                //   all within window      -> min_in = first row -> row_id < first empty -> None
+                //   none within window     -> min_in NULL -> row_id < MAX+1 -> newest row
+                //   gap before min_in      -> DESC LIMIT 1 picks the greatest existing
+                //                            row below the gap, never the hole.
+                let k_age: Option<i64> = transaction
                     .query_row(
-                        "SELECT row_id FROM fed_audit
-                          ORDER BY row_id ASC
-                          LIMIT 1 OFFSET ?1",
-                        rusqlite::params![offset],
+                        "WITH w AS (SELECT MIN(row_id) AS min_in
+                                       FROM fed_audit
+                                      WHERE ts_unix_ms >= ?1)
+                         SELECT row_id
+                           FROM fed_audit
+                          WHERE row_id < COALESCE((SELECT min_in FROM w),
+                                                  (SELECT MAX(row_id) FROM fed_audit) + 1)
+                          ORDER BY row_id DESC
+                          LIMIT 1",
+                        rusqlite::params![cutoff_unix_ms],
                         |row| row.get(0),
                     )
-                    .optional()?
-            } else {
-                None
+                    .optional()?;
+
+                // --- K_cap: when the table exceeds max_rows, the oldest
+                // existing row such that pruning <= K_cap leaves low_water
+                // rows. This target-selection COUNT/OFFSET runs only for the
+                // first batch in a drain cycle.
+                let count: i64 =
+                    transaction
+                        .query_row("SELECT COUNT(*) FROM fed_audit", [], |row| row.get(0))?;
+                let k_cap: Option<i64> = if count > max_rows_i64 && count > low_water_i64 {
+                    let offset = count - low_water_i64 - 1;
+                    transaction
+                        .query_row(
+                            "SELECT row_id FROM fed_audit
+                              ORDER BY row_id ASC
+                              LIMIT 1 OFFSET ?1",
+                            rusqlite::params![offset],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                } else {
+                    None
+                };
+
+                // --- K_target = NULL-tolerant max. Both NULL -> no work,
+                // without touching the checkpoint.
+                let Some(target) = null_tolerant_max(k_age, k_cap) else {
+                    return Ok(AuditPruneOutcome {
+                        deleted_rows: 0,
+                        sealed_row_id: None,
+                        target_row_id: None,
+                        target_exhausted: true,
+                    });
+                };
+                target
             };
 
-            // --- K_target = NULL-tolerant max. Both NULL -> no work, without
-            // touching the checkpoint.
-            let Some(k_target) = null_tolerant_max(k_age, k_cap) else {
-                return Ok(AuditPruneOutcome {
-                    deleted_rows: 0,
-                    sealed_row_id: None,
-                    target_exhausted: true,
-                });
-            };
-
-            // --- K_batch: greatest existing row_id among the oldest batch_rows
-            // rows with row_id <= K_target. NULL means no eligible rows remain
-            // (e.g. a stale target under a concurrent/duplicate pruner) -> no-op.
-            // Termination is exhaustion of existing rows <= K_target, NOT literal
-            // equality with K_target, so a vanished target row is handled safely.
-            let k_batch: Option<i64> = transaction
-                .query_row(
-                    "SELECT MAX(row_id) FROM (
-                        SELECT row_id FROM fed_audit
-                         WHERE row_id <= ?1
-                         ORDER BY row_id ASC
-                         LIMIT ?2
-                     )",
-                    rusqlite::params![k_target, batch_rows_i64],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
+            // --- K_batch: select at most one extra eligible row beyond the
+            // bounded batch. The extra row tells us whether the carried target
+            // remains without a post-delete prefix COUNT. NULL means no
+            // eligible rows remain, including a target row removed by another
+            // pruner between cycles.
+            let selection_rows_i64 = batch_rows_i64.saturating_add(1);
+            let (k_batch, target_has_more): (Option<i64>, bool) = transaction.query_row(
+                "WITH candidates AS MATERIALIZED (
+                    SELECT row_id FROM fed_audit
+                     WHERE row_id <= ?1
+                     ORDER BY row_id ASC
+                     LIMIT ?2
+                 )
+                 SELECT (
+                            SELECT MAX(row_id) FROM (
+                                SELECT row_id FROM candidates
+                                 ORDER BY row_id ASC
+                                 LIMIT ?3
+                            )
+                        ),
+                        EXISTS(
+                            SELECT 1 FROM candidates
+                             ORDER BY row_id ASC
+                             LIMIT 1 OFFSET ?3
+                        )",
+                rusqlite::params![k_target, selection_rows_i64, batch_rows_i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             let Some(k_batch) = k_batch else {
                 return Ok(AuditPruneOutcome {
                     deleted_rows: 0,
                     sealed_row_id: None,
+                    target_row_id: Some(k_target),
                     target_exhausted: true,
                 });
             };
@@ -4769,6 +4805,7 @@ impl FedStore {
                 return Ok(AuditPruneOutcome {
                     deleted_rows: 0,
                     sealed_row_id: None,
+                    target_row_id: Some(k_target),
                     target_exhausted: true,
                 });
             }
@@ -4782,7 +4819,7 @@ impl FedStore {
                 |row| row.get(0),
             )?;
 
-            // --- Bounded delete: <= batch_rows rows by construction.
+            // --- Bounded prefix delete: <= batch_rows rows by construction.
             let deleted = transaction.execute(
                 "DELETE FROM fed_audit WHERE row_id <= ?1",
                 rusqlite::params![k_batch],
@@ -4795,6 +4832,7 @@ impl FedStore {
                 return Ok(AuditPruneOutcome {
                     deleted_rows: 0,
                     sealed_row_id: None,
+                    target_row_id: Some(k_target),
                     target_exhausted: true,
                 });
             }
@@ -4840,17 +4878,11 @@ impl FedStore {
                 ],
             )?;
 
-            // --- target_exhausted: no rows remain at or below K_target after
-            // this batch (computed post-delete in the same transaction).
-            let remaining: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM fed_audit WHERE row_id <= ?1",
-                rusqlite::params![k_target],
-                |row| row.get(0),
-            )?;
             Ok(AuditPruneOutcome {
                 deleted_rows: deleted,
                 sealed_row_id: Some(k_batch),
-                target_exhausted: remaining == 0,
+                target_row_id: Some(k_target),
+                target_exhausted: !target_has_more,
             })
         })
     }
@@ -10867,7 +10899,9 @@ mod tests {
         append_audit_with_hash_version(&store, &audit_event(3, 2_000), PREVIOUS_AUDIT_HASH_VERSION);
         store.append_audit(&audit_event(4, 2_001)).unwrap();
 
-        let outcome = store.fed_audit_prune_batch(1_500, NO_CAP, 0, 10).unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(1_500, NO_CAP, 0, 10, None)
+            .unwrap();
         assert_eq!(outcome.deleted_rows, 2);
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
         assert_eq!(
@@ -17853,7 +17887,9 @@ mod tests {
             "endpoint count must agree with COUNT before pruning"
         );
 
-        let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 3).unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(2_000, NO_CAP, 0, 3, None)
+            .unwrap();
         assert_eq!(outcome.deleted_rows, 3, "pruning removes the oldest prefix");
         assert_eq!(store.audit_len().unwrap(), 4);
         assert_eq!(
@@ -17879,7 +17915,9 @@ mod tests {
         );
 
         append_audit_rows(&store, 3, 1_000);
-        let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 3).unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(2_000, NO_CAP, 0, 3, None)
+            .unwrap();
         assert_eq!(outcome.deleted_rows, 3, "full prune removes every row");
         assert_eq!(store.audit_len().unwrap(), 0);
         assert_eq!(
@@ -17909,7 +17947,7 @@ mod tests {
         let mut batches = 0u64;
         loop {
             let outcome = store
-                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH)
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH, None)
                 .unwrap();
             if outcome.deleted_rows == 0 {
                 assert!(outcome.target_exhausted, "a no-op must report exhaustion");
@@ -17971,7 +18009,7 @@ mod tests {
         store
             .fault_hooks
             .arm(FaultPoint::BeforeAuditPruneCheckpointUpsert);
-        let result = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2);
+        let result = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2, None);
         assert!(result.is_err(), "the faulted batch must fail");
 
         assert_eq!(
@@ -18011,7 +18049,9 @@ mod tests {
         // cutoff=1500: the earliest within-window row is row_id 2 (ts=2000).
         // K_age = greatest existing row strictly below row_id 2 = row_id 1.
         // row_id 3 (older ts, later position) is NOT age-eligible.
-        let outcome = store.fed_audit_prune_batch(1_500, NO_CAP, 0, 10).unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(1_500, NO_CAP, 0, 10, None)
+            .unwrap();
         assert_eq!(outcome.deleted_rows, 1, "only the age-eligible prefix");
         assert_eq!(outcome.sealed_row_id, Some(1));
         assert!(outcome.target_exhausted, "K_age reached in one batch");
@@ -18038,7 +18078,7 @@ mod tests {
         let mut max_batch = 0u64;
         loop {
             let outcome = store
-                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH)
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH, None)
                 .unwrap();
             if outcome.deleted_rows == 0 {
                 break;
@@ -18085,7 +18125,9 @@ mod tests {
 
         // cutoff=1500: earliest within-window row is row_id 4. The greatest
         // existing row strictly below 4 is row_id 3 (row_id 2 is a hole).
-        let outcome = store.fed_audit_prune_batch(1_500, NO_CAP, 0, 10).unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(1_500, NO_CAP, 0, 10, None)
+            .unwrap();
         assert_eq!(outcome.deleted_rows, 2, "rows 1 and 3 pruned");
         assert_eq!(outcome.sealed_row_id, Some(3), "seal is the real row 3");
         let remaining: Vec<i64> = stored_audit_rows(&dir).iter().map(|r| r.row_id).collect();
@@ -18108,11 +18150,20 @@ mod tests {
         // max_rows=4, low_water=2: count(6) > max_rows, so K_cap = the
         // (6 - 2)-th oldest row = row_id 4. K_age is None (all within window).
         // K_target = K_cap = 4, which is inside the window — cap wins.
-        let outcome = store.fed_audit_prune_batch(1_000, 4, 2, 10).unwrap();
+        let outcome = store.fed_audit_prune_batch(1_000, 4, 2, 10, None).unwrap();
         assert_eq!(outcome.deleted_rows, 4, "cap prunes down to low_water");
         assert_eq!(outcome.sealed_row_id, Some(4));
         assert!(outcome.target_exhausted);
         assert_eq!(store.audit_len().unwrap(), 2);
+        let remaining = stored_audit_rows(&dir)
+            .into_iter()
+            .map(|row| row.row_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            remaining,
+            vec![5, 6],
+            "a completed cap drain must retain one contiguous suffix"
+        );
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
@@ -18136,7 +18187,7 @@ mod tests {
         let mut seals: Vec<i64> = Vec::new();
         loop {
             let outcome = store
-                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH)
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, BATCH, None)
                 .unwrap();
             if outcome.deleted_rows == 0 {
                 break;
@@ -18189,7 +18240,9 @@ mod tests {
             })
             .unwrap();
 
-        let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(2_000, NO_CAP, 0, 2, None)
+            .unwrap();
         assert_eq!(outcome.deleted_rows, 0, "stale duplicate is a no-op");
         assert_eq!(outcome.sealed_row_id, None, "no-op does not touch the seal");
         assert_eq!(store.audit_len().unwrap(), 6, "nothing deleted");
@@ -18207,7 +18260,9 @@ mod tests {
         append_audit_rows(&store, 3, 1_000);
 
         loop {
-            let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+            let outcome = store
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, 2, None)
+                .unwrap();
             if outcome.deleted_rows == 0 {
                 break;
             }
@@ -18237,7 +18292,9 @@ mod tests {
         {
             let store = FedStore::open(&descriptor(&age_dir)).unwrap();
             append_audit_rows(&store, 3, 1_000);
-            let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 10).unwrap();
+            let outcome = store
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, 10, None)
+                .unwrap();
             assert_eq!(outcome.deleted_rows, 3, "age-only prunes the prefix");
             assert_eq!(outcome.sealed_row_id, Some(3));
             assert_eq!(
@@ -18253,7 +18310,7 @@ mod tests {
         {
             let store = FedStore::open(&descriptor(&cap_dir)).unwrap();
             append_audit_rows(&store, 5, 5_000);
-            let outcome = store.fed_audit_prune_batch(1_000, 3, 1, 10).unwrap();
+            let outcome = store.fed_audit_prune_batch(1_000, 3, 1, 10, None).unwrap();
             assert_eq!(outcome.deleted_rows, 4, "cap-only prunes to low_water");
             assert_eq!(outcome.sealed_row_id, Some(4));
             assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
@@ -18275,8 +18332,12 @@ mod tests {
         );
 
         // Drain two batches of 2.
-        store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
-        store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+        store
+            .fed_audit_prune_batch(2_000, NO_CAP, 0, 2, None)
+            .unwrap();
+        store
+            .fed_audit_prune_batch(2_000, NO_CAP, 0, 2, None)
+            .unwrap();
         assert!(
             store.fed_audit_age_prefix_remains(2_000).unwrap(),
             "prefix remains while age-eligible rows exist"
@@ -18284,7 +18345,9 @@ mod tests {
 
         // Drain the rest.
         loop {
-            let outcome = store.fed_audit_prune_batch(2_000, NO_CAP, 0, 2).unwrap();
+            let outcome = store
+                .fed_audit_prune_batch(2_000, NO_CAP, 0, 2, None)
+                .unwrap();
             if outcome.deleted_rows == 0 {
                 break;
             }
@@ -18306,7 +18369,7 @@ mod tests {
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         append_audit_rows(&store, 2, 1_000);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.fed_audit_prune_batch(2_000, NO_CAP, 0, 0)
+            store.fed_audit_prune_batch(2_000, NO_CAP, 0, 0, None)
         }));
         if cfg!(debug_assertions) {
             assert!(result.is_err(), "debug build must panic on zero batch_rows");
