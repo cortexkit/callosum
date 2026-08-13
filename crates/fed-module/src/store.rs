@@ -4605,7 +4605,16 @@ impl FedStore {
             Ok(match (min_row_id, max_row_id) {
                 (Some(min_row_id), Some(max_row_id)) => (max_row_id - min_row_id + 1) as u64,
                 (None, None) => 0,
-                _ => unreachable!("MIN and MAX disagree about whether fed_audit is empty"),
+                // A disagreement would mean the table emptied between the two
+                // statements. `with_conn` holds the connection mutex across both
+                // and the store lease admits a single writer, so nothing reaches
+                // this arm today. It falls back to the honest count rather than
+                // panicking: this is an observability helper read by a background
+                // worker, and aborting the retention task to report a row count
+                // would trade a wrong number for a stopped pruner.
+                _ => conn.query_row("SELECT COUNT(*) FROM fed_audit", [], |row| {
+                    row.get::<_, i64>(0).map(|count| count as u64)
+                })?,
             })
         })
     }
