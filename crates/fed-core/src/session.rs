@@ -559,8 +559,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     };
                     debug_assert_eq!(plaintext_len, self.plaintext_scratch.len());
                     self.record_reader.finish_record();
-                    // Any authenticated inbound traffic resets staleness (§9).
-                    stale_at = Instant::now() + staleness_window;
+                    // Only fed data that completes a frame or advances partial-frame
+                    // assembly resets staleness; an empty authenticated message does not.
+                    if plaintext_len > 0 {
+                        stale_at = Instant::now() + staleness_window;
+                    }
 
                     let frames = match assembler.feed(&self.plaintext_scratch) {
                         Ok(frames) => frames,
@@ -1632,10 +1635,83 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn empty_authenticated_records_do_not_postpone_staleness() {
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(CarrierKind::Tcp).await;
+        let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let driver_task = tokio::spawn(driver.run());
+        let empty_sender = tokio::spawn(async move {
+            for _ in 0..4 {
+                nb.send_chunk(&mut sb, &[]).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+
+        let event = tokio::time::timeout(Duration::from_millis(3_500), events.recv())
+            .await
+            .expect("empty authenticated records must not postpone the 3s staleness deadline")
+            .expect("driver must report its close reason");
+        assert!(
+            matches!(event, SessionEvent::Closed(CloseReason::Stale)),
+            "expected stale close, got {event:?}"
+        );
+
+        empty_sender.abort();
+        driver_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authenticated_keepalives_postpone_staleness() {
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(CarrierKind::Tcp).await;
+        let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let driver_task = tokio::spawn(driver.run());
+        let keepalive = encode_frame(&keepalive_header(None), &[]);
+        let keepalive_sender = tokio::spawn(async move {
+            for _ in 0..4 {
+                nb.send_chunk(&mut sb, &keepalive).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+
+        let event = tokio::time::timeout(Duration::from_millis(3_500), events.recv()).await;
+        assert!(
+            event.is_err(),
+            "authenticated keepalives must postpone staleness, got {event:?}"
+        );
+
+        keepalive_sender.abort();
+        driver_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_frame_progress_postpones_staleness() {
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(CarrierKind::Tcp).await;
+        let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let driver_task = tokio::spawn(driver.run());
+        let partial_frame = encode_frame(&keepalive_header(None), &[]);
+        let progress_sender = tokio::spawn(async move {
+            for byte in partial_frame.into_iter().take(4) {
+                nb.send_chunk(&mut sb, &[byte]).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+
+        let event = tokio::time::timeout(Duration::from_millis(3_500), events.recv()).await;
+        assert!(
+            event.is_err(),
+            "authenticated partial-frame progress must postpone staleness, got {event:?}"
+        );
+
+        progress_sender.abort();
+        driver_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn assembly_timeout_beats_sustained_ready_inbound() {
         let mut alice = params("alice", INC_A);
         alice.keepalive_interval_ms = 30_000;
         let mut bob = params("bob", INC_B);
+        // The 90s staleness window must outlast the 60s assembly budget so this
+        // test cannot pass by closing the session for staleness instead.
         bob.keepalive_interval_ms = 30_000;
         let ((sa, na, ra), (mut sb, mut nb, _rb)) =
             establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
