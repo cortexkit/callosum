@@ -1387,7 +1387,7 @@ mod tests {
         noise.send_all(stream, &encode_frame(header, body)).await
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn catalog_credit_blocks_second_body_per_peer_until_first_is_released() {
         let (mut stream, mut noise, mut events, _handle, driver_task) =
             catalog_credit_receiver(CatalogCreditPool::default()).await;
@@ -1419,10 +1419,13 @@ mod tests {
             blocked.is_err(),
             "the sender completed a second catalog while the first retained per-peer credit"
         );
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(20), events.recv())
-                .await
-                .is_err(),
+            matches!(
+                events.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
             "the second catalog was queued before the first was released"
         );
 
@@ -1430,7 +1433,7 @@ mod tests {
         driver_task.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn catalog_credit_byte_budget_backpressures_later_peers() {
         let pool = CatalogCreditPool::new(MAX_CATALOG_BODY_BYTES as usize);
         let (mut stream_a, mut noise_a, mut events_a, _handle_a, task_a) =
@@ -1480,10 +1483,13 @@ mod tests {
             blocked.is_err(),
             "a later peer sent beyond the process-wide catalog byte budget"
         );
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(20), events_c.recv())
-                .await
-                .is_err(),
+            matches!(
+                events_c.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
             "a catalog beyond the process-wide byte budget was queued"
         );
 
@@ -1493,7 +1499,7 @@ mod tests {
         task_c.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn catalog_credit_exhaustion_does_not_gate_calls_or_terminals() {
         let pool = CatalogCreditPool::new(MAX_CATALOG_BODY_BYTES as usize);
         let (
