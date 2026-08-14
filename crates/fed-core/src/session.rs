@@ -282,7 +282,8 @@ pub enum CloseReason {
 pub enum SessionCommand {
     Send(OutboundFrame),
     SetWatermark(EffectRef),
-    /// Graceful close: send `bye {code}` then shut down.
+    /// Graceful close: send `bye {code}` before shutdown unless the peer's
+    /// current staleness deadline expires while the write is blocked.
     Bye {
         code: String,
     },
@@ -499,6 +500,19 @@ pub struct SessionDriver<S> {
     outbound_record_scratch: Vec<u8>,
 }
 
+#[derive(Debug)]
+enum OutboundWriteError {
+    Fenced,
+    Stale,
+    Transport(TransportError),
+}
+
+impl From<TransportError> for OutboundWriteError {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+
 /// Channel capacities: outbound commands and inbound events. Bounded so a
 /// stalled composition layer applies backpressure instead of growing queues.
 const CHANNEL_DEPTH: usize = 256;
@@ -676,7 +690,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 // 60s assembly budget (fed-wire §9). Ahead of inbound for the
                 // same anti-starvation reason as the staleness arm above.
                 () = sleep_until(assembly_at) => {
-                    return self.violation("frame assembly exceeded 60s budget").await;
+                    return self
+                        .violation("frame assembly exceeded 60s budget", stale_at)
+                        .await;
                 }
 
                 // Inbound: one outer record at a time.
@@ -705,7 +721,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             .feed_until_catalog_body(&self.plaintext_scratch[offset..])
                         {
                             Ok(result) => result,
-                            Err(e) => return self.violation(frame_error_label(&e)).await,
+                            Err(e) => {
+                                return self.violation(frame_error_label(&e), stale_at).await;
+                            }
                         };
                         offset += consumed;
                         for frame in frames {
@@ -714,7 +732,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             } else {
                                 None
                             };
-                            match self.dispatch(frame, credit).await {
+                            match self.dispatch(frame, credit, stale_at).await {
                                 Dispatch::Continue => {}
                                 Dispatch::Close(reason) => return reason,
                             }
@@ -737,7 +755,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             }
                             pending_catalog_credit = Some(credit);
                             if let Some(frame) = assembler.resume_catalog_body() {
-                                match self.dispatch(frame, pending_catalog_credit.take()).await {
+                                match self
+                                    .dispatch(frame, pending_catalog_credit.take(), stale_at)
+                                    .await
+                                {
                                     Dispatch::Continue => {}
                                     Dispatch::Close(reason) => return reason,
                                 }
@@ -767,19 +788,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 // checks first; this is the backstop.
                                 continue;
                             }
-                            let write = self.send_frame(&frame.header_json, &frame.body);
-                            tokio::select! {
-                                biased;
-                                () = fence.cancelled() => {
-                                    return CloseReason::LocalBye {
-                                        code: "fed_admission_fenced".to_string(),
-                                    };
-                                }
-                                result = write => {
-                                    if let Err(e) = result {
-                                        return close_reason_from_transport(e);
-                                    }
-                                }
+                            if let Err(error) = self
+                                .send_frame(&frame.header_json, &frame.body, stale_at)
+                                .await
+                            {
+                                return close_reason_from_outbound_write(error);
                             }
                             next_keepalive = Instant::now() + keepalive_every;
                             if self.noise.needs_rekey() {
@@ -790,14 +803,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             self.confirmed_watermark = Some(watermark);
                         }
                         Some(SessionCommand::Bye { code }) => {
-                            let _ = self.send_bye(&code).await;
-                            return CloseReason::LocalBye { code };
+                            return match self.send_bye(&code, stale_at).await {
+                                Ok(()) | Err(OutboundWriteError::Transport(_)) => {
+                                    CloseReason::LocalBye { code }
+                                }
+                                Err(error) => close_reason_from_outbound_write(error),
+                            };
                         }
                         None => {
                             // Composition layer dropped the handle: treat as
                             // shutdown without a bye code decision of ours.
-                            let _ = self.send_bye("fed_shutdown").await;
-                            return CloseReason::LocalBye { code: "fed_shutdown".to_string() };
+                            let code = "fed_shutdown".to_string();
+                            return match self.send_bye(&code, stale_at).await {
+                                Ok(()) | Err(OutboundWriteError::Transport(_)) => {
+                                    CloseReason::LocalBye { code }
+                                }
+                                Err(error) => close_reason_from_outbound_write(error),
+                            };
                         }
                     }
                 }
@@ -806,19 +828,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 () = sleep_until(next_keepalive) => {
                     let header = keepalive_header(self.confirmed_watermark.as_ref());
                     let bytes = encode_frame(&header, &[]);
-                    let write = self.send_bytes(&bytes);
-                    tokio::select! {
-                        biased;
-                        () = fence.cancelled() => {
-                            return CloseReason::LocalBye {
-                                code: "fed_admission_fenced".to_string(),
-                            };
-                        }
-                        result = write => {
-                            if let Err(e) = result {
-                                return close_reason_from_transport(e);
-                            }
-                        }
+                    if let Err(error) = self.send_bytes(&bytes, stale_at).await {
+                        return close_reason_from_outbound_write(error);
                     }
                     next_keepalive = Instant::now() + keepalive_every;
                     if self.noise.needs_rekey() {
@@ -833,11 +844,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         &mut self,
         frame: FedFrame,
         catalog_credit: Option<CatalogCredit>,
+        stale_at: Instant,
     ) -> Dispatch {
         match &frame.header {
             FedHeader::Hello(_) => {
                 // Post-negotiation hello is a violation (§6).
-                Dispatch::Close(self.violation("hello after negotiation").await)
+                Dispatch::Close(self.violation("hello after negotiation", stale_at).await)
             }
             FedHeader::Keepalive {
                 confirmed_watermark,
@@ -894,30 +906,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         }
     }
 
-    async fn violation(&mut self, what: &str) -> CloseReason {
-        let _ = self
-            .send_bye_with_message("fed_protocol_violation", what)
-            .await;
-        CloseReason::Violation {
-            what: what.to_string(),
+    async fn violation(&mut self, what: &str, stale_at: Instant) -> CloseReason {
+        match self
+            .send_bye_with_message("fed_protocol_violation", what, stale_at)
+            .await
+        {
+            Err(OutboundWriteError::Fenced) => {
+                close_reason_from_outbound_write(OutboundWriteError::Fenced)
+            }
+            Err(OutboundWriteError::Stale) => {
+                close_reason_from_outbound_write(OutboundWriteError::Stale)
+            }
+            Ok(()) | Err(OutboundWriteError::Transport(_)) => CloseReason::Violation {
+                what: what.to_string(),
+            },
         }
     }
 
-    async fn send_bye(&mut self, code: &str) -> Result<(), TransportError> {
-        self.send_bye_with_message(code, "").await
+    async fn send_bye(&mut self, code: &str, stale_at: Instant) -> Result<(), OutboundWriteError> {
+        self.send_bye_with_message(code, "", stale_at).await
     }
 
     async fn send_bye_with_message(
         &mut self,
         code: &str,
         message: &str,
-    ) -> Result<(), TransportError> {
+        stale_at: Instant,
+    ) -> Result<(), OutboundWriteError> {
         let header = bye_header(code, message);
         let bytes = encode_frame(&header, &[]);
-        self.send_bytes(&bytes).await
+        self.send_bytes(&bytes, stale_at).await
     }
 
-    async fn send_frame(&mut self, header_json: &[u8], body: &[u8]) -> Result<(), TransportError> {
+    async fn send_frame(
+        &mut self,
+        header_json: &[u8],
+        body: &[u8],
+        stale_at: Instant,
+    ) -> Result<(), OutboundWriteError> {
         let header_len = (header_json.len() as u32).to_le_bytes();
         let body_len = (body.len() as u32).to_le_bytes();
         let segments: [&[u8]; FRAME_SEGMENT_COUNT] = [&header_len, header_json, &body_len, body];
@@ -927,8 +953,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 let plaintext = &segments[piece.segment][piece.start..piece.end];
                 self.noise
                     .encrypt_outer_record_into(plaintext, &mut self.outbound_record_scratch)?;
-                write_preframed_outer_record(&mut self.stream, &self.outbound_record_scratch)
-                    .await?;
+                self.write_outbound_record(stale_at).await?;
                 continue;
             }
 
@@ -942,18 +967,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 &self.frame_scratch,
                 &mut self.outbound_record_scratch,
             )?;
-            write_preframed_outer_record(&mut self.stream, &self.outbound_record_scratch).await?;
+            self.write_outbound_record(stale_at).await?;
         }
         Ok(())
     }
 
-    async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+    async fn send_bytes(
+        &mut self,
+        bytes: &[u8],
+        stale_at: Instant,
+    ) -> Result<(), OutboundWriteError> {
         for chunk in bytes.chunks(MAX_PLAINTEXT) {
             self.noise
                 .encrypt_outer_record_into(chunk, &mut self.outbound_record_scratch)?;
-            write_preframed_outer_record(&mut self.stream, &self.outbound_record_scratch).await?;
+            self.write_outbound_record(stale_at).await?;
         }
         Ok(())
+    }
+
+    /// Apply the session's peer-silence deadline to every outer-record write.
+    /// Admission fencing stays first so revocation wins when both limits fire.
+    async fn write_outbound_record(&mut self, stale_at: Instant) -> Result<(), OutboundWriteError> {
+        let fence = Arc::clone(&self.fence);
+        let write = write_preframed_outer_record(&mut self.stream, &self.outbound_record_scratch);
+        tokio::select! {
+            biased;
+            () = fence.cancelled() => Err(OutboundWriteError::Fenced),
+            () = sleep_until(stale_at) => Err(OutboundWriteError::Stale),
+            result = write => result.map_err(OutboundWriteError::Transport),
+        }
     }
 }
 
@@ -972,6 +1014,16 @@ fn close_reason_from_transport(error: TransportError) -> CloseReason {
         other => CloseReason::Transport {
             what: other.to_string(),
         },
+    }
+}
+
+fn close_reason_from_outbound_write(error: OutboundWriteError) -> CloseReason {
+    match error {
+        OutboundWriteError::Fenced => CloseReason::LocalBye {
+            code: "fed_admission_fenced".to_string(),
+        },
+        OutboundWriteError::Stale => CloseReason::Stale,
+        OutboundWriteError::Transport(error) => close_reason_from_transport(error),
     }
 }
 
@@ -1271,6 +1323,83 @@ mod tests {
         }
     }
 
+    struct WritePendingStream<S> {
+        inner: S,
+        pending: Option<tokio::sync::oneshot::Sender<()>>,
+        block_writes: bool,
+    }
+
+    impl<S> WritePendingStream<S> {
+        fn new(inner: S) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+            Self::with_blocking(inner, false)
+        }
+
+        fn blocked(inner: S) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+            Self::with_blocking(inner, true)
+        }
+
+        fn with_blocking(
+            inner: S,
+            block_writes: bool,
+        ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+            let (pending, receive_pending) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    inner,
+                    pending: Some(pending),
+                    block_writes,
+                },
+                receive_pending,
+            )
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for WritePendingStream<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(context, output)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for WritePendingStream<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<Result<usize, std::io::Error>> {
+            if self.block_writes {
+                if let Some(pending) = self.pending.take() {
+                    let _ = pending.send(());
+                }
+                return Poll::Pending;
+            }
+            let result = Pin::new(&mut self.inner).poll_write(context, bytes);
+            if result.is_pending() {
+                if let Some(pending) = self.pending.take() {
+                    let _ = pending.send(());
+                }
+            }
+            result
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            Pin::new(&mut self.inner).poll_flush(context)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+        ) -> Poll<Result<(), std::io::Error>> {
+            Pin::new(&mut self.inner).poll_shutdown(context)
+        }
+    }
+
     type TestStream = Box<dyn TestIo>;
 
     #[derive(Debug, Clone, Copy)]
@@ -1338,11 +1467,23 @@ mod tests {
         (TestStream, NoiseSession, NegotiatedSession),
         (TestStream, NoiseSession, NegotiatedSession),
     ) {
+        establish_pair_with_capacity(carrier, pa, pb, 1 << 20).await
+    }
+
+    async fn establish_pair_with_capacity(
+        carrier: CarrierKind,
+        pa: HelloParams,
+        pb: HelloParams,
+        capacity: usize,
+    ) -> (
+        (TestStream, NoiseSession, NegotiatedSession),
+        (TestStream, NoiseSession, NegotiatedSession),
+    ) {
         let alice = DeviceKeypair::generate().unwrap();
         let bob = DeviceKeypair::generate().unwrap();
         match carrier {
             CarrierKind::Tcp => {
-                let (mut a, mut b) = tokio::io::duplex(1 << 20);
+                let (mut a, mut b) = tokio::io::duplex(capacity);
                 let bob_pub = bob.public();
                 let pinned = [alice.public()];
                 let (na, nb) = tokio::join!(
@@ -2076,6 +2217,208 @@ mod tests {
                 other => panic!("expected watermark event, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_outbound_frame_closes_stale_and_releases_session_owner() {
+        let alice = params("alice", INC_A);
+        let bob = params("bob", INC_B);
+        let ((stream, noise, negotiated), held_peer) =
+            establish_pair_with_capacity(CarrierKind::Tcp, alice.clone(), bob, 1_024).await;
+        let (stream, write_blocked) = WritePendingStream::new(stream);
+        let (driver, handle, mut events) = SessionDriver::new(stream, noise, negotiated, alice);
+        let driver_task = tokio::spawn(driver.run());
+
+        handle
+            .send(OutboundFrame {
+                header_json: call_header(INC_A, 51, "stub", None, None, None, 300_000),
+                body: vec![b'x'; MAX_PLAINTEXT * 2],
+            })
+            .await
+            .unwrap();
+        write_blocked
+            .await
+            .expect("the test frame must exceed the unread duplex capacity");
+
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("blocked outbound frame did not close at the staleness deadline")
+            .expect("driver ended without reporting its close reason");
+        assert!(
+            matches!(event, SessionEvent::Closed(CloseReason::Stale)),
+            "expected stale close for blocked outbound frame, got {event:?}"
+        );
+        driver_task.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("session owner could not finish after the stale close")
+                .is_none(),
+            "a closed driver must release its event channel so the manager can continue"
+        );
+        assert!(
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .is_err(),
+            "a stale session must stop accepting work before reconnect"
+        );
+        drop(held_peer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_progressing_outbound_frame_completes_before_staleness_deadline() {
+        let alice = params("alice", INC_A);
+        let bob = params("bob", INC_B);
+        let ((stream, noise, negotiated), (mut peer_stream, mut peer_noise, _)) =
+            establish_pair_with_capacity(CarrierKind::Tcp, alice.clone(), bob, 1_024).await;
+        let (driver, handle, _events) = SessionDriver::new(stream, noise, negotiated, alice);
+        let driver_task = tokio::spawn(driver.run());
+        let header = call_header(INC_A, 52, "stub", None, None, None, 300_000);
+        let body = vec![b'p'; MAX_PLAINTEXT * 3];
+        let expected_records = planned_frame_chunks(&header, &body).len();
+        let expected_body = body.clone();
+
+        let reader = tokio::spawn(async move {
+            let mut assembler = FrameAssembler::new(16 * 1024 * 1024);
+            for _ in 0..expected_records {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let mut plaintext = Vec::new();
+                noise_recv(&mut peer_stream, &mut peer_noise, &mut plaintext)
+                    .await
+                    .expect("a progressing write must keep producing complete records");
+                if let Some(frame) = assembler.feed(&plaintext).unwrap().into_iter().next() {
+                    return frame;
+                }
+            }
+            panic!("all planned records arrived without completing the outbound frame");
+        });
+
+        handle
+            .send(OutboundFrame {
+                header_json: header,
+                body,
+            })
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_millis(2_500), reader)
+            .await
+            .expect("slow progress was killed before the peer-silence deadline")
+            .expect("slow reader task failed");
+        assert_eq!(received.body, expected_body);
+        driver_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fence_wins_when_blocked_write_and_staleness_deadline_are_ready() {
+        let alice = params("alice", INC_A);
+        let bob = params("bob", INC_B);
+        let ((stream, noise, negotiated), held_peer) =
+            establish_pair_with_capacity(CarrierKind::Tcp, alice.clone(), bob, 1_024).await;
+        let (stream, write_blocked) = WritePendingStream::new(stream);
+        let (driver, handle, mut events) = SessionDriver::new(stream, noise, negotiated, alice);
+        let driver_task = tokio::spawn(driver.run());
+
+        handle
+            .send(OutboundFrame {
+                header_json: call_header(INC_A, 53, "stub", None, None, None, 300_000),
+                body: vec![b'f'; MAX_PLAINTEXT * 2],
+            })
+            .await
+            .unwrap();
+        write_blocked
+            .await
+            .expect("the test frame must block before fencing");
+        handle.fence();
+        tokio::time::advance(Duration::from_secs(3)).await;
+
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("fencing did not preempt the blocked write")
+            .expect("driver ended without reporting its close reason");
+        assert!(
+            matches!(
+                event,
+                SessionEvent::Closed(CloseReason::LocalBye { ref code })
+                    if code == "fed_admission_fenced"
+            ),
+            "fence must beat a simultaneously ready stale deadline, got {event:?}"
+        );
+        driver_task.await.unwrap();
+        drop(held_peer);
+
+        // Make the admission fence and peer-staleness deadline ready while the
+        // transport write is blocked; biased selection must choose the fence.
+        let ((stream, noise, negotiated), direct_peer) = establish_pair(CarrierKind::Tcp).await;
+        let (stream, _write_blocked) = WritePendingStream::blocked(stream);
+        let (mut driver, direct_handle, _events) =
+            SessionDriver::new(stream, noise, negotiated, params("alice", INC_A));
+        driver
+            .outbound_record_scratch
+            .extend_from_slice(&0_u32.to_le_bytes());
+        direct_handle.fence();
+        let error = driver
+            .write_outbound_record(Instant::now())
+            .await
+            .expect_err("a ready fence must stop a blocked write");
+        assert!(
+            matches!(error, OutboundWriteError::Fenced),
+            "fence must remain first when its deadline tie is exact, got {error:?}"
+        );
+        drop(direct_peer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_keepalive_write_closes_stale() {
+        let ((stream, noise, negotiated), held_peer) = establish_pair(CarrierKind::Tcp).await;
+        let (stream, write_blocked) = WritePendingStream::blocked(stream);
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, noise, negotiated, params("alice", INC_A));
+        let driver_task = tokio::spawn(driver.run());
+
+        write_blocked
+            .await
+            .expect("the unread peer must block the first keepalive write");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("blocked keepalive did not close at the staleness deadline")
+            .expect("driver ended without reporting its close reason");
+        assert!(
+            matches!(event, SessionEvent::Closed(CloseReason::Stale)),
+            "expected stale close for blocked keepalive, got {event:?}"
+        );
+        driver_task.await.unwrap();
+        drop(held_peer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_bye_write_closes_stale() {
+        let ((stream, noise, negotiated), held_peer) = establish_pair(CarrierKind::Tcp).await;
+        let (stream, write_blocked) = WritePendingStream::blocked(stream);
+        let (driver, handle, mut events) =
+            SessionDriver::new(stream, noise, negotiated, params("alice", INC_A));
+        let driver_task = tokio::spawn(driver.run());
+
+        handle.bye("fed_shutdown").await.unwrap();
+        write_blocked
+            .await
+            .expect("the unread peer must block the BYE write");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("blocked BYE did not close at the staleness deadline")
+            .expect("driver ended without reporting its close reason");
+        assert!(
+            matches!(event, SessionEvent::Closed(CloseReason::Stale)),
+            "a BYE that cannot reach the wire by the deadline must close stale, got {event:?}"
+        );
+        driver_task.await.unwrap();
+        drop(held_peer);
     }
 
     #[tokio::test(start_paused = true)]
