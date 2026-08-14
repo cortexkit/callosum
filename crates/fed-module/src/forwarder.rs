@@ -2793,6 +2793,71 @@ mod tests {
         )
     }
 
+    // `cortexkit-store` keeps `LeaseError` private. Its public `StoreError`
+    // debug representation still distinguishes the transient `Held` state from
+    // every other failure, which must fail this test immediately.
+    fn is_held_store_lease(error: &cortexkit_store::StoreError) -> bool {
+        format!("{error:?}").starts_with("Lease(Held {")
+    }
+
+    /// Reopen only after detached forwarder work releases the store lease.
+    ///
+    /// `on_call` spawns its ledgered continuation, so dropping the test's
+    /// `Arc<FedStore>` does not guarantee that SQLite's process-local lease is
+    /// free. A held lease is transient here; every other open error fails at once.
+    async fn reopen_after_blocking_work(dir: &std::path::Path) -> FedStore {
+        const LEASE_WAIT: Duration = Duration::from_millis(500);
+        const RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+        let descriptor = store_descriptor(dir);
+        let deadline = Instant::now() + LEASE_WAIT;
+        loop {
+            match FedStore::open(&descriptor) {
+                Ok(store) => return store,
+                Err(error) if is_held_store_lease(&error) && Instant::now() < deadline => {
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                }
+                Err(error) if is_held_store_lease(&error) => {
+                    panic!(
+                        "store lease was still held after {}ms; detached blocking work did not finish",
+                        LEASE_WAIT.as_millis()
+                    );
+                }
+                Err(error) => {
+                    panic!("store reopen failed for an error other than a transient held lease: {error}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_after_blocking_work_fails_loudly_when_the_lease_remains_held() {
+        let (store, dir) = temp_store("reopen-lease-timeout");
+        let retry = tokio::spawn({
+            let dir = dir.clone();
+            async move { reopen_after_blocking_work(&dir).await }
+        });
+
+        let error = match retry.await {
+            Ok(_) => panic!("reopen must time out while the original store is alive"),
+            Err(error) => error,
+        };
+        assert!(error.is_panic());
+        let panic = error.into_panic();
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic payload");
+        assert!(
+            message.contains("store lease was still held after 500ms"),
+            "timeout must explain why reopening could not continue: {message}"
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn profile_with_verified_expose(entries: &str, _verified: bool) -> Profile {
         let own = fed_core::identity::DeviceKeypair::generate()
             .unwrap()
@@ -5316,7 +5381,7 @@ mod tests {
         drop(rx);
         drop(store);
 
-        let reopened = FedStore::open(&store_descriptor(&dir)).unwrap();
+        let reopened = reopen_after_blocking_work(&dir).await;
         assert_eq!(
             reopened.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::Recorded {
