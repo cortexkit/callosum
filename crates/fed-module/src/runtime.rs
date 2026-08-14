@@ -3833,11 +3833,58 @@ impl RendezvousRuntime {
         self.publish_durable_roster_entry(pubkey, entry).await;
     }
 
+    async fn withdraw_missing_roster_entry(&self, pubkey: PublicKey, current: RosterEntry) {
+        if !self.shared.roster.withdraw_if(pubkey, &current) {
+            return;
+        }
+        if !current.effective_verified() {
+            return;
+        }
+
+        // Keep a complete copy of the removed roster entry, with its trust or
+        // membership status downgraded, because provider invalidation and manager
+        // notifications use it after removal from the shared roster.
+        let mut withdrawal = current;
+        withdrawal.provenance = match withdrawal.provenance {
+            Provenance::Local(_) => Provenance::Local(LocalTrust::Revoked),
+            Provenance::OrgGrant(_) => Provenance::OrgGrant(OrgMembership::Suspended),
+        };
+        if pubkey == self.shared.keypair.public() {
+            if self
+                .shared
+                .local_membership
+                .latch_downgrade(withdrawal.clone(), false)
+                .is_some()
+            {
+                self.publish_local_membership_to_peers(false);
+            }
+        } else {
+            self.router.publish_roster_refusal(pubkey);
+            let target = self
+                .peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&pubkey)
+                .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+            if let Some((admission, control)) = target {
+                admission.publish_roster_downgrade(withdrawal.clone());
+                control.try_send(PeerControl::RosterChanged(withdrawal.clone()));
+            }
+        }
+        self.reconcile_exposure_for_roster(pubkey, &withdrawal)
+            .await;
+    }
+
     /// Re-read one CLI-written roster row before deciding a sender's offer.
     pub(crate) async fn refresh_roster_entry_from_store(&self, pubkey: PublicKey) {
+        let loaded = self.shared.roster.entry(pubkey);
         match self.shared.store.roster_entry(pubkey) {
             Ok(Some(entry)) => self.reconcile_refreshed_roster_entry(pubkey, entry).await,
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(current) = loaded {
+                    self.withdraw_missing_roster_entry(pubkey, current).await;
+                }
+            }
             Err(error) => {
                 log::warn!(
                     "roster refresh failed for peer {}: {error}; retaining current fail-closed authority",
@@ -3849,12 +3896,22 @@ impl RendezvousRuntime {
 
     /// Re-read all CLI-written roster rows for the periodic quiet-WAN fallback.
     pub async fn refresh_roster_from_store(&self) {
+        let loaded = self.shared.roster.entries();
         let Ok(entries) = self.shared.store.roster_entries() else {
             log::warn!("roster refresh failed; retaining current fail-closed authority");
             return;
         };
+        let durable_pubkeys = entries
+            .iter()
+            .map(|(pubkey, _)| *pubkey)
+            .collect::<HashSet<_>>();
         for (pubkey, entry) in entries {
             self.reconcile_refreshed_roster_entry(pubkey, entry).await;
+        }
+        for (pubkey, current) in loaded {
+            if !durable_pubkeys.contains(&pubkey) {
+                self.withdraw_missing_roster_entry(pubkey, current).await;
+            }
         }
     }
 
@@ -21611,6 +21668,114 @@ mod tests {
         assert_eq!(observed_rx.recv().unwrap(), Some(false));
         shared.shutdown.cancel();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn periodic_roster_refresh_withdraws_retired_active_peer_and_refuses_next_call() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let runtime = snapshot_runtime_for_test(
+            Arc::clone(&shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let verified = shared
+            .store
+            .roster_commit(peer.public_key, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        shared.roster.publish(peer.public_key, verified.clone());
+        harness.admission.publish_roster_entry(verified);
+        shared.store.roster_delete(peer.public_key).unwrap();
+
+        runtime.refresh_roster_from_store().await;
+
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(PeerControl::RosterChanged(entry)) if !entry.effective_verified()
+        ));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 45,
+        };
+        harness.send_mutating_call(&effect).await;
+        let refusal = timeout(Duration::from_secs(1), async {
+            loop {
+                let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+                if matches!(
+                    &frame.header,
+                    FedHeader::CallFrame { effect: observed, .. } if observed == &effect
+                ) {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the retired peer's next call was not refused");
+        assert!(matches!(
+            refusal.header,
+            FedHeader::CallFrame {
+                kind: CallFrameKind::Error,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refusal.body).unwrap()["code"],
+            FED_SUSPENDED_BYE
+        );
+        assert_eq!(dispatch.dispatched_calls(), 0);
+
+        harness.send_peer_bye("test_complete").await;
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("the test session did not close")
+            .unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn periodic_roster_refresh_preserves_present_peer_admission() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+        let runtime = snapshot_runtime_for_test(
+            Arc::clone(&shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        let verified = shared
+            .store
+            .roster_commit(peer.public_key, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        shared.roster.publish(peer.public_key, verified.clone());
+        harness.admission.publish_roster_entry(verified);
+
+        runtime.refresh_roster_from_store().await;
+
+        assert!(
+            session
+                .link
+                .admission
+                .inbound_permit_with_local_generation(
+                    session.admission_generation,
+                    session.authority_generation,
+                    session.local_membership_generation,
+                )
+                .is_some(),
+            "a present durable roster row must continue to admit calls"
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        harness.cleanup();
     }
 
     async fn advance_one_roster_retry() {

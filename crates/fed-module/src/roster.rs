@@ -406,6 +406,17 @@ impl RosterAuthority {
             .cloned()
     }
 
+    /// Remove only the projection observed before a store refresh, so a
+    /// concurrently published replacement cannot be mistaken for the vanished row.
+    pub(crate) fn withdraw_if(&self, peer: PublicKey, expected: &RosterEntry) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if entries.get(&peer) != Some(expected) {
+            return false;
+        }
+        entries.remove(&peer);
+        true
+    }
+
     pub fn effective_verified(&self, peer: PublicKey) -> bool {
         self.entry(peer)
             .is_some_and(|entry| entry.effective_verified())

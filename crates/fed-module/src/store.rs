@@ -2935,6 +2935,12 @@ impl FedStore {
     pub fn roster_entries(&self) -> Result<Vec<(PublicKey, RosterEntry)>, StoreError> {
         #[cfg(test)]
         self.roster_entries_reads.fetch_add(1, Ordering::SeqCst);
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RosterRead) {
+            return Err(StoreError::Backend(
+                "fault hook rejected roster read".to_string(),
+            ));
+        }
         self.store.with_conn(roster_entries_conn)
     }
 
@@ -2942,6 +2948,12 @@ impl FedStore {
     pub fn roster_entry(&self, peer: PublicKey) -> Result<Option<RosterEntry>, StoreError> {
         #[cfg(test)]
         self.roster_entry_reads.fetch_add(1, Ordering::SeqCst);
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RosterRead) {
+            return Err(StoreError::Backend(
+                "fault hook rejected roster read".to_string(),
+            ));
+        }
         let peer_hex = peer.to_hex();
         self.store
             .with_conn(|conn| roster_entry_conn(conn, &peer_hex))
@@ -9967,6 +9979,7 @@ pub enum FaultPoint {
     RdvApplyAuthoritativeRow,
     RosterCommit,
     BeforeRosterResyncBulkCommit,
+    RosterRead,
     ExposureRead,
     ExposureCas,
     ExposureAfterLatch,
