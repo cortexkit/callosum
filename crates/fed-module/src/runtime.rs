@@ -39,6 +39,9 @@ use std::{
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 
+#[cfg(test)]
+use fed_core::session::effect_status_header;
+
 use cortexkit_store::StoreError;
 use fed_core::{
     catalog::{
@@ -11584,6 +11587,13 @@ impl PeerSession {
                 }
                 None
             }
+            FedFrame {
+                header: FedHeader::EffectStatus { effect },
+                ..
+            } => {
+                self.on_effect_status(effect).await;
+                None
+            }
             frame => Some(frame),
         }
     }
@@ -17093,6 +17103,120 @@ mod tests {
         }
     }
 
+    async fn send_peer_wire_frame(harness: &mut Harness, header: Vec<u8>, body: &[u8]) {
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &encode_frame(&header, body))
+            .await
+            .unwrap();
+    }
+
+    async fn send_peer_effect_status(harness: &mut Harness, effect: &EffectRef) {
+        send_peer_wire_frame(
+            harness,
+            effect_status_header(&effect.incarnation, effect.seq),
+            &[],
+        )
+        .await;
+    }
+
+    async fn send_peer_effect_status_result(harness: &mut Harness, frame: FedFrame) {
+        let FedFrame {
+            header:
+                FedHeader::EffectStatusResult {
+                    effect,
+                    status,
+                    k,
+                    body_omitted,
+                    ledger_complete,
+                    ledger_epoch,
+                },
+            body,
+        } = frame
+        else {
+            panic!("expected effect_status_result frame");
+        };
+        send_peer_wire_frame(
+            harness,
+            effect_status_result_header(
+                &effect.incarnation,
+                effect.seq,
+                &ledger_epoch,
+                status,
+                k,
+                body_omitted,
+                ledger_complete,
+            ),
+            &body,
+        )
+        .await;
+    }
+
+    async fn next_effect_status_frame(harness: &mut Harness, within: Duration) -> FedFrame {
+        let deadline = Instant::now() + within;
+        loop {
+            let frame = harness
+                .next_peer_frame(deadline.saturating_duration_since(Instant::now()))
+                .await;
+            if matches!(
+                &frame.header,
+                FedHeader::EffectStatus { .. } | FedHeader::EffectStatusResult { .. }
+            ) {
+                return frame;
+            }
+        }
+    }
+
+    async fn wait_for_dispatched_calls(
+        dispatch: &ConsumerDispatchShared,
+        expected: usize,
+        message: &str,
+    ) {
+        timeout(Duration::from_secs(1), async {
+            while dispatch.dispatched_calls() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(message);
+    }
+
+    fn insert_recovery_effect_for_responder(
+        origin: &Harness,
+        responder: &Harness,
+        seq: u64,
+        body: &[u8],
+    ) -> EffectRef {
+        let effect = EffectRef {
+            incarnation: origin.store.incarnation().to_string(),
+            seq,
+        };
+        origin
+            .store
+            .send_log_intent(
+                &origin.peer_fp,
+                "peer-incarnation",
+                responder.store.ledger_epoch(),
+                &effect,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        origin
+            .store
+            .send_log_settle(&effect, "response", body)
+            .unwrap();
+        responder
+            .store
+            .ledger_admit(&responder.peer_fp, &effect, 0, None)
+            .unwrap();
+        responder
+            .store
+            .ledger_record(&responder.peer_fp, &effect, "response", body, 0)
+            .unwrap();
+        effect
+    }
+
     #[test]
     fn startup_watermarks_consume_the_event_count_budget() {
         let aggregate = Arc::new(StartupBufferBudget::new(1024));
@@ -17398,6 +17522,324 @@ mod tests {
         assert_eq!(startup_event_seq(queue.pop_front().unwrap()), 1);
         assert_eq!(startup_event_seq(queue.pop_front().unwrap()), 2);
         assert_eq!(aggregate.retained_body_bytes(), 0);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn startup_bilateral_recoveries_complete_and_activate_both_sessions() {
+        let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut second = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let first_effect =
+            insert_recovery_effect_for_responder(&first, &second, 71, b"recorded-by-second");
+        let second_effect =
+            insert_recovery_effect_for_responder(&second, &first, 72, b"recorded-by-first");
+        let first_pending = pending_status_queries();
+        let second_pending = pending_status_queries();
+        let (first_barrier_tx, first_barrier_rx) = oneshot::channel();
+        let (second_barrier_tx, second_barrier_rx) = oneshot::channel();
+        let (first_session, first_events, first_dispatch, _first_link) = first.peer_session(
+            Some(StartupBarrier {
+                done: first_barrier_rx,
+                pending_status: Arc::clone(&first_pending),
+            }),
+            None,
+        );
+        let (second_session, second_events, second_dispatch, _second_link) = second.peer_session(
+            Some(StartupBarrier {
+                done: second_barrier_rx,
+                pending_status: Arc::clone(&second_pending),
+            }),
+            None,
+        );
+        let first_session_task = tokio::spawn(first_session.run(first_events));
+        let second_session_task = tokio::spawn(second_session.run(second_events));
+        let first_recovery = spawn_test_reconciliation(
+            Arc::clone(&first.store),
+            first.peer_fp.clone(),
+            second.store.ledger_epoch().to_string(),
+            first.handle.clone(),
+            Arc::clone(&first_pending),
+            None,
+        );
+        let second_recovery = spawn_test_reconciliation(
+            Arc::clone(&second.store),
+            second.peer_fp.clone(),
+            first.store.ledger_epoch().to_string(),
+            second.handle.clone(),
+            Arc::clone(&second_pending),
+            None,
+        );
+
+        let (first_query, second_query) = timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                next_effect_status_frame(&mut first, Duration::from_secs(60)),
+                next_effect_status_frame(&mut second, Duration::from_secs(60)),
+            )
+        })
+        .await
+        .expect("both startup recoveries must issue their sentinel queries");
+        let first_queried = match first_query.header {
+            FedHeader::EffectStatus { effect } => effect,
+            other => panic!("expected first sentinel query, got {other:?}"),
+        };
+        let second_queried = match second_query.header {
+            FedHeader::EffectStatus { effect } => effect,
+            other => panic!("expected second sentinel query, got {other:?}"),
+        };
+        assert_eq!(first_queried, first_effect);
+        assert_eq!(second_queried, second_effect);
+
+        send_peer_effect_status(&mut second, &first_queried).await;
+        send_peer_effect_status(&mut first, &second_queried).await;
+        let (first_response, second_response) = timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                next_effect_status_frame(&mut first, Duration::from_secs(60)),
+                next_effect_status_frame(&mut second, Duration::from_secs(60)),
+            )
+        })
+        .await
+        .expect(
+            "two recovering peers must answer effect_status before either startup barrier opens",
+        );
+        send_peer_effect_status_result(&mut second, first_response).await;
+        send_peer_effect_status_result(&mut first, second_response).await;
+
+        let (first_result, second_result) = timeout(Duration::from_secs(2), async {
+            tokio::join!(first_recovery, second_recovery)
+        })
+        .await
+        .expect("bilateral startup recovery deadlocked waiting for status responses");
+        assert_eq!(first_result.unwrap(), ReconcileResult::Complete);
+        assert_eq!(second_result.unwrap(), ReconcileResult::Complete);
+        assert_eq!(
+            first
+                .store
+                .send_log_get(&first_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "recorded"
+        );
+        assert_eq!(
+            second
+                .store
+                .send_log_get(&second_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "recorded"
+        );
+
+        first_barrier_tx.send(()).unwrap();
+        second_barrier_tx.send(()).unwrap();
+        first.send_call_body(171, call_body("mutate")).await;
+        second.send_call_body(172, call_body("mutate")).await;
+        wait_for_dispatched_calls(&first_dispatch, 1, "first session did not activate").await;
+        wait_for_dispatched_calls(&second_dispatch, 1, "second session did not activate").await;
+
+        first.send_peer_bye("test_done").await;
+        second.send_peer_bye("test_done").await;
+        timeout(Duration::from_secs(1), async {
+            let (first_reason, second_reason) =
+                tokio::join!(first_session_task, second_session_task);
+            first_reason.unwrap();
+            second_reason.unwrap();
+        })
+        .await
+        .expect("activated bilateral sessions did not close");
+        first.cleanup();
+        second.cleanup();
+    }
+
+    #[tokio::test]
+    async fn startup_ordinary_call_frames_remain_buffered_until_barrier_opens() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let buffered_signal = buffered.notified();
+        let (session, events, dispatch, _link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: pending_status_queries(),
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        let session_task = tokio::spawn(session.run(events));
+
+        harness.send_call_body(181, call_body("mutate")).await;
+        timeout(Duration::from_secs(1), buffered_signal)
+            .await
+            .expect("ordinary startup call was not buffered behind the barrier");
+        assert_eq!(
+            dispatch.dispatched_calls(),
+            0,
+            "ordinary startup call dispatched before the barrier opened"
+        );
+
+        barrier_tx.send(()).unwrap();
+        wait_for_dispatched_calls(&dispatch, 1, "buffered call was not replayed").await;
+        harness.send_peer_bye("test_done").await;
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("startup buffering session did not close")
+            .unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_effect_status_requests_use_the_active_session_rate_limiter() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        {
+            let mut limiter = session.effect_status_limiter.lock().await;
+            limiter.tokens = 0.0;
+            limiter.last_refill = Instant::now();
+            limiter.rate_limited_once = false;
+        }
+        let startup_effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 191,
+        };
+
+        assert!(
+            session
+                .route_startup_frame(
+                    FedFrame {
+                        header: FedHeader::EffectStatus {
+                            effect: startup_effect.clone(),
+                        },
+                        body: Vec::new(),
+                    },
+                    &pending_status_queries(),
+                )
+                .await
+                .is_none(),
+            "startup effect_status must be consumed after routing"
+        );
+        let startup_response = next_effect_status_frame(&mut harness, Duration::from_secs(1)).await;
+        assert!(matches!(
+            startup_response.header,
+            FedHeader::EffectStatusResult {
+                effect,
+                status: EffectStatusKind::Busy,
+                ..
+            } if effect == startup_effect
+        ));
+        assert!(session
+            .route_startup_frame(
+                FedFrame {
+                    header: FedHeader::EffectStatus {
+                        effect: EffectRef {
+                            incarnation: INC_B.to_string(),
+                            seq: 193,
+                        },
+                    },
+                    body: Vec::new(),
+                },
+                &pending_status_queries(),
+            )
+            .await
+            .is_none());
+        assert!(
+            harness.no_peer_frame_for(Duration::from_millis(100)).await,
+            "the startup limiter must drop the second consecutive over-rate query"
+        );
+
+        {
+            let mut limiter = session.effect_status_limiter.lock().await;
+            limiter.tokens = 0.0;
+            limiter.last_refill = Instant::now();
+            limiter.rate_limited_once = false;
+        }
+        let active_effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 192,
+        };
+        session.on_effect_status(active_effect.clone()).await;
+        let active_response = next_effect_status_frame(&mut harness, Duration::from_secs(1)).await;
+        assert!(matches!(
+            active_response.header,
+            FedHeader::EffectStatusResult {
+                effect,
+                status: EffectStatusKind::Busy,
+                ..
+            } if effect == active_effect
+        ));
+        session
+            .on_effect_status(EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 194,
+            })
+            .await;
+        assert!(
+            harness.no_peer_frame_for(Duration::from_millis(100)).await,
+            "the active-session limiter must drop the second consecutive over-rate query"
+        );
+
+        drop(session);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn startup_one_sided_recovery_still_completes_and_activates() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let recovery_effect = insert_unsettled_effect(&harness, 201);
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let (session, events, dispatch, _link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: Arc::clone(&pending),
+            }),
+            None,
+        );
+        let session_task = tokio::spawn(session.run(events));
+        let recovery = spawn_test_reconciliation(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            "peer-ledger-epoch".to_string(),
+            harness.handle.clone(),
+            pending,
+            None,
+        );
+
+        let query = timeout(
+            Duration::from_secs(2),
+            next_effect_status_frame(&mut harness, Duration::from_secs(60)),
+        )
+        .await
+        .expect("one-sided startup recovery did not issue its query");
+        assert!(matches!(
+            query.header,
+            FedHeader::EffectStatus { effect } if effect == recovery_effect
+        ));
+        send_not_found_status(&mut harness, &recovery_effect, true).await;
+        assert_eq!(
+            timeout(Duration::from_secs(2), recovery)
+                .await
+                .expect("one-sided startup recovery did not complete")
+                .unwrap(),
+            ReconcileResult::Complete
+        );
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&recovery_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "not_sent"
+        );
+
+        barrier_tx.send(()).unwrap();
+        harness.send_call_body(202, call_body("mutate")).await;
+        wait_for_dispatched_calls(&dispatch, 1, "one-sided recovery session did not activate")
+            .await;
+        harness.send_peer_bye("test_done").await;
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("one-sided recovery session did not close")
+            .unwrap();
         harness.cleanup();
     }
 
