@@ -79,12 +79,89 @@ def walk(rows) -> tuple[int, int | None, int | None, list[int]]:
     return count, first, last, breaks
 
 
-def read_rows(path: str) -> list[tuple]:
+def normalize_hash(value: str | bytes) -> str:
+    """Compare hash values by content, regardless of SQLite's storage class."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        # SQLite stores checkpoint seals as BLOBs but retained-row links as TEXT.
+        # SQLite's `=` treats those classes as different even when their bytes match,
+        # so decode the BLOB before comparing the two independently read values.
+        return value.decode("utf-8", errors="replace")
+    raise TypeError(f"unexpected hash storage type: {type(value).__name__}")
+
+
+def read_store(path: str) -> tuple[list[tuple], tuple[int, str | bytes] | None]:
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        return db.execute(f"SELECT {COLUMNS} FROM fed_audit ORDER BY row_id ASC").fetchall()
+        # Keep the checkpoint and row walk on one read snapshot while the daemon
+        # may be appending or pruning in another connection.
+        db.execute("BEGIN")
+        try:
+            checkpoint = db.execute(
+                "SELECT sealed_row_id, sealed_row_hash "
+                "FROM fed_audit_checkpoint WHERE id = 1"
+            ).fetchone()
+        except sqlite3.OperationalError as error:
+            if "no such table: fed_audit_checkpoint" not in str(error):
+                raise
+            # Older stores may predate the checkpoint table; that is equivalent
+            # to a store whose checkpoint row has never been created.
+            checkpoint = None
+        rows = db.execute(f"SELECT {COLUMNS} FROM fed_audit ORDER BY row_id ASC").fetchall()
+        return rows, checkpoint
     finally:
         db.close()
+
+
+def read_rows(path: str) -> list[tuple]:
+    rows, _ = read_store(path)
+    return rows
+
+
+def checkpoint_seam_ok(
+    checkpoint: tuple[int, str | bytes] | None, rows: list[tuple]
+) -> bool:
+    """Return whether a checkpoint seal reaches the first retained row."""
+    if checkpoint is None or not rows:
+        return True
+    _, sealed_row_hash = checkpoint
+    first_retained_prev_hash = rows[0][10]
+    return normalize_hash(sealed_row_hash) == normalize_hash(first_retained_prev_hash)
+
+
+def seam_self_test(
+    checkpoint: tuple[int, str | bytes] | None, rows: list[tuple]
+) -> None:
+    """Prove the seam checker rejects a seal corrupted in an in-memory copy."""
+    if checkpoint is None:
+        print("seam self-test : SKIPPED (no checkpoint row to corrupt)")
+        return
+    if not rows:
+        print("seam self-test : SKIPPED (no retained row to anchor the seam)")
+        return
+
+    first_retained_prev_hash = normalize_hash(rows[0][10])
+    # Build the uncorrupted matching seal using the checkpoint's original storage
+    # type, so the test covers BLOB-versus-TEXT normalization before corruption.
+    if isinstance(checkpoint[1], bytes):
+        matching_seal = first_retained_prev_hash.encode("utf-8")
+        corrupted_seal = bytes(len(matching_seal))
+        if corrupted_seal == matching_seal:
+            corrupted_seal = bytes([255]) + matching_seal[1:]
+    else:
+        matching_seal = first_retained_prev_hash
+        corrupted_seal = chr(0) * len(matching_seal)
+        if corrupted_seal == matching_seal:
+            corrupted_seal = chr(1) + matching_seal[1:]
+
+    control = (checkpoint[0], matching_seal)
+    corrupted = (checkpoint[0], corrupted_seal)
+    if not checkpoint_seam_ok(control, rows) or checkpoint_seam_ok(corrupted, rows):
+        print("SEAM SELF-TEST FAILED: corrupted seal was not rejected", file=sys.stderr)
+        print("REFUSING TO REPORT: seam detection unproven", file=sys.stderr)
+        raise SystemExit(2)
+    print("seam self-test : OK (an injected seal mismatch was detected)")
 
 
 def self_test(rows: list[tuple], baseline_breaks: list[int]) -> None:
@@ -146,9 +223,17 @@ def main() -> None:
         print(f"no store at {path}", file=sys.stderr)
         raise SystemExit(2)
 
-    rows = read_rows(path)
+    rows, checkpoint = read_store(path)
     if not rows:
         print("fed_audit is empty; nothing to verify")
+        seam_self_test(checkpoint, rows)
+        if checkpoint is None:
+            print("checkpoint seam: not present (no completed prune)")
+        else:
+            print(
+                f"checkpoint seam: OK (seal row_id {checkpoint[0]}; "
+                "no retained rows)"
+            )
         return
 
     # Walk first to establish what is genuinely there, then prove detection
@@ -157,6 +242,7 @@ def main() -> None:
     # measurement changed, so that a real break cannot defeat its own detector.
     count, first, last, breaks = walk(rows)
     self_test(rows, breaks)
+    seam_self_test(checkpoint, rows)
 
     print(f"rows walked  : {count} (row_id {first}..{last})")
 
@@ -166,10 +252,26 @@ def main() -> None:
     if first is not None and first > 1:
         print(f"note         : chain starts at {first}, consistent with a completed prune")
 
+    seam_break = not checkpoint_seam_ok(checkpoint, rows)
+    if checkpoint is None:
+        print("checkpoint seam: not present (no completed prune)")
+    elif seam_break:
+        print(
+            f"CHECKPOINT SEAM BREAK: seal row_id {checkpoint[0]} does not match "
+            f"first retained row_id {first}"
+        )
+    else:
+        print(
+            f"checkpoint seam: OK (seal row_id {checkpoint[0]} -> "
+            f"first retained row_id {first})"
+        )
+
     if breaks:
         print(f"LINK BREAKS  : {len(breaks)} -- first at {breaks[:5]}")
+    else:
+        print("link breaks  : 0")
+    if breaks or seam_break:
         raise SystemExit(1)
-    print("link breaks  : 0")
 
 
 if __name__ == "__main__":
