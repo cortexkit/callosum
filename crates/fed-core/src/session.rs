@@ -155,19 +155,12 @@ impl CatalogCreditPool {
     }
 
     async fn acquire(&self, peer_slot: &Arc<Semaphore>, body_len: usize) -> CatalogCredit {
-        let peer = Arc::clone(peer_slot)
-            .acquire_owned()
-            .await
-            .expect("catalog peer-slot semaphore is never closed");
-        let body_len = u32::try_from(body_len).expect("catalog body cap fits semaphore permits");
-        let process = Arc::clone(&self.available_bytes)
-            .acquire_many_owned(body_len)
-            .await
-            .expect("catalog byte semaphore is never closed");
-        CatalogCredit {
-            _peer: peer,
-            _process: process,
+        CatalogCreditReacquirer {
+            peer_slot: Arc::clone(peer_slot),
+            available_bytes: Arc::clone(&self.available_bytes),
         }
+        .acquire(body_len)
+        .await
     }
 }
 
@@ -180,11 +173,71 @@ impl Default for CatalogCreditPool {
     }
 }
 
+/// The semaphores needed to restore a released catalog credit.
+///
+/// Startup recovery may hand a catalog body from the transport credit to its
+/// separately bounded startup queue. The queue keeps this handle so it can
+/// restore the same per-session and process-wide bounds before parsing.
+#[derive(Clone, Debug)]
+pub struct CatalogCreditReacquirer {
+    peer_slot: Arc<Semaphore>,
+    available_bytes: Arc<Semaphore>,
+}
+
+impl CatalogCreditReacquirer {
+    /// Acquire the per-peer slot and process-wide byte permits for one body.
+    pub async fn acquire(&self, body_len: usize) -> CatalogCredit {
+        let peer = Arc::clone(&self.peer_slot)
+            .acquire_owned()
+            .await
+            .expect("catalog peer-slot semaphore is never closed");
+        let body_len = u32::try_from(body_len).expect("catalog body cap fits semaphore permits");
+        let process = Arc::clone(&self.available_bytes)
+            .acquire_many_owned(body_len)
+            .await
+            .expect("catalog byte semaphore is never closed");
+        CatalogCredit {
+            reacquirer: self.clone(),
+            permits: Some(CatalogCreditPermits {
+                _peer: peer,
+                _process: process,
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CatalogCreditPermits {
+    _peer: OwnedSemaphorePermit,
+    _process: OwnedSemaphorePermit,
+}
+
 /// Credit retained with an assembled catalog event until validation completes.
 #[derive(Debug)]
 pub struct CatalogCredit {
-    _peer: OwnedSemaphorePermit,
-    _process: OwnedSemaphorePermit,
+    reacquirer: CatalogCreditReacquirer,
+    permits: Option<CatalogCreditPermits>,
+}
+
+impl CatalogCredit {
+    /// Hand the body to an already-charged startup queue.
+    ///
+    /// The reacquisition handle remains attached to the event, but both permits
+    /// are released so the duplex pump can continue recovery traffic.
+    pub fn release_for_startup_buffer(&mut self) {
+        let released = self.permits.take();
+        debug_assert!(released.is_some(), "catalog credit released more than once");
+    }
+
+    /// Return a handle when this event needs its credit restored before parsing.
+    pub fn reacquirer_if_released(&self) -> Option<CatalogCreditReacquirer> {
+        self.permits.is_none().then(|| self.reacquirer.clone())
+    }
+
+    /// Whether both the per-peer and process-wide permits are currently held.
+    pub fn is_held(&self) -> bool {
+        self.permits.is_some()
+    }
 }
 
 /// Inbound events surfaced to the composition layer.

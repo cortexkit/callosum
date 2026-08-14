@@ -67,9 +67,10 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello, CatalogCredit, CatalogCreditPool, CloseReason,
-        HelloParams, NegotiatedSession, OutboundFrame, SessionClosed, SessionDriver, SessionEvent,
-        SessionHandle, RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
+        effect_status_result_header, exchange_hello, CatalogCredit, CatalogCreditPool,
+        CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
+        SessionClosed, SessionDriver, SessionEvent, SessionHandle, RECIPIENT_TOMBSTONED_BYE,
+        SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -8527,6 +8528,9 @@ impl PeerLink {
         body: &[u8],
         credit: CatalogCredit,
     ) -> Result<(), String> {
+        if !credit.is_held() {
+            return Err("catalog body credit missing before translation".to_string());
+        }
         let translated = self.translate_catalog(body).await;
         drop(credit);
         let modules = translated?;
@@ -10997,6 +11001,8 @@ impl StartupEventQueue {
     }
 
     fn try_push(&mut self, event: SessionEvent) -> Result<(), StartupBufferOverflow> {
+        // Every error occurs before queue ownership. The rejected event is dropped
+        // with its catalog credit, and the caller closes the session fail-closed.
         if self.events.len() >= self.policy.event_limit {
             return Err(StartupBufferOverflow::EventCount);
         }
@@ -11011,11 +11017,41 @@ impl StartupEventQueue {
         }
         self.events.push_back(event);
         self.retained_body_bytes = retained_body_bytes;
+        // The startup budgets now own the body bytes. Only after both charges
+        // succeed may the transport credit be released to unblock the duplex pump.
+        if let Some(SessionEvent::CatalogFrame { credit, .. }) = self.events.back_mut() {
+            credit.release_for_startup_buffer();
+        }
         Ok(())
+    }
+
+    fn front_catalog_reacquirer(&self) -> Option<(usize, CatalogCreditReacquirer)> {
+        let SessionEvent::CatalogFrame { frame, credit } = self.events.front()? else {
+            return None;
+        };
+        credit
+            .reacquirer_if_released()
+            .map(|reacquirer| (frame.body.len(), reacquirer))
+    }
+
+    fn install_front_catalog_credit(&mut self, credit: CatalogCredit) {
+        let Some(SessionEvent::CatalogFrame {
+            credit: front_credit,
+            ..
+        }) = self.events.front_mut()
+        else {
+            panic!("catalog credit restored without a buffered catalog");
+        };
+        debug_assert!(!front_credit.is_held());
+        *front_credit = credit;
     }
 
     fn pop_front(&mut self) -> Option<SessionEvent> {
         let event = self.events.pop_front()?;
+        debug_assert!(
+            !matches!(&event, SessionEvent::CatalogFrame { credit, .. } if !credit.is_held()),
+            "buffered catalog left startup accounting without reacquiring its credit"
+        );
         let body_bytes = Self::event_body_bytes(&event);
         self.retained_body_bytes = self.retained_body_bytes.saturating_sub(body_bytes);
         self.aggregate.release(body_bytes);
@@ -11330,15 +11366,25 @@ impl PeerSession {
             if state == PeerSessionState::Closing {
                 buffered_events.clear();
             }
-            if let Some(event) = buffered_events.pop_front() {
-                if let Some(reason) = self
-                    .handle_session_event(Some(event), &forwarder, &retention, &mut state)
-                    .await
-                {
+            match self
+                .pop_buffered_event(&mut events, &mut buffered_events, &catalog_rx)
+                .await
+            {
+                Ok(Some(event)) => {
+                    if let Some(reason) = self
+                        .handle_session_event(Some(event), &forwarder, &retention, &mut state)
+                        .await
+                    {
+                        close_reason = reason;
+                        break;
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(reason) => {
                     close_reason = reason;
                     break;
                 }
-                continue;
             }
             tokio::select! {
                 event = events.recv() => {
@@ -11527,6 +11573,62 @@ impl PeerSession {
                 },
                 () = self.shared.shutdown.cancelled() => {
                     return Some(self.shutdown_close_reason(catalog_rx).await);
+                }
+            }
+        }
+    }
+
+    async fn pop_buffered_event(
+        &self,
+        events: &mut mpsc::Receiver<SessionEvent>,
+        buffered_events: &mut StartupEventQueue,
+        catalog_rx: &watch::Receiver<CatalogWatchValue>,
+    ) -> Result<Option<SessionEvent>, CloseReason> {
+        let mut events_open = true;
+        loop {
+            let Some((body_len, reacquirer)) = buffered_events.front_catalog_reacquirer() else {
+                return Ok(buffered_events.pop_front());
+            };
+
+            tokio::select! {
+                biased;
+                () = self.session_fence.cancelled() => {
+                    return Err(CloseReason::LocalBye {
+                        code: "fed_admission_fenced".to_string(),
+                    });
+                }
+                () = self.tombstone_token.cancelled() => {
+                    return Err(CloseReason::LocalBye {
+                        code: RECIPIENT_TOMBSTONED_BYE.to_string(),
+                    });
+                }
+                () = self.membership_token.cancelled() => {
+                    return Err(CloseReason::LocalBye {
+                        code: ROSTER_SUSPENDED_BYE.to_string(),
+                    });
+                }
+                () = self.shared.shutdown.cancelled() => {
+                    return Err(self.shutdown_close_reason(catalog_rx).await);
+                }
+                credit = reacquirer.acquire(body_len) => {
+                    // Acquire before pop_front releases the startup budget so the
+                    // hand-off never leaves the body outside both accounting regimes.
+                    buffered_events.install_front_catalog_credit(credit);
+                }
+                event = events.recv(), if events_open => match event {
+                    Some(event) => {
+                        // A newer catalog can own the shared per-peer slot. Keep
+                        // consuming in wire order and hand it to the bounded queue;
+                        // releasing that slot lets the older front event reacquire.
+                        if let Err(overflow) = buffered_events.try_push(event) {
+                            return Err(self.startup_buffer_overflow(
+                                buffered_events,
+                                &self.link.pending_status,
+                                overflow,
+                            ).await);
+                        }
+                    }
+                    None => events_open = false,
                 }
             }
         }
@@ -17441,6 +17543,50 @@ mod tests {
         harness.cleanup();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn startup_catalog_buffer_handoff_remains_session_byte_bounded() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let first_buffered = buffered.notified();
+        let (mut session, events, _dispatch, _link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: pending_status_queries(),
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        session.startup_buffer_policy = StartupBufferPolicy {
+            event_limit: 8,
+            session_byte_limit: 64,
+        };
+        let aggregate = Arc::clone(&session.shared.startup_buffer_budget);
+        let session_task = tokio::spawn(session.run(events));
+
+        harness.send_catalog(1, vec![b'a'; 40]).await;
+        timeout(Duration::from_secs(1), first_buffered)
+            .await
+            .expect("first startup catalog was not accepted by the bounded queue");
+        assert_eq!(
+            aggregate.retained_body_bytes(),
+            40,
+            "startup accounting must own a catalog after its transport credit is released"
+        );
+
+        harness.send_catalog(2, vec![b'b'; 30]).await;
+        let reason = timeout(Duration::from_secs(2), session_task)
+            .await
+            .expect("catalogs beyond the startup byte limit did not close the session")
+            .unwrap();
+        assert!(matches!(
+            reason,
+            CloseReason::LocalBye { code } if code == STARTUP_BUFFER_OVERFLOW_BYE
+        ));
+        assert_eq!(aggregate.retained_body_bytes(), 0);
+        assert!(barrier_tx.send(()).is_err());
+        harness.cleanup();
+    }
+
     #[tokio::test]
     async fn startup_recovery_result_bypasses_full_queue_then_calls_replay_fifo() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -17839,6 +17985,157 @@ mod tests {
         timeout(Duration::from_secs(1), session_task)
             .await
             .expect("one-sided recovery session did not close")
+            .unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_recovery_with_two_buffered_catalogs_completes_and_activates() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let pending = pending_status_queries();
+        let recovery_effect = insert_unsettled_effect(&harness, 203);
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let first_buffered = buffered.notified();
+        let (session, events, dispatch, link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: Arc::clone(&pending),
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        link.enable_fake_provider_spawn();
+        let session_task = tokio::spawn(session.run(events));
+        let catalog_body = provider_catalog_body(Vec::new());
+
+        harness.send_catalog(1, catalog_body.clone()).await;
+        timeout(Duration::from_secs(1), first_buffered)
+            .await
+            .expect("first catalog did not enter the startup buffer");
+        harness.send_catalog(2, catalog_body).await;
+        tokio::task::yield_now().await;
+
+        // Start recovery only after both catalogs are on the ordered transport.
+        // Its outbound query proves the pump did not wait on a slot retained by
+        // the startup queue.
+        let recovery = spawn_test_reconciliation(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            "peer-ledger-epoch".to_string(),
+            harness.handle.clone(),
+            pending,
+            None,
+        );
+        let query = timeout(
+            Duration::from_secs(2),
+            next_effect_status_frame(&mut harness, Duration::from_secs(60)),
+        )
+        .await
+        .expect("catalog backpressure stalled the recovery status query");
+        assert!(matches!(
+            query.header,
+            FedHeader::EffectStatus { effect } if effect == recovery_effect
+        ));
+
+        send_not_found_status(&mut harness, &recovery_effect, true).await;
+        assert_eq!(
+            timeout(Duration::from_secs(2), recovery)
+                .await
+                .expect("two buffered catalogs stalled one-sided recovery")
+                .unwrap(),
+            ReconcileResult::Complete
+        );
+        barrier_tx.send(()).unwrap();
+
+        timeout(Duration::from_secs(2), async {
+            while link.last_applied_generation() != Some(2) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("buffered catalogs did not drain after recovery");
+        harness.send_call_body(204, call_body("mutate")).await;
+        wait_for_dispatched_calls(
+            &dispatch,
+            1,
+            "session did not activate after catalog-buffered recovery",
+        )
+        .await;
+
+        harness.send_peer_bye("test_done").await;
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("recovered session did not close")
+            .unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_buffered_catalog_reacquires_credit_before_parse() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let buffered = Arc::new(Notify::new());
+        let buffered_signal = buffered.notified();
+        let (session, events, _dispatch, link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: pending_status_queries(),
+            }),
+            Some(Arc::clone(&buffered)),
+        );
+        link.enable_fake_provider_spawn();
+        let shutdown = session.shared.shutdown.clone();
+        let aggregate = Arc::clone(&session.shared.startup_buffer_budget);
+        let held_parse_permits: Vec<_> = (0..CATALOG_PARSE_CONCURRENCY)
+            .map(|_| {
+                Arc::clone(&session.shared.catalog_parse_permits)
+                    .try_acquire_owned()
+                    .expect("fresh parse limiter has all permits")
+            })
+            .collect();
+        let mut session_task = harness.spawn_production_session(session, events);
+        let body = provider_catalog_body(Vec::new());
+
+        harness.send_catalog(1, body.clone()).await;
+        timeout(Duration::from_secs(1), buffered_signal)
+            .await
+            .expect("catalog did not enter the startup buffer");
+        assert_eq!(aggregate.retained_body_bytes(), body.len() as u64);
+        barrier_tx.send(()).unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            link.last_applied_generation(),
+            None,
+            "buffered catalog parsed while every parse permit was held"
+        );
+        assert_eq!(
+            aggregate.retained_body_bytes(),
+            0,
+            "startup budget must release only after the body credit is restored"
+        );
+
+        drop(held_parse_permits);
+        let applied = timeout(Duration::from_secs(2), async {
+            while link.last_applied_generation() != Some(1) {
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::pin!(applied);
+        tokio::select! {
+            result = &mut session_task => {
+                panic!("session ended before buffered catalog parsing completed: {result:?}");
+            }
+            result = &mut applied => {
+                result.expect("buffered catalog did not parse under its reacquired credit");
+            }
+        }
+
+        shutdown.cancel();
+        timeout(Duration::from_secs(1), &mut session_task)
+            .await
+            .expect("session did not stop after buffered parse test")
             .unwrap();
         harness.cleanup();
     }
