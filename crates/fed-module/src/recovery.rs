@@ -877,7 +877,7 @@ mod tests {
                             }
                         }
                     }
-                    SessionEvent::Watermark(_) => {}
+                    SessionEvent::CatalogFrame { .. } | SessionEvent::Watermark(_) => {}
                     SessionEvent::Closed(_) => {
                         pending.lock().await.clear();
                         break;

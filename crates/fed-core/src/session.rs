@@ -22,14 +22,14 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, Notify},
+    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
     time::{sleep_until, Instant},
 };
 
 use crate::{
     frame::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
-        FrameAssembler, FrameError,
+        FrameAssembler, FrameError, MAX_CATALOG_BODY_BYTES,
     },
     transport::{
         read_outer_record, write_outer_record, write_preframed_outer_record, NoiseSession,
@@ -135,12 +135,69 @@ pub struct OutboundFrame {
     pub body: Vec<u8>,
 }
 
+/// Process-wide byte credits for catalog bodies retained by session drivers.
+///
+/// Each driver also enforces a per-peer limit of one in-flight catalog. Cloning
+/// this pool across drivers applies the byte limit without sharing per-peer state.
+#[derive(Clone, Debug)]
+pub struct CatalogCreditPool {
+    available_bytes: Arc<Semaphore>,
+}
+
+impl CatalogCreditPool {
+    /// Build a pool that can always admit at least one maximum-legal catalog.
+    pub fn new(byte_limit: usize) -> Self {
+        assert!(byte_limit >= MAX_CATALOG_BODY_BYTES as usize);
+        assert!(byte_limit <= Semaphore::MAX_PERMITS);
+        Self {
+            available_bytes: Arc::new(Semaphore::new(byte_limit)),
+        }
+    }
+
+    async fn acquire(&self, peer_slot: &Arc<Semaphore>, body_len: usize) -> CatalogCredit {
+        let peer = Arc::clone(peer_slot)
+            .acquire_owned()
+            .await
+            .expect("catalog peer-slot semaphore is never closed");
+        let body_len = u32::try_from(body_len).expect("catalog body cap fits semaphore permits");
+        let process = Arc::clone(&self.available_bytes)
+            .acquire_many_owned(body_len)
+            .await
+            .expect("catalog byte semaphore is never closed");
+        CatalogCredit {
+            _peer: peer,
+            _process: process,
+        }
+    }
+}
+
+impl Default for CatalogCreditPool {
+    fn default() -> Self {
+        // Direct driver users historically had no process-wide policy. Keep the
+        // convenience constructor effectively unbounded while production injects
+        // its documented daemon budget.
+        Self::new(Semaphore::MAX_PERMITS)
+    }
+}
+
+/// Credit retained with an assembled catalog event until validation completes.
+#[derive(Debug)]
+pub struct CatalogCredit {
+    _peer: OwnedSemaphorePermit,
+    _process: OwnedSemaphorePermit,
+}
+
 /// Inbound events surfaced to the composition layer.
 #[derive(Debug)]
 pub enum SessionEvent {
-    /// A complete, schema-valid inbound fed-frame (never `hello`, never a
+    /// A complete, schema-valid non-catalog fed-frame (never `hello`, never a
     /// bodyless `keepalive` — the engine consumes those).
     Frame(FedFrame),
+    /// A complete catalog carrying both its per-peer and process byte credits.
+    CatalogFrame {
+        frame: FedFrame,
+        credit: CatalogCredit,
+    },
     /// A consumed keepalive carried a confirmed settlement watermark.
     Watermark(EffectRef),
     /// The session closed. Terminal: no further events follow.
@@ -379,6 +436,8 @@ pub struct SessionDriver<S> {
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
     fence: Arc<SessionFence>,
+    catalog_credits: CatalogCreditPool,
+    peer_catalog_slot: Arc<Semaphore>,
     // Inbound progress must outlive each `select!` iteration: any continuing
     // command or timer arm cancels the read future after it may have consumed bytes.
     record_reader: OuterRecordReadState,
@@ -472,12 +531,31 @@ impl Iterator for FrameChunkPlan {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
-    /// Wire up a driver plus its handle/event pair.
+    /// Wire up a driver plus its handle/event pair with an effectively
+    /// unbounded process pool. Production callers should inject their daemon's
+    /// documented pool with [`new_with_catalog_credit_pool`](Self::new_with_catalog_credit_pool).
     pub fn new(
         stream: S,
         noise: NoiseSession,
         negotiated: NegotiatedSession,
         ours: HelloParams,
+    ) -> (Self, SessionHandle, mpsc::Receiver<SessionEvent>) {
+        Self::new_with_catalog_credit_pool(
+            stream,
+            noise,
+            negotiated,
+            ours,
+            CatalogCreditPool::default(),
+        )
+    }
+
+    /// Wire up a driver with a process-wide catalog byte-credit pool.
+    pub fn new_with_catalog_credit_pool(
+        stream: S,
+        noise: NoiseSession,
+        negotiated: NegotiatedSession,
+        ours: HelloParams,
+        catalog_credits: CatalogCreditPool,
     ) -> (Self, SessionHandle, mpsc::Receiver<SessionEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (evt_tx, evt_rx) = mpsc::channel(CHANNEL_DEPTH);
@@ -492,6 +570,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 events: evt_tx,
                 commands: cmd_rx,
                 fence: Arc::clone(&fence),
+                catalog_credits,
+                peer_catalog_slot: Arc::new(Semaphore::new(1)),
                 record_reader: OuterRecordReadState::new(),
                 plaintext_scratch: Vec::new(),
                 frame_scratch: Vec::new(),
@@ -518,6 +598,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut next_keepalive = Instant::now() + keepalive_every;
         // Assembly budget arms when a frame is partially buffered (§9).
         let mut assembly_deadline: Option<Instant> = None;
+        let mut pending_catalog_credit: Option<CatalogCredit> = None;
         let fence = Arc::clone(&self.fence);
 
         loop {
@@ -565,21 +646,62 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         stale_at = Instant::now() + staleness_window;
                     }
 
-                    let frames = match assembler.feed(&self.plaintext_scratch) {
-                        Ok(frames) => frames,
-                        Err(e) => return self.violation(frame_error_label(&e)).await,
-                    };
+                    let mut offset = 0;
+                    loop {
+                        let (consumed, frames) = match assembler
+                            .feed_until_catalog_body(&self.plaintext_scratch[offset..])
+                        {
+                            Ok(result) => result,
+                            Err(e) => return self.violation(frame_error_label(&e)).await,
+                        };
+                        offset += consumed;
+                        for frame in frames {
+                            let credit = if matches!(&frame.header, FedHeader::Catalog { .. }) {
+                                pending_catalog_credit.take()
+                            } else {
+                                None
+                            };
+                            match self.dispatch(frame, credit).await {
+                                Dispatch::Continue => {}
+                                Dispatch::Close(reason) => return reason,
+                            }
+                        }
+
+                        if let Some(body_len) = assembler.pending_catalog_body_len() {
+                            assembly_deadline = Some(
+                                assembly_deadline
+                                    .unwrap_or_else(|| Instant::now() + ASSEMBLY_TIMEOUT),
+                            );
+                            let credit_wait_started = Instant::now();
+                            let credit = self
+                                .catalog_credits
+                                .acquire(&self.peer_catalog_slot, body_len)
+                                .await;
+                            let credit_wait = credit_wait_started.elapsed();
+                            stale_at += credit_wait;
+                            if let Some(deadline) = assembly_deadline.as_mut() {
+                                *deadline += credit_wait;
+                            }
+                            pending_catalog_credit = Some(credit);
+                            if let Some(frame) = assembler.resume_catalog_body() {
+                                match self.dispatch(frame, pending_catalog_credit.take()).await {
+                                    Dispatch::Continue => {}
+                                    Dispatch::Close(reason) => return reason,
+                                }
+                            }
+                            continue;
+                        }
+
+                        if offset == self.plaintext_scratch.len() {
+                            break;
+                        }
+                        debug_assert!(consumed > 0);
+                    }
                     assembly_deadline = if assembler.in_progress() {
                         Some(assembly_deadline.unwrap_or_else(|| Instant::now() + ASSEMBLY_TIMEOUT))
                     } else {
                         None
                     };
-                    for frame in frames {
-                        match self.dispatch(frame).await {
-                            Dispatch::Continue => {}
-                            Dispatch::Close(reason) => return reason,
-                        }
-                    }
                 }
 
                 // Outbound commands from the composition layer.
@@ -654,7 +776,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         }
     }
 
-    async fn dispatch(&mut self, frame: FedFrame) -> Dispatch {
+    async fn dispatch(
+        &mut self,
+        frame: FedFrame,
+        catalog_credit: Option<CatalogCredit>,
+    ) -> Dispatch {
         match &frame.header {
             FedHeader::Hello(_) => {
                 // Post-negotiation hello is a violation (§6).
@@ -685,8 +811,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 // means we never receive one that needed an answer.
                 Dispatch::Continue
             }
+            FedHeader::Catalog { .. } => {
+                let credit = catalog_credit.expect("catalog body completed without credit");
+                // Keep the credit in the event: if composition is slower than the
+                // peer, the next catalog waits at transport instead of being dropped
+                // or accumulating in this generic event queue.
+                if self
+                    .events
+                    .send(SessionEvent::CatalogFrame { frame, credit })
+                    .await
+                    .is_err()
+                {
+                    return Dispatch::Close(CloseReason::LocalBye {
+                        code: "fed_shutdown".to_string(),
+                    });
+                }
+                Dispatch::Continue
+            }
             _ => {
-                // catalog / call / call_frame / call_cancel: composition layer's.
+                debug_assert!(catalog_credit.is_none());
+                // Deliver call, call-frame, and cancellation traffic to the composition layer.
                 if self.events.send(SessionEvent::Frame(frame)).await.is_err() {
                     return Dispatch::Close(CloseReason::LocalBye {
                         code: "fed_shutdown".to_string(),
@@ -1187,6 +1331,247 @@ mod tests {
                 )
             }
         }
+    }
+
+    async fn catalog_credit_receiver(
+        pool: CatalogCreditPool,
+    ) -> (
+        TestStream,
+        NoiseSession,
+        mpsc::Receiver<SessionEvent>,
+        SessionHandle,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut receiver_stream, mut sender_stream) = tokio::io::duplex(32 * 1024);
+        let bob_public = bob.public();
+        let pinned = [alice.public()];
+        let (receiver_noise, sender_noise) = tokio::join!(
+            initiate(&mut receiver_stream, &alice, bob_public),
+            respond(&mut sender_stream, &bob, &pinned),
+        );
+        let (mut receiver_noise, mut sender_noise) =
+            (receiver_noise.unwrap(), sender_noise.unwrap());
+        let receiver_params = params("alice", INC_A);
+        let sender_params = params("bob", INC_B);
+        let (receiver_view, sender_view) = tokio::join!(
+            exchange_hello(&mut receiver_stream, &mut receiver_noise, &receiver_params,),
+            exchange_hello(&mut sender_stream, &mut sender_noise, &sender_params),
+        );
+        let receiver_view = receiver_view.unwrap();
+        sender_view.unwrap();
+        let (driver, handle, events) = SessionDriver::new_with_catalog_credit_pool(
+            Box::new(receiver_stream),
+            receiver_noise,
+            receiver_view,
+            receiver_params,
+            pool,
+        );
+        let driver_task = tokio::spawn(driver.run());
+        (
+            Box::new(sender_stream),
+            sender_noise,
+            events,
+            handle,
+            driver_task,
+        )
+    }
+
+    async fn send_test_frame(
+        stream: &mut TestStream,
+        noise: &mut NoiseSession,
+        header: &[u8],
+        body: &[u8],
+    ) -> Result<(), TransportError> {
+        noise.send_all(stream, &encode_frame(header, body)).await
+    }
+
+    #[tokio::test]
+    async fn catalog_credit_blocks_second_body_per_peer_until_first_is_released() {
+        let (mut stream, mut noise, mut events, _handle, driver_task) =
+            catalog_credit_receiver(CatalogCreditPool::default()).await;
+        send_test_frame(&mut stream, &mut noise, &catalog_header(1), b"first")
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("first catalog did not reach the event queue")
+            .expect("session closed before the first catalog");
+        assert!(matches!(
+            &first,
+            SessionEvent::CatalogFrame {
+                frame: FedFrame {
+                    header: FedHeader::Catalog { generation: 1 },
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let second_body = vec![b'x'; MAX_CATALOG_BODY_BYTES as usize];
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            send_test_frame(&mut stream, &mut noise, &catalog_header(2), &second_body),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "the sender completed a second catalog while the first retained per-peer credit"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), events.recv())
+                .await
+                .is_err(),
+            "the second catalog was queued before the first was released"
+        );
+
+        drop(first);
+        driver_task.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_credit_byte_budget_backpressures_later_peers() {
+        let pool = CatalogCreditPool::new(MAX_CATALOG_BODY_BYTES as usize);
+        let (mut stream_a, mut noise_a, mut events_a, _handle_a, task_a) =
+            catalog_credit_receiver(pool.clone()).await;
+        let (mut stream_b, mut noise_b, mut events_b, _handle_b, task_b) =
+            catalog_credit_receiver(pool.clone()).await;
+        let (mut stream_c, mut noise_c, mut events_c, _handle_c, task_c) =
+            catalog_credit_receiver(pool).await;
+        let first_len = 600 * 1024;
+        let second_len = MAX_CATALOG_BODY_BYTES as usize - first_len;
+
+        send_test_frame(
+            &mut stream_a,
+            &mut noise_a,
+            &catalog_header(1),
+            &vec![b'a'; first_len],
+        )
+        .await
+        .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), events_a.recv())
+            .await
+            .expect("first peer did not consume its byte credit")
+            .expect("first peer closed unexpectedly");
+        assert!(matches!(&first, SessionEvent::CatalogFrame { .. }));
+
+        send_test_frame(
+            &mut stream_b,
+            &mut noise_b,
+            &catalog_header(2),
+            &vec![b'b'; second_len],
+        )
+        .await
+        .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), events_b.recv())
+            .await
+            .expect("second peer did not use the remaining byte credit")
+            .expect("second peer closed unexpectedly");
+        assert!(matches!(&second, SessionEvent::CatalogFrame { .. }));
+
+        let third_body = vec![b'c'; MAX_CATALOG_BODY_BYTES as usize];
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            send_test_frame(&mut stream_c, &mut noise_c, &catalog_header(3), &third_body),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "a later peer sent beyond the process-wide catalog byte budget"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), events_c.recv())
+                .await
+                .is_err(),
+            "a catalog beyond the process-wide byte budget was queued"
+        );
+
+        drop((first, second));
+        task_a.abort();
+        task_b.abort();
+        task_c.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_credit_exhaustion_does_not_gate_calls_or_terminals() {
+        let pool = CatalogCreditPool::new(MAX_CATALOG_BODY_BYTES as usize);
+        let (
+            mut catalog_stream,
+            mut catalog_noise,
+            mut catalog_events,
+            _catalog_handle,
+            catalog_task,
+        ) = catalog_credit_receiver(pool.clone()).await;
+        let (mut call_stream, mut call_noise, mut call_events, _call_handle, call_task) =
+            catalog_credit_receiver(pool).await;
+        let catalog_body = vec![b'c'; MAX_CATALOG_BODY_BYTES as usize];
+        send_test_frame(
+            &mut catalog_stream,
+            &mut catalog_noise,
+            &catalog_header(1),
+            &catalog_body,
+        )
+        .await
+        .unwrap();
+        let catalog = tokio::time::timeout(Duration::from_secs(2), catalog_events.recv())
+            .await
+            .expect("catalog did not consume the process byte budget")
+            .expect("catalog peer closed unexpectedly");
+        assert!(matches!(&catalog, SessionEvent::CatalogFrame { .. }));
+
+        let call_body = vec![b'q'; MAX_CATALOG_BODY_BYTES as usize];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            send_test_frame(
+                &mut call_stream,
+                &mut call_noise,
+                &call_header(INC_B, 7, "stub", None, None, None, 300_000),
+                &call_body,
+            ),
+        )
+        .await
+        .expect("call transport was gated by catalog credit")
+        .unwrap();
+        let call = tokio::time::timeout(Duration::from_secs(2), call_events.recv())
+            .await
+            .expect("call did not reach the composition queue")
+            .expect("call peer closed unexpectedly");
+        assert!(matches!(
+            call,
+            SessionEvent::Frame(FedFrame {
+                header: FedHeader::Call { .. },
+                ..
+            })
+        ));
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            send_test_frame(
+                &mut call_stream,
+                &mut call_noise,
+                &call_frame_header(INC_B, 7, "response", false, true, false),
+                b"terminal",
+            ),
+        )
+        .await
+        .expect("terminal transport was gated by catalog credit")
+        .unwrap();
+        let terminal = tokio::time::timeout(Duration::from_secs(2), call_events.recv())
+            .await
+            .expect("terminal did not reach the composition queue")
+            .expect("call peer closed before its terminal");
+        assert!(matches!(
+            terminal,
+            SessionEvent::Frame(FedFrame {
+                header: FedHeader::CallFrame { .. },
+                ..
+            })
+        ));
+
+        drop(catalog);
+        catalog_task.abort();
+        call_task.abort();
     }
 
     #[tokio::test]

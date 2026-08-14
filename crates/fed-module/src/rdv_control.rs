@@ -2315,6 +2315,7 @@ mod tests {
             own_module_id: "fed-rdv-control-test".to_string(),
             health: Arc::new(HealthState::default()),
             shutdown: CancellationToken::new(),
+            catalog_credit_pool: crate::runtime::new_catalog_credit_pool(),
             catalog_parse_permits: crate::runtime::new_catalog_parse_permits(),
             startup_buffer_budget: crate::runtime::new_startup_buffer_budget(),
         });
