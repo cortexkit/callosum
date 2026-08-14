@@ -167,6 +167,14 @@ pub(crate) const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 pub(crate) const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
 const EFFECT_STATUS_RATE_BURST: f64 = 32.0;
 const STARTUP_BUFFER_OVERFLOW_BYE: &str = "fed_startup_buffer_overflow";
+const FORWARDER_OUTPUT_CHANNEL_CAPACITY: usize = 64;
+
+fn forwarder_output_channel() -> (
+    mpsc::Sender<OutboundCallFrame>,
+    mpsc::Receiver<OutboundCallFrame>,
+) {
+    mpsc::channel(FORWARDER_OUTPUT_CHANNEL_CAPACITY)
+}
 
 // Startup recovery must keep reading the ordered transport so effect-status
 // results cannot be trapped behind ordinary frames. These explicit memory-policy
@@ -11296,7 +11304,7 @@ impl PeerSession {
         let close_reason: CloseReason;
 
         // Serving side: the forwarder for this peer's inbound calls.
-        let (fwd_out_tx, mut fwd_out_rx) = mpsc::channel::<OutboundCallFrame>(64);
+        let (fwd_out_tx, mut fwd_out_rx) = forwarder_output_channel();
         let dispatch = Arc::new(PeerDispatch::new(
             Arc::clone(&self.shared.dispatch),
             subc_protocol::BindIdentity {
@@ -11366,6 +11374,12 @@ impl PeerSession {
             if state == PeerSessionState::Closing {
                 buffered_events.clear();
             }
+            // During startup, replay processes one buffered event per loop. Drain
+            // queued forwarder outputs first; otherwise an immediate refusal could
+            // fill the bounded output channel, which only this task consumes.
+            while let Ok(out) = fwd_out_rx.try_recv() {
+                self.send_forwarder_output(out).await;
+            }
             match self
                 .pop_buffered_event(&mut events, &mut buffered_events, &catalog_rx)
                 .await
@@ -11398,30 +11412,7 @@ impl PeerSession {
                 }
                 // Serving side → wire: forwarder terminals.
                 Some(out) = fwd_out_rx.recv() => {
-                    let OutboundCallFrame {
-                        effect,
-                        kind,
-                        body,
-                        body_omitted,
-                    } = out;
-                    if body.len() as u64 > self.negotiated.peer_max_body_bytes {
-                        log::error!(
-                            "forwarder emitted {} bytes above peer body cap {} for {}:{}",
-                            body.len(),
-                            self.negotiated.peer_max_body_bytes,
-                            effect.incarnation,
-                            effect.seq,
-                        );
-                    }
-                    let header = call_frame_header(
-                        &effect.incarnation,
-                        effect.seq,
-                        kind,
-                        false,
-                        true,
-                        body_omitted,
-                    );
-                    let _ = self.handle.send(OutboundFrame { header_json: header, body }).await;
+                    self.send_forwarder_output(out).await;
                 }
                 changed = catalog_rx.changed(), if catalog_open => {
                     let catalog = match changed {
@@ -11506,6 +11497,39 @@ impl PeerSession {
                 .expect("session close task-id lock poisoned") = Some(tokio::task::id());
         }
         close_reason
+    }
+
+    async fn send_forwarder_output(&self, out: OutboundCallFrame) {
+        let OutboundCallFrame {
+            effect,
+            kind,
+            body,
+            body_omitted,
+        } = out;
+        if body.len() as u64 > self.negotiated.peer_max_body_bytes {
+            log::error!(
+                "forwarder emitted {} bytes above peer body cap {} for {}:{}",
+                body.len(),
+                self.negotiated.peer_max_body_bytes,
+                effect.incarnation,
+                effect.seq,
+            );
+        }
+        let header = call_frame_header(
+            &effect.incarnation,
+            effect.seq,
+            kind,
+            false,
+            true,
+            body_omitted,
+        );
+        let _ = self
+            .handle
+            .send(OutboundFrame {
+                header_json: header,
+                body,
+            })
+            .await;
     }
 
     async fn wait_for_startup_barrier(
@@ -16091,10 +16115,14 @@ mod tests {
         }
 
         async fn send_call_body(&mut self, seq: u64, body: Vec<u8>) {
+            self.send_call_to_module(seq, "remote", body).await;
+        }
+
+        async fn send_call_to_module(&mut self, seq: u64, module: &str, body: Vec<u8>) {
             let header = call_header(
                 INC_B,
                 seq,
-                "remote",
+                module,
                 Some(&CallSurface::Tool),
                 Some(false),
                 None,
@@ -17668,6 +17696,132 @@ mod tests {
         assert_eq!(startup_event_seq(queue.pop_front().unwrap()), 1);
         assert_eq!(startup_event_seq(queue.pop_front().unwrap()), 2);
         assert_eq!(aggregate.retained_body_bytes(), 0);
+        harness.cleanup();
+    }
+
+    #[test]
+    fn forwarder_output_channel_remains_bounded_at_64() {
+        let (tx, mut rx) = forwarder_output_channel();
+        assert_eq!(tx.capacity(), FORWARDER_OUTPUT_CHANNEL_CAPACITY);
+
+        let terminal = |seq| OutboundCallFrame {
+            effect: EffectRef {
+                incarnation: INC_B.to_string(),
+                seq,
+            },
+            kind: "error",
+            body: Vec::new(),
+            body_omitted: false,
+        };
+        for seq in 0..FORWARDER_OUTPUT_CHANNEL_CAPACITY as u64 {
+            tx.try_send(terminal(seq)).unwrap();
+        }
+        assert_eq!(rx.len(), FORWARDER_OUTPUT_CHANNEL_CAPACITY);
+        assert!(matches!(
+            tx.try_send(terminal(FORWARDER_OUTPUT_CHANNEL_CAPACITY as u64)),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        assert_eq!(rx.try_recv().unwrap().effect.seq, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_replay_over_capacity_delivers_every_refusal_in_order_and_activates() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (barrier_tx, barrier_rx) = oneshot::channel();
+        let (session, events, dispatch, _link) = harness.peer_session(
+            Some(StartupBarrier {
+                done: barrier_rx,
+                pending_status: pending_status_queries(),
+            }),
+            None,
+        );
+        let session_task = tokio::spawn(session.run(events));
+        let call_count = FORWARDER_OUTPUT_CHANNEL_CAPACITY as u64 + 1;
+
+        for seq in 1..=call_count {
+            harness
+                .send_call_to_module(seq, "unconfigured", call_body("mutate"))
+                .await;
+        }
+        let barrier_probe = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 10_000,
+        };
+        send_peer_effect_status(&mut harness, &barrier_probe).await;
+        let probe_result = timeout(
+            Duration::from_secs(2),
+            next_effect_status_frame(&mut harness, Duration::from_secs(60)),
+        )
+        .await
+        .expect("startup barrier did not consume the ordered probe after buffered calls");
+        assert!(matches!(
+            probe_result.header,
+            FedHeader::EffectStatusResult { effect, .. } if effect == barrier_probe
+        ));
+        assert!(
+            harness.no_peer_frame_for(Duration::from_millis(100)).await,
+            "ordinary calls crossed the startup barrier before recovery completed"
+        );
+
+        barrier_tx.send(()).unwrap();
+        let refusal_seqs = timeout(Duration::from_secs(2), async {
+            let mut seqs = Vec::new();
+            while seqs.len() < call_count as usize {
+                let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
+                match frame.header {
+                    FedHeader::CallFrame {
+                        effect,
+                        kind: CallFrameKind::Error,
+                        body_omitted,
+                        ..
+                    } => {
+                        assert!(!body_omitted);
+                        let error: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+                        assert_eq!(error["code"], "fed_unknown_module");
+                        seqs.push(effect.seq);
+                    }
+                    FedHeader::Keepalive { .. } => {}
+                    other => panic!("expected startup refusal, got {other:?}"),
+                }
+            }
+            seqs
+        })
+        .await
+        .expect("startup replay stalled while draining the bounded forwarder output channel");
+        assert_eq!(refusal_seqs, (1..=call_count).collect::<Vec<_>>());
+
+        let active_seq = call_count + 1;
+        harness
+            .send_call_body(active_seq, call_body("mutate"))
+            .await;
+        wait_for_dispatched_calls(
+            &dispatch,
+            1,
+            "session did not activate after startup replay",
+        )
+        .await;
+        let active_terminal = timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
+                match frame.header {
+                    FedHeader::CallFrame { effect, .. } => break effect,
+                    FedHeader::Keepalive { .. } => {}
+                    other => panic!("expected activated call terminal, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("activated call did not receive its terminal");
+        assert_eq!(
+            active_terminal.seq, active_seq,
+            "a replayed refusal was duplicated after the ordered refusal set"
+        );
+
+        harness.send_peer_bye("test_done").await;
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("startup replay session did not close")
+            .unwrap();
         harness.cleanup();
     }
 
