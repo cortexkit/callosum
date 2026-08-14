@@ -2793,11 +2793,13 @@ mod tests {
         )
     }
 
-    // `cortexkit-store` keeps `LeaseError` private. Its public `StoreError`
-    // debug representation still distinguishes the transient `Held` state from
-    // every other failure, which must fail this test immediately.
+    // `StoreError::Lease` is a public variant, so match it structurally rather
+    // than on a debug string: a formatting change would silently turn the retry
+    // below into an immediate panic, and the failure it guards is rare enough
+    // that nobody would connect the two. `cortexkit-store` matches this variant
+    // the same way in its own second-live-writer test.
     fn is_held_store_lease(error: &cortexkit_store::StoreError) -> bool {
-        format!("{error:?}").starts_with("Lease(Held {")
+        matches!(error, cortexkit_store::StoreError::Lease(_))
     }
 
     /// Reopen only after detached forwarder work releases the store lease.
