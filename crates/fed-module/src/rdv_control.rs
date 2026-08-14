@@ -2328,6 +2328,11 @@ mod tests {
                 },
                 1,
             );
+            let entry = if verified {
+                shared.store.roster_commit(public_key, entry).unwrap()
+            } else {
+                entry
+            };
             runtime.publish_roster_entry_startup(public_key, entry);
         }
         (root, shared, runtime)
@@ -3201,6 +3206,65 @@ mod tests {
             "the downgraded sender must not be accepted"
         );
 
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn connect_offer_point_refresh_withdraws_retired_peer() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("offer-retired-roster", Some((peer, true)));
+        shared.store.roster_delete(peer).unwrap();
+        let account_key = AccountSigningKeyPair::from_seed("offer-retired-roster", [20u8; 32]);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(connect_offer(peer, Vec::new())).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            sink.sent.is_empty(),
+            "an offer from a peer whose roster row vanished must be refused"
+        );
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn connect_offer_roster_read_error_retains_current_admission() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("offer-roster-read-error", Some((peer, true)));
+        shared.store.fault_hooks().arm(FaultPoint::RosterRead);
+        let account_key = AccountSigningKeyPair::from_seed("offer-roster-read-error", [21u8; 32]);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(connect_offer(peer, Vec::new())).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sent_connect_accept(&sink).offer_nonce,
+            "00112233445566778899aabbccddeeff",
+            "a roster read error must retain the current admission authority"
+        );
         shared.shutdown.cancel();
         let _ = std::fs::remove_dir_all(root);
     }
