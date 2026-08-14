@@ -312,6 +312,7 @@ async fn run_module() -> Result<(), String> {
         relay_control,
         health: Arc::clone(&health),
         shutdown: shutdown.clone(),
+        catalog_credit_pool: fed_module::runtime::new_catalog_credit_pool(),
         catalog_parse_permits: fed_module::runtime::new_catalog_parse_permits(),
         startup_buffer_budget: fed_module::runtime::new_startup_buffer_budget(),
     });

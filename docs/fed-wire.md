@@ -257,7 +257,8 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
     the Class-B re-export budgets run only AFTER parse, so they do not bound the
     transient parse allocation), the receiver MUST ALSO enforce a documented
     process-wide bound on concurrently assembled/queued/parsed catalog bytes across
-    ALL peers; peers beyond it are transport-backpressured. Hitting this
+    ALL peers; peers beyond it are transport-backpressured. The fed-module
+    receiver's process-wide body-byte budget is **8 MiB**. Hitting this
     receiver-local scheduling bound is NEVER a peer protocol violation (Class B).
     **Clock credit:** time a peer spends waiting SOLELY on receiver-issued catalog
     credit consumes neither the §9 frame-assembly budget nor the staleness clock —

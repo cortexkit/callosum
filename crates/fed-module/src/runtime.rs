@@ -47,6 +47,7 @@ use fed_core::{
     },
     frame::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
+        MAX_CATALOG_BODY_BYTES,
     },
     identity::{DeviceKeypair, PublicKey},
     profile::{
@@ -63,9 +64,9 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello, CloseReason, HelloParams, NegotiatedSession,
-        OutboundFrame, SessionClosed, SessionDriver, SessionEvent, SessionHandle,
-        RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
+        effect_status_result_header, exchange_hello, CatalogCredit, CatalogCreditPool, CloseReason,
+        HelloParams, NegotiatedSession, OutboundFrame, SessionClosed, SessionDriver, SessionEvent,
+        SessionHandle, RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -172,19 +173,23 @@ const STARTUP_BUFFER_SESSION_BYTE_LIMIT: u64 = 256 * 1024 * 1024;
 const STARTUP_BUFFER_PROCESS_BYTE_LIMIT: u64 = 1024 * 1024 * 1024;
 
 /// Process-wide ceiling on catalog snapshots being DOM-parsed at once, across
-/// ALL peers. The per-peer `catalog_processing` lock already serializes one
-/// peer's parses; this bounds the cross-peer sum so peak catalog-parse memory
-/// is `CATALOG_PARSE_CONCURRENCY × MAX_CATALOG_BODY_BYTES` (~8 MiB) regardless
-/// of how many peers refresh simultaneously — catalog parsing is DOM-first, so
-/// this permit is the only allocation bound between the frame-size cap and the
-/// translated manifest. Kept as a per-daemon Semaphore, never a process-global
-/// static: shared mutable process state breaks test isolation under parallel
-/// test runs (a lesson this codebase already paid for once).
+/// ALL peers. Parsing is DOM-first, so this separately bounds transient parse
+/// allocations after the session driver's assembled/queued byte credit.
 const CATALOG_PARSE_CONCURRENCY: usize = 8;
+/// Assembled, queued, and parsing catalog bodies retain at most 8 MiB across
+/// every peer of one daemon. Byte weighting allows smaller snapshots to share
+/// that budget while always admitting one maximum-legal snapshot.
+const CATALOG_RETAINED_BODY_BYTE_LIMIT: usize =
+    CATALOG_PARSE_CONCURRENCY * MAX_CATALOG_BODY_BYTES as usize;
 
 /// Build the per-daemon catalog-parse concurrency limiter shared across peers.
 pub fn new_catalog_parse_permits() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(CATALOG_PARSE_CONCURRENCY))
+}
+
+/// Build the per-daemon catalog body pool shared by every session driver.
+pub fn new_catalog_credit_pool() -> CatalogCreditPool {
+    CatalogCreditPool::new(CATALOG_RETAINED_BODY_BYTE_LIMIT)
 }
 
 pub fn new_startup_buffer_budget() -> Arc<StartupBufferBudget> {
@@ -560,6 +565,8 @@ pub struct Shared {
     pub own_module_id: String,
     pub health: Arc<HealthState>,
     pub shutdown: CancellationToken,
+    /// Process-wide assembled/queued/parsing catalog body budget.
+    pub catalog_credit_pool: CatalogCreditPool,
     /// Process-wide catalog-parse concurrency limiter (bounds peak parse memory
     /// across all peers; see CATALOG_PARSE_CONCURRENCY).
     pub catalog_parse_permits: Arc<Semaphore>,
@@ -8484,25 +8491,42 @@ impl PeerLink {
         panic!("provider reconcile worker did not complete {expected} attempts");
     }
 
+    async fn translate_catalog(&self, body: &[u8]) -> Result<Vec<RemoteModule>, String> {
+        // The body credit is held by the caller throughout translation and
+        // Class-A validation. Parse concurrency remains a separate transient-DOM
+        // bound and provider drains stay outside the session loop.
+        let _parse_permit = self
+            .catalog_parse_permits
+            .acquire()
+            .await
+            .map_err(|_| "catalog parse limiter closed".to_string())?;
+        let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
+        validate_class_a(&modules).map_err(|error| error.to_string())?;
+        Ok(modules)
+    }
+
+    #[cfg(test)]
     async fn process_catalog(
         self: &Arc<Self>,
         session_generation: u64,
         generation: u64,
         body: &[u8],
     ) -> Result<(), String> {
-        // Bound peak catalog-DOM memory across all peers while keeping provider
-        // drains outside the session loop. Translation errors remain synchronous
-        // to the caller so the session task can send the protocol bye itself.
-        let modules = {
-            let _parse_permit = self
-                .catalog_parse_permits
-                .acquire()
-                .await
-                .map_err(|_| "catalog parse limiter closed".to_string())?;
-            let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
-            validate_class_a(&modules).map_err(|error| error.to_string())?;
-            modules
-        };
+        let modules = self.translate_catalog(body).await?;
+        self.enqueue_provider_reconcile(session_generation, generation, modules);
+        Ok(())
+    }
+
+    async fn process_catalog_with_credit(
+        self: &Arc<Self>,
+        session_generation: u64,
+        generation: u64,
+        body: &[u8],
+        credit: CatalogCredit,
+    ) -> Result<(), String> {
+        let translated = self.translate_catalog(body).await;
+        drop(credit);
+        let modules = translated?;
         self.enqueue_provider_reconcile(session_generation, generation, modules);
         Ok(())
     }
@@ -10063,11 +10087,12 @@ impl ConnectionManager {
             );
             return None;
         }
-        let (driver, handle, events) = SessionDriver::new(
+        let (driver, handle, events) = SessionDriver::new_with_catalog_credit_pool(
             prepared.stream,
             prepared.noise,
             negotiated.clone(),
             prepared.ours,
+            self.runtime.shared.catalog_credit_pool.clone(),
         );
         let driver_task = tokio::spawn(driver.run());
         let poisoned = self
@@ -10961,7 +10986,9 @@ impl StartupEventQueue {
 
     fn event_body_bytes(event: &SessionEvent) -> u64 {
         match event {
-            SessionEvent::Frame(frame) => u64::try_from(frame.body.len()).unwrap_or(u64::MAX),
+            SessionEvent::Frame(frame) | SessionEvent::CatalogFrame { frame, .. } => {
+                u64::try_from(frame.body.len()).unwrap_or(u64::MAX)
+            }
             SessionEvent::Watermark(_) | SessionEvent::Closed(_) => 0,
         }
     }
@@ -11458,6 +11485,19 @@ impl PeerSession {
                             }
                         }
                     }
+                    Some(event @ SessionEvent::CatalogFrame { .. }) => {
+                        if let Err(overflow) = buffered_events.try_push(event) {
+                            return Some(self.startup_buffer_overflow(
+                                buffered_events,
+                                &barrier.pending_status,
+                                overflow,
+                            ).await);
+                        }
+                        #[cfg(test)]
+                        if let Some(buffered) = self.startup_buffered.as_ref() {
+                            buffered.notify_waiters();
+                        }
+                    }
                     Some(SessionEvent::Watermark(watermark)) => {
                         if let Err(overflow) = buffered_events.try_push(SessionEvent::Watermark(watermark)) {
                             return Some(self.startup_buffer_overflow(
@@ -11569,6 +11609,13 @@ impl PeerSession {
             Some(SessionEvent::Frame(_)) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::Frame(frame)) => {
                 *state = self.on_frame(frame, forwarder, retention).await;
+                None
+            }
+            Some(SessionEvent::CatalogFrame { .. }) if *state == PeerSessionState::Closing => None,
+            Some(SessionEvent::CatalogFrame { frame, credit }) => {
+                *state = self
+                    .on_frame_with_catalog_credit(frame, credit, forwarder, retention)
+                    .await;
                 None
             }
             Some(SessionEvent::Watermark(_)) if *state == PeerSessionState::Closing => None,
@@ -11789,6 +11836,27 @@ impl PeerSession {
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
     ) -> PeerSessionState {
+        self.on_frame_inner(frame, None, forwarder, retention).await
+    }
+
+    async fn on_frame_with_catalog_credit(
+        &self,
+        frame: FedFrame,
+        credit: CatalogCredit,
+        forwarder: &Arc<Forwarder<PeerDispatch>>,
+        retention: &Arc<LedgerRetention>,
+    ) -> PeerSessionState {
+        self.on_frame_inner(frame, Some(credit), forwarder, retention)
+            .await
+    }
+
+    async fn on_frame_inner(
+        &self,
+        frame: FedFrame,
+        catalog_credit: Option<CatalogCredit>,
+        forwarder: &Arc<Forwarder<PeerDispatch>>,
+        retention: &Arc<LedgerRetention>,
+    ) -> PeerSessionState {
         match frame.header {
             FedHeader::Call {
                 effect,
@@ -11907,9 +11975,18 @@ impl PeerSession {
                 }));
             }
             FedHeader::Catalog { generation } => {
+                let Some(credit) = catalog_credit else {
+                    log::error!("session driver delivered a catalog without scheduling credit");
+                    return self.begin_protocol_close().await;
+                };
                 if let Err(error) = self
                     .link
-                    .process_catalog(self.admission_generation, generation, &frame.body)
+                    .process_catalog_with_credit(
+                        self.admission_generation,
+                        generation,
+                        &frame.body,
+                        credit,
+                    )
                     .await
                 {
                     log::warn!("peer snapshot rejected: {error}");
@@ -14566,6 +14643,7 @@ mod tests {
                 own_module_id: "fed-catalog-hub-test".to_string(),
                 health,
                 shutdown: CancellationToken::new(),
+                catalog_credit_pool: new_catalog_credit_pool(),
                 catalog_parse_permits: new_catalog_parse_permits(),
                 startup_buffer_budget: new_startup_buffer_budget(),
             }),
@@ -15391,6 +15469,7 @@ mod tests {
         peer_noise: NoiseSession,
         peer_assembler: FrameAssembler,
         peer_pending: VecDeque<FedFrame>,
+        catalog_credit_pool: CatalogCreditPool,
         driver_task: tokio::task::JoinHandle<()>,
     }
 
@@ -15417,11 +15496,13 @@ mod tests {
                 exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
             );
             let origin_negotiated = origin_negotiated.unwrap();
-            let (driver, handle, events) = SessionDriver::new(
+            let catalog_credit_pool = new_catalog_credit_pool();
+            let (driver, handle, events) = SessionDriver::new_with_catalog_credit_pool(
                 origin_stream,
                 origin_noise,
                 origin_negotiated.clone(),
                 origin_params,
+                catalog_credit_pool.clone(),
             );
             let driver_task = tokio::spawn(driver.run());
             let link_handle = PeerLinkHandle::with_session(handle.clone());
@@ -15462,6 +15543,7 @@ mod tests {
                 peer_noise,
                 peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
                 peer_pending: VecDeque::new(),
+                catalog_credit_pool,
                 driver_task,
             }
         }
@@ -15561,6 +15643,7 @@ mod tests {
                 own_module_id: "fed-test".to_string(),
                 health: Arc::clone(&self.health),
                 shutdown: CancellationToken::new(),
+                catalog_credit_pool: self.catalog_credit_pool.clone(),
                 catalog_parse_permits: new_catalog_parse_permits(),
                 startup_buffer_budget: new_startup_buffer_budget(),
             });
@@ -15712,7 +15795,7 @@ mod tests {
                                 }
                             }
                         }
-                        SessionEvent::Watermark(_) => {}
+                        SessionEvent::CatalogFrame { .. } | SessionEvent::Watermark(_) => {}
                         SessionEvent::Closed(_) => {
                             let mut pending = outbound.lock().await;
                             let effects = std::mem::take(&mut *pending);
@@ -15893,6 +15976,23 @@ mod tests {
                     other => panic!("expected bye {expected}, got {other:?}"),
                 }
             }
+        }
+
+        async fn send_call_body(&mut self, seq: u64, body: Vec<u8>) {
+            let header = call_header(
+                INC_B,
+                seq,
+                "remote",
+                Some(&CallSurface::Tool),
+                Some(false),
+                None,
+                30_000,
+            );
+            let frame = encode_frame(&header, &body);
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
         }
 
         async fn send_mutating_call(&mut self, effect: &EffectRef) {
@@ -17197,12 +17297,12 @@ mod tests {
         let aggregate = Arc::clone(&session.shared.startup_buffer_budget);
         let session_task = tokio::spawn(session.run(events));
 
-        harness.send_catalog(1, vec![b'a'; 64]).await;
+        harness.send_call_body(1, vec![b'a'; 64]).await;
         timeout(Duration::from_secs(1), buffered_signal)
             .await
             .expect("body at the exact byte quota must remain buffered");
         assert_eq!(aggregate.retained_body_bytes(), 64);
-        harness.send_catalog(2, vec![b'b'; 65]).await;
+        harness.send_call_body(2, vec![b'b'; 65]).await;
 
         let reason = timeout(Duration::from_secs(2), session_task)
             .await
@@ -17420,6 +17520,7 @@ mod tests {
             own_module_id: "fed-test".to_string(),
             health,
             shutdown: shutdown.clone(),
+            catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),
         });
@@ -18435,7 +18536,9 @@ mod tests {
                         driver_task.await.unwrap();
                         return reason;
                     }
-                    Some(SessionEvent::Frame(_)) | Some(SessionEvent::Watermark(_)) => {}
+                    Some(SessionEvent::Frame(_))
+                    | Some(SessionEvent::CatalogFrame { .. })
+                    | Some(SessionEvent::Watermark(_)) => {}
                     None => {
                         driver_task.await.unwrap();
                         return CloseReason::Transport {
@@ -19459,6 +19562,7 @@ mod tests {
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
+            catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),
         });
@@ -20245,6 +20349,7 @@ mod tests {
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
+            catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),
         });
@@ -20423,6 +20528,7 @@ mod tests {
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
+            catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),
         });
@@ -21584,6 +21690,47 @@ mod tests {
             session.shared.health.sender_catalog_suppression_log_count(),
             2
         );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn catalog_credit_is_released_after_translation_and_validation() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        let shutdown = session.shared.shutdown.clone();
+        let session_task = harness.spawn_production_session(session, events);
+        let body = provider_catalog_body(Vec::new());
+
+        harness.send_catalog(1, body.clone()).await;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if link.last_applied_generation() == Some(1) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first catalog was not translated and applied");
+
+        harness.send_catalog(2, body).await;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if link.last_applied_generation() == Some(2) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("catalog credit was not released for the subsequent snapshot");
+
+        shutdown.cancel();
+        timeout(Duration::from_secs(2), session_task)
+            .await
+            .expect("session did not stop after catalog credit test")
+            .unwrap();
         harness.cleanup();
     }
 
@@ -28538,6 +28685,7 @@ mod tests {
             own_module_id: "exposure-restart-test".to_string(),
             health: Arc::new(HealthState::default()),
             shutdown: CancellationToken::new(),
+            catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),
         });

@@ -580,6 +580,8 @@ enum AssemblerState {
     Header { header_len: usize },
     /// Header parsed; collecting the 4-byte body length.
     BodyLen { header: FedHeader },
+    /// The declared body length satisfies the configured size limits, but no body bytes are buffered yet.
+    BodyPending { header: FedHeader, body_len: usize },
     /// Collecting `body_len` body bytes.
     Body { header: FedHeader, body_len: usize },
 }
@@ -609,17 +611,86 @@ impl FrameAssembler {
         match &self.state {
             AssemblerState::HeaderLen | AssemblerState::BodyLen { .. } => self.length_filled,
             AssemblerState::Header { .. } => self.header_buf.len(),
+            AssemblerState::BodyPending { .. } => 0,
             AssemblerState::Body { .. } => self.body_buf.len(),
         }
     }
 
     /// Consume decrypted stream bytes, returning completed frames in order.
-    pub fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<FedFrame>, FrameError> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<FedFrame>, FrameError> {
+        let (consumed, frames) = self.feed_inner(bytes, false)?;
+        debug_assert_eq!(consumed, bytes.len());
+        Ok(frames)
+    }
+
+    /// Consume bytes only until a catalog body is ready to start.
+    ///
+    /// The returned byte count identifies the consumed prefix; the caller must
+    /// retain the suffix and call [`resume_catalog_body`](Self::resume_catalog_body)
+    /// before feeding it. This lets session-level transport policy acquire byte
+    /// credit after validating the declared length but before buffering body bytes.
+    pub fn feed_until_catalog_body(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(usize, Vec<FedFrame>), FrameError> {
+        self.feed_inner(bytes, true)
+    }
+
+    /// The validated catalog body length currently waiting for session credit.
+    pub fn pending_catalog_body_len(&self) -> Option<usize> {
+        match &self.state {
+            AssemblerState::BodyPending {
+                header: FedHeader::Catalog { .. },
+                body_len,
+            } => Some(*body_len),
+            _ => None,
+        }
+    }
+
+    /// Resume a catalog body after the caller has acquired its scheduling credit.
+    /// Empty bodies complete immediately and are returned from this call.
+    pub fn resume_catalog_body(&mut self) -> Option<FedFrame> {
+        let AssemblerState::BodyPending { header, body_len } =
+            std::mem::replace(&mut self.state, AssemblerState::HeaderLen)
+        else {
+            panic!("resume_catalog_body called without a pending body");
+        };
+        assert!(matches!(&header, FedHeader::Catalog { .. }));
+        self.start_body(header, body_len)
+    }
+
+    fn feed_inner(
+        &mut self,
+        bytes: &[u8],
+        pause_before_catalog_body: bool,
+    ) -> Result<(usize, Vec<FedFrame>), FrameError> {
         let mut frames = Vec::new();
-        while !bytes.is_empty() {
+        let mut consumed = 0;
+
+        loop {
+            if let AssemblerState::BodyPending { header, .. } = &self.state {
+                if pause_before_catalog_body && matches!(header, FedHeader::Catalog { .. }) {
+                    break;
+                }
+                let AssemblerState::BodyPending { header, body_len } =
+                    std::mem::replace(&mut self.state, AssemblerState::HeaderLen)
+                else {
+                    unreachable!();
+                };
+                if let Some(frame) = self.start_body(header, body_len) {
+                    frames.push(frame);
+                }
+            }
+
+            let remaining = &bytes[consumed..];
+            if remaining.is_empty() {
+                break;
+            }
             let needed = self.needed();
-            let take = needed.saturating_sub(self.buffered_len()).min(bytes.len());
-            let (chunk, rest) = bytes.split_at(take);
+            let take = needed
+                .saturating_sub(self.buffered_len())
+                .min(remaining.len());
+            let chunk = &remaining[..take];
             match &self.state {
                 AssemblerState::HeaderLen | AssemblerState::BodyLen { .. } => {
                     let end = self.length_filled + chunk.len();
@@ -634,11 +705,12 @@ impl FrameAssembler {
                     reserve_for_received(&mut self.body_buf, *body_len, chunk.len());
                     self.body_buf.extend_from_slice(chunk);
                 }
+                AssemblerState::BodyPending { .. } => unreachable!(),
             }
-            bytes = rest;
+            consumed += take;
 
             if self.buffered_len() < needed {
-                debug_assert!(bytes.is_empty());
+                debug_assert_eq!(consumed, bytes.len());
                 break;
             }
 
@@ -679,14 +751,7 @@ impl FrameAssembler {
                             type_name: header_type_name(&header),
                         });
                     }
-                    if body_len == 0 {
-                        frames.push(FedFrame {
-                            header,
-                            body: Vec::new(),
-                        });
-                    } else {
-                        self.state = AssemblerState::Body { header, body_len };
-                    }
+                    self.state = AssemblerState::BodyPending { header, body_len };
                 }
                 AssemblerState::Body { header, .. } => {
                     frames.push(FedFrame {
@@ -694,9 +759,22 @@ impl FrameAssembler {
                         body: std::mem::take(&mut self.body_buf),
                     });
                 }
+                AssemblerState::BodyPending { .. } => unreachable!(),
             }
         }
-        Ok(frames)
+        Ok((consumed, frames))
+    }
+
+    fn start_body(&mut self, header: FedHeader, body_len: usize) -> Option<FedFrame> {
+        if body_len == 0 {
+            Some(FedFrame {
+                header,
+                body: Vec::new(),
+            })
+        } else {
+            self.state = AssemblerState::Body { header, body_len };
+            None
+        }
     }
 
     /// Total bytes the current segment needs before the state advances.
@@ -705,6 +783,7 @@ impl FrameAssembler {
             AssemblerState::HeaderLen | AssemblerState::BodyLen { .. } => 4,
             AssemblerState::Header { header_len } => *header_len,
             AssemblerState::Body { body_len, .. } => *body_len,
+            AssemblerState::BodyPending { .. } => unreachable!(),
         }
     }
 }
