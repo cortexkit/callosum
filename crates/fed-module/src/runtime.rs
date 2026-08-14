@@ -12511,9 +12511,15 @@ impl ProviderSet {
                             module,
                         ) =>
                 {
-                    // catalog.update can carry descriptions and schemas, but not a
-                    // module version. Versions and captured mutability must therefore
-                    // stay unchanged for an in-place update.
+                    // catalog.update carries descriptions and schemas only. Module
+                    // version, roles, capacities and identity are deliberately not
+                    // updatable in place: a version change IS a new build declaring
+                    // itself, and re-registration is the ceremony that already exists
+                    // for that. So a version change must fall through to replacement
+                    // rather than being plumbed through this call — extending the
+                    // update to carry a version would defeat the guarantee that a
+                    // registered manifest describes one build.
+                    // Captured mutability must likewise stay unchanged here.
                     let provides = reexport_manifest(&self.fingerprint, module).provides;
                     let update = match entry.handle.as_ref() {
                         Some(handle) => handle
