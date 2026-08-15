@@ -474,6 +474,8 @@ pub struct ConsumerDispatchShared {
     dispatched_calls: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
+    #[cfg(test)]
+    dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl ConsumerDispatchShared {
@@ -515,6 +517,8 @@ impl ConsumerDispatchShared {
             dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             scripted_outcome: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            dispatch_gate: std::sync::Mutex::new(None),
         }))
     }
 }
@@ -526,6 +530,7 @@ impl ConsumerDispatchShared {
             consumer: None,
             dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             scripted_outcome: std::sync::Mutex::new(None),
+            dispatch_gate: std::sync::Mutex::new(None),
         })
     }
 
@@ -534,6 +539,15 @@ impl ConsumerDispatchShared {
             .scripted_outcome
             .lock()
             .expect("scripted dispatch lock poisoned") = Some(outcome);
+    }
+
+    pub(crate) fn gate_dispatches(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self
+            .dispatch_gate
+            .lock()
+            .expect("dispatch gate lock poisoned") = Some(Arc::clone(&gate));
+        gate
     }
 
     pub(crate) fn dispatched_calls(&self) -> usize {
@@ -621,6 +635,18 @@ impl LocalDispatch for PeerDispatch {
         self.inner
             .dispatched_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        let dispatch_gate = self
+            .inner
+            .dispatch_gate
+            .lock()
+            .expect("dispatch gate lock poisoned")
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = dispatch_gate {
+            let permit = gate.acquire().await.expect("dispatch gate closed");
+            permit.forget();
+        }
         #[cfg(test)]
         if let Some(outcome) = self
             .inner
