@@ -2140,6 +2140,62 @@ mod tests {
         subc::{CatalogClient, ConsumerDispatchShared},
     };
 
+    /// Keep every raw WebSocket write in the primitive with the write timeout.
+    /// An unbounded `.await` in a `select!` arm's body suspends that select and
+    /// disables its other arms, including its deadlines.
+    #[test]
+    fn every_raw_control_websocket_write_is_bounded() {
+        let source = include_str!("rdv_control.rs");
+        let boundary = source
+            .rfind("\n#[cfg(test)]\nmod tests {")
+            .expect("last test module boundary");
+        let production = &source[..boundary];
+
+        let raw_write = "ws.send(";
+        let mut sites: Vec<String> = Vec::new();
+        for (offset, _) in production.match_indices(raw_write) {
+            let fn_offset = production[..offset]
+                .rfind("fn ")
+                .expect("every raw control write sits inside a named function");
+            let name: String = production[fn_offset + 3..]
+                .chars()
+                .take_while(|character| character.is_alphanumeric() || *character == '_')
+                .collect();
+            assert!(
+                !name.is_empty(),
+                "could not name the function containing a raw control write"
+            );
+
+            // A test-gated helper can precede the test module. Its raw write
+            // cannot execute in a production build, so omit it from this set.
+            let fn_line_start = production[..fn_offset]
+                .rfind('\n')
+                .map_or(0, |line| line + 1);
+            let test_gated = production[..fn_line_start]
+                .lines()
+                .rev()
+                .take_while(|line| {
+                    let line = line.trim();
+                    line.starts_with('#') || line.starts_with("///") || line.starts_with("//")
+                })
+                .any(|line| line.trim() == "#[cfg(test)]");
+            if !test_gated {
+                sites.push(name);
+            }
+        }
+        sites.sort();
+
+        let expected = vec!["write_control_message".to_string()];
+        assert_eq!(
+            sites, expected,
+            "the raw control WebSocket write set changed: found {sites:?}. Route each new \
+             `ws.send(..)` through `write_control_message` so `CONTROL_WRITE_TIMEOUT` bounds it. \
+             Extending this list only to make this test pass is the WRONG response by default. If \
+             a write genuinely cannot be bounded, explain why at its call site and deliberately \
+             extend this list."
+        );
+    }
+
     #[derive(Default)]
     struct RecordingSink {
         sent: Vec<Message>,
