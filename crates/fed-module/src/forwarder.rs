@@ -19,14 +19,15 @@ use std::{
 };
 
 use fed_core::{
+    catalog::{WireExecutionMode, WireOpKind},
     frame::{CallSurface, EffectRef},
     profile::{valid_operation_name, ExposeEntry, Peer},
 };
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    runtime::{DispatchAuthoritySnapshot, InboundDispatchGuard, PeerAdmission},
+    runtime::{CatalogWatchValue, DispatchAuthoritySnapshot, InboundDispatchGuard, PeerAdmission},
     store::{AuditEvent, FedStore},
 };
 
@@ -36,6 +37,7 @@ use crate::store::FaultPoint;
 /// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
 const SETTLED_RING: usize = 4096;
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
+const FED_MUTABILITY_STALE: &str = "fed_mutability_stale";
 const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 
 /// The loopback route surface the forwarder dispatches to.
@@ -786,6 +788,9 @@ pub struct Forwarder<D> {
     ledger_dispatch_max: Duration,
     effects_v1: bool,
     peer_max_body_bytes: u64,
+    /// Live receiver from `Shared::catalog_tx`. Each call borrows the latest
+    /// local daemon catalog rather than trusting the peer's possibly stale snapshot.
+    local_catalog_rx: watch::Receiver<CatalogWatchValue>,
     /// Ledgered ownership remains session-local. Whenever this lock and the
     /// peer-wide pure tracker are both needed, this lock is acquired first.
     state: Arc<StdMutex<ForwarderState>>,
@@ -900,6 +905,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             effects_v1,
             peer_max_body_bytes,
             None,
+            watch::channel(None).1,
             out,
         )
     }
@@ -915,6 +921,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         effects_v1: bool,
         peer_max_body_bytes: u64,
         authority: Option<Arc<PeerAdmission>>,
+        local_catalog_rx: watch::Receiver<CatalogWatchValue>,
         out: mpsc::Sender<OutboundCallFrame>,
     ) -> Self {
         let pure_dedup = admission.pure_dedup();
@@ -930,6 +937,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             ledger_dispatch_max,
             effects_v1,
             peer_max_body_bytes,
+            local_catalog_rx,
             state: Arc::new(StdMutex::new(ForwarderState {
                 pending_admissions: HashMap::new(),
                 next_pending_id: 0,
@@ -993,6 +1001,41 @@ impl<D: LocalDispatch> Forwarder<D> {
             // tests. Runtime-created forwarders always install an authority and
             // therefore cannot take this compatibility path.
             None => Ok(None),
+        }
+    }
+
+    fn current_surface_requires_ledger(
+        &self,
+        surface: CallSurfaceKind,
+        module_id: &str,
+        name: &str,
+    ) -> bool {
+        let retained = self.local_catalog_rx.borrow();
+        let Some(Ok(catalog)) = retained.as_ref() else {
+            return false;
+        };
+        let Some(module) = catalog
+            .modules
+            .iter()
+            .find(|module| module.module_id == module_id)
+        else {
+            return false;
+        };
+
+        match surface {
+            CallSurfaceKind::Tool => module.tools.iter().any(|tool| {
+                tool.name == name
+                    && matches!(
+                        tool.execution_mode,
+                        WireExecutionMode::Mutating | WireExecutionMode::Unfenceable
+                    )
+            }),
+            CallSurfaceKind::Management => module.management.as_ref().is_some_and(|management| {
+                management
+                    .operations
+                    .iter()
+                    .any(|operation| operation.name == name && operation.kind == WireOpKind::Mutate)
+            }),
         }
     }
 
@@ -1113,6 +1156,27 @@ impl<D: LocalDispatch> Forwarder<D> {
                         canonical.name,
                         call.module
                     ),
+                )
+                .await,
+            );
+        }
+
+        let declared_pure =
+            matches!(call.mutating, Some(false)) || (!self.effects_v1 && call.mutating.is_none());
+        // The asymmetry is deliberate and protocol-settled. Ledgering follows the
+        // caller's declaration, so a declared-mutating call against a now-pure
+        // surface remains safely over-ledgered; refusing that direction would only
+        // reduce availability. A declared-pure call against a current surface
+        // that requires ledgering has no durable caller intent and must not execute.
+        if declared_pure
+            && self.current_surface_requires_ledger(surface_kind, &call.module, &canonical.name)
+        {
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    FED_MUTABILITY_STALE,
+                    "caller mutability declaration is stale for the current local surface",
                 )
                 .await,
             );
@@ -2331,12 +2395,14 @@ fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subc::LocalCatalog;
     use crate::{
         ledger::LedgerAdmission,
         store::{FaultPoint, LedgerAnswer, LedgerMeta},
     };
     use cortexkit_store::{StorageBackend, StorageDescriptor};
     use fed_core::{
+        catalog::{LocalModule, LocalTool, ManagementOp},
         identity::DeviceKeypair,
         profile::Profile,
         rdv::{choose_session_winner, SessionCandidate, SessionWinner},
@@ -3097,6 +3163,76 @@ mod tests {
         }
     }
 
+    fn tool_catalog(generation: u64, execution_mode: WireExecutionMode) -> LocalCatalog {
+        LocalCatalog {
+            generation,
+            modules: vec![LocalModule {
+                module_id: "stub".to_string(),
+                module_version: "1.0.0".to_string(),
+                concurrency: None,
+                tools: vec![LocalTool {
+                    name: "stub_echo".to_string(),
+                    description: None,
+                    execution_mode,
+                    schema: json!({"type": "object"}),
+                }],
+                management: None,
+            }],
+        }
+    }
+
+    fn management_catalog(generation: u64, kind: WireOpKind) -> LocalCatalog {
+        LocalCatalog {
+            generation,
+            modules: vec![LocalModule {
+                module_id: "quota".to_string(),
+                module_version: "1.0.0".to_string(),
+                concurrency: None,
+                tools: Vec::new(),
+                management: Some(fed_core::catalog::ManagementSurface {
+                    operations: vec![ManagementOp {
+                        name: "usage.set".to_string(),
+                        kind,
+                    }],
+                    config_schema: json!({"type": "object"}),
+                }),
+            }],
+        }
+    }
+
+    fn catalog_forwarder<D: LocalDispatch>(
+        dispatch: Arc<D>,
+        admission: Arc<dyn EffectAdmission>,
+        store: Arc<FedStore>,
+        max_in_flight: usize,
+        effects_v1: bool,
+        catalog: LocalCatalog,
+    ) -> (
+        Forwarder<D>,
+        mpsc::Receiver<OutboundCallFrame>,
+        Arc<ExecutionBudget>,
+        watch::Sender<CatalogWatchValue>,
+    ) {
+        let (out, incoming) = mpsc::channel(8);
+        let execution_budget = ExecutionBudget::new(max_in_flight);
+        let initial: CatalogWatchValue = Some(Ok(Arc::new(catalog)));
+        let (catalog_tx, catalog_rx) = watch::channel(initial);
+        let forwarder = Forwarder::with_execution_budget_and_authority(
+            dispatch,
+            admission,
+            store,
+            "fp".to_string(),
+            Arc::clone(&execution_budget),
+            Duration::from_secs(30),
+            effects_v1,
+            4096,
+            None,
+            catalog_rx,
+            out,
+        );
+        (forwarder, incoming, execution_budget, catalog_tx)
+    }
+
     fn call(seq: u64, module: &str, tool: &str) -> InboundCall {
         InboundCall {
             effect: effect(seq),
@@ -3838,6 +3974,223 @@ mod tests {
             .is_empty());
         assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
         assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stale_pure_tool_is_refused_without_dispatch() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("mutability-stale-tool");
+        let (forwarder, mut incoming, _budget, catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&store),
+            4,
+            true,
+            tool_catalog(1, WireExecutionMode::Pure),
+        );
+
+        let _previous = catalog_tx.send_replace(Some(Ok(Arc::new(tool_catalog(
+            2,
+            WireExecutionMode::Mutating,
+        )))));
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(
+            error_code(&incoming.recv().await.unwrap()),
+            FED_MUTABILITY_STALE
+        );
+
+        let _previous = catalog_tx.send_replace(Some(Ok(Arc::new(tool_catalog(
+            3,
+            WireExecutionMode::Unfenceable,
+        )))));
+        forwarder
+            .on_call(peer, effects_call(2, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(
+            error_code(&incoming.recv().await.unwrap()),
+            FED_MUTABILITY_STALE
+        );
+        assert_eq!(
+            dispatch.calls.load(Ordering::SeqCst),
+            0,
+            "a stale pure declaration must never reach local dispatch"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stale_pure_refusal_skips_ledger_and_execution_permit() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("mutability-stale-admission");
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            PureDedupTracker::new(),
+        ));
+        let (forwarder, mut incoming, budget, _catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            0,
+            true,
+            tool_catalog(1, WireExecutionMode::Mutating),
+        );
+        let available_before = budget.available_permits();
+        let call_effect = effect(1);
+
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+
+        assert_eq!(
+            error_code(&incoming.recv().await.unwrap()),
+            FED_MUTABILITY_STALE
+        );
+        assert_eq!(budget.available_permits(), available_before);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.ledger_lookup("fp", &call_effect).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            }
+        );
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert!(!forwarder.pure_dedup.contains(&call_effect));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn declared_pure_current_pure_tool_executes_without_ledger() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("mutability-current-pure");
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            PureDedupTracker::new(),
+        ));
+        let (forwarder, mut incoming, budget, _catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            1,
+            true,
+            tool_catalog(1, WireExecutionMode::Pure),
+        );
+        let call_effect = effect(1);
+
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+
+        assert_eq!(incoming.recv().await.unwrap().kind, "response");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.available_permits(), 1);
+        assert!(forwarder.pure_dedup.is_settled(&call_effect));
+        assert_eq!(
+            store.ledger_lookup("fp", &call_effect).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            }
+        );
+        assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn declared_mutating_current_pure_tool_stays_ledgered() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("mutability-reverse-polarity");
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            PureDedupTracker::new(),
+        ));
+        let (forwarder, mut incoming, _budget, _catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            admission,
+            Arc::clone(&store),
+            1,
+            true,
+            tool_catalog(1, WireExecutionMode::Pure),
+        );
+        let call_effect = effect(1);
+
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", true))
+            .await;
+
+        assert_eq!(incoming.recv().await.unwrap().kind, "response");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            store.ledger_lookup("fp", &call_effect).unwrap(),
+            LedgerAnswer::Recorded { kind, .. } if kind == "response"
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stale_pure_management_mutation_is_refused_without_dispatch() {
+        let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.set" }"#);
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("mutability-stale-management");
+        let (forwarder, mut incoming, _budget, _catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&store),
+            4,
+            true,
+            management_catalog(1, WireOpKind::Mutate),
+        );
+
+        forwarder
+            .on_call(peer, management_call(1, "quota", "usage.set"))
+            .await;
+
+        assert_eq!(
+            error_code(&incoming.recv().await.unwrap()),
+            FED_MUTABILITY_STALE
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn legacy_absent_mutability_is_refused_for_current_mutating_tool() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(Vec::new())));
+        let (store, dir) = temp_store("mutability-stale-legacy");
+        let (forwarder, mut incoming, _budget, _catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&store),
+            4,
+            false,
+            tool_catalog(1, WireExecutionMode::Mutating),
+        );
+
+        forwarder.on_call(peer, call(1, "stub", "stub_echo")).await;
+
+        assert_eq!(
+            error_code(&incoming.recv().await.unwrap()),
+            FED_MUTABILITY_STALE
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -11363,6 +11363,7 @@ impl PeerSession {
             self.negotiated.peer_supports_effects(),
             self.negotiated.peer_max_body_bytes,
             Some(Arc::clone(&self.link.admission)),
+            catalog_rx.clone(),
             fwd_out_tx,
         );
         #[cfg(test)]
@@ -24604,6 +24605,7 @@ mod tests {
             true,
             session.negotiated.peer_max_body_bytes,
             Some(Arc::clone(&harness.admission)),
+            session.shared.catalog_tx.subscribe(),
             out,
         ));
         let permit = harness
@@ -31809,6 +31811,7 @@ mod tests {
             false,
             u64::MAX,
             Some(Arc::clone(&harness.admission)),
+            new_catalog_watch().subscribe(),
             out,
         );
         forwarder
