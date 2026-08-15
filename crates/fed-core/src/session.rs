@@ -13,6 +13,7 @@
 //! surfaces in [`SessionEvent::Closed`].
 
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -667,6 +668,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut assembly_deadline: Option<Instant> = None;
         let mut pending_catalog_credit: Option<CatalogCredit> = None;
         let fence = Arc::clone(&self.fence);
+        // A cloned sender so the delivery arm can `reserve()` without holding an
+        // immutable borrow of `self` across the whole `select!` (which would
+        // conflict with the mutable borrows in the other arms).
+        let events = self.events.clone();
+        // The single event awaiting delivery at the select boundary. While one is
+        // pending, the inbound arm is disabled (see its guard), so a full events
+        // channel applies bounded backpressure instead of parking the driver
+        // inside an inline `events.send(..).await` — which would wedge the
+        // session against a full commands channel (the refused-call-flood
+        // deadlock). Delivery, command draining, the fence, staleness and the
+        // assembly deadline all stay selectable while an event is pending.
+        let mut pending_event: Option<SessionEvent> = None;
+        // Events produced by the current inbound record, awaiting delivery one
+        // at a time. Bounded by the number of frames in a single outer record.
+        let mut staged_events: VecDeque<SessionEvent> = VecDeque::new();
 
         loop {
             let assembly_at = assembly_deadline.unwrap_or_else(far_future);
@@ -695,8 +711,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         .await;
                 }
 
-                // Inbound: one outer record at a time.
-                record = self.record_reader.read_next(&mut self.stream) => {
+                // Deliver a staged event. While one is pending the inbound arm is
+                // disabled, so a full events channel applies backpressure instead
+                // of parking the driver inside an inline `events.send(..).await`.
+                // `reserve()` (not `send`) is used so a cancelled arm — e.g. a
+                // deadline firing — releases the reservation without consuming
+                // the staged event.
+                permit = events.reserve(), if pending_event.is_some() => {
+                    let permit = match permit {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            return CloseReason::LocalBye {
+                                code: "fed_shutdown".to_string(),
+                            };
+                        }
+                    };
+                    let evt = pending_event.take().unwrap();
+                    permit.send(evt);
+                    // Refill the pending slot from the current record's staged events.
+                    if let Some(evt) = staged_events.pop_front() {
+                        pending_event = Some(evt);
+                    }
+                }
+
+                // Inbound: one outer record at a time. Disabled while an event is
+                // pending so a full events channel cannot wedge the driver.
+                record = self.record_reader.read_next(&mut self.stream), if pending_event.is_none() => {
                     if let Err(e) = record {
                         return close_reason_from_transport(e);
                     }
@@ -734,6 +774,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             };
                             match self.dispatch(frame, credit, stale_at).await {
                                 Dispatch::Continue => {}
+                                Dispatch::Event(evt) => staged_events.push_back(*evt),
                                 Dispatch::Close(reason) => return reason,
                             }
                         }
@@ -760,6 +801,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                     .await
                                 {
                                     Dispatch::Continue => {}
+                                    Dispatch::Event(evt) => staged_events.push_back(*evt),
                                     Dispatch::Close(reason) => return reason,
                                 }
                             }
@@ -776,6 +818,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     } else {
                         None
                     };
+
+                    // Stage the first event from this record for delivery; the rest
+                    // wait in the bounded per-record buffer. While one is pending the
+                    // inbound arm is disabled, so a full events channel applies
+                    // backpressure instead of parking the driver inline.
+                    if let Some(evt) = staged_events.pop_front() {
+                        pending_event = Some(evt);
+                    }
                 }
 
                 // Outbound commands from the composition layer.
@@ -855,18 +905,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 confirmed_watermark,
             } => {
                 if let Some(watermark) = confirmed_watermark.clone() {
-                    if self
-                        .events
-                        .send(SessionEvent::Watermark(watermark))
-                        .await
-                        .is_err()
-                    {
-                        return Dispatch::Close(CloseReason::LocalBye {
-                            code: "fed_shutdown".to_string(),
-                        });
-                    }
+                    Dispatch::Event(Box::new(SessionEvent::Watermark(watermark)))
+                } else {
+                    Dispatch::Continue
                 }
-                Dispatch::Continue
             }
             FedHeader::Bye { code, .. } => {
                 Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
@@ -881,27 +923,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 // Keep the credit in the event: if composition is slower than the
                 // peer, the next catalog waits at transport instead of being dropped
                 // or accumulating in this generic event queue.
-                if self
-                    .events
-                    .send(SessionEvent::CatalogFrame { frame, credit })
-                    .await
-                    .is_err()
-                {
-                    return Dispatch::Close(CloseReason::LocalBye {
-                        code: "fed_shutdown".to_string(),
-                    });
-                }
-                Dispatch::Continue
+                Dispatch::Event(Box::new(SessionEvent::CatalogFrame { frame, credit }))
             }
             _ => {
                 debug_assert!(catalog_credit.is_none());
                 // Deliver call, call-frame, and cancellation traffic to the composition layer.
-                if self.events.send(SessionEvent::Frame(frame)).await.is_err() {
-                    return Dispatch::Close(CloseReason::LocalBye {
-                        code: "fed_shutdown".to_string(),
-                    });
-                }
-                Dispatch::Continue
+                Dispatch::Event(Box::new(SessionEvent::Frame(frame)))
             }
         }
     }
@@ -1001,6 +1028,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
 
 enum Dispatch {
     Continue,
+    /// An event to stage for delivery. The pump holds at most one pending event
+    /// at the select boundary and delivers it through a selectable arm, so a full
+    /// events channel applies bounded backpressure instead of parking the driver
+    /// inside an inline `events.send(..).await` (which would wedge the session
+    /// against a full commands channel — see the refused-call-flood regression).
+    /// Boxed so the enum stays small (a `SessionEvent` can carry a catalog credit).
+    Event(Box<SessionEvent>),
     Close(CloseReason),
 }
 
@@ -2738,5 +2772,274 @@ mod tests {
         ] {
             parse_header(&header).unwrap();
         }
+    }
+
+    /// A peer that floods calls to an unconfigured module fills the driver's
+    /// events channel; the composition layer's refusals fill the commands
+    /// channel. With both 256-deep channels full, the driver used to park inside
+    /// an inline `events.send(..).await` while the composition layer parked at
+    /// `handle.send(..)` — a permanent wedge. The staged-event pump must keep
+    /// draining commands and delivering every call.
+    #[tokio::test]
+    async fn refused_call_flood_does_not_deadlock_the_session() {
+        let mut alice = params("alice", INC_A);
+        let mut bob = params("bob", INC_B);
+        // Long keepalive cadences on both sides: a long peer staleness window so
+        // this test cannot pass by closing stale instead of proving the driver
+        // stays responsive under backpressure, and a long local cadence so the
+        // driver's own keepalive writes cannot block on the unread peer.
+        alice.keepalive_interval_ms = 30_000;
+        bob.keepalive_interval_ms = 30_000;
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+        let (driver, handle, events) = SessionDriver::new(sa, na, ra, alice);
+        let driver_task = tokio::spawn(driver.run());
+
+        // Enough calls to fill both the 256-deep events channel and the 256-deep
+        // commands channel, plus margin so the wedge is reached.
+        let count = (CHANNEL_DEPTH * 2 + 64) as u64;
+
+        // Bob floods alice with calls to an unconfigured module. Each surfaces as
+        // a SessionEvent::Frame. We do not drain events, so the events channel
+        // fills and the driver must stage rather than block on delivery.
+        for seq in 1..=count {
+            let h = call_header(INC_B, seq, "unconfigured", None, None, None, 300_000);
+            nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+                .await
+                .unwrap();
+        }
+
+        // The composition layer answers each refused call by enqueueing a command
+        // and drains the delivered calls, alternating: drain one call, send one
+        // refusal. It is the ONLY task draining events, so when the commands
+        // channel fills (old code: the driver is parked at events.send and never
+        // drains commands) it blocks at handle.send and stops draining events —
+        // the other half of the wedge. The command type is incidental: any command
+        // fills the commands channel, so set_watermark exercises the same deadlock
+        // without needing the peer to read outbound frames.
+        let composition = tokio::spawn(async move {
+            let mut events = events;
+            let mut received = Vec::new();
+            let mut sent = 0;
+            while sent < count {
+                handle
+                    .set_watermark(EffectRef {
+                        incarnation: INC_B.to_string(),
+                        seq: sent + 1,
+                    })
+                    .await
+                    .unwrap();
+                sent += 1;
+                match events.recv().await {
+                    Some(SessionEvent::Frame(frame)) => {
+                        let FedHeader::Call { effect, .. } = frame.header else {
+                            panic!("expected call, got {frame:?}");
+                        };
+                        received.push(effect.seq);
+                    }
+                    Some(SessionEvent::Closed(_)) | None => break,
+                    other => panic!("expected call frame, got {other:?}"),
+                }
+            }
+            (received, sent, events)
+        });
+
+        // A wedged session never lets the composition task finish: it blocks at
+        // handle.send (commands full) and stops draining events, so neither side
+        // can move.
+        let (received, sent, mut events) = tokio::time::timeout(
+            Duration::from_secs(5),
+            composition,
+        )
+        .await
+        .expect("refused-call flood deadlocked the session: the composition task never finished")
+        .expect("composition task panicked");
+        assert_eq!(
+            sent, count,
+            "every refusal command must be accepted by the driver"
+        );
+        assert_eq!(received, (1..=count).collect::<Vec<_>>());
+
+        // The session must still be responsive: a fresh call is delivered.
+        let fresh_seq = count + 1;
+        let h = call_header(INC_B, fresh_seq, "unconfigured", None, None, None, 300_000);
+        nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+            .await
+            .unwrap();
+        let evt = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("session was not responsive after the refused-call flood")
+            .expect("session closed before the fresh call");
+        match evt {
+            SessionEvent::Frame(frame) => {
+                let FedHeader::Call { effect, .. } = frame.header else {
+                    panic!("expected call, got {frame:?}");
+                };
+                assert_eq!(effect.seq, fresh_seq);
+            }
+            other => panic!("expected call frame, got {other:?}"),
+        }
+
+        driver_task.abort();
+    }
+
+    /// The property that makes a backpressured session survivable: even while an
+    /// event is pending (the events channel is full), the staleness deadline
+    /// still fires and closes the session.
+    #[tokio::test(start_paused = true)]
+    async fn staleness_fires_while_an_event_is_pending() {
+        let mut alice = params("alice", INC_A);
+        let mut bob = params("bob", INC_B);
+        // Alice's own keepalive cadence is long so no keepalive write races the
+        // staleness deadline (which would close the session via the write-side
+        // check instead of the outer pump arm this test targets). Bob's short
+        // cadence gives a 3s peer-staleness window.
+        alice.keepalive_interval_ms = 30_000;
+        bob.keepalive_interval_ms = 1_000;
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+        let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, alice);
+        let driver_task = tokio::spawn(driver.run());
+
+        // Fill the events channel so the driver stages an event and stops reading
+        // inbound. The staleness deadline must still fire.
+        let count = (CHANNEL_DEPTH + 1) as u64;
+        for seq in 1..=count {
+            let h = call_header(INC_B, seq, "unconfigured", None, None, None, 300_000);
+            nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+                .await
+                .unwrap();
+        }
+        // Let the driver deliver the first CHANNEL_DEPTH events and stage the next.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // No more inbound: the peer goes silent. Advance past the 3s staleness
+        // window (bob's 1s cadence × 3).
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+
+        // The events channel is full of the buffered calls; the Closed event is
+        // queued behind them. Drain until the stale close surfaces.
+        let mut saw_call = 0;
+        let event = loop {
+            let evt = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("staleness did not fire while an event was pending")
+                .expect("driver ended without reporting its close reason");
+            match evt {
+                SessionEvent::Frame(_) => saw_call += 1,
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(event, SessionEvent::Closed(CloseReason::Stale)),
+            "expected stale close while an event was pending, got {event:?}"
+        );
+        assert!(
+            saw_call > 0,
+            "expected the buffered calls to precede the stale close"
+        );
+        driver_task.await.unwrap();
+    }
+
+    /// The revocation path the wedge used to disable: fencing a session whose
+    /// events channel is full (an event is pending) must still close it.
+    #[tokio::test(start_paused = true)]
+    async fn fence_closes_a_backpressured_session() {
+        let alice = params("alice", INC_A);
+        let bob = params("bob", INC_B);
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+        let (driver, handle, mut events) = SessionDriver::new(sa, na, ra, alice);
+        let driver_task = tokio::spawn(driver.run());
+
+        // Fill the events channel so the driver stages an event and stops reading
+        // inbound. The admission fence must still close the session.
+        let count = (CHANNEL_DEPTH + 1) as u64;
+        for seq in 1..=count {
+            let h = call_header(INC_B, seq, "unconfigured", None, None, None, 300_000);
+            nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+                .await
+                .unwrap();
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        handle.fence();
+
+        // The events channel is full of the buffered calls; the Closed event is
+        // queued behind them. Drain until the fenced close surfaces.
+        let mut saw_call = 0;
+        let event = loop {
+            let evt = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("fence did not close the backpressured session")
+                .expect("driver ended without reporting its close reason");
+            match evt {
+                SessionEvent::Frame(_) => saw_call += 1,
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(
+                event,
+                SessionEvent::Closed(CloseReason::LocalBye { ref code })
+                    if code == "fed_admission_fenced"
+            ),
+            "fence must close a backpressured session, got {event:?}"
+        );
+        assert!(
+            saw_call > 0,
+            "expected the buffered calls to precede the fenced close"
+        );
+        driver_task.await.unwrap();
+    }
+
+    /// Under sustained inbound pressure the staged-event pump must preserve event
+    /// order and drop nothing.
+    #[tokio::test]
+    async fn events_are_ordered_and_nothing_is_dropped_under_inbound_pressure() {
+        let mut alice = params("alice", INC_A);
+        let mut bob = params("bob", INC_B);
+        // Long keepalive cadences on both sides: a long peer staleness window so
+        // draining the flood cannot race the 3s staleness deadline, and a long
+        // local cadence so the driver's own keepalive writes cannot block on the
+        // unread peer.
+        alice.keepalive_interval_ms = 30_000;
+        bob.keepalive_interval_ms = 30_000;
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+        let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, alice);
+        let driver_task = tokio::spawn(driver.run());
+
+        let count = (CHANNEL_DEPTH * 3 + 17) as u64;
+        for seq in 1..=count {
+            let h = call_header(INC_B, seq, "unconfigured", None, None, None, 300_000);
+            nb.send_all(&mut sb, &encode_frame(&h, b"{}"))
+                .await
+                .unwrap();
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..count {
+            let evt = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("a call was dropped or the session stalled under inbound pressure")
+                .expect("session closed before all calls were delivered");
+            match evt {
+                SessionEvent::Frame(frame) => {
+                    let FedHeader::Call { effect, .. } = frame.header else {
+                        panic!("expected call, got {frame:?}");
+                    };
+                    received.push(effect.seq);
+                }
+                other => panic!("expected call frame, got {other:?}"),
+            }
+        }
+        assert_eq!(received, (1..=count).collect::<Vec<_>>());
+        driver_task.abort();
     }
 }
