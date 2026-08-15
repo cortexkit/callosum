@@ -1287,6 +1287,63 @@ mod tests {
     use tokio::io::{AsyncWriteExt, ReadBuf};
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
+    /// Keep every raw record write in the primitive that races it with the
+    /// session fence and staleness deadline. An unbounded `.await` in a
+    /// `select!` arm's body suspends that select and disables its other arms,
+    /// including those deadlines.
+    #[test]
+    fn every_raw_session_write_is_bounded() {
+        let source = include_str!("session.rs");
+        let boundary = source
+            .rfind("\n#[cfg(test)]\nmod tests {")
+            .expect("last test module boundary");
+        let production = &source[..boundary];
+
+        let raw_write = "write_preframed_outer_record(";
+        let mut sites: Vec<String> = Vec::new();
+        for (offset, _) in production.match_indices(raw_write) {
+            let fn_offset = production[..offset]
+                .rfind("fn ")
+                .expect("every raw session write sits inside a named function");
+            let name: String = production[fn_offset + 3..]
+                .chars()
+                .take_while(|character| character.is_alphanumeric() || *character == '_')
+                .collect();
+            assert!(
+                !name.is_empty(),
+                "could not name the function containing a raw session write"
+            );
+
+            // A test-gated helper can precede the test module. Its raw write
+            // cannot execute in a production build, so omit it from this set.
+            let fn_line_start = production[..fn_offset]
+                .rfind('\n')
+                .map_or(0, |line| line + 1);
+            let test_gated = production[..fn_line_start]
+                .lines()
+                .rev()
+                .take_while(|line| {
+                    let line = line.trim();
+                    line.starts_with('#') || line.starts_with("///") || line.starts_with("//")
+                })
+                .any(|line| line.trim() == "#[cfg(test)]");
+            if !test_gated {
+                sites.push(name);
+            }
+        }
+        sites.sort();
+
+        let expected = vec!["write_outbound_record".to_string()];
+        assert_eq!(
+            sites, expected,
+            "the raw session write set changed: found {sites:?}. Route each new \
+             `write_preframed_outer_record(..)` through `write_outbound_record` so its fence \
+             and staleness deadline remain selectable. Extending this list only to make this \
+             test pass is the WRONG response by default. If a write genuinely cannot be bounded, \
+             explain why at its call site and deliberately extend this list."
+        );
+    }
+
     trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}
 
     impl<T> TestIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
