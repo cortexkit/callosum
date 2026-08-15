@@ -769,6 +769,12 @@ fn remove_pending(state: &mut ForwarderState, effect: &EffectRef, pending_id: u6
 
 /// One session's serving forwarder. The execution budget, unlike this
 /// forwarder, is shared across every session for the authenticated peer key.
+#[cfg(test)]
+pub(crate) struct TestInlineOutputWait {
+    pub(crate) entered: oneshot::Sender<()>,
+    pub(crate) release: oneshot::Receiver<()>,
+}
+
 pub struct Forwarder<D> {
     dispatch: Arc<D>,
     admission: Arc<dyn EffectAdmission>,
@@ -788,6 +794,10 @@ pub struct Forwarder<D> {
     /// Present for production sessions. Unit-only constructors intentionally
     /// omit the runtime authority and use the supplied static snapshot.
     authority: Option<Arc<PeerAdmission>>,
+    #[cfg(test)]
+    inline_output_wait: Arc<StdMutex<Option<TestInlineOutputWait>>>,
+    #[cfg(test)]
+    output_attempt_order: Arc<StdMutex<Vec<u64>>>,
 }
 
 struct ForwarderState {
@@ -928,7 +938,42 @@ impl<D: LocalDispatch> Forwarder<D> {
             out,
             shutdown: CancellationToken::new(),
             authority,
+            #[cfg(test)]
+            inline_output_wait: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            output_attempt_order: Arc::new(StdMutex::new(Vec::new())),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_output_attempt_order(mut self, attempts: Arc<StdMutex<Vec<u64>>>) -> Self {
+        self.output_attempt_order = attempts;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_inline_output_wait(&self, wait: TestInlineOutputWait) {
+        *self
+            .inline_output_wait
+            .lock()
+            .expect("inline output wait lock poisoned") = Some(wait);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_before_inline_output(&self) {
+        let wait = self
+            .inline_output_wait
+            .lock()
+            .expect("inline output wait lock poisoned")
+            .take();
+        if let Some(wait) = wait {
+            let _ = wait.entered.send(());
+            let _ = wait.release.await;
+        }
+    }
+
+    pub(crate) fn output_sender(&self) -> mpsc::Sender<OutboundCallFrame> {
+        self.out.clone()
     }
 
     fn final_start(
@@ -951,12 +996,29 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
+    #[cfg(test)]
+    pub async fn on_call(&self, peer: &Peer, call: InboundCall) {
+        if let Some(frame) = self.on_session_call(peer, call).await {
+            self.wait_before_inline_output().await;
+            self.output_attempt_order
+                .lock()
+                .expect("output attempt order lock poisoned")
+                .push(frame.effect.seq);
+            let _ = self.out.send(frame).await;
+        }
+    }
+
     /// Handle one inbound `call`. Admission is decided inline; an admitted call
-    /// spawns its dispatch task and returns.
+    /// spawns its dispatch task and returns. Immediate terminals are returned to
+    /// the session so it can place them on the bounded output queue itself.
     ///
     /// `peer` is the live profile entry for the session's authenticated key —
     /// looked up per call, never cached across profile reloads (§8.3).
-    pub async fn on_call(&self, peer: &Peer, mut call: InboundCall) {
+    pub(crate) async fn on_session_call(
+        &self,
+        peer: &Peer,
+        mut call: InboundCall,
+    ) -> Option<OutboundCallFrame> {
         // One authority lock acquisition produces the complete handoff used by
         // every early authorization consumer. The final-start fence below
         // deliberately reads the authority again after all await points.
@@ -969,14 +1031,15 @@ impl<D: LocalDispatch> Forwarder<D> {
         if matches!(call.mutating, Some(true)) && !self.effects_v1 {
             // fed-wire §8.8 scopes `mutating:true` to effects-v1 sessions; on
             // an older session this call shape violates the negotiated feature set.
-            self.refuse(
-                &effect,
-                &call,
-                "fed_bad_call",
-                "mutating calls require effects-v1",
-            )
-            .await;
-            return;
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    "fed_bad_call",
+                    "mutating calls require effects-v1",
+                )
+                .await,
+            );
         }
 
         let tool_surface = ToolSurface;
@@ -985,26 +1048,28 @@ impl<D: LocalDispatch> Forwarder<D> {
             CallSurface::Tool => (CallSurfaceKind::Tool, &tool_surface),
             CallSurface::Management => {
                 if !call.peer_mgmt_v1 {
-                    self.refuse(
-                        &effect,
-                        &call,
-                        "fed_bad_call",
-                        "management surface requires mgmt-v1",
-                    )
-                    .await;
-                    return;
+                    return Some(
+                        self.refuse(
+                            &effect,
+                            &call,
+                            "fed_bad_call",
+                            "management surface requires mgmt-v1",
+                        )
+                        .await,
+                    );
                 }
                 (CallSurfaceKind::Management, &management_surface)
             }
             CallSurface::Unknown(raw) => {
-                self.refuse(
-                    &effect,
-                    &call,
-                    "fed_bad_call",
-                    &format!("unknown call surface '{raw}'"),
-                )
-                .await;
-                return;
+                return Some(
+                    self.refuse(
+                        &effect,
+                        &call,
+                        "fed_bad_call",
+                        &format!("unknown call surface '{raw}'"),
+                    )
+                    .await,
+                );
             }
         };
 
@@ -1013,22 +1078,22 @@ impl<D: LocalDispatch> Forwarder<D> {
         let canonical = match surface.canonicalize(&call.body) {
             Ok(canonical) => canonical,
             Err(message) => {
-                self.refuse(&effect, &call, "fed_bad_call", &message).await;
-                return;
+                return Some(self.refuse(&effect, &call, "fed_bad_call", &message).await);
             }
         };
         if !peer.configured_module(
             &call.module,
             call.authority_snapshot.org_grant_exposure.as_deref(),
         ) {
-            self.refuse(
-                &effect,
-                &call,
-                "fed_unknown_module",
-                &format!("module '{}' is not exposed to this peer", call.module),
-            )
-            .await;
-            return;
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    "fed_unknown_module",
+                    &format!("module '{}' is not exposed to this peer", call.module),
+                )
+                .await,
+            );
         }
         if !surface.exposed(
             peer,
@@ -1037,19 +1102,20 @@ impl<D: LocalDispatch> Forwarder<D> {
             call.authority_snapshot.effective_verified,
             call.authority_snapshot.org_grant_exposure.as_deref(),
         ) {
-            self.refuse(
-                &effect,
-                &call,
-                "fed_not_exposed",
-                &format!(
-                    "{} '{}' on module '{}' is not exposed to this peer",
-                    surface_kind.exposure_axis(),
-                    canonical.name,
-                    call.module
-                ),
-            )
-            .await;
-            return;
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    "fed_not_exposed",
+                    &format!(
+                        "{} '{}' on module '{}' is not exposed to this peer",
+                        surface_kind.exposure_axis(),
+                        canonical.name,
+                        call.module
+                    ),
+                )
+                .await,
+            );
         }
 
         let call_meta = CallMeta::from(&call);
@@ -1059,9 +1125,10 @@ impl<D: LocalDispatch> Forwarder<D> {
         let (cancel, mut execution_permit, admitted_at, pure_reservation) = if ledgered {
             let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             if elapsed_ms >= call.deadline_ms {
-                self.refuse(&effect, &call, "fed_deadline", "deadline exceeded")
-                    .await;
-                return;
+                return Some(
+                    self.refuse(&effect, &call, "fed_deadline", "deadline exceeded")
+                        .await,
+                );
             }
 
             let cancel = CancellationToken::new();
@@ -1093,14 +1160,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
             };
             let Some(pending_id) = pending_id else {
-                self.refuse(
-                    &effect,
-                    &call,
-                    "fed_duplicate_effect",
-                    "effect id already used",
-                )
-                .await;
-                return;
+                return Some(
+                    self.refuse(
+                        &effect,
+                        &call,
+                        "fed_duplicate_effect",
+                        "effect id already used",
+                    )
+                    .await,
+                );
             };
             let precommit = PrecommitState::new();
             let mut owner_guard = PendingOwnerGuard {
@@ -1122,14 +1190,15 @@ impl<D: LocalDispatch> Forwarder<D> {
             ) {
                 Ok(guard) => guard,
                 Err(()) => {
-                    self.refuse(
-                        &effect,
-                        &call,
-                        "fed_admission_fenced",
-                        "authority changed before ledger admission",
-                    )
-                    .await;
-                    return;
+                    return Some(
+                        self.refuse(
+                            &effect,
+                            &call,
+                            "fed_admission_fenced",
+                            "authority changed before ledger admission",
+                        )
+                        .await,
+                    );
                 }
             };
             final_start_guard = ledger_final_start_guard;
@@ -1215,13 +1284,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                         effect.incarnation,
                         effect.seq
                     );
-                    self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
-                        .await;
-                    return;
+                    return Some(
+                        self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
+                            .await,
+                    );
                 }
                 PrecommitTransition::Released(code, message) => {
-                    self.refuse(&effect, &call, code, message).await;
-                    return;
+                    return Some(self.refuse(&effect, &call, code, message).await);
                 }
             };
             match typed.decision {
@@ -1232,16 +1301,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                             effect.incarnation,
                             effect.seq
                         );
-                        self.refuse(&effect, &call, code, INTERNAL_WIRE_MESSAGE)
-                            .await;
-                    } else {
-                        self.refuse(&effect, &call, code, &message).await;
+                        return Some(
+                            self.refuse(&effect, &call, code, INTERNAL_WIRE_MESSAGE)
+                                .await,
+                        );
                     }
-                    return;
+                    return Some(self.refuse(&effect, &call, code, &message).await);
                 }
                 AdmissionDecision::ReplayRecorded { kind, body } => {
-                    self.replay_recorded(&effect, &call, kind, body).await;
-                    return;
+                    return Some(self.replay_recorded(&effect, &call, kind, body).await);
                 }
                 AdmissionDecision::Admit => {}
             }
@@ -1262,8 +1330,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 None
             };
             if let Some((code, message)) = release {
-                self.refuse(&effect, &call, code, message).await;
-                return;
+                return Some(self.refuse(&effect, &call, code, message).await);
             }
 
             let (permit, occupied) = {
@@ -1304,9 +1371,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                         effect.seq
                     );
                 }
-                self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
-                    .await;
-                return;
+                return Some(
+                    self.refuse(&effect, &call, "fed_internal", INTERNAL_WIRE_MESSAGE)
+                        .await,
+                );
             };
             owner_guard.transferred();
             (
@@ -1370,16 +1438,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                             effect.incarnation,
                             effect.seq
                         );
-                        self.refuse(&effect, &call, code, INTERNAL_WIRE_MESSAGE)
-                            .await;
-                    } else {
-                        self.refuse(&effect, &call, code, &message).await;
+                        return Some(
+                            self.refuse(&effect, &call, code, INTERNAL_WIRE_MESSAGE)
+                                .await,
+                        );
                     }
-                    return;
+                    return Some(self.refuse(&effect, &call, code, &message).await);
                 }
                 Err(AdmissionDecision::ReplayRecorded { kind, body }) => {
-                    self.replay_recorded(&effect, &call, kind, body).await;
-                    return;
+                    return Some(self.replay_recorded(&effect, &call, kind, body).await);
                 }
                 Err(AdmissionDecision::Admit) => unreachable!(),
             };
@@ -1404,8 +1471,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         .expect("admitted pure call must own a reservation"),
                 );
                 drop(execution_permit.take());
-                self.refuse(&effect, &call, code, message).await;
-                return;
+                return Some(self.refuse(&effect, &call, code, message).await);
             }
             final_start_guard = match self.final_start(
                 peer,
@@ -1422,14 +1488,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                             .expect("admitted pure call must own a reservation"),
                     );
                     drop(execution_permit.take());
-                    self.refuse(
-                        &effect,
-                        &call,
-                        "fed_admission_fenced",
-                        "authority changed before dispatch",
-                    )
-                    .await;
-                    return;
+                    return Some(
+                        self.refuse(
+                            &effect,
+                            &call,
+                            "fed_admission_fenced",
+                            "authority changed before dispatch",
+                        )
+                        .await,
+                    );
                 }
             };
         }
@@ -1439,6 +1506,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         let pure_dedup = Arc::clone(&self.pure_dedup);
         let state = Arc::clone(&self.state);
         let out = self.out.clone();
+        #[cfg(test)]
+        let output_attempt_order = Arc::clone(&self.output_attempt_order);
         let shutdown = self.shutdown.clone();
         let store = Arc::clone(&self.store);
         let peer_fingerprint = self.peer_fingerprint.clone();
@@ -1571,9 +1640,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                 {
                     log::error!("audit append task failed: {error}");
                 }
+                #[cfg(test)]
+                output_attempt_order
+                    .lock()
+                    .expect("output attempt order lock poisoned")
+                    .push(effect.seq);
                 let _ = out.send(frame.with_wire_handoff(final_start_guard)).await;
             });
-            return;
+            return None;
         }
 
         let execution_permit = execution_permit
@@ -1829,6 +1903,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
             }
         });
+        None
     }
 
     /// Best-effort cancel (§8.6): flip the in-flight token; unknown/settled
@@ -1891,14 +1966,20 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     /// Refusal before the effect was admitted to in-flight (duplicate/busy or
     /// a ledger/ring refusal): audit + typed error frame, nothing else.
-    async fn refuse(&self, effect: &EffectRef, call: &InboundCall, code: &str, message: &str) {
+    async fn refuse(
+        &self,
+        effect: &EffectRef,
+        call: &InboundCall,
+        code: &str,
+        message: &str,
+    ) -> OutboundCallFrame {
         self.audit(effect, &call.module, "", code, Some(code), None);
-        let (frame, _) = cap_compliant_terminal(
+        cap_compliant_terminal(
             OutboundCallFrame::error(effect, code, message),
             "fed_internal",
             self.peer_max_body_bytes,
-        );
-        let _ = self.out.send(frame).await;
+        )
+        .0
     }
 
     async fn replay_recorded(
@@ -1907,19 +1988,16 @@ impl<D: LocalDispatch> Forwarder<D> {
         call: &InboundCall,
         kind: &'static str,
         body: Vec<u8>,
-    ) {
+    ) -> OutboundCallFrame {
         self.audit(effect, &call.module, "", "replayed", Some(kind), None);
         let body_omitted = body.len() as u64 > self.peer_max_body_bytes;
-        let _ = self
-            .out
-            .send(OutboundCallFrame {
-                effect: effect.clone(),
-                kind,
-                body: if body_omitted { Vec::new() } else { body },
-                body_omitted,
-                wire_handoff: None,
-            })
-            .await;
+        OutboundCallFrame {
+            effect: effect.clone(),
+            kind,
+            body: if body_omitted { Vec::new() } else { body },
+            body_omitted,
+            wire_handoff: None,
+        }
     }
 
     fn audit(
@@ -2270,6 +2348,76 @@ mod tests {
     };
 
     const INC: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+
+    fn inline_forwarder_send_sites(source: &str) -> Vec<String> {
+        let boundary = source
+            .rfind("\n#[cfg(test)]\nmod tests {")
+            .expect("last test module boundary");
+        let production = &source[..boundary];
+        let mut compact = Vec::with_capacity(production.len());
+        let mut source_offsets = Vec::with_capacity(production.len());
+        for (offset, byte) in production.bytes().enumerate() {
+            if !byte.is_ascii_whitespace() {
+                compact.push(byte);
+                source_offsets.push(offset);
+            }
+        }
+
+        let raw_send = b"self.out.send(";
+        let mut sites = Vec::new();
+        for compact_offset in compact
+            .windows(raw_send.len())
+            .enumerate()
+            .filter_map(|(offset, window)| (window == raw_send).then_some(offset))
+        {
+            let offset = source_offsets[compact_offset];
+            let fn_offset = production[..offset]
+                .rfind("fn ")
+                .expect("every inline forwarder send sits inside a named function");
+            let name: String = production[fn_offset + 3..]
+                .chars()
+                .take_while(|character| character.is_alphanumeric() || *character == '_')
+                .collect();
+            assert!(
+                !name.is_empty(),
+                "could not name the function containing an inline forwarder send"
+            );
+
+            let fn_line_start = production[..fn_offset]
+                .rfind('\n')
+                .map_or(0, |line| line + 1);
+            let test_gated = production[..fn_line_start]
+                .lines()
+                .rev()
+                .take_while(|line| {
+                    let line = line.trim();
+                    line.starts_with('#') || line.starts_with("///") || line.starts_with("//")
+                })
+                .any(|line| line.trim() == "#[cfg(test)]");
+            if !test_gated {
+                sites.push(name);
+            }
+        }
+        sites.sort();
+        sites
+    }
+
+    /// Inline sends can wait on the session task that owns their receiver. This
+    /// test verifies that production code has no direct inline output sends;
+    /// immediate outputs must instead be returned to the owning session task.
+    #[test]
+    fn every_inline_forwarder_output_send_is_bounded() {
+        let sites = inline_forwarder_send_sites(include_str!("forwarder.rs"));
+        let expected: Vec<String> = Vec::new();
+        assert_eq!(
+            sites, expected,
+            "the inline forwarder output send set changed: found {sites:?}. Route each new \
+             `self.out.send(..).await` through the bounded path so the owning session task can \
+             keep draining forwarder outputs. Extending this list only to make this test pass is \
+             the WRONG response by default. If a send genuinely cannot use the bounded path, \
+             explain why at its call site and deliberately extend this list."
+        );
+    }
 
     fn effect(seq: u64) -> EffectRef {
         EffectRef {

@@ -88,6 +88,9 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use crate::store::ExposureProvenance;
 use crate::store::{RosterCasCommit, RosterRetryCommit};
 
+#[cfg(test)]
+use crate::forwarder::TestInlineOutputWait;
+
 use crate::{
     admission::{
         verify_org_transport_binding, OrgAuthoritySnapshot, OrgBindingRefusal,
@@ -10200,6 +10203,10 @@ impl ConnectionManager {
             #[cfg(test)]
             forwarder_output_wait: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            inline_forwarder_output_wait: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            forwarder_output_attempt_order: Arc::new(StdMutex::new(Vec::new())),
+            #[cfg(test)]
             terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             session_close_task_id: Arc::new(StdMutex::new(None)),
@@ -11137,6 +11144,10 @@ struct PeerSession {
     #[cfg(test)]
     forwarder_output_wait: Arc<StdMutex<Option<TestStageWait>>>,
     #[cfg(test)]
+    inline_forwarder_output_wait: Arc<StdMutex<Option<TestInlineOutputWait>>>,
+    #[cfg(test)]
+    forwarder_output_attempt_order: Arc<StdMutex<Vec<u64>>>,
+    #[cfg(test)]
     terminal_delivery_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
     #[cfg(test)]
     session_close_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
@@ -11342,7 +11353,7 @@ impl PeerSession {
             Arc::clone(&reachability),
         ));
         let admission = self.serving_admission(Arc::clone(&reachability));
-        let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
+        let forwarder = Forwarder::with_execution_budget_and_authority(
             dispatch,
             admission,
             Arc::clone(&self.shared.store),
@@ -11353,7 +11364,20 @@ impl PeerSession {
             self.negotiated.peer_max_body_bytes,
             Some(Arc::clone(&self.link.admission)),
             fwd_out_tx,
-        ));
+        );
+        #[cfg(test)]
+        let forwarder =
+            forwarder.with_output_attempt_order(Arc::clone(&self.forwarder_output_attempt_order));
+        let forwarder = Arc::new(forwarder);
+        #[cfg(test)]
+        if let Some(wait) = self
+            .inline_forwarder_output_wait
+            .lock()
+            .expect("inline forwarder output wait lock poisoned")
+            .take()
+        {
+            forwarder.install_inline_output_wait(wait);
+        }
 
         let mut state = PeerSessionState::Active;
         let mut buffered_events = StartupEventQueue::with_policy(
@@ -11404,7 +11428,13 @@ impl PeerSession {
             {
                 Ok(Some(event)) => {
                     if let Some(reason) = self
-                        .handle_session_event(Some(event), &forwarder, &retention, &mut state)
+                        .handle_session_event(
+                            Some(event),
+                            &forwarder,
+                            &retention,
+                            &mut fwd_out_rx,
+                            &mut state,
+                        )
                         .await
                     {
                         close_reason = reason;
@@ -11421,7 +11451,13 @@ impl PeerSession {
             tokio::select! {
                 event = events.recv() => {
                     if let Some(reason) = self
-                        .handle_session_event(event, &forwarder, &retention, &mut state)
+                        .handle_session_event(
+                            event,
+                            &forwarder,
+                            &retention,
+                            &mut fwd_out_rx,
+                            &mut state,
+                        )
                         .await
                     {
                         close_reason = reason;
@@ -11523,6 +11559,28 @@ impl PeerSession {
                 .expect("session close task-id lock poisoned") = Some(tokio::task::id());
         }
         close_reason
+    }
+
+    async fn enqueue_inline_forwarder_output(
+        &self,
+        forwarder: &Forwarder<PeerDispatch>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
+        output: OutboundCallFrame,
+    ) {
+        let reservation = forwarder.output_sender().reserve_owned();
+        tokio::pin!(reservation);
+        loop {
+            tokio::select! {
+                biased;
+                permit = &mut reservation => {
+                    permit
+                        .expect("forwarder output receiver is owned by the active session")
+                        .send(output);
+                    return;
+                }
+                Some(queued) = outputs.recv() => self.send_forwarder_output(queued).await,
+            }
+        }
     }
 
     async fn send_forwarder_output(&self, out: OutboundCallFrame) {
@@ -11824,19 +11882,20 @@ impl PeerSession {
         event: Option<SessionEvent>,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
         state: &mut PeerSessionState,
     ) -> Option<CloseReason> {
         Self::clear_pending_on_session_end(&event, &self.link.pending_status).await;
         match event {
             Some(SessionEvent::Frame(_)) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::Frame(frame)) => {
-                *state = self.on_frame(frame, forwarder, retention).await;
+                *state = self.on_frame(frame, forwarder, retention, outputs).await;
                 None
             }
             Some(SessionEvent::CatalogFrame { .. }) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::CatalogFrame { frame, credit }) => {
                 *state = self
-                    .on_frame_with_catalog_credit(frame, credit, forwarder, retention)
+                    .on_frame_with_catalog_credit(frame, credit, forwarder, retention, outputs)
                     .await;
                 None
             }
@@ -12057,8 +12116,10 @@ impl PeerSession {
         frame: FedFrame,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
     ) -> PeerSessionState {
-        self.on_frame_inner(frame, None, forwarder, retention).await
+        self.on_frame_inner(None, frame, forwarder, retention, outputs)
+            .await
     }
 
     async fn on_frame_with_catalog_credit(
@@ -12067,17 +12128,19 @@ impl PeerSession {
         credit: CatalogCredit,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
     ) -> PeerSessionState {
-        self.on_frame_inner(frame, Some(credit), forwarder, retention)
+        self.on_frame_inner(Some(credit), frame, forwarder, retention, outputs)
             .await
     }
 
     async fn on_frame_inner(
         &self,
-        frame: FedFrame,
         catalog_credit: Option<CatalogCredit>,
+        frame: FedFrame,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         retention: &Arc<LedgerRetention>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
     ) -> PeerSessionState {
         match frame.header {
             FedHeader::Call {
@@ -12088,6 +12151,8 @@ impl PeerSession {
                 confirmed_watermark,
                 deadline_ms,
             } => {
+                debug_assert!(catalog_credit.is_none());
+                drop(catalog_credit);
                 if self.negotiated.peer_supports_effects() && mutating.is_none() {
                     log::warn!(
                         "peer {} omitted mutating on an effects-v1 call",
@@ -12135,8 +12200,8 @@ impl PeerSession {
                     }
                 }
                 let authority_snapshot = permit.snapshot.clone();
-                forwarder
-                    .on_call(
+                let inline_output = forwarder
+                    .on_session_call(
                         self.peer(),
                         InboundCall {
                             effect,
@@ -12158,6 +12223,21 @@ impl PeerSession {
                     if let Some(watermark) = fallback_watermark.as_ref() {
                         retention.note_watermark_if_unconfirmed(watermark);
                     }
+                }
+                // The bounded enqueue may drain older terminals while it waits for
+                // FIFO capacity. Release call admission resources before that drain.
+                drop(_dispatch_guard);
+                drop(permit);
+                if let Some(output) = inline_output {
+                    #[cfg(test)]
+                    forwarder.wait_before_inline_output().await;
+                    #[cfg(test)]
+                    self.forwarder_output_attempt_order
+                        .lock()
+                        .expect("output attempt order lock poisoned")
+                        .push(output.effect.seq);
+                    self.enqueue_inline_forwarder_output(forwarder, outputs, output)
+                        .await;
                 }
             }
             FedHeader::CallCancel { effect } => {
@@ -15916,6 +15996,8 @@ mod tests {
                 snapshot_build_attempts: Arc::new(AtomicU64::new(0)),
                 session_loop_task_id: Arc::new(StdMutex::new(None)),
                 forwarder_output_wait: Arc::new(StdMutex::new(None)),
+                inline_forwarder_output_wait: Arc::new(StdMutex::new(None)),
+                forwarder_output_attempt_order: Arc::new(StdMutex::new(Vec::new())),
                 terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
                 session_close_task_id: Arc::new(StdMutex::new(None)),
             };
@@ -16617,7 +16699,7 @@ mod tests {
             )
             .unwrap();
         let commits_before = harness.store.durable_transaction_commit_count();
-        let (session, forwarder, retention, _incoming) = serving_path(&mut harness);
+        let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         let (entered_tx, entered_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
         harness.store.fault_hooks().arm_callback(
@@ -16632,7 +16714,12 @@ mod tests {
         let retention_for_call = Arc::clone(&retention);
         let call_task = tokio::spawn(async move {
             session
-                .on_frame(frame, &forwarder_for_call, &retention_for_call)
+                .on_frame(
+                    frame,
+                    &forwarder_for_call,
+                    &retention_for_call,
+                    &mut incoming,
+                )
                 .await;
         });
         entered_rx.await.unwrap();
@@ -16671,7 +16758,7 @@ mod tests {
             seq: 3,
         };
         let commits_before = harness.store.durable_transaction_commit_count();
-        let (session, forwarder, retention, _incoming) = serving_path(&mut harness);
+        let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         let mut state = PeerSessionState::Active;
 
         assert!(session
@@ -16679,6 +16766,7 @@ mod tests {
                 Some(SessionEvent::Watermark(watermark)),
                 &forwarder,
                 &retention,
+                &mut incoming,
                 &mut state,
             )
             .await
@@ -16709,7 +16797,7 @@ mod tests {
             seq: 8,
         };
         let commits_before = harness.store.durable_transaction_commit_count();
-        let (session, forwarder, retention, _incoming) = serving_path(&mut harness);
+        let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
 
         session
             .on_frame(
@@ -16724,6 +16812,7 @@ mod tests {
                 ),
                 &forwarder,
                 &retention,
+                &mut incoming,
             )
             .await;
         assert_eq!(
@@ -16776,6 +16865,7 @@ mod tests {
                 ),
                 &forwarder,
                 &retention,
+                &mut incoming,
             )
             .await;
         assert_eq!(incoming.recv().await.unwrap().kind, "error");
@@ -17909,6 +17999,119 @@ mod tests {
         timeout(Duration::from_secs(1), session_task)
             .await
             .expect("startup replay session did not close")
+            .unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_call_drains_full_terminal_queue_before_inline_refusal() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let dispatch_gate = dispatch.gate_dispatches();
+        let output_attempt_order = Arc::clone(&session.forwarder_output_attempt_order);
+        let (inline_entered_tx, inline_entered_rx) = oneshot::channel();
+        let (inline_release_tx, inline_release_rx) = oneshot::channel();
+        *session
+            .inline_forwarder_output_wait
+            .lock()
+            .expect("inline forwarder output wait lock poisoned") = Some(TestInlineOutputWait {
+            entered: inline_entered_tx,
+            release: inline_release_rx,
+        });
+        let session_task = tokio::spawn(session.run(events));
+        let completion_count = FORWARDER_OUTPUT_CHANNEL_CAPACITY as u64;
+
+        for seq in 1..=completion_count {
+            harness.send_call_body(seq, call_body("mutate")).await;
+        }
+        wait_for_dispatched_calls(
+            &dispatch,
+            completion_count as usize,
+            "completion pressure calls did not all enter dispatch",
+        )
+        .await;
+
+        let refusal_seq = completion_count + 1;
+        harness
+            .send_call_to_module(refusal_seq, "unconfigured", call_body("mutate"))
+            .await;
+        timeout(Duration::from_secs(1), inline_entered_rx)
+            .await
+            .expect("active zero-dispatch call did not reach its inline refusal")
+            .unwrap();
+
+        dispatch_gate.add_permits(completion_count as usize);
+        timeout(Duration::from_secs(2), async {
+            while output_attempt_order
+                .lock()
+                .expect("output attempt order lock poisoned")
+                .len()
+                < completion_count as usize
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completion terminals did not fill the forwarder output queue");
+        inline_release_tx.send(()).unwrap();
+
+        let observed = timeout(Duration::from_secs(2), async {
+            let mut effects = Vec::new();
+            while effects.len() < refusal_seq as usize {
+                let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
+                match frame.header {
+                    FedHeader::CallFrame { effect, .. } => effects.push(effect.seq),
+                    FedHeader::Keepalive { .. } => {}
+                    other => panic!("expected a completion or refusal terminal, got {other:?}"),
+                }
+            }
+            effects
+        })
+        .await
+        .expect("active event handling stopped draining the full terminal queue");
+        let expected_order = output_attempt_order
+            .lock()
+            .expect("output attempt order lock poisoned")
+            .clone();
+        assert_eq!(
+            observed, expected_order,
+            "the bounded drain changed the terminal producer's FIFO order"
+        );
+        assert_eq!(
+            observed.last(),
+            Some(&refusal_seq),
+            "the inline refusal overtook an earlier completion terminal"
+        );
+        let mut completions = observed[..completion_count as usize].to_vec();
+        completions.sort_unstable();
+        assert_eq!(
+            completions,
+            (1..=completion_count).collect::<Vec<_>>(),
+            "completion pressure reordered, duplicated, or dropped a terminal"
+        );
+
+        let responsive_seq = refusal_seq + 1;
+        harness
+            .send_call_to_module(responsive_seq, "unconfigured", call_body("mutate"))
+            .await;
+        let responsive = timeout(Duration::from_secs(1), async {
+            loop {
+                let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
+                match frame.header {
+                    FedHeader::CallFrame { effect, .. } => break effect.seq,
+                    FedHeader::Keepalive { .. } => {}
+                    other => panic!("expected responsive refusal, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("session did not remain responsive after terminal pressure");
+        assert_eq!(responsive, responsive_seq);
+
+        harness.send_peer_bye("test_done").await;
+        timeout(Duration::from_secs(1), session_task)
+            .await
+            .expect("active pressure session did not close")
             .unwrap();
         harness.cleanup();
     }
@@ -26763,7 +26966,9 @@ mod tests {
             "quota must be full from prospective reservations rather than stored bodies"
         );
 
-        session.on_frame(inbound, &forwarder, &retention).await;
+        session
+            .on_frame(inbound, &forwarder, &retention, &mut terminals)
+            .await;
         let refusal = timeout(Duration::from_secs(1), terminals.recv())
             .await
             .expect("serving refusal timed out")
