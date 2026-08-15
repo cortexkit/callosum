@@ -27,7 +27,7 @@ use fed_core::{
         ServerMessage, SignedPayload, TombstoneAck,
     },
 };
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,6 +48,9 @@ use crate::{
 };
 
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+// Established writes get substantially more time than the connect handshake: even the
+// largest candidate advertisement is small, while 30 seconds tolerates a very slow uplink.
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const RDV_SUBPROTOCOL: &str = "rdv-v1";
@@ -616,6 +619,7 @@ enum ControlError {
     RosterResyncNotDurable,
     SequenceViolation,
     ResyncRequired,
+    ControlWriteTimeout,
 }
 
 impl fmt::Display for ControlError {
@@ -647,6 +651,9 @@ impl fmt::Display for ControlError {
                 write!(f, "rendezvous server sequence requires a fresh barrier")
             }
             Self::ResyncRequired => write!(f, "rendezvous requested a fresh registry snapshot"),
+            Self::ControlWriteTimeout => {
+                write!(f, "rendezvous control websocket write timed out")
+            }
         }
     }
 }
@@ -864,129 +871,169 @@ async fn run_control_session(
     .await
     .map_err(|_| ControlError::Protocol("hello challenge timeout".to_string()))??;
 
-    let mut state = SessionState::new();
-    let context = HelloPopContext::new(
-        &shared.keypair,
-        claims.account_id.clone(),
-        claims.token_id.clone(),
-        claims.token_version.clone(),
-        &challenge,
-    );
-    let proof = prove_hello_context(&shared.keypair, &context).map_err(ControlError::Message)?;
-    let hello = ClientMessage::Hello(Hello {
-        seq: state.next_seq()?,
-        challenge_id: challenge.challenge_id,
-        ed25519_sig_hex: proof.ed25519_sig_hex,
-        x25519_proof_hex: proof.x25519_proof_hex,
-    });
-    send_client_message(&mut ws, &hello).await?;
-    let advertised = send_candidate_update(&mut ws, &shared, &mut state).await?;
-    // The generation backstop was installed before handshaking. Do not accept
-    // freshness messages or report Connected until its durable half commits.
-    commit_reconnect_resync(&runtime, reconnect_generation).await?;
-    shared.health.set_rendezvous(RendezvousHealth::Connected);
-    // The count is what this node SENT, returned by send_candidate_update.
-    // `state.local_candidates` is NOT that: it is the service's mirror of us,
-    // assigned only from the registry row matching our own key, which arrives
-    // later in the message loop. Reading it here printed 0 unconditionally on
-    // every connect regardless of what was advertised — a mislabelled read that
-    // agreed with a real defect while being unable to observe it.
-    log::info!(
-        "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
-        claims.account_id,
-        advertised
-    );
+    run_authenticated_control_session(
+        &mut ws,
+        &shared,
+        &runtime,
+        config,
+        &credential,
+        &claims,
+        challenge,
+        reconnect_generation,
+        relay_requests,
+    )
+    .await
+}
 
-    let mut pending_relay = PendingRelayGrants::new();
-    let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
-    let mut ack_outbox_poll = tokio::time::interval(ACK_OUTBOX_POLL_INTERVAL);
-    // tokio::interval fires once immediately; drop those ticks so candidate
-    // refresh and ACK polling wait for reconnect setup and the first verified snapshot.
-    candidate_refresh.tick().await;
-    ack_outbox_poll.tick().await;
-    loop {
-        tokio::select! {
-            _ = candidate_refresh.tick() => {
-                pending_relay.prune_expired();
-                // Deliberately not logged per refresh: this fires on an interval
-                // for the life of the session, and the connect-time line already
-                // reports the count. A change here would show up as a differing
-                // count at the next reconnect.
-                let _advertised = send_candidate_update(&mut ws, &shared, &mut state).await?;
-            }
-            _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() || state.server_cursor.legacy => {
-                pending_relay.prune_expired();
-                drain_ack_outbox(&mut ws, &shared, &mut state).await?;
-            }
-            _ = sleep_until(state.earliest_requested_deadline().unwrap_or_else(Instant::now)),
-                if state.earliest_requested_deadline().is_some() => {
-                state.expire_requested_into_retries(local_pubkey);
-            }
-            _ = sleep_until(state.retry_not_before.unwrap_or_else(Instant::now)),
-                if state.retry_not_before.is_some() && !state.connect_retries.is_empty() => {
-                send_next_connect_retry(&mut ws, local_pubkey, &mut state).await?;
-            }
-            message = ws.next() => {
-                let Some(message) = message else { break; };
-                let message = message
-                    .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
-                if let Message::Close(Some(frame)) = &message {
-                    if frame.code == CloseCode::from(4008) {
-                        log::warn!(
-                            "rendezvous server rejected device_joined_ack (legacy server); retaining ACK outbox rows"
-                        );
-                        break;
-                    }
-                    if frame.code == CloseCode::from(4002) {
-                        // Deliberately does NOT break. Falling through to the
-                        // generic close error keeps the caller's exponential
-                        // backoff, and that is load-bearing here: `break` returns
-                        // Ok(()), which RESETS the backoff to 1s, so two daemons
-                        // sharing one device key would evict each other in a hot
-                        // loop instead of drifting apart to the 60s cap.
-                        //
-                        // Logged specifically because the generic text is
-                        // "websocket closed", which reads as a network fault. The
-                        // AccountDO evicts on 4002 only when another connection
-                        // completes hello with THIS device key, so the cause is
-                        // always a second holder of the key, never the network.
-                        log::warn!(
-                            "rendezvous evicted this control session (4002 superseded): another \
-                             connection authenticated with this device key. Each daemon needs its \
-                             own enrolled key -- two sharing one device_key_path will evict each \
-                             other indefinitely. Reconnecting with backoff."
-                        );
-                    }
+#[allow(clippy::too_many_arguments)]
+async fn run_authenticated_control_session<W, E>(
+    ws: &mut W,
+    shared: &Arc<Shared>,
+    runtime: &Arc<RendezvousRuntime>,
+    config: &fed_core::profile::RendezvousConfig,
+    credential: &RendezvousCredential,
+    claims: &DeviceTokenClaims,
+    challenge: ChallengeBody,
+    reconnect_generation: u64,
+    relay_requests: &mut RelayControlReceiver,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
+    W::Error: fmt::Display,
+    E: fmt::Display,
+{
+    let result = async {
+        let local_pubkey = shared.keypair.public();
+        let mut state = SessionState::new();
+        let context = HelloPopContext::new(
+            &shared.keypair,
+            claims.account_id.clone(),
+            claims.token_id.clone(),
+            claims.token_version.clone(),
+            &challenge,
+        );
+        let proof = prove_hello_context(&shared.keypair, &context).map_err(ControlError::Message)?;
+        let hello = ClientMessage::Hello(Hello {
+            seq: state.next_seq()?,
+            challenge_id: challenge.challenge_id,
+            ed25519_sig_hex: proof.ed25519_sig_hex,
+            x25519_proof_hex: proof.x25519_proof_hex,
+        });
+        send_client_message(ws, &hello).await?;
+        let advertised = send_candidate_update(ws, shared, &mut state).await?;
+        // The reconnect-generation guard is installed before handshaking. Its roster
+        // resync mark must be durable before the loop accepts freshness or reports Connected.
+        commit_reconnect_resync(runtime, reconnect_generation).await?;
+        shared.health.set_rendezvous(RendezvousHealth::Connected);
+        // The count is what this node SENT, returned by send_candidate_update.
+        // `state.local_candidates` is NOT that: it is the service's mirror of us,
+        // assigned only from the registry row matching our own key, which arrives
+        // later in the message loop. Reading it here printed 0 unconditionally on
+        // every connect regardless of what was advertised — a mislabelled read that
+        // agreed with a real defect while being unable to observe it.
+        log::info!(
+            "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
+            claims.account_id,
+            advertised
+        );
+
+        let mut pending_relay = PendingRelayGrants::new();
+        let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
+        let mut ack_outbox_poll = tokio::time::interval(ACK_OUTBOX_POLL_INTERVAL);
+        // tokio::interval fires once immediately; drop those ticks so candidate
+        // refresh and ACK polling wait for reconnect setup and the first verified snapshot.
+        candidate_refresh.tick().await;
+        ack_outbox_poll.tick().await;
+        loop {
+            tokio::select! {
+                _ = candidate_refresh.tick() => {
+                    pending_relay.prune_expired();
+                    // Deliberately not logged per refresh: this fires on an interval
+                    // for the life of the session, and the connect-time line already
+                    // reports the count. A change here would show up as a differing
+                    // count at the next reconnect.
+                    let _advertised = send_candidate_update(ws, shared, &mut state).await?;
                 }
-                let bytes = match message {
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    message => message_bytes(message)?,
-                };
-                let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
-                let context = ControlSessionContext {
-                    shared: &shared,
-                    runtime: &runtime,
-                    config,
-                    credential: &credential,
-                    claims: &claims,
-                };
-                handle_server_message(
-                    &mut ws,
-                    context,
-                    &mut state,
-                    &mut pending_relay,
-                    server,
-                    &bytes,
-                )
-                .await?;
-            }
-            request = relay_requests.recv() => {
-                let Some(request) = request else { break; };
-                send_relay_open(&mut ws, &mut state, &mut pending_relay, request).await?;
+                _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() || state.server_cursor.legacy => {
+                    pending_relay.prune_expired();
+                    drain_ack_outbox(ws, shared, &mut state).await?;
+                }
+                _ = sleep_until(state.earliest_requested_deadline().unwrap_or_else(Instant::now)),
+                    if state.earliest_requested_deadline().is_some() => {
+                    state.expire_requested_into_retries(local_pubkey);
+                }
+                _ = sleep_until(state.retry_not_before.unwrap_or_else(Instant::now)),
+                    if state.retry_not_before.is_some() && !state.connect_retries.is_empty() => {
+                    send_next_connect_retry(ws, local_pubkey, &mut state).await?;
+                }
+                message = ws.next() => {
+                    let Some(message) = message else { break; };
+                    let message = message
+                        .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+                    if let Message::Close(Some(frame)) = &message {
+                        if frame.code == CloseCode::from(4008) {
+                            log::warn!(
+                                "rendezvous server rejected device_joined_ack (legacy server); retaining ACK outbox rows"
+                            );
+                            break;
+                        }
+                        if frame.code == CloseCode::from(4002) {
+                            // Deliberately does NOT break. Falling through to the
+                            // generic close error keeps the caller's exponential
+                            // backoff, and that is load-bearing here: `break` returns
+                            // Ok(()), which RESETS the backoff to 1s, so two daemons
+                            // sharing one device key would evict each other in a hot
+                            // loop instead of drifting apart to the 60s cap.
+                            //
+                            // Logged specifically because the generic text is
+                            // "websocket closed", which reads as a network fault. The
+                            // AccountDO evicts on 4002 only when another connection
+                            // completes hello with THIS device key, so the cause is
+                            // always a second holder of the key, never the network.
+                            log::warn!(
+                                "rendezvous evicted this control session (4002 superseded): another \
+                                 connection authenticated with this device key. Each daemon needs its \
+                                 own enrolled key -- two sharing one device_key_path will evict each \
+                                 other indefinitely. Reconnecting with backoff."
+                            );
+                        }
+                    }
+                    let bytes = match message {
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        message => message_bytes(message)?,
+                    };
+                    let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
+                    let context = ControlSessionContext {
+                        shared,
+                        runtime,
+                        config,
+                        credential,
+                        claims,
+                    };
+                    handle_server_message(
+                        ws,
+                        context,
+                        &mut state,
+                        &mut pending_relay,
+                        server,
+                        &bytes,
+                    )
+                    .await?;
+                }
+                request = relay_requests.recv() => {
+                    let Some(request) = request else { break; };
+                    send_relay_open(ws, &mut state, &mut pending_relay, request).await?;
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    // Once the authenticated loop has ended, the socket cannot carry authority
+    // updates. Clear Connected before the caller enters reconnect backoff.
+    shared.health.set_rendezvous(RendezvousHealth::Unreachable);
+    result
 }
 
 struct ControlSessionContext<'a> {
@@ -1267,15 +1314,24 @@ where
     Ok(())
 }
 
+async fn write_control_message<W>(ws: &mut W, message: Message) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    tokio::time::timeout(CONTROL_WRITE_TIMEOUT, ws.send(message))
+        .await
+        .map_err(|_| ControlError::ControlWriteTimeout)?
+        .map_err(|e| ControlError::Protocol(format!("websocket write: {e}")))
+}
+
 async fn send_json_message<W>(ws: &mut W, message: &Value) -> Result<(), ControlError>
 where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
     let text = canonical_json(message).map_err(ControlError::Message)?;
-    ws.send(Message::Text(text.into()))
-        .await
-        .map_err(|e| ControlError::Protocol(format!("websocket write: {e}")))
+    write_control_message(ws, Message::Text(text.into())).await
 }
 
 async fn handle_signed_payload<W>(
@@ -1893,9 +1949,7 @@ where
     W::Error: fmt::Display,
 {
     let text = canonical_json(message).map_err(ControlError::Message)?;
-    ws.send(Message::Text(text.into()))
-        .await
-        .map_err(|e| ControlError::Protocol(format!("websocket write: {e}")))
+    write_control_message(ws, Message::Text(text.into())).await
 }
 
 fn unix_now_ms() -> u64 {
@@ -2049,6 +2103,7 @@ mod tests {
     use std::{
         cell::Cell,
         convert::Infallible,
+        future::Future,
         path::PathBuf,
         pin::Pin,
         sync::atomic::{AtomicBool, Ordering},
@@ -2110,6 +2165,159 @@ mod tests {
             _cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct ScriptedControlSocket {
+        sent: Vec<Message>,
+        incoming: VecDeque<Message>,
+        reads_released: bool,
+        close_when_drained: bool,
+        block_after_sends: Option<usize>,
+        write_blocked: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl ScriptedControlSocket {
+        fn blocked_after(
+            completed_sends: usize,
+            incoming: Vec<Message>,
+        ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+            let (write_blocked, receive_blocked) = tokio::sync::oneshot::channel();
+            (
+                Self {
+                    sent: Vec::new(),
+                    incoming: incoming.into(),
+                    reads_released: false,
+                    close_when_drained: false,
+                    block_after_sends: Some(completed_sends),
+                    write_blocked: Some(write_blocked),
+                },
+                receive_blocked,
+            )
+        }
+
+        fn replay(incoming: Vec<Message>) -> Self {
+            Self {
+                sent: Vec::new(),
+                incoming: incoming.into(),
+                reads_released: true,
+                close_when_drained: true,
+                block_after_sends: None,
+                write_blocked: None,
+            }
+        }
+
+        fn pending_writer() -> Self {
+            Self {
+                sent: Vec::new(),
+                incoming: VecDeque::new(),
+                reads_released: false,
+                close_when_drained: false,
+                block_after_sends: Some(0),
+                write_blocked: None,
+            }
+        }
+    }
+
+    impl Sink<Message> for ScriptedControlSocket {
+        type Error = Infallible;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self
+                .block_after_sends
+                .is_some_and(|completed| self.sent.len() >= completed)
+            {
+                self.reads_released = true;
+                if let Some(write_blocked) = self.write_blocked.take() {
+                    let _ = write_blocked.send(());
+                }
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for ScriptedControlSocket {
+        type Item = Result<Message, Infallible>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if !self.reads_released {
+                return Poll::Pending;
+            }
+            match self.incoming.pop_front() {
+                Some(message) => Poll::Ready(Some(Ok(message))),
+                None if self.close_when_drained => Poll::Ready(None),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    struct SlowProgressSink {
+        ready: Pin<Box<tokio::time::Sleep>>,
+        flush: Pin<Box<tokio::time::Sleep>>,
+        accepted: bool,
+    }
+
+    impl SlowProgressSink {
+        fn new() -> Self {
+            Self {
+                ready: Box::pin(sleep(Duration::from_secs(10))),
+                flush: Box::pin(sleep(Duration::from_secs(20))),
+                accepted: false,
+            }
+        }
+    }
+
+    impl Sink<Message> for SlowProgressSink {
+        type Error = Infallible;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.ready.as_mut().poll(cx).map(|()| Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            self.accepted = true;
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            assert!(self.accepted, "flush must follow an accepted control frame");
+            self.flush.as_mut().poll(cx).map(|()| Ok(()))
         }
 
         fn poll_close(
@@ -2340,8 +2548,16 @@ mod tests {
     }
 
     fn signed_tombstone(account_key: &AccountSigningKeyPair, peer: PublicKey) -> ServerMessage {
+        signed_tombstone_at_seq(account_key, peer, 7)
+    }
+
+    fn signed_tombstone_at_seq(
+        account_key: &AccountSigningKeyPair,
+        peer: PublicKey,
+        server_seq: u64,
+    ) -> ServerMessage {
         let payload = SignedPayload::Tombstone(Tombstone {
-            server_seq: DecimalString::new("7").unwrap(),
+            server_seq: DecimalString::from(server_seq),
             x25519_pubkey_hex: peer.to_hex(),
             enrollment_id: "enrollment-test".to_string(),
             generation: DecimalString::new("3").unwrap(),
@@ -2353,6 +2569,50 @@ mod tests {
                 .unwrap()
                 .to_raw()
                 .unwrap(),
+        )
+    }
+
+    fn server_message_frame(message: &ServerMessage) -> Message {
+        Message::Text(canonical_json(message).unwrap().into())
+    }
+
+    fn authenticated_session_inputs(
+        shared: &Shared,
+        account_key: &AccountSigningKeyPair,
+    ) -> (
+        RendezvousCredential,
+        DeviceTokenClaims,
+        fed_core::profile::RendezvousConfig,
+        ChallengeBody,
+    ) {
+        (
+            RendezvousCredential {
+                device_token: "unused-test-token".to_string(),
+                account_signing_key: account_key.pin(),
+                device_joined: Vec::new(),
+                acked_device_fingerprints: Vec::new(),
+                tombstones: Vec::new(),
+            },
+            DeviceTokenClaims {
+                account_id: "account-test".to_string(),
+                x25519_pubkey_hex: shared.keypair.public().to_hex(),
+                token_id: "token-test".to_string(),
+                token_version: "1".to_string(),
+                expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+            },
+            fed_core::profile::RendezvousConfig {
+                account: true,
+                control_url: "wss://control.example/v1/ws".to_string(),
+                relay_base_url: "wss://relay.example".to_string(),
+                allow_insecure_relay: false,
+                device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
+            },
+            ChallengeBody {
+                challenge_id: "01J4K9M3T2D0RZ1P1A9P7D6V5Q".to_string(),
+                nonce: "55".repeat(32),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::new("4102444800000").unwrap(),
+            },
         )
     }
 
@@ -3727,6 +3987,265 @@ mod tests {
 
         shared.shutdown.cancel();
         drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_control_write_reconnects_through_snapshot_and_applies_queued_tombstone() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [20; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let authority_peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) =
+            test_runtime_with_peer("control-write-reconnect", Some((peer, true)));
+        let authority_entry = shared
+            .store
+            .roster_commit(authority_peer, org_member(1, false))
+            .unwrap();
+        shared.roster.publish(authority_peer, authority_entry);
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(true));
+
+        let queued_tombstone =
+            server_message_frame(&signed_tombstone_at_seq(&account_key, peer, 2));
+        let (mut stalled, write_blocked) =
+            ScriptedControlSocket::blocked_after(2, vec![queued_tombstone]);
+        let (relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (credential, claims, config, challenge) =
+            authenticated_session_inputs(&shared, &account_key);
+        let first_generation = runtime.begin_control_reconnect();
+        let (session_result, relay_result, blocked_result) =
+            timeout(CONTROL_WRITE_TIMEOUT + Duration::from_secs(1), async {
+                tokio::join!(
+                    run_authenticated_control_session(
+                        &mut stalled,
+                        &shared,
+                        &runtime,
+                        &config,
+                        &credential,
+                        &claims,
+                        challenge,
+                        first_generation,
+                        &mut relay_requests,
+                    ),
+                    relay_handle.request_grant(peer),
+                    write_blocked,
+                )
+            })
+            .await
+            .expect("a stalled relay-open write must return before the test bound");
+        blocked_result.expect("the relay-open write never reached the pending sink");
+        assert!(matches!(
+            session_result,
+            Err(ControlError::ControlWriteTimeout)
+        ));
+        assert!(matches!(relay_result, Err(RelayControlError::Disconnected)));
+        assert_eq!(
+            stalled.sent.len(),
+            2,
+            "hello and candidate update must finish"
+        );
+        assert_eq!(shared.health.snapshot()["rendezvous"], "unreachable");
+        assert_eq!(runtime.tombstoned_for_test(peer), Some(false));
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(true));
+        assert!(
+            shared
+                .store
+                .roster_entry(authority_peer)
+                .unwrap()
+                .unwrap()
+                .resync_required,
+            "the first authenticated session must commit its reconnect barrier"
+        );
+
+        let stranded_tombstone = stalled
+            .incoming
+            .pop_front()
+            .expect("the inbound tombstone must remain queued behind the stalled write");
+        runtime
+            .confirm_bundle_freshness(first_generation)
+            .await
+            .unwrap();
+        assert!(
+            !shared
+                .store
+                .roster_entry(authority_peer)
+                .unwrap()
+                .unwrap()
+                .resync_required
+        );
+
+        let snapshot = ServerMessage::Signed(
+            SignedEnvelope::sign(
+                SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                    server_seq: DecimalString::from(1),
+                    devices: vec![registry_row(shared.keypair.public(), Vec::new())],
+                }),
+                &account_key,
+            )
+            .unwrap()
+            .to_raw()
+            .unwrap(),
+        );
+        let mut replay = ScriptedControlSocket::replay(vec![
+            server_message_frame(&snapshot),
+            stranded_tombstone,
+        ]);
+        let (_relay_handle, mut replay_relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (credential, claims, config, challenge) =
+            authenticated_session_inputs(&shared, &account_key);
+        let replay_generation = runtime.begin_control_reconnect();
+        timeout(
+            CONTROL_WRITE_TIMEOUT + Duration::from_secs(1),
+            run_authenticated_control_session(
+                &mut replay,
+                &shared,
+                &runtime,
+                &config,
+                &credential,
+                &claims,
+                challenge,
+                replay_generation,
+                &mut replay_relay_requests,
+            ),
+        )
+        .await
+        .expect("the reconnect replay must finish")
+        .expect("the reconnect replay must apply the snapshot and tombstone");
+
+        assert!(
+            shared
+                .store
+                .roster_entry(authority_peer)
+                .unwrap()
+                .unwrap()
+                .resync_required,
+            "the timeout-driven reconnect must commit a fresh authority barrier"
+        );
+        assert_eq!(runtime.tombstoned_for_test(peer), Some(true));
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(false));
+        assert!(replay.sent.iter().any(|message| {
+            message_bytes(message.clone())
+                .ok()
+                .and_then(|bytes| parse_client_message(&bytes).ok())
+                .is_some_and(|message| matches!(message, ClientMessage::TombstoneAck(_)))
+        }));
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_control_write_clears_connected_health() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [21; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (root, shared, runtime) = test_runtime("control-write-health");
+        let (mut stalled, write_blocked) = ScriptedControlSocket::blocked_after(2, Vec::new());
+        let (relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (credential, claims, config, challenge) =
+            authenticated_session_inputs(&shared, &account_key);
+        let reconnect_generation = runtime.begin_control_reconnect();
+
+        let (session_result, _relay_result, blocked_result) =
+            timeout(CONTROL_WRITE_TIMEOUT + Duration::from_secs(1), async {
+                tokio::join!(
+                    run_authenticated_control_session(
+                        &mut stalled,
+                        &shared,
+                        &runtime,
+                        &config,
+                        &credential,
+                        &claims,
+                        challenge,
+                        reconnect_generation,
+                        &mut relay_requests,
+                    ),
+                    relay_handle.request_grant(peer),
+                    write_blocked,
+                )
+            })
+            .await
+            .expect("a stalled control write must return before the test bound");
+        blocked_result.expect("the control write never reached the pending sink");
+        assert!(matches!(
+            session_result,
+            Err(ControlError::ControlWriteTimeout)
+        ));
+        assert_eq!(
+            shared.health.snapshot()["rendezvous"],
+            "unreachable",
+            "health must be cleared before reconnect backoff"
+        );
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_progressing_control_write_finishes_before_established_deadline() {
+        let mut sink = SlowProgressSink::new();
+        let started = Instant::now();
+        send_json_message(
+            &mut sink,
+            &serde_json::json!({"type": "candidate_update", "seq": "1"}),
+        )
+        .await
+        .expect("a progressing 20-second write must not be treated as stalled");
+        let elapsed = Instant::now().duration_since(started);
+        assert_eq!(elapsed, Duration::from_secs(20));
+        assert!(elapsed < CONTROL_WRITE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ack_drain_and_relay_open_share_the_control_write_deadline() {
+        let (root, shared, _runtime) = test_runtime("control-write-paths");
+        let joined = DeviceKeypair::generate().unwrap().public();
+        shared
+            .store
+            .rdv_insert_join_notice("join-write-paths", joined, "tablet", "ios", "1000")
+            .unwrap();
+        shared
+            .store
+            .rdv_request_join_acks_for_fingerprint(&joined.fingerprint(), 2000)
+            .unwrap();
+
+        let mut ack_sink = ScriptedControlSocket::pending_writer();
+        let mut ack_state = SessionState::new();
+        let ack_error = timeout(
+            CONTROL_WRITE_TIMEOUT + Duration::from_secs(1),
+            drain_ack_outbox(&mut ack_sink, &shared, &mut ack_state),
+        )
+        .await
+        .expect("ACK drain bypassed the shared control-write deadline")
+        .unwrap_err();
+        assert!(matches!(ack_error, ControlError::ControlWriteTimeout));
+
+        let mut relay_sink = ScriptedControlSocket::pending_writer();
+        let mut relay_state = SessionState::new();
+        let mut pending_relay = PendingRelayGrants::new();
+        let (response, receive_response) = tokio::sync::oneshot::channel();
+        let relay_error = timeout(
+            CONTROL_WRITE_TIMEOUT + Duration::from_secs(1),
+            send_relay_open(
+                &mut relay_sink,
+                &mut relay_state,
+                &mut pending_relay,
+                RelayOpenRequest {
+                    peer: DeviceKeypair::generate().unwrap().public(),
+                    response,
+                },
+            ),
+        )
+        .await
+        .expect("relay open bypassed the shared control-write deadline")
+        .unwrap_err();
+        assert!(matches!(relay_error, ControlError::ControlWriteTimeout));
+        drop(receive_response);
+
+        shared.shutdown.cancel();
         drop(shared);
         std::fs::remove_dir_all(root).ok();
     }
