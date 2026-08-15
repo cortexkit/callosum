@@ -361,7 +361,6 @@ fn mode_flip_manifest(execution_mode: ExecutionMode) -> ModuleManifest {
         trust_tier: TrustTier::FirstParty,
         provides: mode_flip_provides(execution_mode),
         consumes: vec![],
-        scheduled_tasks: vec![],
         bindings: Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,

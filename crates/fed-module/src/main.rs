@@ -222,7 +222,6 @@ async fn run_module() -> Result<(), String> {
             identity_scope: vec![],
         }],
         consumes: vec![subc_protocol::manifest::ConsumerRole::ToolClient { of: vec![] }],
-        scheduled_tasks: vec![],
         bindings: Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,

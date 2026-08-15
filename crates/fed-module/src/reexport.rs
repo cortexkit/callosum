@@ -99,7 +99,6 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
         trust_tier: TrustTier::Untrusted,
         provides,
         consumes: vec![],
-        scheduled_tasks: vec![],
         bindings: Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
