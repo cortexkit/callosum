@@ -471,7 +471,7 @@ fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
     };
 
     let response = match store.send_log_get(&effect) {
-        Ok(row) => local_effect_status_response(row),
+        Ok(row) => local_effect_status_response(row, &effect.incarnation, store.incarnation()),
         Err(e) => {
             log::error!("fed.effect_status send-log lookup failed: {e}");
             return HandlerOutcome::Error {
@@ -489,11 +489,31 @@ fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
 
 /// Map the durable origin send-log state to the local management response.
 ///
+/// A missing row proves non-execution ONLY when the queried effect belongs to
+/// the store's CURRENT incarnation: the durable intent fsync would have landed
+/// in this database, so its absence means the effect never left the machine
+/// and `not_sent` safely licenses a caller retry. A miss under any OTHER
+/// incarnation means the row died with a recreated store: the effect may have
+/// executed remotely and the database that knew about it is gone, so nothing
+/// will ever reconcile it. The answer is `ambiguous`, which licenses no retry
+/// — answering `not_sent` there would let a retry run the mutation a second
+/// time (fed-wire §8.8, local status op).
+///
 /// `body_compacted` is a durable classification, not a property of the body:
 /// recorded terminal bodies may be absent before compaction.
-fn local_effect_status_response(row: Option<SendLogRow>) -> serde_json::Value {
+fn local_effect_status_response(
+    row: Option<SendLogRow>,
+    requested_incarnation: &str,
+    current_incarnation: &str,
+) -> serde_json::Value {
     match row {
-        None => serde_json::json!({ "status": "not_sent" }),
+        None => {
+            if requested_incarnation == current_incarnation {
+                serde_json::json!({ "status": "not_sent" })
+            } else {
+                serde_json::json!({ "status": "ambiguous" })
+            }
+        }
         Some(row) => match row.state.as_str() {
             "intent" | "sent" => serde_json::json!({ "status": "unknown" }),
             "recorded" => {
@@ -822,8 +842,15 @@ mod tests {
             body_digest: Some(vec![0; 32]),
         };
 
+        // The row is present, so the incarnation pair cannot change the
+        // classification; keep them consistent with the row anyway.
+        let requested_incarnation = "origin-incarnation";
         assert_eq!(
-            local_effect_status_response(Some(recorded_without_a_body(false))),
+            local_effect_status_response(
+                Some(recorded_without_a_body(false)),
+                requested_incarnation,
+                requested_incarnation
+            ),
             json!({
                 "status": "recorded",
                 "body_compacted": false,
@@ -832,7 +859,11 @@ mod tests {
             "a NULL body alone must not synthesize not_sent or compaction"
         );
         assert_eq!(
-            local_effect_status_response(Some(recorded_without_a_body(true))),
+            local_effect_status_response(
+                Some(recorded_without_a_body(true)),
+                requested_incarnation,
+                requested_incarnation
+            ),
             json!({
                 "status": "recorded",
                 "body_compacted": true,
@@ -873,5 +904,128 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The double-execution guard (fed-wire §8.8 local status op): an effect
+    /// written under incarnation A whose row is gone because the store was
+    /// RECREATED (incarnation B) must NOT be answered `not_sent`. The old
+    /// database took the only record of whether the effect executed remotely,
+    /// so the miss proves nothing and a retry-licensing answer could run the
+    /// mutation a second time. The honest answer is `ambiguous`.
+    #[test]
+    fn local_effect_status_miss_after_store_recreation_is_ambiguous_not_not_sent() {
+        let dir = temp_dir("local-effect-status-recreated");
+        let desc = descriptor(&dir);
+
+        // Incarnation A: the durable intent row lands in the original store.
+        let effect = {
+            let store = FedStore::open(&desc).unwrap();
+            let effect = EffectRef {
+                incarnation: store.incarnation().to_string(),
+                seq: 1,
+            };
+            store
+                .send_log_intent(
+                    "peer",
+                    "peer-incarnation",
+                    "peer-epoch",
+                    &effect,
+                    "remote",
+                    "mutate",
+                )
+                .unwrap();
+            effect
+        }; // dropping the store releases its database lease so the directory can be recreated
+
+        // Store loss: recreate under the same descriptor. The new store mints
+        // a fresh incarnation and the send-log row died with the old database.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FedStore::open(&desc).unwrap();
+        assert_ne!(
+            store.incarnation(),
+            effect.incarnation,
+            "recreating the store must mint a new incarnation"
+        );
+
+        assert_eq!(
+            response_value(handle_local_effect_status(&store, &request(&effect))),
+            json!({ "status": "ambiguous" }),
+            "a miss under a lost incarnation proves nothing: the effect may \
+             have executed remotely, so the answer must not license a retry"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The legitimate retry path must survive the guard above: a miss whose
+    /// incarnation MATCHES the store's current one means the intent fsync
+    /// would have landed in this database, so non-execution is proven and
+    /// `not_sent` remains the answer. A fix that answers `ambiguous` for every
+    /// miss destroys this property.
+    #[test]
+    fn local_effect_status_miss_within_current_incarnation_stays_not_sent() {
+        let dir = temp_dir("local-effect-status-current-miss");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let missing = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 99,
+        };
+        assert_eq!(
+            response_value(handle_local_effect_status(&store, &request(&missing))),
+            json!({ "status": "not_sent" }),
+            "a same-incarnation miss proves the intent never fsynced: \
+             non-execution is certain and a caller retry is safe"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The miss split above must not disturb the row-present classifications:
+    /// `intent`/`sent` remain settlement-pending (`unknown`) and recorded rows
+    /// keep their full payload including the compaction fields.
+    #[test]
+    fn local_effect_status_row_mappings_are_unchanged() {
+        let incarnation = "origin-incarnation";
+        let row = |state: &str| SendLogRow {
+            incarnation: incarnation.to_string(),
+            seq: 7,
+            peer_fp: "peer".to_string(),
+            peer_incarnation: Some("peer-incarnation".to_string()),
+            peer_ledger_epoch: Some("peer-epoch".to_string()),
+            state: state.to_string(),
+            module: "remote".to_string(),
+            name: "mutate".to_string(),
+            mutating: true,
+            outcome_kind: None,
+            outcome_body: None,
+            created_ms: 1,
+            settled_ms: None,
+            body_compacted: false,
+            body_digest: None,
+        };
+
+        for state in ["intent", "sent"] {
+            assert_eq!(
+                local_effect_status_response(Some(row(state)), incarnation, incarnation),
+                json!({ "status": "unknown" }),
+                "a {state} row is still settlement-pending"
+            );
+        }
+
+        let mut recorded = row("recorded");
+        recorded.outcome_kind = Some("response".to_string());
+        recorded.outcome_body = Some(br#"{"ok":true}"#.to_vec());
+        recorded.settled_ms = Some(2);
+        assert_eq!(
+            local_effect_status_response(Some(recorded), incarnation, incarnation),
+            json!({
+                "status": "recorded",
+                "body_compacted": false,
+                "outcome_kind": "response",
+                "outcome": { "ok": true },
+            }),
+            "a recorded row still serves its full payload with compaction fields"
+        );
     }
 }
