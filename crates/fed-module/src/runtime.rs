@@ -6471,6 +6471,20 @@ impl PeerAdmission {
             || local_refused
     }
 
+    fn soft_membership_refused(&self) -> bool {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.gate();
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        (state.membership_latched || !local.allows_new) && !state.tombstoned && !local.hard_fenced
+    }
+
+    fn inbound_dispatches(&self) -> usize {
+        self.state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .inbound_dispatches
+    }
+
     fn membership_refused_with_store(
         store: &FedStore,
         peer: &Peer,
@@ -10184,6 +10198,8 @@ impl ConnectionManager {
             #[cfg(test)]
             session_loop_task_id: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            forwarder_output_wait: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             session_close_task_id: Arc::new(StdMutex::new(None)),
@@ -10536,13 +10552,13 @@ impl ConnectionManager {
             // Put the terminal bye on the wire before fencing the session task;
             // the fence is the authority safeguard, not the user-visible code.
             let _ = active.handle.bye(FED_SUSPENDED_BYE).await;
-            self.link.admission.fence_session(FED_SUSPENDED_BYE);
             let reason = active
                 .task
                 .await
                 .unwrap_or_else(|e| CloseReason::Transport {
                     what: format!("session task failed: {e}"),
                 });
+            self.link.admission.fence_session(FED_SUSPENDED_BYE);
             self.after_session_close(&reason, carrier).await;
         } else {
             self.link.admission.fence_session(FED_SUSPENDED_BYE);
@@ -11119,6 +11135,8 @@ struct PeerSession {
     #[cfg(test)]
     session_loop_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
     #[cfg(test)]
+    forwarder_output_wait: Arc<StdMutex<Option<TestStageWait>>>,
+    #[cfg(test)]
     terminal_delivery_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
     #[cfg(test)]
     session_close_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
@@ -11301,7 +11319,7 @@ impl PeerSession {
         let mut catalog_rx = self.shared.catalog_tx.subscribe();
         let peer = self.peer();
         let fingerprint = peer.public_key.fingerprint();
-        let close_reason: CloseReason;
+        let mut close_reason: CloseReason;
 
         // Serving side: the forwarder for this peer's inbound calls.
         let (fwd_out_tx, mut fwd_out_rx) = forwarder_output_channel();
@@ -11471,18 +11489,26 @@ impl PeerSession {
             }
         }
 
-        // A membership drain keeps admitted serving dispatches alive instead of
-        // cancelling them. Other close causes retain the existing shutdown path.
-        let membership_drain =
-            self.link.admission.membership_refused() && !self.link.admission.hard_fenced();
+        // A soft membership close keeps admitted serving dispatches alive and
+        // consumes their bounded output queue until each terminal reaches the
+        // session command channel. Hard fences retain the immediate shutdown path.
+        let membership_drain = self.link.admission.soft_membership_refused();
         if membership_drain {
-            forwarder
-                .drain_until(
-                    Instant::now()
-                        + Duration::from_millis(peer.ledger_dispatch_max_ms)
-                        + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS),
-                )
+            let deadline = Instant::now()
+                + Duration::from_millis(peer.ledger_dispatch_max_ms)
+                + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
+            self.drain_forwarder_outputs_until(&forwarder, &mut fwd_out_rx, deadline)
                 .await;
+
+            // ConnectionManager queues the suspension BYE after its matching
+            // drain. Keep the event owner alive until the driver has written it;
+            // otherwise the session wrapper could abort the driver after handoff.
+            while let Some(event) = events.recv().await {
+                if let SessionEvent::Closed(reason) = event {
+                    close_reason = reason;
+                    break;
+                }
+            }
         } else {
             forwarder.shutdown();
         }
@@ -11500,11 +11526,25 @@ impl PeerSession {
     }
 
     async fn send_forwarder_output(&self, out: OutboundCallFrame) {
+        #[cfg(test)]
+        {
+            let wait = self
+                .forwarder_output_wait
+                .lock()
+                .expect("forwarder output wait lock poisoned")
+                .take();
+            if let Some(wait) = wait {
+                let _ = wait.entered.send(());
+                let _ = wait.release.await;
+            }
+        }
+
         let OutboundCallFrame {
             effect,
             kind,
             body,
             body_omitted,
+            wire_handoff,
         } = out;
         if body.len() as u64 > self.negotiated.peer_max_body_bytes {
             log::error!(
@@ -11530,6 +11570,52 @@ impl PeerSession {
                 body,
             })
             .await;
+        // Releasing this guard is the membership drain's wire-handoff signal.
+        drop(wire_handoff);
+    }
+
+    async fn drain_forwarder_outputs_until(
+        &self,
+        forwarder: &Forwarder<PeerDispatch>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
+        deadline: Instant,
+    ) {
+        loop {
+            let changed = self.link.admission.changed.notified();
+            while let Ok(output) = outputs.try_recv() {
+                self.send_forwarder_output(output).await;
+            }
+
+            if forwarder.in_flight().await == 0 && self.link.admission.inbound_dispatches() == 0 {
+                // The queue send happens before a dispatch count can reach zero.
+                // Recheck after observing zero so that transition cannot strand
+                // a ready terminal.
+                while let Ok(output) = outputs.try_recv() {
+                    self.send_forwarder_output(output).await;
+                }
+                return;
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                while let Ok(output) = outputs.try_recv() {
+                    self.send_forwarder_output(output).await;
+                }
+                return;
+            }
+
+            tokio::select! {
+                biased;
+                Some(output) = outputs.recv() => self.send_forwarder_output(output).await,
+                () = changed => {}
+                () = sleep(remaining) => {
+                    while let Ok(output) = outputs.try_recv() {
+                        self.send_forwarder_output(output).await;
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     async fn wait_for_startup_barrier(
@@ -15829,6 +15915,7 @@ mod tests {
                 snapshot_send_attempts: Arc::new(AtomicU64::new(0)),
                 snapshot_build_attempts: Arc::new(AtomicU64::new(0)),
                 session_loop_task_id: Arc::new(StdMutex::new(None)),
+                forwarder_output_wait: Arc::new(StdMutex::new(None)),
                 terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
                 session_close_task_id: Arc::new(StdMutex::new(None)),
             };
@@ -17712,6 +17799,7 @@ mod tests {
             kind: "error",
             body: Vec::new(),
             body_omitted: false,
+            wire_handoff: None,
         };
         for seq in 0..FORWARDER_OUTPUT_CHANNEL_CAPACITY as u64 {
             tx.try_send(terminal(seq)).unwrap();
@@ -23920,6 +24008,236 @@ mod tests {
             44,
         )
         .await;
+    }
+
+    fn hold_test_inbound_dispatch(admission: &Arc<PeerAdmission>) -> InboundDispatchGuard {
+        let (generation, authority_generation) = {
+            let state = admission
+                .state
+                .lock()
+                .expect("peer admission lock poisoned");
+            (state.session_generation, state.authority_generation)
+        };
+        admission
+            .inbound_permit(generation, authority_generation)
+            .expect("active test session must issue an inbound permit")
+            .admit_dispatch()
+            .expect("active test session must admit a dispatch")
+    }
+
+    fn latch_test_local_membership(harness: &Harness, hard_fence: bool) {
+        let trust = if hard_fence {
+            LocalTrust::Revoked
+        } else {
+            LocalTrust::Pending
+        };
+        let entry = RosterEntry::local(trust, 2);
+        assert!(harness
+            .admission
+            .local_membership
+            .latch_downgrade(entry, hard_fence)
+            .is_some());
+        harness
+            .admission
+            .publish_local_membership_downgrade(hard_fence);
+        assert_eq!(
+            harness.admission.soft_membership_refused(),
+            !hard_fence,
+            "test downgrade severity must match the closure path"
+        );
+    }
+
+    async fn observed_soft_membership_terminal_and_bye() -> (FedFrame, FedFrame) {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let response_body = br#"{"completed":true}"#.to_vec();
+        dispatch.set_scripted_outcome(DispatchOutcome::Response(response_body.clone()));
+
+        let (handoff_entered_tx, handoff_entered_rx) = oneshot::channel();
+        let (handoff_release_tx, handoff_release_rx) = oneshot::channel();
+        *session
+            .forwarder_output_wait
+            .lock()
+            .expect("forwarder output wait lock poisoned") = Some(TestStageWait {
+            entered: handoff_entered_tx,
+            release: handoff_release_rx,
+        });
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 46,
+        };
+
+        harness.send_mutating_call(&effect).await;
+        timeout(Duration::from_secs(1), handoff_entered_rx)
+            .await
+            .expect("completed terminal never reached the session handoff")
+            .unwrap();
+        assert!(
+            !harness.admission.drain_quiescent(),
+            "membership drain must remain live while the terminal is short of SessionHandle"
+        );
+
+        latch_test_local_membership(&harness, false);
+        control
+            .send(PeerControl::LocalMembershipChanged { hard_fence: false })
+            .await;
+        handoff_release_tx.send(()).unwrap();
+
+        let terminal = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let bye = harness.next_peer_frame(Duration::from_secs(1)).await;
+        assert!(timeout(Duration::from_secs(1), manager_task)
+            .await
+            .expect("soft membership close left the manager running")
+            .unwrap());
+        assert!(matches!(
+            harness.store.ledger_lookup(&harness.peer_fp, &effect).unwrap(),
+            LedgerAnswer::Recorded { ref body, .. } if body == &response_body
+        ));
+        harness.cleanup();
+        (terminal, bye)
+    }
+
+    #[tokio::test]
+    async fn soft_membership_drain_hands_terminal_to_wire_before_bye() {
+        let (terminal, bye) = observed_soft_membership_terminal_and_bye().await;
+        assert!(matches!(
+            terminal.header,
+            FedHeader::CallFrame {
+                kind: CallFrameKind::Response,
+                ..
+            }
+        ));
+        assert!(matches!(
+            bye.header,
+            FedHeader::Bye { ref code, .. } if code == FED_SUSPENDED_BYE
+        ));
+    }
+
+    #[tokio::test]
+    async fn soft_membership_drain_sends_bye_after_terminal() {
+        let (terminal, bye) = observed_soft_membership_terminal_and_bye().await;
+        assert!(matches!(terminal.header, FedHeader::CallFrame { .. }));
+        assert!(matches!(
+            bye.header,
+            FedHeader::Bye { ref code, .. } if code == FED_SUSPENDED_BYE
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn soft_membership_drain_deadline_bounds_a_missing_terminal() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let drain_budget = Duration::from_millis(session.peer.ledger_dispatch_max_ms)
+            + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let held_dispatch = hold_test_inbound_dispatch(&harness.admission);
+        assert_eq!(harness.admission.inbound_dispatches(), 1);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let started = Instant::now();
+
+        latch_test_local_membership(&harness, false);
+        control
+            .send(PeerControl::LocalMembershipChanged { hard_fence: false })
+            .await;
+        assert!(manager_task.await.unwrap());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= drain_budget + Duration::from_secs(1),
+            "closure exceeded the bounded drain: {elapsed:?}"
+        );
+
+        drop(held_dispatch);
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hard_membership_fence_closes_without_waiting_for_dispatch_drain() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let drain_budget = Duration::from_millis(session.peer.ledger_dispatch_max_ms)
+            + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let held_dispatch = hold_test_inbound_dispatch(&harness.admission);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let started = Instant::now();
+
+        latch_test_local_membership(&harness, true);
+        control
+            .send(PeerControl::LocalMembershipChanged { hard_fence: true })
+            .await;
+        harness
+            .wait_for_peer_bye(
+                SENDER_MEMBERSHIP_FENCED_BYE,
+                drain_budget + Duration::from_secs(1),
+            )
+            .await;
+        assert!(manager_task.await.unwrap());
+        assert!(
+            started.elapsed() < drain_budget,
+            "a hard fence must not advance through the dispatch-drain timer"
+        );
+
+        drop(held_dispatch);
+        harness.cleanup();
     }
 
     #[tokio::test]

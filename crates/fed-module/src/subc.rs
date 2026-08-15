@@ -472,6 +472,8 @@ pub struct ConsumerDispatchShared {
     consumer: Option<SubcConsumer>,
     #[cfg(test)]
     dispatched_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    scripted_outcome: std::sync::Mutex<Option<DispatchOutcome>>,
 }
 
 impl ConsumerDispatchShared {
@@ -511,6 +513,8 @@ impl ConsumerDispatchShared {
             consumer: Some(consumer),
             #[cfg(test)]
             dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            scripted_outcome: std::sync::Mutex::new(None),
         }))
     }
 }
@@ -521,7 +525,15 @@ impl ConsumerDispatchShared {
         Arc::new(Self {
             consumer: None,
             dispatched_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            scripted_outcome: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(crate) fn set_scripted_outcome(&self, outcome: DispatchOutcome) {
+        *self
+            .scripted_outcome
+            .lock()
+            .expect("scripted dispatch lock poisoned") = Some(outcome);
     }
 
     pub(crate) fn dispatched_calls(&self) -> usize {
@@ -609,6 +621,16 @@ impl LocalDispatch for PeerDispatch {
         self.inner
             .dispatched_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(outcome) = self
+            .inner
+            .scripted_outcome
+            .lock()
+            .expect("scripted dispatch lock poisoned")
+            .clone()
+        {
+            return outcome;
+        }
         #[cfg(test)]
         let Some(consumer) = self.inner.consumer.as_ref() else {
             return DispatchOutcome::Unavailable("test dispatch is disconnected".to_string());

@@ -460,14 +460,51 @@ impl EffectAdmission for RingAdmission {
 
 /// One terminal (or, later, interim) frame the forwarder asks the session
 /// layer to send. `kind`/`binary`/`last` map onto the §8.5 header.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundCallFrame {
     pub effect: EffectRef,
     pub kind: &'static str,
     pub body: Vec<u8>,
     /// A replay omitted its stored body because the current peer cap is smaller.
     pub body_omitted: bool,
+    /// Keeps the inbound-dispatch guard alive until the session command is queued,
+    /// so membership drain cannot finish before the terminal handoff.
+    pub(crate) wire_handoff: Option<Arc<InboundDispatchGuard>>,
 }
+
+impl Clone for OutboundCallFrame {
+    fn clone(&self) -> Self {
+        Self {
+            effect: self.effect.clone(),
+            kind: self.kind,
+            body: self.body.clone(),
+            body_omitted: self.body_omitted,
+            wire_handoff: self.wire_handoff.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for OutboundCallFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OutboundCallFrame")
+            .field("effect", &self.effect)
+            .field("kind", &self.kind)
+            .field("body", &self.body)
+            .field("body_omitted", &self.body_omitted)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for OutboundCallFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.effect == other.effect
+            && self.kind == other.kind
+            && self.body == other.body
+            && self.body_omitted == other.body_omitted
+    }
+}
+
+impl Eq for OutboundCallFrame {}
 
 impl OutboundCallFrame {
     fn error(effect: &EffectRef, code: &str, message: &str) -> Self {
@@ -480,7 +517,13 @@ impl OutboundCallFrame {
             }))
             .expect("error body serialization cannot fail"),
             body_omitted: false,
+            wire_handoff: None,
         }
+    }
+
+    fn with_wire_handoff(mut self, guard: Option<InboundDispatchGuard>) -> Self {
+        self.wire_handoff = guard.map(Arc::new);
+        self
     }
 }
 
@@ -1415,7 +1458,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .expect("admitted pure dispatch must own its execution permit");
             let final_start_guard = final_start_guard.take();
             tokio::spawn(async move {
-                let _final_start_guard = final_start_guard;
                 let mut execution_permit = Some(execution_permit);
                 let outcome = tokio::select! {
                     outcome = dispatch.call(&module, surface_kind, canonical.bytes) => TerminalChoice::Dispatched(outcome),
@@ -1517,9 +1559,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                     detail,
                 }];
                 let audit_store = Arc::clone(&store);
-                // Pure-effect ownership is already settled above, and audit is
-                // fail-open observability. No authority accounting follows this
-                // await, so blocking storage cannot create a split state boundary.
+                // Audit is best-effort: failures are logged but do not block the
+                // operation. Keep the membership guard alive while this append
+                // completes so closure cannot overtake the terminal handoff.
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     if let Err(error) = audit_store.append_audit_batch(&audit_events) {
                         log::error!("audit append failed: {error}");
@@ -1529,7 +1571,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 {
                     log::error!("audit append task failed: {error}");
                 }
-                let _ = out.send(frame).await;
+                let _ = out.send(frame.with_wire_handoff(final_start_guard)).await;
             });
             return;
         }
@@ -1540,7 +1582,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let admitted_at = admitted_at.expect("ledgered dispatch must have a commit anchor");
         let final_start_guard = final_start_guard.take();
         tokio::spawn(async move {
-            let _final_start_guard = final_start_guard;
+            let mut wire_handoff = final_start_guard;
             let mut execution_permit = Some(execution_permit);
             let dispatch_body = canonical.bytes;
             let mut dispatch_task = tokio::spawn({
@@ -1666,7 +1708,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                                     .fault_hooks()
                                     .check(FaultPoint::AfterOutcomeFsyncBeforeTerminalSend);
                             }
-                            let _ = out.send(completion.0).await;
+                            let frame = completion.0.with_wire_handoff(wire_handoff.take());
+                            let _ = out.send(frame).await;
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -1699,6 +1742,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove_owner(&effect, EffectClass::Ledgered);
+                    let frame = frame.with_wire_handoff(wire_handoff.take());
                     let _ = out.send(frame).await;
 
                     match tokio::select! {
@@ -1873,6 +1917,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 kind,
                 body: if body_omitted { Vec::new() } else { body },
                 body_omitted,
+                wire_handoff: None,
             })
             .await;
     }
@@ -2001,6 +2046,7 @@ fn dispatch_outcome_to_frame(
                 kind: "response",
                 body: bytes,
                 body_omitted: false,
+                wire_handoff: None,
             },
             "response",
             None,
@@ -2013,6 +2059,7 @@ fn dispatch_outcome_to_frame(
                     kind: "error",
                     body: bytes,
                     body_omitted: false,
+                    wire_handoff: None,
                 },
                 "module_error",
                 detail,
