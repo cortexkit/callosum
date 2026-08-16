@@ -8,7 +8,7 @@ the live origin, not recalled:
 
 | section | state |
 | --- | --- |
-| §3.1 registration, §3.1a fingerprint refusal, §3.1b route table | **LIVE** — `POST /v1/push/route` returns 401 unauthenticated (control: an absent route returns 404) |
+| §3.1 registration, §3.1a fingerprint refusal, §3.1b same-account lookup, §3.1c route table | **LIVE** — `POST /v1/push/route` and `GET /v1/push/device/:x25519_pubkey_hex` return 401 unauthenticated (control: an absent route returns 404) |
 | §3.1a's exit: re-enrollment clears the fence and stale fingerprint | **LIVE** |
 | §3.2 route death | **LIVE** — routes are deleted inside the device-revocation transaction |
 | §3.3 restoration | **LIVE** on this side (re-enable on matching re-registration); the device half — republish on launch, foreground and token-refresh — is the client's, and shipped |
@@ -198,10 +198,11 @@ silently.**
 **Three things must exist before that MUST is implementable, and shipping the
 refusal without them converts a silent failure into a permanent one:**
 
-1. **A server-side read of the stored sealing key.** There is no production route
-   that returns it today, verified as a 404 against the live origin. The read
-   need not be a public route — the registration handler reads the column
-   directly — but it must exist before the comparison can be written at all.
+1. **A server-side read of the stored sealing key.** The authenticated
+   `GET /v1/push/device/:x25519_pubkey_hex` route below returns it only when
+   the target is in the caller's account and has a deliverable route. The
+   registration handler reads the column directly, but a composing sender needs
+   the read before it can seal anything.
 2. **A distinct, client-actionable refusal** (`key_mismatch`, §4.1a) that names
    re-enrollment as the repair. Without it the device sees a generic failure and
    retries forever, and a refusal that cannot be acted on is indistinguishable
@@ -272,29 +273,43 @@ reasons it belongs there specifically, neither of them convenience:
    conversation, so the only available detector is a failed decrypt on the user's
    phone — an observation that cannot be attributed to a cause.
 
-**A prerequisite, learned the first time it was needed: the stored key must be
-READABLE before any of this is buildable.** On the first live device the
-comparison above was requested by two parties and could not be performed — there
-is no production route that returns a device row's sealing key, and the only
-reader anywhere is a test helper. The debug surface is compiled out of the
-production bundle by design, verified as a 404 against the live origin.
-
-So a registration-time fingerprint check is unbuildable and untestable until a
-read path exists, and the natural build order puts that read last, because
-nothing needs it until something has already gone wrong. The absence of an
-instrument is invisible until someone tries to use it.
-
-The natural build order gets this wrong, which is why it is stated rather than
-left to implementation: registration reads as plumbing and submission reads as
-the feature, so the comparison arrives last — by which time the divergence has
-had the whole deployment to happen in.
+**The stored key must be readable before a sender can compose.** The same-account
+read below makes that prerequisite explicit and distinguishes every missing
+piece from the repair that fixes it. A nullable response would merge "no target"
+with "target needs re-enrollment" at the first convenience accessor, turning an
+operator action into an accidental guess.
 
 **These are two tables with two writers and two lifecycles, not one registry.**
 The sealing key rides the enrollment ceremony's device record; the push token
 rides the route table. Referring to them collectively as "the registry" hides
 exactly the property that makes them capable of disagreeing.
 
-### 3.1b The route table
+### 3.1b Same-account sender address lookup
+
+`GET /v1/push/device/:x25519_pubkey_hex` is authenticated with a device bearer
+token. The worker derives the AccountDO from that token's account before looking
+up the path's device public key, so the lookup cannot reveal whether a device
+exists in another account. This introduces no additional authorization argument:
+a current device already may submit a push to any device in its account, and the
+read only supplies the addressing material required to compose that permitted
+submission.
+
+The response is a discriminated union, not a shape with nullable fields:
+
+| response | meaning and repair |
+| --- | --- |
+| `{ state: "no_device" }` | The target is **not in your account**. This includes a device that exists in another account; it does **not** mean the public key is absent globally. |
+| `{ state: "needs_reenrollment" }` | The target is in the account but has no stored `push_seal_pubkey_hex`, so it enrolled before sealing-key enrollment. Re-enroll with the key. |
+| `{ state: "no_route" }` | The target has a sealing key but no deliverable route. Launch it and register a route. |
+| `{ state: "ready", push_seal_pubkey, routes }` | The key and every deliverable `{ environment, platform_token }` route are present. |
+
+A route is deliverable only when `delivery_disabled = 0` and its
+`seal_key_fingerprint` is non-null. The lookup returns every deliverable route,
+including both sandbox and production routes, because the sender knows its
+target environment. It reports stored state only: it does not test liveness,
+include a freshness field, or consume a rate-limit bucket.
+
+### 3.1c The route table
 
 Written here rather than left to implementation, because every column below is
 required by a rule stated elsewhere in this document, and a schema invented at
@@ -368,7 +383,7 @@ clause is a decision:**
    also gets that fresh chance: the fence is about disagreement between the two
    copies, not key novelty.
 3. **Every route of the device, across environments.** Routes are keyed
-   `(device, environment)` per §3.1b and the sealing key is per-DEVICE, so one
+   `(device, environment)` per §3.1c and the sealing key is per-DEVICE, so one
    mismatch disables each environment's route independently and one enrollment
    repairs all of them. Clearing only the row that tripped would leave a device
    half-repaired, with the surviving disabled row invisible until someone
