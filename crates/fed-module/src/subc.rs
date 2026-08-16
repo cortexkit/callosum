@@ -733,10 +733,10 @@ mod tests {
 
         // A module's own typed error is a definitive answer and relays verbatim.
         assert!(matches!(
-            classify_call_error(CallError::Module(subc_protocol::ErrorBody {
-                code: "tool_failed".to_string(),
-                message: "the tool refused".to_string(),
-            })),
+            classify_call_error(CallError::Module(subc_protocol::ErrorBody::new(
+                "tool_failed".to_string(),
+                "the tool refused".to_string(),
+            ))),
             DispatchOutcome::ModuleError(_)
         ));
 
@@ -968,7 +968,7 @@ mod tests {
         }
     }
 
-    fn management_role() -> ProviderRole {
+    fn management_role(concurrency: Concurrency) -> ProviderRole {
         ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {
@@ -988,6 +988,7 @@ mod tests {
             }),
             observability: vec![],
             identity_scope: vec![],
+            concurrency,
         }
     }
 
@@ -996,7 +997,7 @@ mod tests {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "quota".to_string(),
             module_version: None,
-            roles: vec![management_role()],
+            roles: vec![management_role(Concurrency::ModuleManaged)],
             control_ops: vec![],
         })
         .expect("management-only module should survive catalog mapping");
@@ -1020,7 +1021,7 @@ mod tests {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "quota".to_string(),
             module_version: None,
-            roles: vec![tool_role(), management_role()],
+            roles: vec![tool_role(), management_role(Concurrency::StatelessParallel)],
             control_ops: vec![],
         })
         .expect("mixed module should survive catalog mapping");

@@ -6,8 +6,8 @@
 
 use fed_core::catalog::RemoteModule;
 use subc_protocol::manifest::{
-    Bindings, IdentityBinding, ManagementOperation, ModuleManifest, ProviderRole, StorageBinding,
-    StorageKind, StorageScope, Tool, TrustTier,
+    Bindings, Concurrency, IdentityBinding, ManagementOperation, ModuleManifest, ProviderRole,
+    StorageBinding, StorageKind, StorageScope, Tool, TrustTier,
 };
 
 use crate::subc::{to_subc_concurrency, to_subc_execution_mode, to_subc_operation_kind};
@@ -122,7 +122,7 @@ fn provider_roles(module: &RemoteModule) -> Vec<ProviderRole> {
     }
 
     if let Some(management) = module.management.as_ref() {
-        provides.push(management_provider_role(management));
+        provides.push(management_provider_role(module, management));
     }
 
     provides
@@ -151,7 +151,10 @@ fn tool_provider_role(module: &RemoteModule) -> ProviderRole {
     }
 }
 
-fn management_provider_role(management: &fed_core::catalog::ManagementSurface) -> ProviderRole {
+fn management_provider_role(
+    module: &RemoteModule,
+    management: &fed_core::catalog::ManagementSurface,
+) -> ProviderRole {
     ProviderRole::ManagementSurface {
         operations: management
             .operations
@@ -164,6 +167,17 @@ fn management_provider_role(management: &fed_core::catalog::ManagementSurface) -
         config_schema: management.config_schema.clone(),
         observability: vec![],
         identity_scope: vec![],
+        concurrency: module.concurrency.map_or_else(
+            || {
+                // A management-only fed-wire module has unknown intent, not subc's
+                // known local ModuleManaged default. Serial uses 1 flow-control
+                // credit instead of ModuleManaged's 32 or StatelessParallel's 1024;
+                // that 32x reduction is throughput-only and cannot grant concurrency
+                // the remote module may be unable to handle.
+                Concurrency::Serial
+            },
+            to_subc_concurrency,
+        ),
     }
 }
 
@@ -242,6 +256,7 @@ mod tests {
                 config_schema,
                 observability,
                 identity_scope,
+                ..
             } if operations.len() == 1
                 && operations[0].name == "usage.get"
                 && operations[0].kind == ManagementOperationKind::Query
@@ -267,6 +282,73 @@ mod tests {
             &manifest.provides[1],
             ProviderRole::ManagementSurface { operations, .. }
                 if operations[0].name == "usage.get"
+        ));
+    }
+
+    #[test]
+    fn remote_module_declaring_serial_reexports_with_serial_concurrency() {
+        let mut module = tool_module();
+        module.concurrency = Some(WireConcurrency::Serial);
+
+        let manifest = reexport_manifest("peer-fp", &module);
+        assert!(matches!(
+            &manifest.provides[0],
+            ProviderRole::ToolProvider {
+                concurrency: Concurrency::Serial,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn each_wire_concurrency_variant_maps_to_the_same_local_variant() {
+        for (wire, local) in [
+            (WireConcurrency::Serial, Concurrency::Serial),
+            (WireConcurrency::ModuleManaged, Concurrency::ModuleManaged),
+            (
+                WireConcurrency::StatelessParallel,
+                Concurrency::StatelessParallel,
+            ),
+        ] {
+            assert_eq!(to_subc_concurrency(wire), local);
+        }
+    }
+
+    #[test]
+    fn dual_role_module_reexports_the_same_concurrency_for_both_roles() {
+        let mut module = tool_module();
+        module.management = management_only_module().management;
+
+        let manifest = reexport_manifest("peer-fp", &module);
+        let ProviderRole::ToolProvider {
+            concurrency: tool_concurrency,
+            ..
+        } = &manifest.provides[0]
+        else {
+            panic!("first role must be the tool provider");
+        };
+        let ProviderRole::ManagementSurface {
+            concurrency: management_concurrency,
+            ..
+        } = &manifest.provides[1]
+        else {
+            panic!("second role must be the management surface");
+        };
+
+        assert_eq!(tool_concurrency, management_concurrency);
+        assert_eq!(*tool_concurrency, Concurrency::StatelessParallel);
+    }
+
+    #[test]
+    fn management_only_module_without_concurrency_reexports_as_serial() {
+        let manifest = reexport_manifest("peer-fp", &management_only_module());
+
+        assert!(matches!(
+            &manifest.provides[0],
+            ProviderRole::ManagementSurface {
+                concurrency: Concurrency::Serial,
+                ..
+            }
         ));
     }
 
