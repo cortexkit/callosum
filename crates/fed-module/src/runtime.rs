@@ -5106,6 +5106,8 @@ pub(crate) struct PeerAdmission {
     authority_domains: Arc<AuthorityDomains>,
     peer_static: Option<String>,
     changed: Notify,
+    #[cfg(test)]
+    drain_wait_entered: Notify,
     /// Coalesced wakeups for the per-peer origin body compactor.
     compaction_quiescent: Notify,
     /// Admission-side capacity wakeups share the compactor's bounded schedule.
@@ -5238,6 +5240,8 @@ impl PeerAdmission {
             authority_domains: Arc::new(AuthorityDomains::default()),
             peer_static: None,
             changed: Notify::new(),
+            #[cfg(test)]
+            drain_wait_entered: Notify::new(),
             compaction_quiescent: Notify::new(),
             compaction_capacity: Notify::new(),
             #[cfg(test)]
@@ -7508,6 +7512,8 @@ impl PeerAdmission {
     }
 
     async fn wait_for_drain(&self, deadline: Instant) -> bool {
+        #[cfg(test)]
+        self.drain_wait_entered.notify_one();
         loop {
             let notified = self.changed.notified();
             if self.drain_quiescent() {
@@ -10227,6 +10233,8 @@ impl ConnectionManager {
             #[cfg(test)]
             inline_forwarder_output_wait: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            inline_forwarder_output_prefill: Arc::new(StdMutex::new(Vec::new())),
+            #[cfg(test)]
             forwarder_output_attempt_order: Arc::new(StdMutex::new(Vec::new())),
             #[cfg(test)]
             terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
@@ -11168,6 +11176,8 @@ struct PeerSession {
     #[cfg(test)]
     inline_forwarder_output_wait: Arc<StdMutex<Option<TestInlineOutputWait>>>,
     #[cfg(test)]
+    inline_forwarder_output_prefill: Arc<StdMutex<Vec<OutboundCallFrame>>>,
+    #[cfg(test)]
     forwarder_output_attempt_order: Arc<StdMutex<Vec<u64>>>,
     #[cfg(test)]
     terminal_delivery_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
@@ -11590,7 +11600,19 @@ impl PeerSession {
         outputs: &mut mpsc::Receiver<OutboundCallFrame>,
         output: OutboundCallFrame,
     ) {
-        let reservation = forwarder.output_sender().reserve_owned();
+        let output_sender = forwarder.output_sender();
+        #[cfg(test)]
+        for queued in std::mem::take(
+            &mut *self
+                .inline_forwarder_output_prefill
+                .lock()
+                .expect("inline forwarder output prefill lock poisoned"),
+        ) {
+            output_sender
+                .try_send(queued)
+                .expect("inline output test prefill must fit the bounded queue");
+        }
+        let reservation = output_sender.reserve_owned();
         tokio::pin!(reservation);
         loop {
             tokio::select! {
@@ -12201,7 +12223,7 @@ impl PeerSession {
                     return PeerSessionState::Active;
                 };
                 // Linearize publication versus watermark use and dispatch under the authority.
-                let Some(_dispatch_guard) = permit.admit_dispatch() else {
+                let Some(dispatch_guard) = permit.admit_dispatch() else {
                     if self.link.admission.membership_refused() {
                         self.refuse_inbound_call(
                             &effect,
@@ -12248,10 +12270,12 @@ impl PeerSession {
                     }
                 }
                 // The bounded enqueue may drain older terminals while it waits for
-                // FIFO capacity. Release call admission resources before that drain.
-                drop(_dispatch_guard);
+                // FIFO capacity. Release the admission permit before that wait, but
+                // keep wire-handoff accounting with an inline terminal so a soft
+                // membership BYE cannot overtake it.
                 drop(permit);
                 if let Some(output) = inline_output {
+                    let output = output.with_wire_handoff(Some(dispatch_guard));
                     #[cfg(test)]
                     forwarder.wait_before_inline_output().await;
                     #[cfg(test)]
@@ -12261,6 +12285,8 @@ impl PeerSession {
                         .push(output.effect.seq);
                     self.enqueue_inline_forwarder_output(forwarder, outputs, output)
                         .await;
+                } else {
+                    drop(dispatch_guard);
                 }
             }
             FedHeader::CallCancel { effect } => {
@@ -16020,6 +16046,7 @@ mod tests {
                 session_loop_task_id: Arc::new(StdMutex::new(None)),
                 forwarder_output_wait: Arc::new(StdMutex::new(None)),
                 inline_forwarder_output_wait: Arc::new(StdMutex::new(None)),
+                inline_forwarder_output_prefill: Arc::new(StdMutex::new(Vec::new())),
                 forwarder_output_attempt_order: Arc::new(StdMutex::new(Vec::new())),
                 terminal_delivery_task_id: Arc::new(StdMutex::new(None)),
                 session_close_task_id: Arc::new(StdMutex::new(None)),
@@ -24489,6 +24516,47 @@ mod tests {
         );
     }
 
+    fn install_inline_refusal_pressure(session: &PeerSession) {
+        *session
+            .inline_forwarder_output_prefill
+            .lock()
+            .expect("inline forwarder output prefill lock poisoned") = (0
+            ..FORWARDER_OUTPUT_CHANNEL_CAPACITY)
+            .map(|offset| OutboundCallFrame {
+                effect: EffectRef {
+                    incarnation: INC_B.to_string(),
+                    seq: 10_000 + offset as u64,
+                },
+                kind: "error",
+                body: Vec::new(),
+                body_omitted: false,
+                wire_handoff: None,
+            })
+            .collect();
+    }
+
+    fn install_mutating_test_catalog(session: &PeerSession) {
+        let catalog = LocalCatalog {
+            generation: 1,
+            modules: vec![fed_core::catalog::LocalModule {
+                module_id: "remote".to_string(),
+                module_version: "1".to_string(),
+                concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
+                tools: vec![fed_core::catalog::LocalTool {
+                    name: "mutate".to_string(),
+                    description: None,
+                    execution_mode: WireExecutionMode::Mutating,
+                    schema: serde_json::json!({"type": "object"}),
+                }],
+                management: None,
+            }],
+        };
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(catalog))));
+    }
+
     async fn observed_soft_membership_terminal_and_bye() -> (FedFrame, FedFrame) {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, dispatch, _link) = harness.peer_session(None, None);
@@ -24558,6 +24626,204 @@ mod tests {
         ));
         harness.cleanup();
         (terminal, bye)
+    }
+
+    #[tokio::test]
+    async fn full_output_refusal_reaches_wire_before_soft_membership_bye() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        install_mutating_test_catalog(&session);
+        install_inline_refusal_pressure(&session);
+        let execution_budget = Arc::clone(&session.link.execution_budget);
+        let available_execution_permits = execution_budget.available_permits();
+        let (handoff_entered_tx, handoff_entered_rx) = oneshot::channel();
+        let (handoff_release_tx, handoff_release_rx) = oneshot::channel();
+        *session
+            .forwarder_output_wait
+            .lock()
+            .expect("forwarder output wait lock poisoned") = Some(TestStageWait {
+            entered: handoff_entered_tx,
+            release: handoff_release_rx,
+        });
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let refusal_seq = 47;
+
+        harness
+            .send_call_body(refusal_seq, call_body("mutate"))
+            .await;
+        timeout(Duration::from_secs(1), handoff_entered_rx)
+            .await
+            .expect("refusal did not block behind the full terminal queue")
+            .unwrap();
+        assert_eq!(
+            execution_budget.available_permits(),
+            available_execution_permits,
+            "a pre-dispatch refusal must not retain execution concurrency while enqueueing"
+        );
+        assert_eq!(
+            harness.admission.inbound_dispatches(),
+            1,
+            "the blocked refusal must retain only its wire-handoff accounting"
+        );
+
+        latch_test_local_membership(&harness, false);
+        control
+            .send(PeerControl::LocalMembershipChanged { hard_fence: false })
+            .await;
+        timeout(
+            Duration::from_secs(1),
+            harness.admission.drain_wait_entered.notified(),
+        )
+        .await
+        .expect("connection manager did not begin the membership drain");
+        assert!(
+            !manager_task.is_finished(),
+            "the suspension close overtook the blocked refusal"
+        );
+        handoff_release_tx.send(()).unwrap();
+
+        let mut refusal_seen = false;
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+                match frame.header {
+                    FedHeader::CallFrame { effect, kind, .. } if effect.seq == refusal_seq => {
+                        assert_eq!(kind, CallFrameKind::Error);
+                        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+                        assert_eq!(body["code"], "fed_mutability_stale");
+                        refusal_seen = true;
+                    }
+                    FedHeader::Bye { code, .. } => {
+                        assert!(
+                            refusal_seen,
+                            "fed_mutability_stale refusal was dropped before the suspension bye"
+                        );
+                        assert_eq!(code, FED_SUSPENDED_BYE);
+                        break;
+                    }
+                    FedHeader::Catalog { .. }
+                    | FedHeader::Keepalive { .. }
+                    | FedHeader::CallFrame { .. } => {}
+                    other => panic!("unexpected frame before suspension close: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("peer did not receive both the refusal and suspension bye");
+        assert!(timeout(Duration::from_secs(1), manager_task)
+            .await
+            .expect("soft membership close left the manager running")
+            .unwrap());
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        assert_eq!(
+            harness
+                .store
+                .ledger_lookup(
+                    &harness.peer_fp,
+                    &EffectRef {
+                        incarnation: INC_B.to_string(),
+                        seq: refusal_seq,
+                    },
+                )
+                .unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            "the refused call must remain safe to retry because it never executed"
+        );
+        harness.cleanup();
+    }
+
+    #[test]
+    fn refusal_releases_permit_before_bounded_enqueue() {
+        let source = include_str!("runtime.rs");
+        let (_, on_frame_and_after) = source
+            .split_once("async fn on_frame_inner")
+            .expect("on_frame_inner source");
+        let (on_frame, _) = on_frame_and_after
+            .split_once("async fn on_effect_status")
+            .expect("on_frame_inner source boundary");
+        let permit_drop = on_frame.find("drop(permit);").expect("permit release");
+        let handoff = on_frame
+            .find("output.with_wire_handoff(Some(dispatch_guard))")
+            .expect("refusal wire handoff");
+        let enqueue = on_frame
+            .find("self.enqueue_inline_forwarder_output")
+            .expect("bounded inline enqueue");
+
+        assert!(
+            permit_drop < handoff && handoff < enqueue,
+            "execution admission must be released before a refusal enters the bounded enqueue"
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_handoff_dropped_before_wire_does_not_leak_drain() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let dispatch_guard = hold_test_inbound_dispatch(&harness.admission);
+        let refusal = OutboundCallFrame {
+            effect: EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 48,
+            },
+            kind: "error",
+            body: serde_json::to_vec(&serde_json::json!({
+                "code": "fed_mutability_stale",
+                "message": "caller mutability declaration is stale",
+            }))
+            .unwrap(),
+            body_omitted: false,
+            wire_handoff: None,
+        }
+        .with_wire_handoff(Some(dispatch_guard));
+        assert!(!harness.admission.drain_quiescent());
+
+        harness.driver_task.abort();
+        timeout(Duration::from_secs(1), async {
+            while !harness.driver_task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session driver did not stop");
+        session.send_forwarder_output(refusal).await;
+        let drained = timeout(
+            Duration::from_secs(1),
+            harness
+                .admission
+                .wait_for_drain(Instant::now() + Duration::from_millis(500)),
+        )
+        .await
+        .expect("dropped refusal left membership drain stuck");
+        assert!(
+            drained,
+            "wire-handoff accounting leaked when the refusal could not be sent"
+        );
+
+        drop(events);
+        drop(session);
+        harness.cleanup();
     }
 
     #[tokio::test]
