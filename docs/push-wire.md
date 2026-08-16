@@ -299,6 +299,7 @@ The response is a discriminated union, not a shape with nullable fields:
 | response | meaning and repair |
 | --- | --- |
 | `{ state: "no_device" }` | The target is **not in your account**. This includes a device that exists in another account; it does **not** mean the public key is absent globally. |
+| `{ state: "no_device", reason: "wrong_key_field" }` | The supplied value is the sealing key of a device in your account, not its X25519 transport key. Retry with that device's transport key. This optional field is only reported for a match inside the caller's authenticated account. |
 | `{ state: "needs_reenrollment" }` | The target is in the account but has no stored `push_seal_pubkey_hex`, so it enrolled before sealing-key enrollment. Re-enroll with the key. |
 | `{ state: "no_route" }` | The target has a sealing key but no deliverable route. Launch it and register a route. |
 | `{ state: "ready", push_seal_pubkey, routes }` | The key and every deliverable `{ environment, platform_token }` route are present. |
