@@ -1,25 +1,34 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r14 — PARTLY BUILT, NOT DEPLOYED. The registration path, its
-fingerprint fence and safe re-enrollment exit, and transactional route death are
-merged on master. §4 (submit) remains not built. Every requirement here is
-stated in the present tense because that is how a specification reads, so the
-build state is given per section rather than inferred:
+**Status:** r15 — BUILT AND DEPLOYED, NOT YET EXERCISED BY A PRODUCER. Every
+requirement here is stated in the present tense because that is how a
+specification reads, so the build state is given per section rather than
+inferred. State below re-verified against production on 2026-08-16 by probing
+the live origin, not recalled:
 
 | section | state |
 | --- | --- |
-| §3.1 registration, §3.1a fingerprint refusal, §3.1b route table | **MERGED** on master, **NOT DEPLOYED** — verified absent from production (404) |
-| §3.1a's exit: re-enrollment clears the fence and stale fingerprint | **MERGED** on master, **NOT DEPLOYED** |
-| §3.2 route death | **MERGED** on master, **NOT DEPLOYED** |
-| §3.3 restoration | not built |
-| §4 submit, in every part | not built — no endpoint, no platform call, no response classification |
-| §5 gating, §6 content rules, §7 threat model | not built |
-| enrollment-time storage of the sealing key | **LIVE in production**, described in `rdv-wire.md` rather than here |
+| §3.1 registration, §3.1a fingerprint refusal, §3.1b route table | **LIVE** — `POST /v1/push/route` returns 401 unauthenticated (control: an absent route returns 404) |
+| §3.1a's exit: re-enrollment clears the fence and stale fingerprint | **LIVE** |
+| §3.2 route death | **LIVE** — routes are deleted inside the device-revocation transaction |
+| §3.3 restoration | **LIVE** on this side (re-enable on matching re-registration); the device half — republish on launch, foreground and token-refresh — is the client's, and shipped |
+| §4 submit, in every part | **LIVE** — `POST /v1/push/submit` returns 401 unauthenticated; endpoint, platform call, and the three-class response classification all present (`push-submit-outcome.ts`), plus payload cap, submitter and target rate limits, environment validation and sender attribution |
+| §5 gating | **LIVE** — sender authority is account-scoped by construction: the storage instance is derived from the authenticated token's account and the sender must be a current device within it |
+| §6 content rules | NOT this surface's to enforce, by design (§2) — they are keepable only at composition and consumption |
+| §7 threat model | not a build item |
+| enrollment-time storage of the sealing key | **LIVE**, described in `rdv-wire.md` rather than here |
 
-**Merged is not deployed and neither is running.** The registration route exists
-on master and returns 404 in production, deliberately: nothing calls it yet, so
-deploying would gain no observable behaviour and its first real exercise would
-be unattributable.
+**Deployed is not exercised.** No producer sends through this surface yet, so
+every path above is proven by tests and by unauthenticated probes rather than by
+traffic. The first real send is still the first real evidence.
+
+**This header was wrong for four days in the dangerous direction** — it claimed
+§4 was "not built — no endpoint, no platform call, no response classification"
+after all three had shipped, and asserted a production 404 that was by then a
+401. A reader would have rebuilt what already existed. Recorded because the
+failure is generic: a per-section build table is written once, at the moment of
+maximum knowledge, and is never wrong until it is — and nothing in the repository
+fails when it drifts. Re-probe before trusting it.
 
 This is stated first, and in these words, because a mechanism described in
 enough detail to reason about is indistinguishable in a summary from one that
@@ -68,6 +77,38 @@ Three parties, and each holds exactly one thing:
 | composing daemon | plaintext, recipient public key | — |
 | this surface | sealed bytes, route table | read the payload |
 | device | private key | — |
+
+**HOW THE COMPOSING DAEMON OBTAINS THAT PUBLIC KEY — stated because this table
+asserted it for weeks without saying, and a reader reasonably took it as solved.**
+Submit requires `sealed_payload_base64`, so the SENDER seals and therefore needs
+the recipient's public sealing key BEFORE composing. This surface stores that key
+at enrollment (`push_seal_pubkey_hex`) and, as of this writing, EXPOSES IT NOWHERE:
+`GET /v1/device/record` does not carry it, and it appears nowhere in the daemon —
+not in the peer profile, not in the federation catalog. The gap was found by
+checking rather than by a failed build.
+
+- **v1, in use today:** operator configuration. The producer's config carries a
+  fixture device (platform token + sealing public key), pasted by hand. Livable
+  ONLY because staleness is DETECTABLE rather than silent: a key that has rotated
+  makes `POST /v1/push/route` return `delivery_disabled` with
+  `disabled_reason: "key_mismatch"` (§3.1a), so a producer can pre-flight the
+  route when a send does not open on the device.
+- **The durable fix, agreed and not yet built:** a SAME-ACCOUNT authenticated read
+  route on this surface, returning the stored key for a device in the caller's own
+  account. It matches where the key already lives and needs no wire change. Build
+  it when a consumer is ready, not before.
+- **Explicitly rejected: carrying the key as a federation wire field.** It rotates
+  on a lifecycle independent of fed sessions, so a wire field couples two
+  lifetimes that a device registry separates cleanly.
+- **Also rejected: a CROSS-account lookup.** Every route here derives its storage
+  from the authenticated credential, and that partition is load-bearing. A device
+  in another account is unreachable BY CONSTRUCTION, which is the partition
+  working; the device holding the token can always answer for itself.
+
+Note that a sender holding the provider credential directly may bypass this
+surface altogether and deliver to the platform itself — in which case none of the
+above applies, because there is no relay in that path. This surface becomes
+necessary when a host that does NOT hold the provider credential needs to send.
 
 **This surface enforces a byte cap and nothing else about payload content.** Not
 a schema, not a field list, not any interpretation of the sealed bytes. That is
