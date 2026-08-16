@@ -17,15 +17,12 @@ invisible afterwards, so the window to detect one closes when the prune runs.
 WHY THE SELF-TEST CANNOT BE SKIPPED
 
 A checker reporting "0 breaks" is indistinguishable from a checker that cannot
-detect breaks at all. That is not a hypothetical: a probe of mine once reported
-a clean table of zeroes for every window because a guessed column name made
-every query fail into an empty string.
-
-So the positive control is not a step to remember, it is wired into the run: the
-script corrupts a link in an in-memory copy of real rows, requires the walker to
-report exactly that row, and REFUSES TO PRINT A VERDICT if it does not. The
-control failing is a louder outcome than a broken chain, because it means no
-statement about the chain can be made at all.
+detect breaks at all. A link-only control cannot prove payload verification: a
+control that mutates `prev_hash` is shaped exactly like the link check and cannot
+reveal that digest recomputation is missing. That structural blind spot is why
+this script separately mutates v2 and v3 payloads, the final stored digest, and a
+link in in-memory copies of real rows. It refuses to print a verdict unless each
+control produces the exact new finding expected from that mutation.
 
 USAGE
     python3 scripts/verify-audit-chain.py [path-to-store.db]
@@ -38,6 +35,7 @@ truncated row count as though it were the whole table.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import sys
@@ -52,31 +50,114 @@ COLUMNS = (
     "decision, outcome, duration_ms, prev_hash, row_hash, hash_version, detail"
 )
 
+PayloadMismatch = tuple[int, str, str]
+LinkBreak = tuple[int, str, str]
 
-def walk(rows) -> tuple[int, int | None, int | None, list[int]]:
-    """Walk rows in row_id order; return (count, first, last, break_row_ids).
 
-    A link holds when a row's prev_hash equals the previous row's row_hash. The
-    hash PREIMAGE is deliberately not recomputed here: its encoding is versioned
-    (hash_version 2 and 3 coexist in live data), and reimplementing it would
-    couple this script to the very code it exists to check independently. Link
-    continuity is the property the prune's seal depends on.
+class UnsupportedHashVersion(ValueError):
+    """A row uses an encoding this verifier cannot independently reproduce."""
+
+    def __init__(self, row_id: int, version: object) -> None:
+        self.row_id = row_id
+        self.version = version
+        super().__init__(
+            f"row_id {row_id} uses unsupported hash_version {version!r}"
+        )
+
+
+def feed(digest: "hashlib._Hash", part: str) -> None:
+    """Feed one UTF-8 string with its little-endian byte length prefix."""
+    encoded = part.encode("utf-8")
+    digest.update(len(encoded).to_bytes(8, "little"))
+    digest.update(encoded)
+
+
+def feed_option(digest: "hashlib._Hash", value: str | None) -> None:
+    """Feed an optional string using the frozen presence-tagged encoding."""
+    if value is None:
+        feed(digest, "0")
+    else:
+        feed(digest, "1")
+        feed(digest, value)
+
+
+def compute_row_hash(row: tuple) -> str:
+    """Independently recompute one fed_audit row's versioned digest."""
+    row_id = row[0]
+    version = row[12]
+    if type(version) is not int or version not in (1, 2, 3):
+        raise UnsupportedHashVersion(row_id, version)
+
+    digest = hashlib.sha256()
+    feed(digest, normalize_hash(row[10]))
+    feed(digest, str(row[1]))
+    feed(digest, row[2])
+    feed(digest, row[3])
+    feed(digest, str(row[4]))
+    feed(digest, row[5])
+    feed(digest, row[6])
+    feed(digest, row[7])
+
+    outcome = row[8]
+    duration_ms = None if row[9] is None else str(row[9])
+    if version == 1:
+        feed(digest, outcome or "")
+        feed(digest, duration_ms or "")
+    else:
+        feed(digest, str(version))
+        feed_option(digest, outcome)
+        feed_option(digest, duration_ms)
+        if version == 3:
+            feed_option(digest, row[13])
+
+    return digest.hexdigest()
+
+
+def walk(
+    rows: list[tuple],
+) -> tuple[
+    int,
+    int | None,
+    int | None,
+    list[LinkBreak],
+    list[PayloadMismatch],
+]:
+    """Recompute every digest and independently check every stored link.
+
+    Returns the row count and span followed by distinct link-break and payload-
+    mismatch findings. Link continuity still compares stored values; digest
+    recomputation adds the content check without substituting for that check.
     """
-    prev_hash = None
+    previous_row_hash = None
     count = 0
     first = None
     last = None
-    breaks: list[int] = []
+    link_breaks: list[LinkBreak] = []
+    payload_mismatches: list[PayloadMismatch] = []
     for row in rows:
-        row_id, prev_of_row, hash_of_row = row[0], row[10], row[11]
+        row_id, prev_of_row, stored_row_hash = row[0], row[10], row[11]
         if first is None:
             first = row_id
         last = row_id
-        if prev_hash is not None and prev_of_row != prev_hash:
-            breaks.append(row_id)
-        prev_hash = hash_of_row
+        if previous_row_hash is not None and prev_of_row != previous_row_hash:
+            link_breaks.append(
+                (
+                    row_id,
+                    normalize_hash(previous_row_hash),
+                    normalize_hash(prev_of_row),
+                )
+            )
+
+        computed_row_hash = compute_row_hash(row)
+        normalized_stored_hash = normalize_hash(stored_row_hash)
+        if normalized_stored_hash != computed_row_hash:
+            payload_mismatches.append(
+                (row_id, computed_row_hash, normalized_stored_hash)
+            )
+
+        previous_row_hash = stored_row_hash
         count += 1
-    return count, first, last, breaks
+    return count, first, last, link_breaks, payload_mismatches
 
 
 def normalize_hash(value: str | bytes) -> str:
@@ -164,57 +245,156 @@ def seam_self_test(
     print("seam self-test : OK (an injected seal mismatch was detected)")
 
 
-def self_test(rows: list[tuple], baseline_breaks: list[int]) -> None:
-    """Prove the walker can SEE a break, using real rows, before trusting a pass.
-
-    Uses a copy of the actual data rather than synthetic rows: a control built
-    from hand-made rows tests the control's own fixture, not the shape the
-    walker will meet. Exits non-zero if the control fails, because a walker
-    whose detection is unproven can make no statement about the chain.
-
-    Compares against BASELINE breaks rather than demanding the injected one be
-    the only one. An earlier version asserted the walker reported exactly
-    `[injected]`, which inverted the tool on the single case it exists for: a
-    store with a genuine break made the control see two, fail its equality
-    check, and refuse -- turning a real finding into silence. Fail-closed is
-    right for detection being UNPROVEN and wrong for the chain being BROKEN,
-    and those had been collapsed into one branch. Found by mutation, not by
-    reading.
-    """
-    if len(rows) < 3:
-        print("SELF-TEST SKIPPED: fewer than 3 rows, nothing to corrupt", file=sys.stderr)
-        print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
-        raise SystemExit(2)
-
-    # Corrupt a row that is not already a known break, so the control measures
-    # its own injection rather than rediscovering an existing one.
-    baseline = set(baseline_breaks)
-    target_index = next(
-        (i for i in range(len(rows) // 2, len(rows)) if rows[i][0] not in baseline),
-        None,
+def describe_payload_mismatch(finding: PayloadMismatch) -> str:
+    row_id, computed, stored = finding
+    return (
+        f"PAYLOAD MISMATCH at row_id {row_id}: "
+        f"stored row_hash {stored} != computed {computed}"
     )
-    if target_index is None:
-        print("SELF-TEST SKIPPED: no uncorrupted row available to inject into", file=sys.stderr)
-        print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
-        raise SystemExit(2)
 
-    mutated = list(rows)
-    corrupted = list(mutated[target_index])
-    corrupted[10] = "0" * 64  # prev_hash that cannot match its predecessor
-    mutated[target_index] = tuple(corrupted)
-    expected_row_id = rows[target_index][0]
 
-    _, _, _, breaks = walk(mutated)
-    newly_seen = set(breaks) - baseline
-    if newly_seen != {expected_row_id}:
+def describe_link_break(finding: LinkBreak) -> str:
+    row_id, expected, actual = finding
+    return (
+        f"LINK BREAK at row_id {row_id}: "
+        f"prev_hash {actual} != previous row_hash {expected}"
+    )
+
+
+def corrupted_hash(value: str | bytes, *other_forbidden: str) -> str | bytes:
+    """Return a different digest-shaped value while preserving storage class."""
+    forbidden = {normalize_hash(value), *other_forbidden}
+    replacement = next(
+        candidate * 64
+        for candidate in ("0", "f", "a")
+        if candidate * 64 not in forbidden
+    )
+    if isinstance(value, bytes):
+        return replacement.encode("utf-8")
+    return replacement
+
+
+def require_exact_new_finding(
+    label: str,
+    findings: list[tuple[int, str, str]],
+    baseline_findings: list[tuple[int, str, str]],
+    expected: tuple[int, str, str],
+    describe,
+) -> None:
+    """Require a control mutation to add exactly its expected assertion."""
+    newly_seen = set(findings) - set(baseline_findings)
+    if newly_seen != {expected}:
         print(
-            f"SELF-TEST FAILED: injected a break at row_id {expected_row_id}; "
-            f"walker newly reported {sorted(newly_seen)}",
+            f"SELF-TEST FAILED ({label}): expected exactly "
+            f"{describe(expected)}; newly reported {sorted(newly_seen)!r}",
             file=sys.stderr,
         )
-        print("REFUSING TO REPORT: a clean result would be meaningless", file=sys.stderr)
+        print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
         raise SystemExit(2)
-    print(f"self-test    : OK (an injected break at row_id {expected_row_id} was detected)")
+    print(f"self-test {label}: OK ({describe(expected)})")
+
+
+def self_test(
+    rows: list[tuple],
+    baseline_link_breaks: list[LinkBreak],
+    baseline_payload_mismatches: list[PayloadMismatch],
+) -> None:
+    """Prove all four finding paths using in-memory copies of real rows.
+
+    Findings are compared with the baseline by their full assertion, not merely
+    row ID. A genuine pre-existing finding therefore remains reportable and
+    cannot cause a control at the same row to suppress the final verdict.
+    """
+    if len(rows) < 3:
+        print(
+            "SELF-TEST SKIPPED: fewer than 3 rows, controls cannot be exercised",
+            file=sys.stderr,
+        )
+        print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
+        raise SystemExit(2)
+
+    version_indices = {
+        version: next((i for i, row in enumerate(rows) if row[12] == version), None)
+        for version in (2, 3)
+    }
+    missing_versions = [
+        version for version, index in version_indices.items() if index is None
+    ]
+    if missing_versions:
+        for version in missing_versions:
+            print(
+                f"SELF-TEST SKIPPED (v{version} payload): "
+                f"no hash_version {version} row is present",
+                file=sys.stderr,
+            )
+        print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
+        raise SystemExit(2)
+
+    for version in (2, 3):
+        target_index = version_indices[version]
+        assert target_index is not None
+        mutated = list(rows)
+        changed = list(mutated[target_index])
+        changed[7] = f"{changed[7]}:SELF_TEST_MUTATION"
+        changed_row = tuple(changed)
+        mutated[target_index] = changed_row
+
+        _, _, _, _, payload_mismatches = walk(mutated)
+        expected: PayloadMismatch = (
+            changed[0],
+            compute_row_hash(changed_row),
+            normalize_hash(changed[11]),
+        )
+        require_exact_new_finding(
+            f"v{version} payload",
+            payload_mismatches,
+            baseline_payload_mismatches,
+            expected,
+            describe_payload_mismatch,
+        )
+
+    final_index = len(rows) - 1
+    mutated = list(rows)
+    changed = list(mutated[final_index])
+    computed_final_hash = compute_row_hash(tuple(changed))
+    changed[11] = corrupted_hash(changed[11], computed_final_hash)
+    changed_row = tuple(changed)
+    mutated[final_index] = changed_row
+
+    _, _, _, _, payload_mismatches = walk(mutated)
+    expected_final: PayloadMismatch = (
+        changed[0],
+        computed_final_hash,
+        normalize_hash(changed[11]),
+    )
+    require_exact_new_finding(
+        "final row_hash",
+        payload_mismatches,
+        baseline_payload_mismatches,
+        expected_final,
+        describe_payload_mismatch,
+    )
+
+    target_index = len(rows) // 2
+    mutated = list(rows)
+    changed = list(mutated[target_index])
+    expected_previous_hash = normalize_hash(rows[target_index - 1][11])
+    changed[10] = corrupted_hash(changed[10], expected_previous_hash)
+    mutated[target_index] = tuple(changed)
+
+    _, _, _, link_breaks, _ = walk(mutated)
+    expected_link: LinkBreak = (
+        changed[0],
+        expected_previous_hash,
+        normalize_hash(changed[10]),
+    )
+    require_exact_new_finding(
+        "prev_hash link",
+        link_breaks,
+        baseline_link_breaks,
+        expected_link,
+        describe_link_break,
+    )
 
 
 def main() -> None:
@@ -224,31 +404,22 @@ def main() -> None:
         raise SystemExit(2)
 
     rows, checkpoint = read_store(path)
-    if not rows:
-        print("fed_audit is empty; nothing to verify")
-        seam_self_test(checkpoint, rows)
-        if checkpoint is None:
-            print("checkpoint seam: not present (no completed prune)")
-        else:
-            print(
-                f"checkpoint seam: OK (seal row_id {checkpoint[0]}; "
-                "no retained rows)"
-            )
-        return
 
-    # Walk first to establish what is genuinely there, then prove detection
-    # works by injecting a break the baseline does not already contain. The
-    # verdict is still withheld until the control passes -- only the ORDER of
-    # measurement changed, so that a real break cannot defeat its own detector.
-    count, first, last, breaks = walk(rows)
-    self_test(rows, breaks)
+    # Establish the real findings first. Each control then compares its result
+    # only with this baseline, so an existing break cannot silence the verifier.
+    try:
+        count, first, last, link_breaks, payload_mismatches = walk(rows)
+    except UnsupportedHashVersion as error:
+        print(f"UNSUPPORTED HASH VERSION: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
+
+    self_test(rows, link_breaks, payload_mismatches)
     seam_self_test(checkpoint, rows)
 
     print(f"rows walked  : {count} (row_id {first}..{last})")
 
     # A prune leaves min(row_id) above 1 and roots verification at the seal.
-    # Reported rather than judged: after the first prune, first > 1 is CORRECT,
-    # and a script that called it an error would cry wolf every run thereafter.
+    # Reported rather than judged: after the first prune, first > 1 is correct.
     if first is not None and first > 1:
         print(f"note         : chain starts at {first}, consistent with a completed prune")
 
@@ -266,11 +437,24 @@ def main() -> None:
             f"first retained row_id {first})"
         )
 
-    if breaks:
-        print(f"LINK BREAKS  : {len(breaks)} -- first at {breaks[:5]}")
+    if payload_mismatches:
+        first_payload_rows = [finding[0] for finding in payload_mismatches[:5]]
+        print(
+            f"PAYLOAD MISMATCHES: {len(payload_mismatches)} -- "
+            f"first at {first_payload_rows}"
+        )
+    else:
+        print("payload mismatches: 0")
+
+    if link_breaks:
+        first_link_rows = [finding[0] for finding in link_breaks[:5]]
+        print(
+            f"LINK BREAKS  : {len(link_breaks)} -- first at {first_link_rows}"
+        )
     else:
         print("link breaks  : 0")
-    if breaks or seam_break:
+
+    if payload_mismatches or link_breaks or seam_break:
         raise SystemExit(1)
 
 
