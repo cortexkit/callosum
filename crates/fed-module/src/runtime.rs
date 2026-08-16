@@ -115,9 +115,10 @@ use crate::{
         OrgMembership, Provenance, RosterAuthority, RosterEntry,
     },
     store::{
-        AuthorityBootSnapshot, AuthorityRegressionLatch, AuthoritySeverity, CappedLedgerAnswer,
-        CappedLedgerBody, DurableExposureRecord, FedStore, RdvReenrollmentResetRequirement,
-        RdvSupersessionDisposition, RdvSupersessionReconciliation, SettlementTransition,
+        AuditPruneContinuation, AuthorityBootSnapshot, AuthorityRegressionLatch, AuthoritySeverity,
+        CappedLedgerAnswer, CappedLedgerBody, DurableExposureRecord, FedStore,
+        RdvReenrollmentResetRequirement, RdvSupersessionDisposition, RdvSupersessionReconciliation,
+        SettlementTransition,
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
@@ -751,7 +752,7 @@ struct AuditRetentionStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AuditRetentionWakeOutcome {
-    continuation_target: Option<i64>,
+    continuation_target: Option<AuditPruneContinuation>,
     self_reschedule: bool,
 }
 
@@ -759,8 +760,8 @@ fn audit_low_water(max_rows: u64) -> u64 {
     max_rows.saturating_mul(3) / 4
 }
 
-fn audit_cutoff_unix_ms(retention_ms: u64) -> i64 {
-    unix_now_ms()
+fn audit_cutoff_unix_ms(now_unix_ms: u64, retention_ms: u64) -> i64 {
+    now_unix_ms
         .saturating_sub(retention_ms)
         .min(i64::MAX as u64) as i64
 }
@@ -790,12 +791,33 @@ async fn run_audit_retention_wake(
     max_rows: u64,
     shutdown: &CancellationToken,
     max_batches_per_wake: usize,
-    continuation_target: Option<i64>,
+    continuation_target: Option<AuditPruneContinuation>,
+) -> AuditRetentionWakeOutcome {
+    run_audit_retention_wake_with_clock(
+        store,
+        retention_ms,
+        max_rows,
+        shutdown,
+        max_batches_per_wake,
+        unix_now_ms(),
+        continuation_target,
+    )
+    .await
+}
+
+async fn run_audit_retention_wake_with_clock(
+    store: &Arc<FedStore>,
+    retention_ms: u64,
+    max_rows: u64,
+    shutdown: &CancellationToken,
+    max_batches_per_wake: usize,
+    now_unix_ms: u64,
+    continuation_target: Option<AuditPruneContinuation>,
 ) -> AuditRetentionWakeOutcome {
     assert!(max_batches_per_wake > 0);
 
     let low_water = audit_low_water(max_rows);
-    let cutoff_unix_ms = audit_cutoff_unix_ms(retention_ms);
+    let cutoff_unix_ms = audit_cutoff_unix_ms(now_unix_ms, retention_ms);
     let mut continuation_target = continuation_target;
     if continuation_target.is_none() {
         let status = match read_audit_retention_status(store, cutoff_unix_ms).await {
@@ -871,7 +893,7 @@ async fn run_audit_retention_wake(
         if let Some(sealed) = outcome.sealed_row_id {
             wake_sealed_row_id = Some(sealed);
         }
-        continuation_target = outcome.target_row_id;
+        continuation_target = outcome.continuation_target;
         if outcome.deleted_rows == 0 || outcome.target_exhausted {
             continuation_target = None;
             break;
@@ -911,7 +933,7 @@ async fn run_audit_retention_task(
     max_batches_per_wake: usize,
 ) {
     assert!(max_batches_per_wake > 0);
-    let mut continuation_target: Option<i64> = None;
+    let mut continuation_target: Option<AuditPruneContinuation> = None;
 
     loop {
         let notified = wake.notified();
@@ -17117,6 +17139,222 @@ mod tests {
             "age-driven continuation must retain its initial logical target"
         );
         assert_eq!(store.audit_len().unwrap(), 0);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::CheckpointOnly
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_retention_backward_clock_reselects_age_target() {
+        const ROWS_AFTER_FIRST_WAKE: u64 = 903;
+        const TOTAL_ROWS: usize = (AUDIT_PRUNE_BATCH_ROWS * AUDIT_MAX_BATCHES_PER_WAKE as u64
+            + ROWS_AFTER_FIRST_WAKE) as usize;
+        const INITIAL_NOW_MS: u64 = 10_000;
+        const BACKWARD_NOW_MS: u64 = 1_000;
+
+        let root = temp_dir("audit-retention-backward-age");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, TOTAL_ROWS, 2_000);
+        let shutdown = CancellationToken::new();
+
+        let first_wake = run_audit_retention_wake_with_clock(
+            &store,
+            1,
+            10_000,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            INITIAL_NOW_MS,
+            None,
+        )
+        .await;
+        assert!(first_wake.self_reschedule);
+        assert_eq!(store.audit_len().unwrap(), ROWS_AFTER_FIRST_WAKE);
+
+        let second_wake = run_audit_retention_wake_with_clock(
+            &store,
+            1,
+            10_000,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            BACKWARD_NOW_MS,
+            first_wake.continuation_target,
+        )
+        .await;
+        assert!(!second_wake.self_reschedule);
+        assert_eq!(second_wake.continuation_target, None);
+        assert_eq!(
+            store.audit_len().unwrap(),
+            ROWS_AFTER_FIRST_WAKE,
+            "rows that re-entered the retention window must survive"
+        );
+        assert_eq!(
+            store.audit_prune_target_selection_count(),
+            2,
+            "only the age component is selected again after the lower cutoff"
+        );
+
+        let (min_row_id, max_row_id, count) = audit_row_span(&root);
+        assert_eq!(count, ROWS_AFTER_FIRST_WAKE);
+        assert_eq!(
+            max_row_id.unwrap() - min_row_id.unwrap() + 1,
+            count as i64,
+            "the retained rows must remain one contiguous suffix"
+        );
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_retention_steady_clock_age_drain_reuses_target_to_low_water() {
+        const MAX_ROWS: u64 = 1_000;
+        const LOW_WATER: u64 = 750;
+        const OLD_ROWS: usize = 4_249;
+        const RECENT_ROWS: usize = LOW_WATER as usize;
+        const NOW_MS: u64 = 10_000;
+
+        let root = temp_dir("audit-retention-steady-age");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, OLD_ROWS, 1_000);
+        let recent = (0..RECENT_ROWS as u64)
+            .map(|offset| audit_retention_event(OLD_ROWS as u64 + offset, 20_000_u64 + offset))
+            .collect::<Vec<_>>();
+        store.append_audit_batch(&recent).unwrap();
+        let shutdown = CancellationToken::new();
+
+        let first_wake = run_audit_retention_wake_with_clock(
+            &store,
+            1,
+            MAX_ROWS,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            NOW_MS,
+            None,
+        )
+        .await;
+        assert!(first_wake.self_reschedule);
+        let second_wake = run_audit_retention_wake_with_clock(
+            &store,
+            1,
+            MAX_ROWS,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            NOW_MS,
+            first_wake.continuation_target,
+        )
+        .await;
+
+        assert!(!second_wake.self_reschedule);
+        assert_eq!(second_wake.continuation_target, None);
+        assert_eq!(store.audit_len().unwrap(), LOW_WATER);
+        assert_eq!(
+            store.audit_prune_target_selection_count(),
+            1,
+            "an unchanged cutoff must reuse the original target across both wakes"
+        );
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_retention_backward_clock_preserves_cap_target() {
+        const MAX_ROWS: u64 = 1_000;
+        const LOW_WATER: u64 = 750;
+        const TOTAL_ROWS: usize = 1_300;
+
+        let root = temp_dir("audit-retention-backward-cap");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, TOTAL_ROWS, 20_000);
+        let shutdown = CancellationToken::new();
+
+        let first_wake =
+            run_audit_retention_wake_with_clock(&store, 1, MAX_ROWS, &shutdown, 1, 10_000, None)
+                .await;
+        assert!(first_wake.self_reschedule);
+        assert_eq!(
+            store.audit_len().unwrap(),
+            TOTAL_ROWS as u64 - AUDIT_PRUNE_BATCH_ROWS
+        );
+        assert!(
+            store.audit_len().unwrap() <= MAX_ROWS,
+            "the first batch must drop below the cap before the carried boundary is exhausted"
+        );
+
+        let second_wake = run_audit_retention_wake_with_clock(
+            &store,
+            1,
+            MAX_ROWS,
+            &shutdown,
+            1,
+            1_000,
+            first_wake.continuation_target,
+        )
+        .await;
+        assert!(!second_wake.self_reschedule);
+        assert_eq!(second_wake.continuation_target, None);
+        assert_eq!(
+            store.audit_len().unwrap(),
+            LOW_WATER,
+            "the carried cap boundary must finish after a backward clock step"
+        );
+
+        let (min_row_id, max_row_id, count) = audit_row_span(&root);
+        assert_eq!(count, LOW_WATER);
+        assert_eq!(max_row_id.unwrap() - min_row_id.unwrap() + 1, count as i64);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn audit_retention_forward_clock_reuses_age_target() {
+        const ROWS_AFTER_FIRST_WAKE: u64 = 903;
+        const TOTAL_ROWS: usize = (AUDIT_PRUNE_BATCH_ROWS * AUDIT_MAX_BATCHES_PER_WAKE as u64
+            + ROWS_AFTER_FIRST_WAKE) as usize;
+
+        let root = temp_dir("audit-retention-forward-age");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        append_audit_retention_rows(&store, TOTAL_ROWS, 2_000);
+        let shutdown = CancellationToken::new();
+
+        let first_wake = run_audit_retention_wake_with_clock(
+            &store,
+            1,
+            10_000,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            10_000,
+            None,
+        )
+        .await;
+        assert!(first_wake.self_reschedule);
+        assert_eq!(store.audit_len().unwrap(), ROWS_AFTER_FIRST_WAKE);
+
+        let second_wake = run_audit_retention_wake_with_clock(
+            &store,
+            1,
+            10_000,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            11_000,
+            first_wake.continuation_target,
+        )
+        .await;
+        assert!(!second_wake.self_reschedule);
+        assert_eq!(store.audit_len().unwrap(), 0);
+        assert_eq!(
+            store.audit_prune_target_selection_count(),
+            1,
+            "a higher cutoff must keep the original age target"
+        );
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             AuditChainState::CheckpointOnly
