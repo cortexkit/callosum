@@ -17,13 +17,13 @@ cargo build --release --bin subc-core            # both machines
 cargo build --release -p fed-module --bin ck-callosum   # both machines
 
 # One binary, two roles by argv: subc supervises it with `--subc` (serve mode);
-# any other invocation is the operator CLI. Install it to the fleet bin dir
-# under the ck-* name, which is where both the `ck` umbrella dispatch discovers
-# it AND subc.jsonc's program path points. The Cargo bin stays "fed-module"
-# (load-bearing via CARGO_BIN_EXE_fed-module in the e2e/WAN harnesses); only the
-# installed filename is ck-callosum. In dogfood, symlink to the repo build:
+# any other invocation is the operator CLI. Install it to the fleet bin dir,
+# which is where both the `ck` umbrella dispatch discovers it AND subc.jsonc's
+# program path points. The Cargo bin is "ck-callosum" and the e2e/WAN harnesses
+# locate it via CARGO_BIN_EXE_ck-callosum, so the bin name is load-bearing:
+# renaming it breaks those harnesses at compile time, which is the intent.
 mkdir -p ~/.local/share/cortexkit/bin
-ln -sf "$PWD/target/release/fed-module" ~/.local/share/cortexkit/bin/ck-callosum
+ln -sf "$PWD/target/release/ck-callosum" ~/.local/share/cortexkit/bin/ck-callosum
 ```
 
 The operator CLI is reached as `ck callosum <cmd>` (the umbrella `ck` transparently
@@ -760,31 +760,103 @@ never as a retroactive lifetime count.
 
 ## Verifying the audit chain (2026-08-12)
 
-`scripts/verify-audit-chain.py` walks the `fed_audit` hash chain in a live store
-and reports link breaks. It is a SECOND implementation, written from the schema,
-deliberately not sharing code with the daemon's own `verify_audit_chain`: a
-verifier that shares the writer's bug agrees with itself, and one implementation
-agreeing with itself is not evidence.
+`scripts/verify-audit-chain.py` verifies the `fed_audit` hash chain in a live
+store, checking TWO independent properties and reporting them separately:
+
+- **payload integrity** — each row's hash is RECOMPUTED from its contents and
+  compared against the stored `row_hash`, per `hash_version` (v1, v2 and v3 have
+  different preimages; v2 and v3 both exist in live data today).
+- **link continuity** — each row's `prev_hash` matches the previous row's stored
+  `row_hash`, plus the checkpoint seam after a prune.
+
+It is a SECOND implementation, written from the schema, deliberately not sharing
+code with the daemon's own `verify_audit_chain`: a verifier that shares the
+writer's bug agrees with itself, and one implementation agreeing with itself is
+not evidence. Independence means implementing the same SPEC separately — NOT
+skipping the check, which is the trap this script fell into for its first three
+weeks (see below).
 
     python3 scripts/verify-audit-chain.py              # deployed daemon's store
     python3 scripts/verify-audit-chain.py /path/to/store.db
 
-Exit codes: `0` chain intact, `1` link breaks found, `2` REFUSED — the script
+Exit codes: `0` chain intact, `1` a problem was found (payload mismatch, link
+break, seam break, or an unsupported `hash_version`), `2` REFUSED — the script
 could not prove it is able to detect a break, so it makes no claim either way.
+
+A full run over ~400k rows takes about 6 seconds, of which ~1s is the digest
+recomputation. It is deliberately fast enough that there is no reason to skip it.
+
+**Why it checks payloads, stated because the earlier version did not.** Link
+continuity alone proves only that the chain is self-consistent. Alter a row's
+`decision` or `outcome` while leaving `row_hash` untouched and every link still
+matches — a tamper-evident log whose verifier does not detect tampering. That was
+the real behaviour until 2026-08-16, and the first production prune was certified
+with it, so that certification established link continuity and nothing more.
+The self-test could not have caught it: it mutated `prev_hash`, the LINK field.
+A CONTROL SHAPED TO THE CHECK YOU IMPLEMENTED CANNOT REVEAL THE CHECK YOU SKIPPED.
 
 **Run it before the first retention prune.** The prune seals a boundary hash and
 roots all later verification at that seal, so a break below the boundary becomes
 permanently undetectable once it runs. That window closes exactly once.
 
-**The positive control is built in and cannot be skipped.** The script injects a
-break into an in-memory copy of the real rows and requires the walker to report
-it; if it does not, the script exits 2 rather than printing a verdict. A checker
+**The positive controls are built in and cannot be skipped.** The script injects
+four separate mutations into in-memory copies of the real rows and requires each
+to be detected before it will print a verdict; otherwise it exits 2. A checker
 reporting "0 breaks" is otherwise indistinguishable from one that cannot detect
 breaks at all.
+
+    payload mutation in a hash_version 2 row
+    payload mutation in a hash_version 3 row     (separate: the preimages differ,
+                                                  and a v3-only control would pass
+                                                  against a broken v2 path)
+    mutation of the FINAL row's row_hash         (nothing links to the last row,
+                                                  so a link walk is blind to it)
+    mutation of a prev_hash                      (the link check)
+
+A hash version ABSENT from the store being checked is reported as UNEXERCISED
+rather than passed — an unexercised control must never read as a passed one.
+
+The controls walk first to establish a baseline and compare only NEWLY-seen
+breaks, so a store that ALREADY has a genuine break does not make the control
+fail and silence the tool on the one occasion it matters most.
 
 Reading a copied store requires all sidecars (`-wal`, `-shm`) — see the WAL
 warning in Drill E2. The script opens `mode=ro`, which fails loudly on an
 incomplete copy instead of silently reporting a truncated row count.
+
+A copy made with `.backup` lands in WAL mode WITHOUT sidecars, so `mode=ro`
+refuses it. Run `PRAGMA journal_mode=DELETE;` on the COPY (never the live store)
+before verifying it.
+
+## More than one .lease file in the store directory
+
+The store lease is keyed on MODULE IDENTITY, not on the database file path:
+`fnv1a_hex(module_id \x1f backend \x1f scope_key)` names the file. So a module
+rename leaves the OLD identity's lease behind, and both files sit in one
+directory against one database. On the deployed Mac today:
+
+    7c73b5ee23670d04.lease   module_id "callosum"          <- live
+    fdf596b6493749bf.lease   module_id "subc-federation"   <- orphan, 2026-08-06 rename
+
+**Do not delete the orphan.** It is inert (nothing holds it) and removing it
+fixes nothing — the hazard is the identity-derived key, not the leftover file.
+
+**The hazard it demonstrates**, which matters for offline ceremonies: a tool
+invoked with the WRONG OR OLD module id acquires a DIFFERENT lease and believes
+it holds exclusivity, while the running daemon holds its own lease on the SAME
+store.db. Two writers, each correctly convinced it is alone, contending on
+different names for one file. This is why the offline-ceremony procedure requires
+the daemon STOPPED and requires tools to derive coordinates from config rather
+than from operator input — see `docs/design/f13-offline-authority-ceremonies.md`.
+
+If you see more than one, identify the live one by module id rather than by
+timestamp (a rename can leave the orphan newer than the survivor if the old
+identity ran more recently):
+
+    python3 -c 'h=0xcbf29ce484222325
+for b in ("callosum\x1fsqlite\x1fdefault").encode():
+    h^=b; h=(h*0x100000001b3)&0xFFFFFFFFFFFFFFFF
+print(f"{h:016x}.lease")'
 
 ## Re-keying a paired local peer (2026-07-25)
 
