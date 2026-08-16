@@ -1162,6 +1162,24 @@ pub enum AuditChainState {
     Empty,
 }
 
+/// The independently carried targets for one audit-retention drain cycle.
+///
+/// The age target records the wall-clock cutoff that selected it so a later
+/// batch can invalidate only that component after a backward clock step. The
+/// cap target is positional and remains valid until the drain exhausts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditPruneContinuation {
+    age_target_row_id: Option<i64>,
+    age_cutoff_unix_ms: i64,
+    cap_target_row_id: Option<i64>,
+}
+
+impl AuditPruneContinuation {
+    fn target_row_id(self) -> Option<i64> {
+        null_tolerant_max(self.age_target_row_id, self.cap_target_row_id)
+    }
+}
+
 /// Outcome of one bounded retention-prune batch against `fed_audit`.
 ///
 /// Retention prunes the oldest audit rows in bounded batches; the checkpoint
@@ -1175,12 +1193,11 @@ pub struct AuditPruneOutcome {
     /// The `row_id` the checkpoint was sealed to (the batch boundary row), or
     /// `None` when the batch was a no-op that did not touch the checkpoint.
     pub sealed_row_id: Option<i64>,
-    /// The logical target selected for this drain cycle or supplied by its
-    /// caller. Callers pass this target into the next bounded batch until
-    /// `target_exhausted` becomes true.
-    pub target_row_id: Option<i64>,
-    /// True when no rows remain at or below the logical prune target after this
-    /// batch. The caller must then clear the carried target.
+    /// The independently carried age and cap targets for the next bounded
+    /// batch. Callers pass this value back until `target_exhausted` becomes true.
+    pub continuation_target: Option<AuditPruneContinuation>,
+    /// True when no rows remain at or below the combined logical prune target
+    /// after this batch. The caller must then clear the carried target.
     pub target_exhausted: bool,
 }
 
@@ -4676,9 +4693,11 @@ impl FedStore {
     /// returning `Result`, never joined to a ledger or append transaction).
     ///
     /// A new drain cycle passes `None` for `continuation_target`. Its first
-    /// immediate transaction computes two logical prune targets and returns the
-    /// combined target. Later batches pass that target back, avoiding the
-    /// `COUNT` and cap-boundary scan until the target is exhausted:
+    /// immediate transaction computes two logical prune targets and returns both
+    /// components. Later batches pass them back, avoiding the `COUNT` and
+    /// cap-boundary scan until the target is exhausted. If wall clock moves
+    /// backward, only the age component is selected again against the lower
+    /// cutoff; the positional cap component remains carried:
     ///
     /// - `K_age` (age target): the greatest existing row strictly below the
     ///   earliest within-window row (`ts_unix_ms >= cutoff`). A within-window
@@ -4705,7 +4724,7 @@ impl FedStore {
         max_rows: u64,
         low_water: u64,
         batch_rows: u64,
-        continuation_target: Option<i64>,
+        continuation_target: Option<AuditPruneContinuation>,
     ) -> Result<AuditPruneOutcome, StoreError> {
         // A zero batch size cannot make progress and would loop forever in a
         // self-rescheduling worker, so reject it loudly rather than no-op.
@@ -4724,7 +4743,7 @@ impl FedStore {
         let low_water_i64 = decimal_sql_value(low_water, "low_water")?;
 
         with_audit_write_transaction(self, |transaction| {
-            let k_target = if let Some(target) = continuation_target {
+            let mut continuation_target = if let Some(target) = continuation_target {
                 target
             } else {
                 #[cfg(test)]
@@ -4768,17 +4787,41 @@ impl FedStore {
                     None
                 };
 
-                // --- K_target = NULL-tolerant max. Both NULL -> no work,
-                // without touching the checkpoint.
-                let Some(target) = null_tolerant_max(k_age, k_cap) else {
-                    return Ok(AuditPruneOutcome {
-                        deleted_rows: 0,
-                        sealed_row_id: None,
-                        target_row_id: None,
-                        target_exhausted: true,
-                    });
-                };
-                target
+                AuditPruneContinuation {
+                    age_target_row_id: k_age,
+                    age_cutoff_unix_ms: cutoff_unix_ms,
+                    cap_target_row_id: k_cap,
+                }
+            };
+
+            // An age target is a claim about wall clock. A lower cutoff means
+            // previously old rows can be inside the retention window again, so
+            // select only that component again. The cap target is a row-count
+            // boundary and must keep draining even after the table falls below
+            // max_rows.
+            if cutoff_unix_ms < continuation_target.age_cutoff_unix_ms {
+                #[cfg(test)]
+                self.audit_prune_target_selections
+                    .fetch_add(1, Ordering::SeqCst);
+                continuation_target.age_target_row_id = transaction
+                    .query_row(
+                        AUDIT_K_AGE_QUERY,
+                        rusqlite::params![cutoff_unix_ms],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                continuation_target.age_cutoff_unix_ms = cutoff_unix_ms;
+            }
+
+            // --- K_target = NULL-tolerant max. Both NULL -> no work,
+            // without touching the checkpoint.
+            let Some(k_target) = continuation_target.target_row_id() else {
+                return Ok(AuditPruneOutcome {
+                    deleted_rows: 0,
+                    sealed_row_id: None,
+                    continuation_target: None,
+                    target_exhausted: true,
+                });
             };
 
             // --- K_batch: select at most one extra eligible row beyond the
@@ -4813,7 +4856,7 @@ impl FedStore {
                 return Ok(AuditPruneOutcome {
                     deleted_rows: 0,
                     sealed_row_id: None,
-                    target_row_id: Some(k_target),
+                    continuation_target: Some(continuation_target),
                     target_exhausted: true,
                 });
             };
@@ -4832,7 +4875,7 @@ impl FedStore {
                 return Ok(AuditPruneOutcome {
                     deleted_rows: 0,
                     sealed_row_id: None,
-                    target_row_id: Some(k_target),
+                    continuation_target: Some(continuation_target),
                     target_exhausted: true,
                 });
             }
@@ -4859,7 +4902,7 @@ impl FedStore {
                 return Ok(AuditPruneOutcome {
                     deleted_rows: 0,
                     sealed_row_id: None,
-                    target_row_id: Some(k_target),
+                    continuation_target: Some(continuation_target),
                     target_exhausted: true,
                 });
             }
@@ -4908,7 +4951,7 @@ impl FedStore {
             Ok(AuditPruneOutcome {
                 deleted_rows: deleted,
                 sealed_row_id: Some(k_batch),
-                target_row_id: Some(k_target),
+                continuation_target: Some(continuation_target),
                 target_exhausted: !target_has_more,
             })
         })
