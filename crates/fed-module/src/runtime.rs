@@ -8881,12 +8881,13 @@ impl PeerLink {
             if effect.mutating {
                 pending.insert(effect_ref, effect);
             } else {
-                let _ = effect
-                    .reply
-                    .send(OutboundReply::LocalError(subc_protocol::ErrorBody {
-                        code: "fed_partition".to_string(),
-                        message: "session to origin peer lost before terminal".to_string(),
-                    }));
+                let _ =
+                    effect
+                        .reply
+                        .send(OutboundReply::LocalError(subc_protocol::ErrorBody::new(
+                            "fed_partition".to_string(),
+                            "session to origin peer lost before terminal".to_string(),
+                        )));
             }
         }
         drop(pending);
@@ -12144,10 +12145,10 @@ impl PeerSession {
     }
 
     async fn refuse_inbound_call(&self, effect: &EffectRef, code: &str, message: &str) {
-        let body = serde_json::to_vec(&subc_protocol::ErrorBody {
-            code: code.to_string(),
-            message: message.to_string(),
-        })
+        let body = serde_json::to_vec(&subc_protocol::ErrorBody::new(
+            code.to_string(),
+            message.to_string(),
+        ))
         .expect("federation refusal body is serializable");
         let header =
             call_frame_header(&effect.incarnation, effect.seq, "error", false, true, false);
@@ -14419,9 +14420,11 @@ fn terminal_to_handler_outcome(terminal: OutboundTerminal) -> subc_client_rs::Ha
         CallFrameKind::Response => subc_client_rs::HandlerOutcome::Response(terminal.body),
         CallFrameKind::Error => {
             let error_body = serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body)
-                .unwrap_or_else(|_| subc_protocol::ErrorBody {
-                    code: "fed_internal".to_string(),
-                    message: "peer sent an undecodable error body".to_string(),
+                .unwrap_or_else(|_| {
+                    subc_protocol::ErrorBody::new(
+                        "fed_internal".to_string(),
+                        "peer sent an undecodable error body".to_string(),
+                    )
                 });
             subc_client_rs::HandlerOutcome::Error {
                 code: error_body.code,
@@ -15608,10 +15611,10 @@ mod tests {
             .send_terminal(
                 &effect,
                 "error",
-                serde_json::to_vec(&subc_protocol::ErrorBody {
-                    code: "fed_cancelled".to_string(),
-                    message: "serving side acknowledged cancellation".to_string(),
-                })
+                serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                    "fed_cancelled".to_string(),
+                    "serving side acknowledged cancellation".to_string(),
+                ))
                 .unwrap(),
             )
             .await;
@@ -16170,11 +16173,11 @@ mod tests {
                                     pending.insert(effect_ref, effect);
                                 } else {
                                     let _ = effect.reply.send(OutboundReply::LocalError(
-                                        subc_protocol::ErrorBody {
-                                            code: "fed_partition".to_string(),
-                                            message: "session to origin peer lost before terminal"
+                                        subc_protocol::ErrorBody::new(
+                                            "fed_partition".to_string(),
+                                            "session to origin peer lost before terminal"
                                                 .to_string(),
-                                        },
+                                        ),
                                     ));
                                 }
                             }
@@ -22442,10 +22445,10 @@ mod tests {
         let (effect, mutating, _) =
             take_call(harness.next_peer_frame(Duration::from_secs(1)).await);
         assert_eq!(mutating, Some(true));
-        let body = serde_json::to_vec(&subc_protocol::ErrorBody {
-            code: code.to_string(),
-            message: format!("{code} test terminal"),
-        })
+        let body = serde_json::to_vec(&subc_protocol::ErrorBody::new(
+            code.to_string(),
+            format!("{code} test terminal"),
+        ))
         .unwrap();
         harness.send_terminal(&effect, "error", body.clone()).await;
         let outcome = timeout(Duration::from_secs(2), task)
@@ -27896,10 +27899,10 @@ mod tests {
         };
         let terminal = OutboundTerminal {
             kind: CallFrameKind::Error,
-            body: serde_json::to_vec(&subc_protocol::ErrorBody {
-                code: fed_core::rdv::FED_SUSPENDED_TERMINAL.to_string(),
-                message: "peer suspended".to_string(),
-            })
+            body: serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                fed_core::rdv::FED_SUSPENDED_TERMINAL.to_string(),
+                "peer suspended".to_string(),
+            ))
             .unwrap(),
             body_omitted: false,
         };
@@ -27924,10 +27927,10 @@ mod tests {
         // above is satisfied by a classifier that answers Ambiguous to everything.
         let tool_error = OutboundTerminal {
             kind: CallFrameKind::Error,
-            body: serde_json::to_vec(&subc_protocol::ErrorBody {
-                code: "tool_specific_failure".to_string(),
-                message: "the tool refused".to_string(),
-            })
+            body: serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                "tool_specific_failure".to_string(),
+                "the tool refused".to_string(),
+            ))
             .unwrap(),
             body_omitted: false,
         };
@@ -27946,10 +27949,10 @@ mod tests {
         };
         let terminal = OutboundTerminal {
             kind: CallFrameKind::Error,
-            body: serde_json::to_vec(&subc_protocol::ErrorBody {
-                code: "fed_duplicate_effect".to_string(),
-                message: "effect id already used".to_string(),
-            })
+            body: serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                "fed_duplicate_effect".to_string(),
+                "effect id already used".to_string(),
+            ))
             .unwrap(),
             body_omitted: false,
         };
@@ -28168,10 +28171,10 @@ mod tests {
                 .await
         });
         let (effect, _, _) = take_call(harness.next_peer_frame(Duration::from_secs(2)).await);
-        let body = serde_json::to_vec(&subc_protocol::ErrorBody {
-            code: "fed_deadline".to_string(),
-            message: "serving deadline cannot prove non-execution".to_string(),
-        })
+        let body = serde_json::to_vec(&subc_protocol::ErrorBody::new(
+            "fed_deadline".to_string(),
+            "serving deadline cannot prove non-execution".to_string(),
+        ))
         .unwrap();
         harness.send_terminal(&effect, "error", body).await;
 

@@ -32,8 +32,8 @@ use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
-    Bindings, IdentityBinding, ManagementOperation, ManagementOperationKind, ModuleManifest,
-    ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
+    Bindings, Concurrency, IdentityBinding, ManagementOperation, ManagementOperationKind,
+    ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -220,6 +220,7 @@ async fn run_module() -> Result<(), String> {
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
             identity_scope: vec![],
+            concurrency: Concurrency::ModuleManaged,
         }],
         consumes: vec![subc_protocol::manifest::ConsumerRole::ToolClient { of: vec![] }],
         bindings: Bindings {

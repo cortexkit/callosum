@@ -215,20 +215,19 @@ async fn discovered_only_attempt(addr: std::net::SocketAddr) -> ErrorBody {
         Ok(Ok(stream)) => {
             let mut buf = [0_u8; 1];
             match timeout(Duration::from_secs(2), stream.readable()).await {
-                Ok(Ok(())) if stream.try_read(&mut buf).unwrap_or(0) == 0 => ErrorBody {
-                    code: "rendezvous_unreachable".to_string(),
-                    message: "rendezvous control endpoint dropped before discovery completed"
-                        .to_string(),
-                },
-                _ => ErrorBody {
-                    code: "rendezvous_unreachable".to_string(),
-                    message: "rendezvous control endpoint did not produce candidates".to_string(),
-                },
+                Ok(Ok(())) if stream.try_read(&mut buf).unwrap_or(0) == 0 => ErrorBody::new(
+                    "rendezvous_unreachable".to_string(),
+                    "rendezvous control endpoint dropped before discovery completed".to_string(),
+                ),
+                _ => ErrorBody::new(
+                    "rendezvous_unreachable".to_string(),
+                    "rendezvous control endpoint did not produce candidates".to_string(),
+                ),
             }
         }
-        _ => ErrorBody {
-            code: "rendezvous_unreachable".to_string(),
-            message: "rendezvous control endpoint could not be reached".to_string(),
-        },
+        _ => ErrorBody::new(
+            "rendezvous_unreachable".to_string(),
+            "rendezvous control endpoint could not be reached".to_string(),
+        ),
     }
 }
