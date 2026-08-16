@@ -11,15 +11,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
-use fed_module::cli;
 use fed_module::rdv_control::{load_credential, spawn_control_client};
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
@@ -29,6 +29,8 @@ use fed_module::runtime::{
 };
 use fed_module::store::{FedStore, SendLogRow};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
+use fed_module::{cli, PUSH_DEVICE_READ_OPERATION};
+use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
@@ -55,6 +57,7 @@ const FED_PROFILE_ENV: &str = "FED_PROFILE";
 /// against an unsupervised launch cannot assert a name production never uses.
 const MODULE_ID: &str = "callosum";
 const LOCAL_STATUS_BODY_CAP: usize = 1024 * 1024;
+const PUSH_DEVICE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 static STARTUP_REPLAY_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
@@ -213,10 +216,16 @@ async fn run_module() -> Result<(), String> {
         protocol_ver: subc_protocol::PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
         provides: vec![ProviderRole::ManagementSurface {
-            operations: vec![ManagementOperation {
-                name: "fed.effect_status".to_string(),
-                kind: ManagementOperationKind::Query,
-            }],
+            operations: vec![
+                ManagementOperation {
+                    name: "fed.effect_status".to_string(),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: PUSH_DEVICE_READ_OPERATION.to_string(),
+                    kind: ManagementOperationKind::Query,
+                },
+            ],
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
             identity_scope: vec![],
@@ -243,6 +252,7 @@ async fn run_module() -> Result<(), String> {
     let handler_state = Arc::new(FedModuleHandlerState {
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
         store: std::sync::Mutex::new(None),
+        push_device_reader: std::sync::Mutex::new(None),
         health: Arc::clone(&health),
     });
     let handler = FedModuleHandler {
@@ -281,6 +291,15 @@ async fn run_module() -> Result<(), String> {
     } else {
         RendezvousHealth::Disabled
     });
+    let push_device_reader = profile
+        .rendezvous
+        .as_ref()
+        .map(PushDeviceReader::from_rendezvous)
+        .transpose()?;
+    *handler_state
+        .push_device_reader
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = push_device_reader;
     let startup_tombstones = match profile.rendezvous.as_ref() {
         Some(config) => load_credential(&config.device_token_path)?.tombstones,
         None => Vec::new(),
@@ -404,6 +423,7 @@ struct FedModuleHandler {
 struct FedModuleHandlerState {
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
+    push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
     health: Arc<HealthState>,
 }
 
@@ -422,7 +442,37 @@ impl ModuleHandler for FedModuleHandler {
                 message: "federation store is not ready yet".to_string(),
             };
         };
-        handle_local_effect_status(&store, &body)
+        let method = match local_management_method(&body) {
+            Ok(method) => method,
+            Err(message) => {
+                return HandlerOutcome::Error {
+                    code: "fed_bad_request".to_string(),
+                    message,
+                };
+            }
+        };
+        match method.as_str() {
+            "fed.effect_status" => handle_local_effect_status(&store, &body),
+            PUSH_DEVICE_READ_OPERATION => {
+                let reader = self
+                    .state
+                    .push_device_reader
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let Some(reader) = reader else {
+                    return HandlerOutcome::Error {
+                        code: "fed_target_unavailable".to_string(),
+                        message: "rendezvous push device read is unavailable".to_string(),
+                    };
+                };
+                handle_local_push_device_read(&reader, &body).await
+            }
+            _ => HandlerOutcome::Error {
+                code: "fed_bad_request".to_string(),
+                message: format!("unknown management method '{method}'"),
+            },
+        }
     }
 
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
@@ -457,6 +507,161 @@ impl ModuleHandler for FedModuleHandler {
             metrics: Some(self.state.health.snapshot()),
         }
     }
+}
+
+#[derive(Clone)]
+struct PushDeviceReader {
+    client: Client,
+    base_url: Url,
+    credential_path: PathBuf,
+}
+
+impl PushDeviceReader {
+    fn from_rendezvous(config: &fed_core::profile::RendezvousConfig) -> Result<Self, String> {
+        Self::from_control_url(&config.control_url, &config.device_token_path)
+    }
+
+    fn from_control_url(control_url: &str, credential_path: &Path) -> Result<Self, String> {
+        let mut base_url =
+            Url::parse(control_url).map_err(|error| format!("invalid rendezvous URL: {error}"))?;
+        let scheme = match base_url.scheme() {
+            "wss" => "https",
+            "ws" => "http",
+            scheme => return Err(format!("unsupported rendezvous URL scheme '{scheme}'")),
+        };
+        base_url
+            .set_scheme(scheme)
+            .map_err(|_| "could not convert rendezvous URL to HTTP".to_string())?;
+        base_url.set_path("/v1/push/device/");
+        base_url.set_query(None);
+        base_url.set_fragment(None);
+        let client = Client::builder()
+            .timeout(PUSH_DEVICE_READ_TIMEOUT)
+            .build()
+            .map_err(|error| format!("could not build push device HTTP client: {error}"))?;
+        Ok(Self {
+            client,
+            base_url,
+            credential_path: credential_path.to_path_buf(),
+        })
+    }
+
+    async fn read(&self, target_x25519_pubkey_hex: &str) -> Result<Vec<u8>, String> {
+        validate_target_x25519_pubkey_hex(target_x25519_pubkey_hex)?;
+        let credential = load_credential(&self.credential_path)?;
+        let url = self
+            .base_url
+            .join(target_x25519_pubkey_hex)
+            .map_err(|error| format!("could not build push device URL: {error}"))?;
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(credential.device_token)
+            .send()
+            .await
+            .map_err(|error| format!("push device request failed: {error}"))?;
+        if response.status() != StatusCode::OK {
+            return Err(format!(
+                "push device request returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| format!("could not read push device response: {error}"))?
+            .to_vec();
+        validate_push_device_reply(&body)?;
+        Ok(body)
+    }
+}
+
+async fn handle_local_push_device_read(reader: &PushDeviceReader, body: &[u8]) -> HandlerOutcome {
+    let target_x25519_pubkey_hex = match parse_local_push_device_read_request(body) {
+        Ok(target) => target,
+        Err(message) => {
+            return HandlerOutcome::Error {
+                code: "fed_bad_request".to_string(),
+                message,
+            };
+        }
+    };
+    match reader.read(&target_x25519_pubkey_hex).await {
+        Ok(body) => HandlerOutcome::Response(body),
+        Err(error) => {
+            log::warn!("callosum.push_device_read failed: {error}");
+            HandlerOutcome::Error {
+                code: "fed_target_unavailable".to_string(),
+                message: "could not read push device state".to_string(),
+            }
+        }
+    }
+}
+
+fn local_management_method(body: &[u8]) -> Result<String, String> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|error| format!("request body must be JSON: {error}"))?;
+    value
+        .as_object()
+        .and_then(|object| object.get("method"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "request body must carry a string 'method'".to_string())
+}
+
+fn parse_local_push_device_read_request(body: &[u8]) -> Result<String, String> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|error| format!("request body must be JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "request body must be an object".to_string())?;
+    let method = object
+        .get("method")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "request body must carry a string 'method'".to_string())?;
+    if method != PUSH_DEVICE_READ_OPERATION {
+        return Err(format!("unknown management method '{method}'"));
+    }
+    let target = object
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("target_x25519_pubkey_hex"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "params.target_x25519_pubkey_hex must be a string".to_string())?;
+    validate_target_x25519_pubkey_hex(target)?;
+    Ok(target.to_string())
+}
+
+fn validate_target_x25519_pubkey_hex(value: &str) -> Result<(), String> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(
+            "params.target_x25519_pubkey_hex must be exactly 32 bytes of lowercase hex".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|error| format!("push device response was not JSON: {error}"))?;
+    let state = value
+        .as_object()
+        .and_then(|object| object.get("state"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "push device response must carry a string 'state'".to_string())?;
+    if !matches!(
+        state,
+        "no_device" | "needs_reenrollment" | "no_route" | "ready"
+    ) {
+        return Err(format!(
+            "push device response carried unknown state '{state}'"
+        ));
+    }
+    Ok(())
 }
 
 fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
@@ -711,11 +916,218 @@ mod tests {
         .unwrap()
     }
 
+    fn push_device_read_request(target_x25519_pubkey_hex: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "method": PUSH_DEVICE_READ_OPERATION,
+            "params": { "target_x25519_pubkey_hex": target_x25519_pubkey_hex },
+        }))
+        .unwrap()
+    }
+
+    fn test_push_device_reader(control_url: &str, root: &Path) -> PushDeviceReader {
+        let credential_path = root.join("rendezvous-credential.json");
+        fed_module::rdv_control::write_credential(
+            &credential_path,
+            &fed_module::rdv_control::RendezvousCredential {
+                device_token: "test-device-bearer".to_string(),
+                account_signing_key: fed_core::rdv::AccountSigningKeyPin {
+                    key_id: "test-key".to_string(),
+                    ed25519_pubkey_hex: "00".repeat(32),
+                },
+                device_joined: Vec::new(),
+                acked_device_fingerprints: Vec::new(),
+                tombstones: Vec::new(),
+            },
+        )
+        .unwrap();
+        PushDeviceReader::from_control_url(control_url, &credential_path).unwrap()
+    }
+
+    async fn push_device_stub(
+        status: &str,
+        body: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+            request
+        });
+        (format!("ws://{address}/v1/ws"), task)
+    }
+
+    fn assert_push_device_read_error(outcome: HandlerOutcome) {
+        let state =
+            match &outcome {
+                HandlerOutcome::Response(body) => serde_json::from_slice::<Value>(body)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    }),
+                HandlerOutcome::Error { .. } | HandlerOutcome::ErrorWithDetail { .. } => None,
+                HandlerOutcome::Streamed => None,
+            };
+        assert!(
+            !matches!(
+                state.as_deref(),
+                Some("no_device" | "needs_reenrollment" | "no_route" | "ready")
+            ),
+            "a read failure must not return a device state: {outcome:?}"
+        );
+        assert!(
+            matches!(outcome, HandlerOutcome::Error { .. }),
+            "a read failure must be a SUBC error: {outcome:?}"
+        );
+    }
+
     fn response_value(outcome: HandlerOutcome) -> serde_json::Value {
         match outcome {
             HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).unwrap(),
             other => panic!("unexpected handler outcome: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn local_push_device_read_returns_each_cloud_state_byte_verbatim() {
+        let target = "ab".repeat(32);
+        let replies = [
+            br#"{ "state": "no_device" }"#.to_vec(),
+            br#"{ "state": "needs_reenrollment" }"#.to_vec(),
+            br#"{ "state": "no_route" }"#.to_vec(),
+            br#"{ "state": "ready", "push_seal_pubkey": "cd", "routes": [] }"#.to_vec(),
+        ];
+
+        for (index, reply) in replies.into_iter().enumerate() {
+            let root = temp_dir(&format!("push-device-verbatim-{index}"));
+            let (control_url, request) = push_device_stub("200 OK", reply.clone()).await;
+            let reader = test_push_device_reader(&control_url, &root);
+            let outcome =
+                handle_local_push_device_read(&reader, &push_device_read_request(&target)).await;
+            match outcome {
+                HandlerOutcome::Response(body) => assert_eq!(body, reply),
+                other => panic!("expected verbatim push device reply, got {other:?}"),
+            }
+            let request = String::from_utf8(request.await.unwrap()).unwrap();
+            assert!(request.starts_with(&format!("GET /v1/push/device/{target} HTTP/1.1\r\n")));
+            assert!(request.contains("authorization: Bearer test-device-bearer"));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_push_device_target_is_refused_without_an_http_call() {
+        let root = temp_dir("push-device-bad-target");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reader = test_push_device_reader(
+            &format!("ws://{}/v1/ws", listener.local_addr().unwrap()),
+            &root,
+        );
+
+        assert_push_device_read_error(
+            handle_local_push_device_read(&reader, &push_device_read_request("not-a-pubkey")).await,
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "malformed input must be rejected before contacting the cloud"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_push_device_read_failure_modes_are_errors_not_states() {
+        let target = "ab".repeat(32);
+
+        let root = temp_dir("push-device-transport");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
+        drop(listener);
+        let reader = test_push_device_reader(&control_url, &root);
+        assert_push_device_read_error(
+            handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
+        );
+        std::fs::remove_dir_all(root).unwrap();
+
+        let root = temp_dir("push-device-missing-credential");
+        let reader = PushDeviceReader::from_control_url(
+            "ws://127.0.0.1:9/v1/ws",
+            &root.join("missing-credential.json"),
+        )
+        .unwrap();
+        assert_push_device_read_error(
+            handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
+        );
+        std::fs::remove_dir_all(root).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = temp_dir("push-device-unreadable-credential");
+            let reader = test_push_device_reader("ws://127.0.0.1:9/v1/ws", &root);
+            std::fs::set_permissions(
+                &reader.credential_path,
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            assert_push_device_read_error(
+                handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let root = temp_dir("push-device-auth");
+            let (control_url, request) =
+                push_device_stub(status, br#"{ "state": "no_device" }"#.to_vec()).await;
+            let reader = test_push_device_reader(&control_url, &root);
+            assert_push_device_read_error(
+                handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
+            );
+            request.await.unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        let root = temp_dir("push-device-unparseable");
+        let (control_url, request) = push_device_stub("200 OK", b"not json".to_vec()).await;
+        let reader = test_push_device_reader(&control_url, &root);
+        assert_push_device_read_error(
+            handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
+        );
+        request.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let root = temp_dir("push-device-unknown-state");
+        let (control_url, request) =
+            push_device_stub("200 OK", br#"{ "state": "future_state" }"#.to_vec()).await;
+        let reader = test_push_device_reader(&control_url, &root);
+        assert_push_device_read_error(
+            handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
+        );
+        request.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
