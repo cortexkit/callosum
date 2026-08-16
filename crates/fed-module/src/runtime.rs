@@ -757,7 +757,7 @@ struct AuditRetentionWakeOutcome {
 }
 
 fn audit_low_water(max_rows: u64) -> u64 {
-    max_rows.saturating_mul(3) / 4
+    ((u128::from(max_rows) * 3) / 4) as u64
 }
 
 fn audit_cutoff_unix_ms(now_unix_ms: u64, retention_ms: u64) -> i64 {
@@ -17094,6 +17094,22 @@ mod tests {
             poll_interval,
             max_batches_per_wake,
         ))
+    }
+
+    #[test]
+    fn audit_low_water_preserves_normal_caps() {
+        assert_eq!(audit_low_water(DEFAULT_AUDIT_MAX_ROWS), 375_000);
+        assert_eq!(audit_low_water(4_000), 3_000);
+    }
+
+    #[test]
+    fn audit_low_water_at_sqlite_row_limit_is_finite() {
+        let max_rows = i64::MAX as u64;
+        let low_water = audit_low_water(max_rows);
+
+        assert_eq!(low_water, 6_917_529_027_641_081_855);
+        assert_ne!(low_water, 0);
+        assert!(low_water < max_rows);
     }
 
     async fn run_audit_retention_to_quiescence(

@@ -29,6 +29,9 @@ pub const MIN_AUDIT_RETENTION_MS: u64 = 3_600_000;
 /// allowing the worker to delete a batch while still leaving rows below the
 /// configured maximum.
 pub const MIN_AUDIT_MAX_ROWS: u64 = 1_000;
+/// SQLite row identifiers are signed 64-bit values, so a larger audit cap
+/// cannot be represented by the backing store.
+pub const MAX_AUDIT_MAX_ROWS: u64 = i64::MAX as u64;
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_IN_FLIGHT: u64 = 64;
@@ -950,10 +953,11 @@ impl Profile {
             });
         }
         let audit_max_rows = raw.audit_max_rows.unwrap_or(DEFAULT_AUDIT_MAX_ROWS);
-        if audit_max_rows < MIN_AUDIT_MAX_ROWS {
+        if !(MIN_AUDIT_MAX_ROWS..=MAX_AUDIT_MAX_ROWS).contains(&audit_max_rows) {
             return Err(ProfileError::AuditMaxRowsOutOfRange {
                 value: audit_max_rows,
                 min: MIN_AUDIT_MAX_ROWS,
+                max: MAX_AUDIT_MAX_ROWS,
             });
         }
 
@@ -1211,6 +1215,7 @@ pub enum ProfileError {
     AuditMaxRowsOutOfRange {
         value: u64,
         min: u64,
+        max: u64,
     },
     Peer {
         peer: String,
@@ -1276,9 +1281,13 @@ impl fmt::Display for ProfileError {
                 f,
                 "audit_retention_ms value {value} is below the minimum {min}"
             ),
-            Self::AuditMaxRowsOutOfRange { value, min } => {
+            Self::AuditMaxRowsOutOfRange { value, min, .. } if value < min => {
                 write!(f, "audit_max_rows value {value} is below the minimum {min}")
             }
+            Self::AuditMaxRowsOutOfRange { value, max, .. } => write!(
+                f,
+                "audit_max_rows value {value} is above the maximum {max}; a cap above SQLite's signed row limit is not meaningful"
+            ),
             Self::Peer { peer, kind } => write!(f, "peer '{peer}': {kind}"),
         }
     }
@@ -1930,14 +1939,79 @@ mod tests {
     }
 
     #[test]
+    fn parses_audit_max_rows_at_sqlite_limit() {
+        let hex = peer_key_hex();
+        let json = minimal_profile_json(&hex).replace(
+            r#""listen_addr": "0.0.0.0:7841","#,
+            &format!(
+                r#""listen_addr": "0.0.0.0:7841",
+                  "audit_max_rows": {},"#,
+                MAX_AUDIT_MAX_ROWS
+            ),
+        );
+
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        assert_eq!(profile.audit_max_rows, MAX_AUDIT_MAX_ROWS);
+    }
+
+    #[test]
+    fn rejects_audit_max_rows_above_sqlite_limit() {
+        let hex = peer_key_hex();
+        let value = MAX_AUDIT_MAX_ROWS + 1;
+        let json = minimal_profile_json(&hex).replace(
+            r#""listen_addr": "0.0.0.0:7841","#,
+            &format!(
+                r#""listen_addr": "0.0.0.0:7841",
+                  "audit_max_rows": {value},"#,
+            ),
+        );
+
+        let error = Profile::parse(&json, own_key()).unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(
+            error,
+            ProfileError::AuditMaxRowsOutOfRange {
+                value: got_value,
+                min: MIN_AUDIT_MAX_ROWS,
+                max: MAX_AUDIT_MAX_ROWS,
+            } if got_value == value
+        ));
+        assert!(
+            message.contains(&format!("maximum {MAX_AUDIT_MAX_ROWS}")),
+            "error must name the maximum: {message}"
+        );
+    }
+
+    #[test]
+    fn rejects_audit_max_rows_below_minimum() {
+        let hex = peer_key_hex();
+        let value = MIN_AUDIT_MAX_ROWS - 1;
+        let json = minimal_profile_json(&hex).replace(
+            r#""listen_addr": "0.0.0.0:7841","#,
+            &format!(
+                r#""listen_addr": "0.0.0.0:7841",
+                  "audit_max_rows": {value},"#,
+            ),
+        );
+
+        let error = Profile::parse(&json, own_key()).unwrap_err();
+        assert!(matches!(
+            error,
+            ProfileError::AuditMaxRowsOutOfRange {
+                value: got_value,
+                min: MIN_AUDIT_MAX_ROWS,
+                max: MAX_AUDIT_MAX_ROWS,
+            } if got_value == value
+        ));
+    }
+
+    #[test]
     fn rejects_invalid_or_null_audit_retention_knobs() {
         let hex = peer_key_hex();
         for (field, value) in [
             ("audit_retention_ms", "0"),
             ("audit_retention_ms", "3599999"),
             ("audit_retention_ms", "-1"),
-            ("audit_max_rows", "0"),
-            ("audit_max_rows", "999"),
         ] {
             let json = minimal_profile_json(&hex).replace(
                 r#""listen_addr": "0.0.0.0:7841","#,
@@ -1949,13 +2023,11 @@ mod tests {
             let error = Profile::parse(&json, own_key()).unwrap_err();
             if value == "-1" {
                 assert!(matches!(error, ProfileError::Parse(_)), "got {error:?}");
-            } else if field == "audit_retention_ms" {
+            } else {
                 assert!(matches!(
                     error,
                     ProfileError::AuditRetentionOutOfRange { .. }
                 ));
-            } else {
-                assert!(matches!(error, ProfileError::AuditMaxRowsOutOfRange { .. }));
             }
         }
 
