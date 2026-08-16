@@ -523,7 +523,7 @@ impl OutboundCallFrame {
         }
     }
 
-    fn with_wire_handoff(mut self, guard: Option<InboundDispatchGuard>) -> Self {
+    pub(crate) fn with_wire_handoff(mut self, guard: Option<InboundDispatchGuard>) -> Self {
         self.wire_handoff = guard.map(Arc::new);
         self
     }
@@ -581,7 +581,7 @@ impl ExecutionBudget {
     }
 
     #[cfg(test)]
-    fn available_permits(&self) -> usize {
+    pub(crate) fn available_permits(&self) -> usize {
         self.slots.available_permits()
     }
 }
