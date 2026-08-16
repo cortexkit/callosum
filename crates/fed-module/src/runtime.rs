@@ -11566,16 +11566,21 @@ impl PeerSession {
             let deadline = Instant::now()
                 + Duration::from_millis(peer.ledger_dispatch_max_ms)
                 + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
-            self.drain_forwarder_outputs_until(&forwarder, &mut fwd_out_rx, deadline)
+            let drain_close_reason = self
+                .drain_forwarder_outputs_until(&forwarder, &mut fwd_out_rx, &mut events, deadline)
                 .await;
 
             // ConnectionManager queues the suspension BYE after its matching
             // drain. Keep the event owner alive until the driver has written it;
             // otherwise the session wrapper could abort the driver after handoff.
-            while let Some(event) = events.recv().await {
-                if let SessionEvent::Closed(reason) = event {
-                    close_reason = reason;
-                    break;
+            if let Some(reason) = drain_close_reason {
+                close_reason = reason;
+            } else {
+                while let Some(event) = events.recv().await {
+                    if let SessionEvent::Closed(reason) = event {
+                        close_reason = reason;
+                        break;
+                    }
                 }
             }
         } else {
@@ -11681,8 +11686,9 @@ impl PeerSession {
         &self,
         forwarder: &Forwarder<PeerDispatch>,
         outputs: &mut mpsc::Receiver<OutboundCallFrame>,
+        events: &mut mpsc::Receiver<SessionEvent>,
         deadline: Instant,
-    ) {
+    ) -> Option<CloseReason> {
         loop {
             let changed = self.link.admission.changed.notified();
             while let Ok(output) = outputs.try_recv() {
@@ -11696,7 +11702,7 @@ impl PeerSession {
                 while let Ok(output) = outputs.try_recv() {
                     self.send_forwarder_output(output).await;
                 }
-                return;
+                return None;
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -11704,18 +11710,23 @@ impl PeerSession {
                 while let Ok(output) = outputs.try_recv() {
                     self.send_forwarder_output(output).await;
                 }
-                return;
+                return None;
             }
 
             tokio::select! {
                 biased;
                 Some(output) = outputs.recv() => self.send_forwarder_output(output).await,
+                event = events.recv() => match event {
+                    Some(SessionEvent::Closed(reason)) => return Some(reason),
+                    Some(_) => {}
+                    None => return None,
+                },
                 () = changed => {}
                 () = sleep(remaining) => {
                     while let Ok(output) = outputs.try_recv() {
                         self.send_forwarder_output(output).await;
                     }
-                    return;
+                    return None;
                 }
             }
         }
@@ -16355,6 +16366,10 @@ mod tests {
         }
 
         async fn send_mutating_call(&mut self, effect: &EffectRef) {
+            self.send_mutating_call_with_deadline(effect, 30_000).await;
+        }
+
+        async fn send_mutating_call_with_deadline(&mut self, effect: &EffectRef, deadline_ms: u64) {
             let header = call_header(
                 &effect.incarnation,
                 effect.seq,
@@ -16362,7 +16377,7 @@ mod tests {
                 Some(&CallSurface::Tool),
                 Some(true),
                 None,
-                30_000,
+                deadline_ms,
             );
             let frame = encode_frame(&header, &call_body("mutate"));
             self.peer_noise
@@ -16375,6 +16390,14 @@ mod tests {
             let frame = encode_frame(&catalog_header(generation), &body);
             self.peer_noise
                 .send_all(&mut self.peer_stream, &frame)
+                .await
+                .unwrap();
+        }
+
+        async fn send_confirmed_watermark(&mut self, watermark: &EffectRef) {
+            let header = fed_core::session::keepalive_header(Some(watermark));
+            self.peer_noise
+                .send_all(&mut self.peer_stream, &encode_frame(&header, &[]))
                 .await
                 .unwrap();
         }
@@ -24850,6 +24873,290 @@ mod tests {
             bye.header,
             FedHeader::Bye { ref code, .. } if code == FED_SUSPENDED_BYE
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn soft_membership_drain_keeps_event_channel_flowing_until_terminal_and_bye() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let response_body = br#"{"completed":true}"#.to_vec();
+        dispatch.set_scripted_outcome(DispatchOutcome::Response(response_body.clone()));
+        let dispatch_gate = dispatch.gate_dispatches();
+        let dispatch_deadline_ms = session.peer.ledger_dispatch_max_ms;
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 49,
+        };
+
+        harness
+            .send_mutating_call_with_deadline(&effect, dispatch_deadline_ms)
+            .await;
+        wait_for_dispatched_calls(
+            &dispatch,
+            1,
+            "admitted call did not enter the gated dispatch",
+        )
+        .await;
+        latch_test_local_membership(&harness, false);
+        control
+            .send(PeerControl::LocalMembershipChanged { hard_fence: false })
+            .await;
+        timeout(
+            Duration::from_secs(1),
+            harness.admission.drain_wait_entered.notified(),
+        )
+        .await
+        .expect("connection manager did not begin the membership drain");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        const EVENT_COUNT: u64 = 512;
+        for seq in 1..=EVENT_COUNT {
+            harness
+                .send_confirmed_watermark(&EffectRef {
+                    incarnation: INC_B.to_string(),
+                    seq: 10_000 + seq,
+                })
+                .await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !manager_task.is_finished(),
+            "the membership drain ended before its admitted terminal was released"
+        );
+
+        dispatch_gate.add_permits(1);
+        let mut terminal_seen = false;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let frame = harness.next_peer_frame(Duration::from_secs(10)).await;
+                match frame.header {
+                    FedHeader::CallFrame { effect: seen, kind, .. } if seen == effect => {
+                        assert_eq!(kind, CallFrameKind::Response);
+                        assert_eq!(frame.body, response_body);
+                        terminal_seen = true;
+                    }
+                    FedHeader::Bye { code, .. } => {
+                        assert!(
+                            terminal_seen,
+                            "the suspension bye overtook the admitted terminal"
+                        );
+                        assert_eq!(code, FED_SUSPENDED_BYE);
+                        break;
+                    }
+                    FedHeader::Catalog { .. }
+                    | FedHeader::Keepalive { .. }
+                    | FedHeader::CallFrame { .. } => {}
+                    other => panic!("unexpected frame during membership drain: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("event backpressure reaped the session before the terminal and suspension bye reached the wire");
+        assert!(timeout(Duration::from_secs(1), manager_task)
+            .await
+            .expect("soft membership close left the manager running")
+            .unwrap());
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwarder_drain_deadline_survives_continuously_ready_events() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, forwarder, _retention, mut outputs) = serving_path(&mut harness);
+        let session = Arc::new(session);
+        let held_dispatch = hold_test_inbound_dispatch(&harness.admission);
+        let (event_tx, mut events) = mpsc::channel(1);
+        let sent = Arc::new(AtomicUsize::new(0));
+        let producer_sent = Arc::clone(&sent);
+        let producer = tokio::spawn(async move {
+            let mut seq = 1_u64;
+            loop {
+                let event = SessionEvent::Watermark(EffectRef {
+                    incarnation: INC_B.to_string(),
+                    seq,
+                });
+                if event_tx.send(event).await.is_err() {
+                    break;
+                }
+                producer_sent.fetch_add(1, AtomicOrdering::SeqCst);
+                seq += 1;
+            }
+        });
+        let drain_for = Duration::from_secs(1);
+        let started = Instant::now();
+        let drain_session = Arc::clone(&session);
+        let drain_forwarder = Arc::clone(&forwarder);
+        let drain_task = tokio::spawn(async move {
+            drain_session
+                .drain_forwarder_outputs_until(
+                    &drain_forwarder,
+                    &mut outputs,
+                    &mut events,
+                    started + drain_for,
+                )
+                .await
+        });
+
+        while sent.load(AtomicOrdering::SeqCst) < 512 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(drain_for).await;
+        let close_reason = timeout(Duration::from_secs(1), drain_task)
+            .await
+            .expect("continuously ready events made the membership drain miss its deadline")
+            .unwrap();
+        assert!(close_reason.is_none());
+        assert!(
+            started.elapsed() >= drain_for
+                && started.elapsed() <= drain_for + Duration::from_millis(100),
+            "membership drain returned outside its deadline: {:?}",
+            started.elapsed()
+        );
+        producer.await.unwrap();
+        assert!(
+            sent.load(AtomicOrdering::SeqCst) > 2,
+            "the deadline test did not sustain event pressure"
+        );
+
+        drop(held_dispatch);
+        drop(session);
+        drop(forwarder);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn forwarder_drain_prioritizes_ready_terminals_over_events() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, forwarder, _retention, mut outputs) = serving_path(&mut harness);
+        let session = Arc::new(session);
+        let held_dispatch = hold_test_inbound_dispatch(&harness.admission);
+        let output_tx = forwarder.output_sender();
+        let (event_tx, mut events) = mpsc::channel(1);
+        let drain_session = Arc::clone(&session);
+        let drain_forwarder = Arc::clone(&forwarder);
+        let drain_task = tokio::spawn(async move {
+            drain_session
+                .drain_forwarder_outputs_until(
+                    &drain_forwarder,
+                    &mut outputs,
+                    &mut events,
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        for round in 0..16_u64 {
+            let (output_entered_tx, output_entered_rx) = oneshot::channel();
+            let (output_release_tx, output_release_rx) = oneshot::channel();
+            *session
+                .forwarder_output_wait
+                .lock()
+                .expect("forwarder output wait lock poisoned") = Some(TestStageWait {
+                entered: output_entered_tx,
+                release: output_release_rx,
+            });
+            event_tx
+                .try_send(SessionEvent::Watermark(EffectRef {
+                    incarnation: INC_B.to_string(),
+                    seq: round + 1,
+                }))
+                .unwrap();
+            output_tx
+                .try_send(OutboundCallFrame {
+                    effect: EffectRef {
+                        incarnation: INC_B.to_string(),
+                        seq: 20_000 + round,
+                    },
+                    kind: "response",
+                    body: Vec::new(),
+                    body_omitted: false,
+                    wire_handoff: None,
+                })
+                .unwrap();
+
+            timeout(Duration::from_secs(1), output_entered_rx)
+                .await
+                .expect("ready terminal was not selected")
+                .unwrap();
+            assert_eq!(
+                event_tx.capacity(),
+                0,
+                "membership drain discarded a ready event before selecting its ready terminal in round {round}"
+            );
+            output_release_tx.send(()).unwrap();
+            let event_slot = timeout(Duration::from_secs(1), event_tx.reserve())
+                .await
+                .expect("membership drain did not resume event discarding after the terminal")
+                .unwrap();
+            drop(event_slot);
+            tokio::task::yield_now().await;
+        }
+
+        drop(held_dispatch);
+        assert!(timeout(Duration::from_secs(1), drain_task)
+            .await
+            .expect("membership drain did not become quiescent")
+            .unwrap()
+            .is_none());
+        drop(session);
+        drop(forwarder);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn forwarder_drain_surfaces_closed_reason_unchanged() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, forwarder, _retention, mut outputs) = serving_path(&mut harness);
+        let held_dispatch = hold_test_inbound_dispatch(&harness.admission);
+        let (event_tx, mut events) = mpsc::channel(1);
+        let expected = CloseReason::PeerBye {
+            code: "peer_finished".to_string(),
+        };
+        event_tx
+            .send(SessionEvent::Closed(expected.clone()))
+            .await
+            .unwrap();
+
+        let surfaced = session
+            .drain_forwarder_outputs_until(
+                &forwarder,
+                &mut outputs,
+                &mut events,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await;
+        assert_eq!(surfaced, Some(expected));
+
+        drop(held_dispatch);
+        drop(event_tx);
+        drop(session);
+        drop(forwarder);
+        harness.cleanup();
     }
 
     #[tokio::test(start_paused = true)]
