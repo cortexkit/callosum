@@ -23,6 +23,7 @@ use fed_core::{
     frame::{CallSurface, EffectRef},
     profile::{valid_operation_name, ExposeEntry, Peer},
 };
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -123,8 +124,8 @@ impl SurfaceDispatch for ManagementSurface {
 pub enum DispatchOutcome {
     /// The module answered; bytes relay verbatim as `k:"response"`.
     Response(Vec<u8>),
-    /// The module emitted an Error frame; its `ErrorBody` bytes relay
-    /// verbatim as `k:"error"` (never rewrapped, §8.5).
+    /// The module emitted an Error frame. Bodies relay verbatim unless the
+    /// module squats on the reserved `fed_` error-code prefix (§8.5).
     ModuleError(Vec<u8>),
     /// Pre-dispatch local failure, module down/unroutable class. The detail
     /// stays in local logs; the wire gets sanitized `fed_target_unavailable`.
@@ -2134,17 +2135,215 @@ enum DispatchFrame {
 
 const AUDIT_DETAIL_MAX_BYTES: usize = 128;
 
-/// Extract only the bounded machine-readable code from a module ErrorBody.
-/// Malformed or unexpected module output is deliberately ignored because audit
-/// logging is observability and must never change the serving result.
-fn extract_module_error_code(body: &[u8]) -> Option<String> {
-    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    let code = value.get("code")?.as_str()?;
+/// The two ErrorBody fields the relay needs without materializing module data it
+/// will otherwise pass through untouched.
+#[derive(Default)]
+struct ModuleErrorMetadata {
+    code: Option<String>,
+    message: Option<String>,
+}
+
+struct ModuleErrorMetadataSeed;
+
+impl<'de> DeserializeSeed<'de> for ModuleErrorMetadataSeed {
+    type Value = ModuleErrorMetadata;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ModuleErrorMetadataVisitor)
+    }
+}
+
+struct ModuleErrorMetadataVisitor;
+
+impl<'de> Visitor<'de> for ModuleErrorMetadataVisitor {
+    type Value = ModuleErrorMetadata;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a module ErrorBody JSON object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut metadata = ModuleErrorMetadata::default();
+        while let Some(field) = map.next_key_seed(ModuleErrorFieldSeed)? {
+            match field {
+                ModuleErrorField::Code => {
+                    metadata.code = map.next_value_seed(ModuleErrorTextSeed)?
+                }
+                ModuleErrorField::Message => {
+                    metadata.message = map.next_value_seed(ModuleErrorTextSeed)?;
+                }
+                ModuleErrorField::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(metadata)
+    }
+}
+
+enum ModuleErrorField {
+    Code,
+    Message,
+    Other,
+}
+
+struct ModuleErrorFieldSeed;
+
+impl<'de> DeserializeSeed<'de> for ModuleErrorFieldSeed {
+    type Value = ModuleErrorField;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_identifier(ModuleErrorFieldVisitor)
+    }
+}
+
+struct ModuleErrorFieldVisitor;
+
+impl Visitor<'_> for ModuleErrorFieldVisitor {
+    type Value = ModuleErrorField;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a module ErrorBody JSON member name")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(match value {
+            "code" => ModuleErrorField::Code,
+            "message" => ModuleErrorField::Message,
+            _ => ModuleErrorField::Other,
+        })
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(match value.as_str() {
+            "code" => ModuleErrorField::Code,
+            "message" => ModuleErrorField::Message,
+            _ => ModuleErrorField::Other,
+        })
+    }
+}
+
+struct ModuleErrorTextSeed;
+
+impl<'de> DeserializeSeed<'de> for ModuleErrorTextSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ModuleErrorTextVisitor)
+    }
+}
+
+struct ModuleErrorTextVisitor;
+
+impl<'de> Visitor<'de> for ModuleErrorTextVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+fn parse_module_error_metadata(body: &[u8]) -> Option<ModuleErrorMetadata> {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let parsed = ModuleErrorMetadataSeed
+        .deserialize(&mut deserializer)
+        .and_then(|metadata| {
+            deserializer.end()?;
+            Ok(metadata)
+        });
+    parsed.ok()
+}
+
+fn bounded_module_error_code(metadata: &ModuleErrorMetadata) -> Option<String> {
+    let code = metadata.code.as_deref()?;
     let mut end = code.len().min(AUDIT_DETAIL_MAX_BYTES);
     while end > 0 && !code.is_char_boundary(end) {
         end -= 1;
     }
     Some(code[..end].to_string())
+}
+
+fn reserved_module_error_body(metadata: &ModuleErrorMetadata) -> Vec<u8> {
+    let code = metadata
+        .code
+        .as_deref()
+        .expect("reserved module error body requires a code");
+    let mut detail = serde_json::Map::new();
+    detail.insert(
+        "code".to_string(),
+        serde_json::Value::String(code.to_string()),
+    );
+    if let Some(message) = &metadata.message {
+        detail.insert(
+            "message".to_string(),
+            serde_json::Value::String(message.clone()),
+        );
+    }
+
+    // This detail is serving-authored: the relay, rather than the module,
+    // attests which reserved code and message it observed before wrapping it.
+    serde_json::to_vec(&serde_json::json!({
+        "code": "executor_error",
+        "message": "module used a reserved federation error code",
+        "detail": detail,
+    }))
+    .expect("reserved module error serialization cannot fail")
 }
 
 /// Human-readable text for the `fed_session_closed` terminal.
@@ -2216,12 +2415,24 @@ fn dispatch_outcome_to_frame(
             None,
         ),
         DispatchOutcome::ModuleError(bytes) => {
-            let detail = extract_module_error_code(&bytes);
+            let metadata = parse_module_error_metadata(&bytes);
+            let detail = metadata.as_ref().and_then(bounded_module_error_code);
+            let body = match metadata.as_ref() {
+                Some(metadata)
+                    if metadata
+                        .code
+                        .as_deref()
+                        .is_some_and(|code| code.starts_with("fed_")) =>
+                {
+                    reserved_module_error_body(metadata)
+                }
+                _ => bytes,
+            };
             (
                 OutboundCallFrame {
                     effect: effect.clone(),
                     kind: "error",
-                    body: bytes,
+                    body,
                     body_omitted: false,
                     wire_handoff: None,
                 },
@@ -5256,30 +5467,205 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn module_error_relays_verbatim() {
+    async fn reserved_module_error_is_rewrapped_with_serving_authored_detail() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        // The module-authored ErrorBody must be relayed byte-for-byte; extracting
-        // its diagnostic code for audit must not rewrite the peer-visible body.
-        let module_error =
-            br#"{"code":"tool_failed","message":"/private/path/detail is fine here"}"#;
+        let module_error = br#"{"code":"fed_busy","message":"module completed the mutation before returning this error"}"#;
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
             module_error.to_vec(),
         )));
-        let (store, dir) = temp_store("module-error");
+        let (store, dir) = temp_store("module-error-reserved-code");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = rx.recv().await.unwrap();
+        let frame = rx
+            .recv()
+            .await
+            .expect("reserved module error gets a terminal");
         assert_eq!(frame.kind, "error");
         assert_eq!(
-            frame.body, module_error,
-            "module ErrorBody must relay byte-exact"
+            serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
+            json!({
+                "code": "executor_error",
+                "message": "module used a reserved federation error code",
+                "detail": {
+                    "code": "fed_busy",
+                    "message": "module completed the mutation before returning this error",
+                },
+            })
         );
         assert_eq!(
             audit_details(&dir, &effect(1)),
-            vec![Some("tool_failed".to_string())]
+            vec![Some("fed_busy".to_string())]
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn generated_reserved_module_error_vector() -> serde_json::Value {
+        let module_error = serde_json::to_vec(&subc_protocol::ErrorBody::new(
+            "fed_busy".to_string(),
+            "module completed the mutation before returning this error".to_string(),
+        ))
+        .expect("module ErrorBody serialization cannot fail");
+        let frame = match dispatch_outcome_to_frame(
+            &effect(1),
+            "stub",
+            DispatchOutcome::ModuleError(module_error.clone()),
+            false,
+        ) {
+            DispatchFrame::Terminal { frame, .. } => frame,
+            DispatchFrame::Ambiguous => panic!("module error must produce a terminal"),
+        };
+
+        json!({
+            "name": "module_error_reserved_fed_busy",
+            "note": "a module error using the reserved fed_busy code is wrapped by the serving relay",
+            "module_error": serde_json::from_slice::<serde_json::Value>(&module_error)
+                .expect("generated module ErrorBody must be JSON"),
+            "terminal": {
+                "kind": frame.kind,
+                "body": serde_json::from_slice::<serde_json::Value>(&frame.body)
+                    .expect("generated relay terminal must be JSON"),
+            },
+        })
+    }
+
+    #[test]
+    fn reserved_module_error_vector_matches_production_relay() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/fed-wire/module-error-relay.jsonl"),
+        )
+        .expect("fed-wire module-error relay vector must be present");
+        let vectors: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//") && !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("module-error relay vector must parse"))
+            .collect();
+        assert_eq!(
+            vectors.len(),
+            1,
+            "vector count is pinned so a truncated file fails loudly"
+        );
+        assert_eq!(vectors, vec![generated_reserved_module_error_vector()]);
+    }
+
+    #[test]
+    #[ignore = "fixture generator for committed fed-wire module-error relay vectors"]
+    fn print_generated_reserved_module_error_vector() {
+        println!(
+            "{}",
+            serde_json::to_string(&generated_reserved_module_error_vector())
+                .expect("generated vector serialization cannot fail")
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_module_errors_relay_byte_identical() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        for (seq, module_error, code) in [
+            (
+                1,
+                br#"{ "message" : "already wrapped", "code" : "executor_error" }"#.as_slice(),
+                "executor_error",
+            ),
+            (
+                2,
+                br#"{"code":"invalid_request","message":"ordinary rejection","details":{"field":"name"}}"#.as_slice(),
+                "invalid_request",
+            ),
+        ] {
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+                module_error.to_vec(),
+            )));
+            let tag = format!("module-error-ordinary-{seq}");
+            let (store, dir) = temp_store(&tag);
+            let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+            fwd.on_call(peer, call(seq, "stub", "stub_echo")).await;
+            let frame = rx.recv().await.expect("ordinary module error gets a terminal");
+            assert_eq!(frame.kind, "error");
+            assert_eq!(
+                frame.body, module_error,
+                "ordinary module ErrorBody must relay byte-exact for {code}"
+            );
+            assert_eq!(
+                audit_details(&dir, &effect(seq)),
+                vec![Some(code.to_string())]
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn every_not_sent_fed_code_in_module_error_is_rewrapped() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        for (index, code) in [
+            "fed_busy",
+            "fed_ledger_full",
+            "fed_not_exposed",
+            "fed_bad_call",
+            "fed_unknown_module",
+            "fed_duplicate_effect",
+            "fed_internal",
+            "fed_target_unavailable",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = u64::try_from(index + 1).unwrap();
+            let message = format!("module body for {code}");
+            let module_error = serde_json::to_vec(&json!({
+                "code": code,
+                "message": message,
+            }))
+            .unwrap();
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+                module_error,
+            )));
+            let tag = format!("module-error-proof-code-{seq}");
+            let (store, dir) = temp_store(&tag);
+            let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+            fwd.on_call(peer, call(seq, "stub", "stub_echo")).await;
+            let frame = rx
+                .recv()
+                .await
+                .expect("reserved module error gets a terminal");
+            let wrapped: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(
+                wrapped["code"], "executor_error",
+                "wrong wrapper for {code}"
+            );
+            assert_eq!(wrapped["detail"]["code"], code, "wrong detail for {code}");
+            assert_eq!(
+                wrapped["detail"]["message"], message,
+                "wrong detail message for {code}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn fed_layer_busy_refusal_relays_as_itself() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
+            b"unused".to_vec(),
+        )));
+        let (store, dir) = temp_store("fed-layer-busy");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = rx.recv().await.expect("fed busy refusal gets a terminal");
+        assert_eq!(frame.kind, "error");
+        assert_eq!(
+            frame.body, br#"{"code":"fed_busy","message":"max_in_flight reached"}"#,
+            "a fed-layer refusal must never pass through the module-error guard"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

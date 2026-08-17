@@ -4,7 +4,12 @@
 parse, with exact field names and contracted terminal codes, generated from the
 production builders in `crates/fed-core/src/session.rs`.
 
-Consumed by `crates/fed-core/tests/rdv_wire.rs`
+`module-error-relay.jsonl` pins the reserved-prefix exception: a module's
+attempted `fed_busy` error and the serving relay's `executor_error` terminal.
+`crates/fed-module/src/forwarder.rs` generates it through the production relay
+path, and the serving and origin classifiers each consume the same vector.
+
+`headers.jsonl` is consumed by `crates/fed-core/tests/rdv_wire.rs`
 (`fed_wire_header_vectors_pin_every_field_name`), which rebuilds each header
 through the production path and asserts byte-equality, so drift in either
 direction fails.
@@ -24,8 +29,10 @@ So the fixture has to pin the *names*, not only the shapes.
 
 ## Adding a vector
 
-Add the header to `headers.jsonl` and to the `built` map in the consumer, then
+Add a header to `headers.jsonl` and to the `built` map in the consumer, then
 bump the pinned count. The count is asserted deliberately: a truncated or
 partially written file must fail loudly rather than silently testing less.
 Terminal code entries must use `bye_header`, the same builder used by the live
-session driver; do not hand-author a parallel wire shape.
+session driver; do not hand-author a parallel wire shape. For a relay vector,
+run its ignored production-path generator and commit that output rather than
+hand-authoring the expected terminal.
