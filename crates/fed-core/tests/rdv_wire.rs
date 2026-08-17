@@ -427,6 +427,16 @@ fn sample_challenge() -> ChallengeBody {
     }
 }
 
+fn sample_enroll_challenge_request(push_seal_pubkey_hex: Option<String>) -> EnrollChallengeRequest {
+    EnrollChallengeRequest {
+        x25519_pubkey_hex: "11".repeat(32),
+        ed25519_pubkey_hex: "22".repeat(32),
+        push_seal_pubkey_hex,
+        device_name: "test device".into(),
+        platform: "macos".into(),
+    }
+}
+
 fn sample_signed_payloads() -> Vec<SignedPayload> {
     vec![
         SignedPayload::RegistrySnapshot(RegistrySnapshot {
@@ -691,6 +701,7 @@ fn every_message_shape_round_trips_to_a_stable_canonical_form() {
     let enroll_challenge_request = EnrollChallengeRequest {
         x25519_pubkey_hex: "11".repeat(32),
         ed25519_pubkey_hex: "22".repeat(32),
+        push_seal_pubkey_hex: None,
         device_name: "macbook".into(),
         platform: "macos".into(),
     };
@@ -823,12 +834,47 @@ fn every_message_shape_round_trips_to_a_stable_canonical_form() {
 }
 
 #[test]
+fn enroll_challenge_request_omits_absent_push_seal_key() {
+    let request = sample_enroll_challenge_request(None);
+    let serialized = serde_json::to_value(&request).unwrap();
+
+    assert!(!serialized
+        .as_object()
+        .unwrap()
+        .contains_key("push_seal_pubkey_hex"));
+}
+
+#[test]
+fn enroll_challenge_request_serializes_push_seal_key_under_worker_field_name() {
+    let push_seal_pubkey_hex = "ab".repeat(32);
+    let request = sample_enroll_challenge_request(Some(push_seal_pubkey_hex.clone()));
+    let serialized = serde_json::to_value(&request).unwrap();
+
+    assert_eq!(
+        serialized["push_seal_pubkey_hex"],
+        Value::String(push_seal_pubkey_hex)
+    );
+}
+
+#[test]
+fn enroll_challenge_request_round_trips_push_seal_key_presence() {
+    for request in [
+        sample_enroll_challenge_request(None),
+        sample_enroll_challenge_request(Some("ab".repeat(32))),
+    ] {
+        let serialized = serde_json::to_vec(&request).unwrap();
+        let parsed = parse_enroll_challenge_request(&serialized).unwrap();
+        assert_eq!(parsed, request);
+    }
+}
+
+#[test]
 fn dual_pop_known_answer_vectors_match_expected_bytes() {
     let device = fixed_pop_device();
     let challenge = sample_challenge();
 
     let enroll =
-        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos").unwrap();
+        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos", None).unwrap();
     let enroll_proof = prove_enroll_context(&device, &enroll).unwrap();
     assert_eq!(
         canonical_json(&enroll).unwrap(),
@@ -1435,7 +1481,7 @@ fn print_generated_rdv_fixtures() {
     let device = fixed_pop_device();
     let challenge = sample_challenge();
     let enroll =
-        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos").unwrap();
+        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos", None).unwrap();
     let hello = HelloPopContext::new(&device, "acct-demo", "token-demo", "7", &challenge);
     let relay = RelayPopContext::new(
         &device,

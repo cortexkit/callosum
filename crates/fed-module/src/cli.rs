@@ -9,7 +9,10 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use fed_core::identity::{sync_parent_directory, verification_code, DeviceKeypair, PublicKey};
+use fed_core::identity::{
+    sync_parent_directory, verification_code, DeviceKeypair, IdentityError, PublicKey,
+    PushSealKeypair,
+};
 use fed_core::profile::Profile;
 use fed_core::rdv::{
     parse_challenge_body, parse_enrollment_response, prove_enroll_context, AccountSigningKeyPin,
@@ -466,10 +469,13 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             ),
         )
     })?;
+    let push_seal = load_or_create_push_seal_key(&device_key_path)?;
+    let push_seal_pubkey_hex = push_seal.public().to_hex();
 
     let challenge_request = EnrollChallengeRequest {
         x25519_pubkey_hex: device.public().to_hex(),
         ed25519_pubkey_hex: cloud_signing.public_key_hex(),
+        push_seal_pubkey_hex: Some(push_seal_pubkey_hex.clone()),
         device_name: device_name.clone(),
         platform: platform.clone(),
     };
@@ -490,6 +496,7 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
         &challenge,
         &device_name,
         &platform,
+        Some(push_seal_pubkey_hex),
     )
     .map_err(|e| {
         CliError::new(
@@ -533,6 +540,46 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     );
     println!("fingerprint:            {}", device.public().fingerprint());
     Ok(())
+}
+
+fn push_seal_key_path(device_key_path: &Path) -> PathBuf {
+    device_key_path.with_extension("push-seal.key")
+}
+
+fn load_or_create_push_seal_key(device_key_path: &Path) -> Result<PushSealKeypair, CliError> {
+    let path = push_seal_key_path(device_key_path);
+    if path.exists() {
+        return PushSealKeypair::load(&path).map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!(
+                    "could not load push notification sealing key '{}': {e}",
+                    path.display()
+                ),
+            )
+        });
+    }
+
+    let key = PushSealKeypair::generate();
+    match key.save(&path) {
+        Ok(()) => Ok(key),
+        Err(IdentityError::KeyFileExists) => PushSealKeypair::load(&path).map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!(
+                    "could not load push notification sealing key '{}': {e}",
+                    path.display()
+                ),
+            )
+        }),
+        Err(e) => Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "could not write push notification sealing key '{}': {e}",
+                path.display()
+            ),
+        )),
+    }
 }
 
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {

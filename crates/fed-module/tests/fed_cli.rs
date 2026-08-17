@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
-use fed_core::identity::{DeviceKeypair, PublicKey};
+use fed_core::identity::{DeviceKeypair, PublicKey, PushSealKeypair};
 use fed_core::profile::Profile;
 use fed_core::rdv::{
     parse_enroll_challenge_request, parse_enroll_request, prove_enroll_context,
@@ -623,7 +623,7 @@ fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
 }
 
 #[test]
-fn fed_cli_enroll_posts_dual_pop_and_writes_credential() {
+fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
     let temp = TempDir::new("enroll");
     let key_path = temp.path.join("device.key");
     let (_, fingerprint) = keygen(&key_path);
@@ -719,6 +719,16 @@ fn fed_cli_enroll_posts_dual_pop_and_writes_credential() {
         challenge_request.ed25519_pubkey_hex,
         device.cloud_signing_public_hex().unwrap()
     );
+    let push_seal_pubkey_hex = challenge_request
+        .push_seal_pubkey_hex
+        .clone()
+        .expect("enrollment sends a push sealing public key");
+    assert_eq!(push_seal_pubkey_hex.len(), 64);
+    assert!(PublicKey::from_hex(&push_seal_pubkey_hex).is_ok());
+    assert_ne!(push_seal_pubkey_hex, device.public().to_hex());
+    let persisted_push_seal =
+        PushSealKeypair::load(&key_path.with_extension("push-seal.key")).unwrap();
+    assert_eq!(persisted_push_seal.public().to_hex(), push_seal_pubkey_hex);
     assert_eq!(challenge_request.device_name, "Alice Laptop");
     assert_eq!(challenge_request.platform, "macos");
 
@@ -740,15 +750,71 @@ fn fed_cli_enroll_posts_dual_pop_and_writes_credential() {
     assert_eq!(enroll_request.x25519_proof_hex.len(), 64);
     assert!(is_lower_hex(&enroll_request.x25519_proof_hex));
 
-    let context =
-        EnrollPopContext::new(&device, "acct-example", &challenge, "Alice Laptop", "macos")
-            .unwrap();
+    let context = EnrollPopContext::new(
+        &device,
+        "acct-example",
+        &challenge,
+        "Alice Laptop",
+        "macos",
+        Some(push_seal_pubkey_hex),
+    )
+    .unwrap();
     let expected_pop = prove_enroll_context(&device, &context).unwrap();
     assert_eq!(enroll_request.ed25519_sig_hex, expected_pop.ed25519_sig_hex);
     assert_eq!(
         enroll_request.x25519_proof_hex,
         expected_pop.x25519_proof_hex
     );
+}
+
+#[test]
+fn fed_cli_reenrollment_reuses_existing_push_seal_key() {
+    let temp = TempDir::new("reenroll-push-seal");
+    let key_path = temp.path.join("device.key");
+    keygen(&key_path);
+    let challenge = ChallengeBody {
+        challenge_id: "01HYREENROLLPUSHSEAL7Q59P7".to_string(),
+        nonce: "22".repeat(32),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::new("1710000000000").unwrap(),
+    };
+    let account_signing_key = AccountSigningKeyPin {
+        key_id: "acct-key-01".to_string(),
+        ed25519_pubkey_hex: "ab".repeat(32),
+    };
+    let enrollment = EnrollmentResponse {
+        device_token: "device-token-abc".to_string(),
+        token_expires_at_ms: DecimalString::new("1710003600000").unwrap(),
+        account_signing_key: account_signing_key.clone(),
+        registry_snapshot: SignedEnvelope {
+            key_id: account_signing_key.key_id.clone(),
+            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::new("1").unwrap(),
+                devices: Vec::new(),
+            }),
+            sig_hex: "cd".repeat(64),
+        },
+    };
+
+    let first_credential = temp.path.join("first-rendezvous.json");
+    let (first_url, first_server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
+    run_fake_enroll(&first_credential, &key_path, &first_url);
+    let first_requests = first_server.join().unwrap();
+    let first_push_seal = parse_enroll_challenge_request(&first_requests[0].body)
+        .unwrap()
+        .push_seal_pubkey_hex
+        .expect("first enrollment sends push sealing key");
+
+    let second_credential = temp.path.join("second-rendezvous.json");
+    let (second_url, second_server) = spawn_enroll_server(challenge, enrollment);
+    run_fake_enroll(&second_credential, &key_path, &second_url);
+    let second_requests = second_server.join().unwrap();
+    let second_push_seal = parse_enroll_challenge_request(&second_requests[0].body)
+        .unwrap()
+        .push_seal_pubkey_hex
+        .expect("re-enrollment sends push sealing key");
+
+    assert_eq!(second_push_seal, first_push_seal);
 }
 
 #[test]
@@ -1111,6 +1177,20 @@ fn stdout(args: &[&str]) -> String {
         .unwrap()
         .trim()
         .to_string()
+}
+
+fn run_fake_enroll(credential_path: &Path, key_path: &Path, control_url: &str) {
+    run_ok(&[
+        "enroll",
+        credential_path.to_str().unwrap(),
+        "--key",
+        key_path.to_str().unwrap(),
+        "--control-url",
+        control_url,
+        "--account",
+        "acct-example",
+        "--fake-verifier",
+    ]);
 }
 
 fn run_ok(args: &[&str]) -> std::process::Output {
