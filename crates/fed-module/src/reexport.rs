@@ -83,13 +83,30 @@ pub(crate) fn translated_manifest_bytes<'a>(
 /// snapshots never grow a local provider connection. Verified peers may
 /// re-export modules that expose tools or only management operations.
 pub fn reexportable(peer_verified: bool, module: &RemoteModule) -> bool {
-    peer_verified && (!module.tools.is_empty() || module.management.is_some())
+    peer_verified
+        && ((!module.tools.is_empty() && module.concurrency.is_some())
+            || module.management.is_some())
+}
+
+pub(crate) fn reexportable_for_peer(
+    peer_fingerprint: &str,
+    peer_verified: bool,
+    module: &RemoteModule,
+) -> bool {
+    let reexportable = reexportable(peer_verified, module);
+    if peer_verified && !module.tools.is_empty() && module.concurrency.is_none() {
+        log::warn!(
+            "skipping tool re-export for peer fingerprint {peer_fingerprint}, module {}: remote tool surface has no declared concurrency",
+            module.module_id
+        );
+    }
+    reexportable
 }
 
 /// Build the full manifest for one `fed:<peer-fingerprint>:<module>` re-export.
 pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     let module_id = format!("fed:{fp}:{}", module.module_id);
-    let provides = provider_roles(module);
+    let provides = provider_roles(fp, module);
 
     ModuleManifest {
         module_id,
@@ -114,11 +131,13 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     }
 }
 
-fn provider_roles(module: &RemoteModule) -> Vec<ProviderRole> {
+fn provider_roles(fp: &str, module: &RemoteModule) -> Vec<ProviderRole> {
     let mut provides = Vec::new();
 
     if !module.tools.is_empty() {
-        provides.push(tool_provider_role(module));
+        if let Some(tool_role) = tool_provider_role(fp, module) {
+            provides.push(tool_role);
+        }
     }
 
     if let Some(management) = module.management.as_ref() {
@@ -128,8 +147,19 @@ fn provider_roles(module: &RemoteModule) -> Vec<ProviderRole> {
     provides
 }
 
-fn tool_provider_role(module: &RemoteModule) -> ProviderRole {
-    ProviderRole::ToolProvider {
+fn tool_provider_role(fp: &str, module: &RemoteModule) -> Option<ProviderRole> {
+    // `translate_snapshot` in fed-core's catalog.rs drops modules with a tool
+    // surface but no recognized concurrency. Keep the re-export closed if a
+    // future parser relaxation admits one instead of inventing a contract.
+    let Some(concurrency) = module.concurrency else {
+        log::warn!(
+            "skipping tool re-export for peer fingerprint {fp}, module {}: remote tool surface has no declared concurrency",
+            module.module_id
+        );
+        return None;
+    };
+
+    Some(ProviderRole::ToolProvider {
         tools: module
             .tools
             .iter()
@@ -141,14 +171,10 @@ fn tool_provider_role(module: &RemoteModule) -> ProviderRole {
             })
             .collect(),
         identity_scope: vec![],
-        concurrency: to_subc_concurrency(
-            module
-                .concurrency
-                .expect("tool re-export requires remote concurrency"),
-        ),
+        concurrency: to_subc_concurrency(concurrency),
         emits_push: false,
         sub_supervises: false,
-    }
+    })
 }
 
 fn management_provider_role(
@@ -243,6 +269,17 @@ mod tests {
     }
 
     #[test]
+    fn direct_tools_module_without_concurrency_skips_tool_role_instead_of_panicking() {
+        let mut module = tool_module();
+        module.concurrency = None;
+
+        let manifest = reexport_manifest("peer-fp", &module);
+
+        assert!(manifest.provides.is_empty());
+        assert!(!reexportable(true, &module));
+    }
+
+    #[test]
     fn management_only_module_reexports_as_management_surface() {
         let module = management_only_module();
         assert!(reexportable(true, &module));
@@ -286,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_module_declaring_serial_reexports_with_serial_concurrency() {
+    fn direct_tools_module_with_concurrency_forwards_tool_role_unchanged() {
         let mut module = tool_module();
         module.concurrency = Some(WireConcurrency::Serial);
 

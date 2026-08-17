@@ -727,6 +727,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn module_with_tools_but_no_concurrency_is_dropped_because_reexport_requires_it() {
+        let body = br#"{
+          "modules": [{
+            "module_id": "tools_without_concurrency",
+            "module_version": "1.0.0",
+            "tools": [{"name": "read", "execution_mode": "pure", "schema": {}}]
+          }]
+        }"#;
+
+        assert!(translate_snapshot(body)
+            .expect("catalog with a malformed module still translates")
+            .is_empty());
+    }
+
+    #[test]
+    fn module_with_tools_but_unrecognized_concurrency_is_dropped_because_reexport_requires_it() {
+        let body = br#"{
+          "modules": [{
+            "module_id": "tools_with_unknown_concurrency",
+            "module_version": "1.0.0",
+            "concurrency": "unbounded",
+            "tools": [{"name": "read", "execution_mode": "pure", "schema": {}}]
+          }]
+        }"#;
+
+        assert!(translate_snapshot(body)
+            .expect("catalog with a malformed module still translates")
+            .is_empty());
+    }
+
     /// GOLDEN FUTURE-VOCABULARY FIXTURE: a catalog from a hypothetical newer
     /// peer — unknown execution_mode variant, unknown concurrency, extra
     /// role-like and top-level fields, management ops with future kinds, and

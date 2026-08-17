@@ -107,7 +107,7 @@ use crate::{
         RecoveryContext, RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
     },
     reexport::{
-        reexport_manifest, reexportable, translated_manifest_bytes, validate_class_a,
+        reexport_manifest, reexportable_for_peer, translated_manifest_bytes, validate_class_a,
         CatalogCapViolation, CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
     },
     roster::{
@@ -12934,7 +12934,7 @@ impl ProviderSet {
         let mut registration_failed = false;
         let incoming: HashMap<String, &RemoteModule> = modules
             .iter()
-            .filter(|module| reexportable(self.roster.1, module))
+            .filter(|module| reexportable_for_peer(&self.fingerprint, self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
         let manifest_bytes =
