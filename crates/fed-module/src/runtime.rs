@@ -27895,6 +27895,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reserved_module_error_vector_stays_recorded_at_origin() {
+        let raw = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/fed-wire/module-error-relay.jsonl"),
+        )
+        .expect("fed-wire module-error relay vector must be present");
+        let vectors: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//") && !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("module-error relay vector must parse"))
+            .collect();
+        assert_eq!(
+            vectors.len(),
+            1,
+            "vector count is pinned so a truncated file fails loudly"
+        );
+        let vector = &vectors[0];
+        assert_eq!(vector["module_error"]["code"], "fed_busy");
+        assert_eq!(vector["terminal"]["kind"], "error");
+        let terminal = OutboundTerminal {
+            kind: CallFrameKind::Error,
+            body: serde_json::to_vec(&vector["terminal"]["body"])
+                .expect("vector terminal body must serialize"),
+            body_omitted: false,
+        };
+        let effect = EffectRef {
+            incarnation: "6f2c1d90-4b7a-4c1e-9f83-2a5d7e0c1b64".to_string(),
+            seq: 7,
+        };
+
+        assert_eq!(
+            ReexportHandler::ledgered_terminal_disposition(&effect, &terminal),
+            LedgeredTerminalDisposition::Recorded,
+            "the serving-authored executor_error must not become an origin not_sent proof"
+        );
+        assert!(matches!(
+            terminal_to_handler_outcome(terminal),
+            subc_client_rs::HandlerOutcome::Error { code, .. } if code == "executor_error"
+        ));
+    }
+
     /// The suspended terminal is ambiguous BY BOTH ROUTES.
     ///
     /// Effect-collapse found this arm surviving: rewriting it to `NotSent` left
