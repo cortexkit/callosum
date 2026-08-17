@@ -7,6 +7,7 @@ use std::{
     path::Path,
 };
 
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::SigningKey;
 use rand::random;
 use sha2::{Digest, Sha256};
@@ -199,6 +200,74 @@ impl fmt::Debug for CloudSigningKeypair {
     }
 }
 
+/// X25519 keypair used exclusively to receive encrypted push notifications.
+///
+/// This is deliberately separate from the device transport key: a push sealing
+/// participant can be exposed to HPKE operations that the Noise transport key's
+/// security argument does not cover.
+pub struct PushSealKeypair {
+    private: [u8; KEY_LEN],
+    public: PublicKey,
+}
+
+impl PushSealKeypair {
+    /// Generate a fresh push-notification sealing keypair.
+    pub fn generate() -> Self {
+        let private = random();
+        Self::from_private(private)
+    }
+
+    /// The public key sent to rendezvous during enrollment.
+    pub fn public(&self) -> PublicKey {
+        self.public
+    }
+
+    /// Load a push-notification sealing key from a 0600 private-key file.
+    pub fn load(path: &Path) -> Result<Self, IdentityError> {
+        check_permissions(path)?;
+        let raw = fs::read_to_string(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+        let parsed: PushSealKeyFile =
+            serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
+        let private = hex::decode(parsed.private_key_hex)
+            .map_err(|_| IdentityError::BadKeyHex)?
+            .try_into()
+            .map_err(|_| IdentityError::BadKeyLen)?;
+        Ok(Self::from_private(private))
+    }
+
+    /// Persist this keypair's private half without overwriting an existing key.
+    ///
+    /// The temporary file is fully synced before the atomic rename, then the
+    /// containing directory is synced so a power loss cannot report success while
+    /// losing the newly named sealing key.
+    pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
+        if path.exists() {
+            return Err(IdentityError::KeyFileExists);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+        }
+        atomic_write_new_key_file(path, &self.key_file())
+    }
+
+    fn from_private(private: [u8; KEY_LEN]) -> Self {
+        let public = PublicKey(MontgomeryPoint::mul_base_clamped(private).to_bytes());
+        Self { private, public }
+    }
+
+    fn key_file(&self) -> PushSealKeyFile {
+        PushSealKeyFile {
+            private_key_hex: hex::encode(self.private),
+        }
+    }
+}
+
+impl fmt::Debug for PushSealKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PushSealKeypair(pub {})", self.public.fingerprint())
+    }
+}
+
 /// This device's static keypair. The private key stays in this struct and the
 /// key file; it is never logged, serialized into errors, or sent anywhere
 /// (fed-wire I4) — Noise consumes it by reference at handshake build time.
@@ -361,6 +430,11 @@ struct KeyFile {
     ed25519_private_hex: Option<String>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PushSealKeyFile {
+    private_key_hex: String,
+}
+
 fn check_permissions(path: &Path) -> Result<(), IdentityError> {
     #[cfg(not(unix))]
     let _ = path;
@@ -376,7 +450,7 @@ fn check_permissions(path: &Path) -> Result<(), IdentityError> {
     Ok(())
 }
 
-fn write_new_key_file(path: &Path, key_file: &KeyFile) -> Result<(), IdentityError> {
+fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<(), IdentityError> {
     let contents = serde_json::to_string_pretty(key_file).expect("key file struct serializes");
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -429,6 +503,28 @@ fn finish_directory_sync(result: io::Result<()>) -> io::Result<()> {
         }
         result => result,
     }
+}
+
+fn atomic_write_new_key_file<T: serde::Serialize>(
+    path: &Path,
+    key_file: &T,
+) -> Result<(), IdentityError> {
+    let parent = path.parent().ok_or_else(|| {
+        IdentityError::KeyFileIo(format!("'{}' has no parent directory", path.display()))
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        IdentityError::KeyFileIo(format!("'{}' has no file name", path.display()))
+    })?;
+    let temp_path = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        random::<u64>()
+    ));
+    write_new_key_file(&temp_path, key_file)?;
+    fs::rename(&temp_path, path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    Ok(())
 }
 
 fn atomic_rewrite_key_file(path: &Path, key_file: &KeyFile) -> Result<(), IdentityError> {
@@ -610,6 +706,35 @@ mod tests {
             ));
         }
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn push_seal_keypair_generates_distinct_x25519_public_keys() {
+        let first = PushSealKeypair::generate();
+        let second = PushSealKeypair::generate();
+
+        assert_eq!(first.public().to_hex().len(), KEY_LEN * 2);
+        assert!(PublicKey::from_hex(&first.public().to_hex()).is_ok());
+        assert_ne!(first.public(), second.public());
+    }
+
+    #[test]
+    fn push_seal_keypair_round_trips_private_key_file_with_mode_0600() {
+        let dir = unique_test_dir("push-seal-key");
+        let path = dir.join("device.push-seal.key");
+        let keypair = PushSealKeypair::generate();
+        keypair.save(&path).expect("save push sealing key");
+
+        let loaded = PushSealKeypair::load(&path).expect("load push sealing key");
+        assert_eq!(loaded.private, keypair.private);
+        assert_eq!(loaded.public(), keypair.public());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

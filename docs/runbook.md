@@ -306,6 +306,12 @@ Run against a deployed rendezvous Worker (dev: `subc-rendezvous-dev`, config
 `workers/rendezvous/wrangler.dev.jsonc`) plus the two-daemon rig. The rig here
 is the standing cloud test server and the laptop; both enroll under one dev account
 (`ck callosum enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
+Enrollment also creates a second 0600 key file beside the device key: a device
+key at `/etc/fed/device.key` gets `/etc/fed/device.push-seal.key`. It is the
+private X25519 key for decrypting notification payloads, not the device's
+federation transport identity. Re-enrollment reuses this file. Losing it costs
+notification authorship until the device is re-enrolled with a replacement
+sealing key, but does not change the federation identity pinned by peers.
 The box has no IPv6 route the laptop can reach, so give the laptop's
 origin-profile the box peer a static `"address": "192.0.2.67:7841"` for a
 non-degenerate DIRECT baseline (hand-edit the JSON — `ck callosum add-peer` refuses

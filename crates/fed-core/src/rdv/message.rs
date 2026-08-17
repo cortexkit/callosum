@@ -286,6 +286,8 @@ pub struct ChallengeBody {
 pub struct EnrollChallengeRequest {
     pub x25519_pubkey_hex: String,
     pub ed25519_pubkey_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_seal_pubkey_hex: Option<String>,
     pub device_name: String,
     pub platform: String,
 }
@@ -1060,6 +1062,8 @@ pub struct EnrollPopContext {
     pub ed25519_pubkey_hex: String,
     pub device_name: String,
     pub platform: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_seal_pubkey_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1094,6 +1098,7 @@ impl EnrollPopContext {
         challenge: &ChallengeBody,
         device_name: impl Into<String>,
         platform: impl Into<String>,
+        push_seal_pubkey_hex: Option<String>,
     ) -> Result<Self, MessageError> {
         Ok(Self {
             domain: "rdv-v1/enroll".into(),
@@ -1108,6 +1113,7 @@ impl EnrollPopContext {
                 .public_key_hex(),
             device_name: device_name.into(),
             platform: platform.into(),
+            push_seal_pubkey_hex,
         })
     }
 }
