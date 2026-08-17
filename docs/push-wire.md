@@ -302,6 +302,7 @@ The response is a discriminated union, not a shape with nullable fields:
 | `{ state: "no_device", reason: "wrong_key_field" }` | The supplied value is the sealing key of a device in your account, not its X25519 transport key. Retry with that device's transport key. This optional field is only reported for a match inside the caller's authenticated account. |
 | `{ state: "needs_reenrollment" }` | The target is in the account but has no stored `push_seal_pubkey_hex`, so it enrolled before sealing-key enrollment. Re-enroll with the key. |
 | `{ state: "no_route" }` | The target has a sealing key but no deliverable route. Launch it and register a route. |
+| `{ state: "no_route", reason: "delivery_fenced" }` | The target has routes, but every one is latched disabled (`delivery_disabled != 0`). A latched route survives a matching fingerprint refresh, so re-registering does not clear it; re-enroll the device instead. |
 | `{ state: "ready", push_seal_pubkey, routes }` | The key and every deliverable `{ environment, platform_token }` route are present. |
 
 A route is deliverable only when `delivery_disabled = 0` and its
