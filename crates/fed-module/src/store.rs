@@ -8621,10 +8621,15 @@ fn verify_audit_rows(
         let prev_hash: String = row.get(11)?;
         let row_hash: String = row.get(12)?;
         let hash_version: i64 = row.get(13)?;
+        let legacy_row_carries_detail = matches!(
+            hash_version,
+            LEGACY_AUDIT_HASH_VERSION | PREVIOUS_AUDIT_HASH_VERSION
+        ) && event.detail.is_some();
         if !matches!(
             hash_version,
             LEGACY_AUDIT_HASH_VERSION | PREVIOUS_AUDIT_HASH_VERSION | AUDIT_HASH_VERSION
-        ) || prev_hash != expected_prev
+        ) || legacy_row_carries_detail
+            || prev_hash != expected_prev
             || row_hash != hash_row(&prev_hash, &event, hash_version)
         {
             broken_at = Some(row_id);
@@ -10925,6 +10930,58 @@ mod tests {
             rows.iter().map(|row| row.hash_version).collect::<Vec<_>>(),
             vec![PREVIOUS_AUDIT_HASH_VERSION, AUDIT_HASH_VERSION]
         );
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_hash_v2_rejects_detail_added_after_hashing() {
+        let dir = temp_dir("audit-v2-forged-detail");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+
+        append_audit_with_hash_version(&store, &audit_event(1, 1_000), PREVIOUS_AUDIT_HASH_VERSION);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE fed_audit SET detail = 'forged legacy detail' WHERE row_id = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::BrokenAt { row_id: 1 }
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_hash_v3_allows_detail() {
+        let dir = temp_dir("audit-v3-detail");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let mut event = audit_event(1, 1_000);
+        event.detail = Some("module_error".to_string());
+        store.append_audit(&event).unwrap();
+
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn audit_hash_v2_without_detail_remains_verifiable() {
+        let dir = temp_dir("audit-v2-no-detail");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_with_hash_version(&store, &audit_event(1, 1_000), PREVIOUS_AUDIT_HASH_VERSION);
+
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
 
         drop(store);

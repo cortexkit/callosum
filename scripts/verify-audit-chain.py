@@ -20,9 +20,9 @@ A checker reporting "0 breaks" is indistinguishable from a checker that cannot
 detect breaks at all. A link-only control cannot prove payload verification: a
 control that mutates `prev_hash` is shaped exactly like the link check and cannot
 reveal that digest recomputation is missing. That structural blind spot is why
-this script separately mutates v2 and v3 payloads, the final stored digest, and a
-link in in-memory copies of real rows. It refuses to print a verdict unless each
-control produces the exact new finding expected from that mutation.
+this script separately mutates v2 and v3 payloads, a legacy v2 detail, the final
+stored digest, and a link in in-memory copies of real rows. It refuses to print a
+verdict unless each control produces the exact new finding expected from that mutation.
 
 USAGE
     python3 scripts/verify-audit-chain.py [path-to-store.db]
@@ -39,6 +39,7 @@ import hashlib
 import os
 import sqlite3
 import sys
+from typing import Callable, NamedTuple, TypeVar, Union
 
 DEFAULT_STORE = os.path.expanduser("~/.local/share/cortexkit/callosum/store.db")
 
@@ -50,8 +51,30 @@ COLUMNS = (
     "decision, outcome, duration_ms, prev_hash, row_hash, hash_version, detail"
 )
 
-PayloadMismatch = tuple[int, str, str]
+class PayloadMismatch(NamedTuple):
+    row_id: int
+    computed: str
+    stored: str
+
+
+class LegacyDetailCorruption(NamedTuple):
+    row_id: int
+    hash_version: int
+
+
+PayloadFinding = Union[PayloadMismatch, LegacyDetailCorruption]
 LinkBreak = tuple[int, str, str]
+Finding = TypeVar("Finding", bound=tuple[object, ...])
+
+REQUIRED_SELF_TESTS = frozenset(
+    {
+        "v2 payload",
+        "v3 payload",
+        "v2 legacy detail",
+        "final row_hash",
+        "prev_hash link",
+    }
+)
 
 
 class UnsupportedHashVersion(ValueError):
@@ -120,7 +143,7 @@ def walk(
     int | None,
     int | None,
     list[LinkBreak],
-    list[PayloadMismatch],
+    list[PayloadFinding],
 ]:
     """Recompute every digest and independently check every stored link.
 
@@ -133,7 +156,7 @@ def walk(
     first = None
     last = None
     link_breaks: list[LinkBreak] = []
-    payload_mismatches: list[PayloadMismatch] = []
+    payload_mismatches: list[PayloadFinding] = []
     for row in rows:
         row_id, prev_of_row, stored_row_hash = row[0], row[10], row[11]
         if first is None:
@@ -148,11 +171,14 @@ def walk(
                 )
             )
 
+        if row[12] in (1, 2) and row[13] is not None:
+            payload_mismatches.append(LegacyDetailCorruption(row_id, row[12]))
+
         computed_row_hash = compute_row_hash(row)
         normalized_stored_hash = normalize_hash(stored_row_hash)
         if normalized_stored_hash != computed_row_hash:
             payload_mismatches.append(
-                (row_id, computed_row_hash, normalized_stored_hash)
+                PayloadMismatch(row_id, computed_row_hash, normalized_stored_hash)
             )
 
         previous_row_hash = stored_row_hash
@@ -245,11 +271,15 @@ def seam_self_test(
     print("seam self-test : OK (an injected seal mismatch was detected)")
 
 
-def describe_payload_mismatch(finding: PayloadMismatch) -> str:
-    row_id, computed, stored = finding
+def describe_payload_mismatch(finding: PayloadFinding) -> str:
+    if isinstance(finding, LegacyDetailCorruption):
+        return (
+            f"LEGACY DETAIL CORRUPTION at row_id {finding.row_id}: "
+            f"hash_version {finding.hash_version} cannot carry detail"
+        )
     return (
-        f"PAYLOAD MISMATCH at row_id {row_id}: "
-        f"stored row_hash {stored} != computed {computed}"
+        f"PAYLOAD MISMATCH at row_id {finding.row_id}: "
+        f"stored row_hash {finding.stored} != computed {finding.computed}"
     )
 
 
@@ -276,10 +306,10 @@ def corrupted_hash(value: str | bytes, *other_forbidden: str) -> str | bytes:
 
 def require_exact_new_finding(
     label: str,
-    findings: list[tuple[int, str, str]],
-    baseline_findings: list[tuple[int, str, str]],
-    expected: tuple[int, str, str],
-    describe,
+    findings: list[Finding],
+    baseline_findings: list[Finding],
+    expected: Finding,
+    describe: Callable[[Finding], str],
 ) -> None:
     """Require a control mutation to add exactly its expected assertion."""
     newly_seen = set(findings) - set(baseline_findings)
@@ -294,12 +324,24 @@ def require_exact_new_finding(
     print(f"self-test {label}: OK ({describe(expected)})")
 
 
+def require_all_self_tests(proven: set[str]) -> None:
+    """Refuse a verdict unless every mandatory self-test ran successfully."""
+    missing = REQUIRED_SELF_TESTS - proven
+    if missing:
+        print(
+            f"SELF-TEST FAILED: required controls did not run: {sorted(missing)!r}",
+            file=sys.stderr,
+        )
+        print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def self_test(
     rows: list[tuple],
     baseline_link_breaks: list[LinkBreak],
-    baseline_payload_mismatches: list[PayloadMismatch],
+    baseline_payload_mismatches: list[PayloadFinding],
 ) -> None:
-    """Prove all four finding paths using in-memory copies of real rows.
+    """Prove every required finding path using in-memory copies of real rows.
 
     Findings are compared with the baseline by their full assertion, not merely
     row ID. A genuine pre-existing finding therefore remains reportable and
@@ -314,22 +356,31 @@ def self_test(
         raise SystemExit(2)
 
     version_indices = {
-        version: next((i for i, row in enumerate(rows) if row[12] == version), None)
-        for version in (2, 3)
+        2: next(
+            (
+                i
+                for i, row in enumerate(rows)
+                if row[12] == 2 and row[13] is None
+            ),
+            None,
+        ),
+        3: next((i for i, row in enumerate(rows) if row[12] == 3), None),
     }
     missing_versions = [
         version for version, index in version_indices.items() if index is None
     ]
     if missing_versions:
         for version in missing_versions:
+            row_requirement = " with NULL detail" if version == 2 else ""
             print(
                 f"SELF-TEST SKIPPED (v{version} payload): "
-                f"no hash_version {version} row is present",
+                f"no hash_version {version} row{row_requirement} is present",
                 file=sys.stderr,
             )
         print("REFUSING TO REPORT: detection unproven", file=sys.stderr)
         raise SystemExit(2)
 
+    proven: set[str] = set()
     for version in (2, 3):
         target_index = version_indices[version]
         assert target_index is not None
@@ -340,7 +391,7 @@ def self_test(
         mutated[target_index] = changed_row
 
         _, _, _, _, payload_mismatches = walk(mutated)
-        expected: PayloadMismatch = (
+        expected = PayloadMismatch(
             changed[0],
             compute_row_hash(changed_row),
             normalize_hash(changed[11]),
@@ -352,6 +403,25 @@ def self_test(
             expected,
             describe_payload_mismatch,
         )
+        proven.add(f"v{version} payload")
+
+    v2_detail_index = version_indices[2]
+    assert v2_detail_index is not None
+    mutated = list(rows)
+    changed = list(mutated[v2_detail_index])
+    changed[13] = "SELF_TEST_LEGACY_DETAIL"
+    mutated[v2_detail_index] = tuple(changed)
+
+    _, _, _, _, payload_mismatches = walk(mutated)
+    expected_legacy_detail = LegacyDetailCorruption(changed[0], 2)
+    require_exact_new_finding(
+        "v2 legacy detail",
+        payload_mismatches,
+        baseline_payload_mismatches,
+        expected_legacy_detail,
+        describe_payload_mismatch,
+    )
+    proven.add("v2 legacy detail")
 
     final_index = len(rows) - 1
     mutated = list(rows)
@@ -362,7 +432,7 @@ def self_test(
     mutated[final_index] = changed_row
 
     _, _, _, _, payload_mismatches = walk(mutated)
-    expected_final: PayloadMismatch = (
+    expected_final = PayloadMismatch(
         changed[0],
         computed_final_hash,
         normalize_hash(changed[11]),
@@ -374,6 +444,7 @@ def self_test(
         expected_final,
         describe_payload_mismatch,
     )
+    proven.add("final row_hash")
 
     target_index = len(rows) // 2
     mutated = list(rows)
@@ -395,6 +466,8 @@ def self_test(
         expected_link,
         describe_link_break,
     )
+    proven.add("prev_hash link")
+    require_all_self_tests(proven)
 
 
 def main() -> None:
@@ -443,6 +516,16 @@ def main() -> None:
             f"PAYLOAD MISMATCHES: {len(payload_mismatches)} -- "
             f"first at {first_payload_rows}"
         )
+        legacy_detail_rows = [
+            finding.row_id
+            for finding in payload_mismatches
+            if isinstance(finding, LegacyDetailCorruption)
+        ]
+        if legacy_detail_rows:
+            print(
+                f"LEGACY DETAIL CORRUPTION: {len(legacy_detail_rows)} -- "
+                f"first at {legacy_detail_rows[:5]}"
+            )
     else:
         print("payload mismatches: 0")
 
