@@ -988,6 +988,58 @@ surfaces on the device at decrypt time.
 | retraction overtaken by its own notification | durable monotonic sequence | this surface (§4.2) |
 | stale notification survives its question | per-asking collapse key + device reconcile on open | both (§4.3, §4.5) |
 | oversized payload silently truncated | reject, naming limit and observed size | this surface (§4.1) |
+| forged banner content rendered by the OS | the seal is CONFIDENTIAL BUT NOT AUTHENTICATED at v1 — see §7.1 | device, by refusing to render (§7.1) |
+
+### 7.1 The seal authenticates nothing at v1, and what that costs
+
+**Anyone holding a device's PUBLIC sealing key and an APNs route can mint a
+blob that opens cleanly on that device.** The seal is ephemeral-sender HPKE
+(`OpModeS::Base`), which gives confidentiality and integrity of the ciphertext
+but says NOTHING about who wrote it.
+
+That is why the notification body is generic. Rendering decrypted bytes into an
+OS-trusted banner would hand the lock screen to any such author — "Your Mac
+needs your password" in a notification the operating system presents as
+trustworthy. **The generic banner is not a placeholder; it is the mitigation.**
+The invariant is therefore NEVER RENDER UNAUTHENTICATED CONTENT, with the
+generic banner as the unauthenticated rendering.
+
+**The agreed upgrade** is HPKE `mode_auth`, with each device's existing
+`hpke_notification_key` serving as its HPKE identity in BOTH roles — recipient
+when receiving, sender static when authoring. RFC 9180 §9.2.3 sanctions one KEM
+key pair across modes in parallel, domain-separated by `suite_id`, and notes in
+the same paragraph that parallel-mode use has no formal proof at the time of
+writing. It is spec-sanctioned, not proven, and that distinction is recorded
+here on purpose.
+
+**Reusing the Noise IK static as the HPKE anchor was considered and REFUSED**,
+twice proposed and twice withdrawn. The reason is a mechanism rather than
+hygiene: an HPKE recipient can be used as a DDH oracle (eprint 2020/243, which
+states the procedure applies in Auth mode as well), so making a key an HPKE
+participant deliberately exposes it to an oracle that Noise's own security
+argument does not assume. Noise scopes its analysis to keys used only with
+Noise protocols sharing a hash function; JOSE-HPKE states the same restriction
+normatively. Differing KDF labels are NOT a counter-argument — that was weighed
+and rejected. Anyone re-deriving this needs a published joint analysis of Noise
+and HPKE sharing a static, not an argument from domain separation.
+
+**Key-compromise impersonation, stated because it is a real property of the
+upgrade and not a defect to be found later.** DHKEM auth mode does not survive
+compromise of the RECIPIENT's private key: an attacker holding the phone's key
+can forge authorship without ever holding the sender's (RFC 9180 §9.1).
+
+For this surface that is ACCEPTABLE, and the reason is worth keeping: the phone
+is the sole verifier and the sole relying party, so an attacker who holds its
+private key has already defeated the surface the banner protects. It also buys
+DENIABILITY, which is the better default for a personal notification — only the
+recipient can verify authorship, and nobody can prove it to a third party.
+
+**The consequence, which is the part that will matter later:** this seal CANNOT
+serve as evidence of authorship to a third party. If some future surface wants
+that — an audit trail, a dispute, an attestation — KCI is exactly why auth mode
+is insufficient and a SIGNATURE over the plaintext is the shape that works, at
+the cost of a domain-separated purpose tag to keep it out of the enrollment
+proof's message space.
 
 ## 8. Open items
 
