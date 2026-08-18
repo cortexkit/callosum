@@ -250,6 +250,18 @@ impl PushSealKeypair {
         atomic_write_new_key_file(path, &self.key_file())
     }
 
+    /// Persist this keypair's private half by atomically replacing an existing key.
+    ///
+    /// The temporary file is fully synced before the atomic rename, then the
+    /// containing directory is synced so a power loss cannot report success while
+    /// losing the newly named sealing key.
+    pub fn replace(&self, path: &Path) -> Result<(), IdentityError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+        }
+        atomic_write_new_key_file(path, &self.key_file())
+    }
+
     fn from_private(private: [u8; KEY_LEN]) -> Self {
         let public = PublicKey(MontgomeryPoint::mul_base_clamped(private).to_bytes());
         Self { private, public }
