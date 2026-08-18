@@ -10,8 +10,7 @@ use base64::{
     Engine as _,
 };
 use fed_core::identity::{
-    sync_parent_directory, verification_code, DeviceKeypair, IdentityError, PublicKey,
-    PushSealKeypair,
+    sync_parent_directory, verification_code, DeviceKeypair, PublicKey, PushSealKeypair,
 };
 use fed_core::profile::Profile;
 use fed_core::rdv::{
@@ -469,7 +468,26 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
             ),
         )
     })?;
-    let push_seal = load_or_create_push_seal_key(&device_key_path)?;
+    let push_seal = PushSealKeypair::generate();
+    // This notification-authorship key is minted fresh on every enrollment and
+    // never reused. Reuse was shipped first and reversed because it left a
+    // compromised key with no rotation path: an attacker could forge
+    // authenticated notification banners, and the key would outlive every remedy
+    // an operator could reach for. Losing this file costs a re-enrollment, not a
+    // recovery ceremony, unlike other private keys on this machine; permissions
+    // or corruption problems should be fixed by regenerating and re-enrolling,
+    // not by repairing this file.
+    push_seal
+        .replace(&push_seal_key_path(&device_key_path))
+        .map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!(
+                    "could not write push notification sealing key '{}': {e}",
+                    push_seal_key_path(&device_key_path).display()
+                ),
+            )
+        })?;
     let push_seal_pubkey_hex = push_seal.public().to_hex();
 
     let challenge_request = EnrollChallengeRequest {
@@ -544,42 +562,6 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
 
 fn push_seal_key_path(device_key_path: &Path) -> PathBuf {
     device_key_path.with_extension("push-seal.key")
-}
-
-fn load_or_create_push_seal_key(device_key_path: &Path) -> Result<PushSealKeypair, CliError> {
-    let path = push_seal_key_path(device_key_path);
-    if path.exists() {
-        return PushSealKeypair::load(&path).map_err(|e| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!(
-                    "could not load push notification sealing key '{}': {e}",
-                    path.display()
-                ),
-            )
-        });
-    }
-
-    let key = PushSealKeypair::generate();
-    match key.save(&path) {
-        Ok(()) => Ok(key),
-        Err(IdentityError::KeyFileExists) => PushSealKeypair::load(&path).map_err(|e| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!(
-                    "could not load push notification sealing key '{}': {e}",
-                    path.display()
-                ),
-            )
-        }),
-        Err(e) => Err(CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not write push notification sealing key '{}': {e}",
-                path.display()
-            ),
-        )),
-    }
 }
 
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {

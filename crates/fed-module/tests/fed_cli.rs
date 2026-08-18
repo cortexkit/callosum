@@ -768,7 +768,7 @@ fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
 }
 
 #[test]
-fn fed_cli_reenrollment_reuses_existing_push_seal_key() {
+fn fed_cli_reenrollment_mints_fresh_push_seal_key() {
     let temp = TempDir::new("reenroll-push-seal");
     let key_path = temp.path.join("device.key");
     keygen(&key_path);
@@ -814,7 +814,60 @@ fn fed_cli_reenrollment_reuses_existing_push_seal_key() {
         .push_seal_pubkey_hex
         .expect("re-enrollment sends push sealing key");
 
-    assert_eq!(second_push_seal, first_push_seal);
+    assert_ne!(second_push_seal, first_push_seal);
+}
+
+#[test]
+fn fed_cli_enrollment_replaces_existing_push_seal_key_on_disk() {
+    let temp = TempDir::new("replace-push-seal");
+    let key_path = temp.path.join("device.key");
+    keygen(&key_path);
+    let push_seal_path = key_path.with_extension("push-seal.key");
+    let old_push_seal = PushSealKeypair::generate();
+    old_push_seal.save(&push_seal_path).unwrap();
+
+    let challenge = ChallengeBody {
+        challenge_id: "01HYREPLACEPUSHSEAL7Q59P7R1F".to_string(),
+        nonce: "33".repeat(32),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::new("1710000000000").unwrap(),
+    };
+    let account_signing_key = AccountSigningKeyPin {
+        key_id: "acct-key-01".to_string(),
+        ed25519_pubkey_hex: "ab".repeat(32),
+    };
+    let enrollment = EnrollmentResponse {
+        device_token: "device-token-abc".to_string(),
+        token_expires_at_ms: DecimalString::new("1710003600000").unwrap(),
+        account_signing_key: account_signing_key.clone(),
+        registry_snapshot: SignedEnvelope {
+            key_id: account_signing_key.key_id.clone(),
+            payload: SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::new("1").unwrap(),
+                devices: Vec::new(),
+            }),
+            sig_hex: "cd".repeat(64),
+        },
+    };
+    let credential_path = temp.path.join("rendezvous.json");
+    let (control_url, server) = spawn_enroll_server(challenge, enrollment);
+    run_fake_enroll(&credential_path, &key_path, &control_url);
+
+    let requests = server.join().unwrap();
+    let new_push_seal = parse_enroll_challenge_request(&requests[0].body)
+        .unwrap()
+        .push_seal_pubkey_hex
+        .expect("enrollment sends push sealing key");
+    assert_ne!(new_push_seal, old_push_seal.public().to_hex());
+
+    let persisted_push_seal = PushSealKeypair::load(&push_seal_path).unwrap();
+    assert_eq!(persisted_push_seal.public().to_hex(), new_push_seal);
+    let push_seal_files: Vec<_> = std::fs::read_dir(&temp.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name == "device.push-seal.key")
+        .collect();
+    assert_eq!(push_seal_files, vec!["device.push-seal.key"]);
 }
 
 #[test]
