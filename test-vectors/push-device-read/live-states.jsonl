@@ -1,0 +1,16 @@
+// Captured from production rdv.cortexkit.io, not hand-written. Each line is a
+// real reply from GET /v1/push/device/<target_x25519_pubkey_hex>.
+//
+// WHY THESE EXIST: a consumer decoding this route must distinguish "this device
+// has no notification key yet" from "I failed to read one". A decoder that
+// collapses a missing field and an explicit null cannot tell them apart, so the
+// route answers with a STATE rather than a nullable field. These pin that.
+//
+// needs_reenrollment IS NOT REPRODUCIBLE. It was captured 2026-08-17 while the
+// Mac held no notification key. Once that device enrolls with one it becomes
+// ready, and no live device may be in this state again. Do not regenerate this
+// line by querying -- it will not come back. A transport failure is a DIFFERENT
+// return (an error, not a state) and is deliberately not represented here.
+{"case":"ready","note":"has a notification key and a deliverable route","reply":{"state":"ready","push_seal_pubkey":"2233445566778899aabbccddeeff00112233445566778899aabbccddeeff0011","routes":[{"environment":"production","platform_token":"aabbccddeeff0011223344556677889900aabbccddeeff001122334455667788"}]}}
+{"case":"needs_reenrollment","note":"enrolled, no notification key yet -- absent BECAUSE not enrolled","reply":{"state":"needs_reenrollment"}}
+{"case":"no_device","note":"not in the caller's account; also the reply for a well-formed key that is not enrolled","reply":{"state":"no_device"}}
