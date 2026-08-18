@@ -303,6 +303,29 @@ The response is a discriminated union, not a shape with nullable fields:
 | `{ state: "needs_reenrollment" }` | The target is in the account but has no stored `push_seal_pubkey_hex`, so it enrolled before sealing-key enrollment. Re-enroll with the key. |
 | `{ state: "no_route" }` | The target has a sealing key but no deliverable route. Launch it and register a route. |
 | `{ state: "no_route", reason: "delivery_fenced" }` | The target has routes, but every one is latched disabled (`delivery_disabled != 0`). A latched route survives a matching fingerprint refresh, so re-registering does not clear it; re-enroll the device instead. |
+
+**`no_route` WITH AND WITHOUT A REASON ARE DIFFERENT STATES WITH DIFFERENT
+REPAIRS, and the difference is invisible unless you look for it:**
+
+    delivery_disabled = 1                        -> no_route + delivery_fenced
+                                                    FENCED. Re-registering will not clear it.
+                                                    Repair: re-enroll the device.
+
+    seal_key_fingerprint IS NULL, disabled = 0   -> no_route, NO reason
+                                                    UNPROVEN. Delivery is permitted; nothing
+                                                    has attested the route matches a key.
+                                                    Repair: re-register the route.
+
+The unproven state is where a device lands **immediately after re-enrollment**,
+because completing an enrollment unconditionally clears every stored route's
+`seal_key_fingerprint` — a route must never keep attesting to a key the device
+no longer holds. The fence lifts, the evidence does not survive.
+
+**A client rotating its sealing key can therefore observe its own ceremony
+through this route rather than inferring it:** mid-rotation reads `no_route`
+with no reason, and completion flips it to `ready`. A ceremony that finishes
+without re-registering leaves the device sitting in unproven indefinitely, where
+every notification is sealed to a key nobody can prove is current.
 | `{ state: "ready", push_seal_pubkey, routes }` | The key and every deliverable `{ environment, platform_token }` route are present. |
 
 A route is deliverable only when `delivery_disabled = 0` and its
@@ -989,6 +1012,41 @@ surfaces on the device at decrypt time.
 | stale notification survives its question | per-asking collapse key + device reconcile on open | both (§4.3, §4.5) |
 | oversized payload silently truncated | reject, naming limit and observed size | this surface (§4.1) |
 | forged banner content rendered by the OS | the seal is CONFIDENTIAL BUT NOT AUTHENTICATED at v1 — see §7.1 | device, by refusing to render (§7.1) |
+
+### 7.0 Two implementation traps, recorded before anyone hits them again
+
+**A RECIPIENT CONTEXT IS STATEFUL. Construct a fresh one per open attempt.**
+RFC 9180 defines an HPKE context as managing a nonce sequence so a nonce is
+never reused across plaintexts; each open ADVANCES that sequence. The same
+section states a sender context must not be used for decryption, or the reverse.
+
+So a second open against a context that has already been used fails **even with
+the correct key**, and the failure is indistinguishable from a wrong key.
+
+This matters wherever a reader tries more than one key — during a recipient-key
+rotation window, for instance. **The natural optimisation is the one that breaks
+it**: build the context once, loop over candidate keys. Nobody reviewing that
+diff would flag it, and the symptom arrives months later as "rotation is
+broken", with diagnosis pointed at the key rather than at the context.
+
+Cited rather than described as experience on purpose: "I was bitten by this"
+loses an argument to a reviewer proposing the obvious optimisation, and "the
+specification defines the context as stateful" does not.
+
+**AN ENVELOPE NAMES WHAT IT WAS SEALED BY, NEVER WHAT IT WAS SEALED TO.**
+The v2 key id is derived from the SENDER's public key. A reader rotating its own
+RECIPIENT key therefore gets no hint of which of its keys sealed a given
+payload, and must try both for the duration of the window. A sender rotating its
+key has no such ambiguity, because the id names it.
+
+Every asymmetry between the two directions falls out of that one fact plus a
+second: only a party that must hold a key BEFORE a payload arrives can hold a
+stale one. A sender that reads the recipient's key at send time is current by
+construction and needs no invalidation path at all.
+
+"Rotation must be symmetric" is the intuitive rule and it is wrong in both
+particulars — it was reached for, and corrected, three times during this
+design.
 
 ### 7.1 The seal authenticates nothing at v1, and what that costs
 
