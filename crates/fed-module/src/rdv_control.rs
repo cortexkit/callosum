@@ -5740,7 +5740,7 @@ mod tests {
         install_test_logger();
         // Routed path: the ticket is consumed by the oneshot, and grant returns None.
         let peer = DeviceKeypair::generate().unwrap().public();
-        let (response, mut receive) = tokio::sync::oneshot::channel();
+        let (response, receive) = tokio::sync::oneshot::channel();
         let mut pending = PendingRelayGrants::new();
         assert!(pending
             .insert(
