@@ -135,6 +135,24 @@ not a second config format. If you need to inspect or hand-edit `listen_addr`,
 `bind_identity`, or an exposure list directly, do it in JSON and keep the file
 valid under `fed_core::profile::Profile::parse`.
 
+### LAN mDNS discovery
+
+A listening profile advertises `_cortexkit._tcp` on the local LAN by default.
+Set the profile-level `mdns_advertise` flag to `false` to suppress it on a shared
+network:
+
+```json
+{ "mdns_advertise": false }
+```
+
+Cloud rendezvous and the other discovery paths are account-scoped: they reveal
+addresses only to devices enrolled in the same account through a service that
+authenticates the reader. mDNS is different: it is LAN-scoped and unauthenticated,
+so every device on the segment can learn that this machine participates in a
+federation. The record contains the listener details and a truncated transport-key
+fingerprint, never the raw key, but turn the flag off when that participation
+disclosure is inappropriate for the LAN.
+
 ## 4. Daemon config
 
 Both machines run the fed-module supervised, with managed storage and the

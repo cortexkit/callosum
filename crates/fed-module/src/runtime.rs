@@ -30971,6 +30971,7 @@ mod tests {
             profile: Profile {
                 device_key_path: root.join("restart-device.key"),
                 listen_addr: None,
+                mdns_advertise: true,
                 rendezvous: None,
                 audit_retention_ms: DEFAULT_AUDIT_RETENTION_MS,
                 audit_max_rows: DEFAULT_AUDIT_MAX_ROWS,
