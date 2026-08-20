@@ -10292,6 +10292,21 @@ impl ConnectionManager {
             driver_abort.abort();
             return None;
         }
+        if negotiated.peer_supports_effects() {
+            if let Err(error) = self.runtime.shared.store.ledger_note_attested_incarnation(
+                &peer_fp,
+                peer.public_key,
+                &negotiated.peer_incarnation,
+            ) {
+                // A failed attestation read leaves this incarnation unmapped, so
+                // quota remains fail-closed while the otherwise healthy session runs.
+                log::error!(
+                    "serving quota supersession observation failed for {}:{}: {error}",
+                    peer_fp,
+                    negotiated.peer_incarnation
+                );
+            }
+        }
         if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             task.abort();
             let _ = task.await;
