@@ -733,6 +733,21 @@ const MIGRATIONS: &[Migration] = &[
         version: 28,
         statements: "DROP INDEX fed_audit_ts;",
     },
+    Migration {
+        version: 29,
+        statements: "
+            CREATE TABLE ledger_incarnation_generation (
+                peer_fp TEXT NOT NULL,
+                incarnation TEXT NOT NULL,
+                attested_generation TEXT NOT NULL,
+                PRIMARY KEY (peer_fp, incarnation)
+            );
+            CREATE INDEX ledger_incarnation_generation_peer_generation
+                ON ledger_incarnation_generation (peer_fp, attested_generation);
+            ALTER TABLE ledger_peer_usage
+                ADD COLUMN superseded_through_generation TEXT NOT NULL DEFAULT '0';
+        ",
+    },
 ];
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
@@ -4299,6 +4314,12 @@ impl FedStore {
         &self,
         pubkey: PublicKey,
     ) -> Result<Option<RdvSupersessionState>, StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RdvSupersessionRead) {
+            return Err(StoreError::Backend(
+                "fault injected before rdv supersession read".to_string(),
+            ));
+        }
         let row = self.store.with_conn(|conn| {
             conn.query_row(
                 "SELECT superseded_through_generation, reenrollment_enrollment_id,
@@ -5726,25 +5747,31 @@ impl FedStore {
                     "dedup rows exist without ledger_peer_usage row",
                 ));
             }
-            let current = usage.unwrap_or(LedgerUsageRow {
-                row_count: 0,
-                reserved_bytes: 0,
-                settled_bytes: 0,
-            });
-            let row_count = checked_nonnegative(current.row_count, "row_count")? as u64;
-            let reserved = checked_nonnegative(current.reserved_bytes, "reserved_bytes")? as u64;
-            let settled = checked_nonnegative(current.settled_bytes, "settled_bytes")? as u64;
-            let row_full = u128::from(row_count) + 1 > u128::from(max_rows_per_peer);
-            let byte_full =
-                u128::from(reserved) + u128::from(settled) + u128::from(reservation_bytes)
-                    > u128::from(max_bytes_per_peer);
-            if row_full || byte_full {
-                return Ok(LedgerAdmitResult {
-                    decision: LedgerAdmitDecision::LedgerFull {
-                        reservation_driven: byte_full,
-                    },
-                    committed: false,
-                });
+            let usage_exists = usage.is_some();
+            let current = usage.unwrap_or_default();
+            let quota_exempt = incarnation_is_quota_exempt(
+                &transaction,
+                peer_fp,
+                &effect.incarnation,
+                current.superseded_through_generation,
+            )?;
+            if !quota_exempt {
+                let row_count = checked_nonnegative(current.row_count, "row_count")? as u64;
+                let reserved =
+                    checked_nonnegative(current.reserved_bytes, "reserved_bytes")? as u64;
+                let settled = checked_nonnegative(current.settled_bytes, "settled_bytes")? as u64;
+                let row_full = u128::from(row_count) + 1 > u128::from(max_rows_per_peer);
+                let byte_full =
+                    u128::from(reserved) + u128::from(settled) + u128::from(reservation_bytes)
+                        > u128::from(max_bytes_per_peer);
+                if row_full || byte_full {
+                    return Ok(LedgerAdmitResult {
+                        decision: LedgerAdmitDecision::LedgerFull {
+                            reservation_driven: byte_full,
+                        },
+                        committed: false,
+                    });
+                }
             }
             if !try_acquire() {
                 return Ok(LedgerAdmitResult {
@@ -5789,29 +5816,34 @@ impl FedStore {
                 return Err(fault_error(FaultPoint::AfterLedgerAdmitRowBeforeCounter));
             }
 
-            let next_usage = LedgerUsageRow {
-                row_count: checked_counter_add(current.row_count, 1, "row_count")?,
-                reserved_bytes: checked_counter_add(
-                    current.reserved_bytes,
-                    reservation_bytes,
-                    "reserved_bytes",
-                )?,
-                settled_bytes: checked_nonnegative(current.settled_bytes, "settled_bytes")?,
-            };
-            if usage.is_some() {
-                update_usage_row(&transaction, peer_fp, next_usage)?;
-            } else {
-                transaction.execute(
-                    "INSERT INTO ledger_peer_usage
-                     (peer_fp, row_count, reserved_bytes, settled_bytes)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![
-                        peer_fp,
-                        next_usage.row_count,
-                        next_usage.reserved_bytes,
-                        next_usage.settled_bytes
-                    ],
-                )?;
+            if !quota_exempt {
+                let next_usage = LedgerUsageRow {
+                    row_count: checked_counter_add(current.row_count, 1, "row_count")?,
+                    reserved_bytes: checked_counter_add(
+                        current.reserved_bytes,
+                        reservation_bytes,
+                        "reserved_bytes",
+                    )?,
+                    settled_bytes: checked_nonnegative(current.settled_bytes, "settled_bytes")?,
+                    superseded_through_generation: current.superseded_through_generation,
+                };
+                if usage_exists {
+                    update_usage_row(&transaction, peer_fp, next_usage)?;
+                } else {
+                    transaction.execute(
+                        "INSERT INTO ledger_peer_usage
+                         (peer_fp, row_count, reserved_bytes, settled_bytes,
+                          superseded_through_generation)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        rusqlite::params![
+                            peer_fp,
+                            next_usage.row_count,
+                            next_usage.reserved_bytes,
+                            next_usage.settled_bytes,
+                            next_usage.superseded_through_generation.to_string(),
+                        ],
+                    )?;
+                }
             }
             upsert_ledger_meta(&transaction, peer_fp, &effect.incarnation, &meta)?;
             if let Some(watermark) =
@@ -5903,6 +5935,15 @@ impl FedStore {
                     "dedup rows exist without ledger_peer_usage row",
                 ));
             }
+            let quota_exempt = match usage {
+                Some(usage) => incarnation_is_quota_exempt(
+                    conn,
+                    peer_fp,
+                    &effect.incarnation,
+                    usage.superseded_through_generation,
+                )?,
+                None => false,
+            };
             conn.execute(
                 "INSERT INTO dedup_ledger
                  (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
@@ -5927,31 +5968,38 @@ impl FedStore {
                 return Err(fault_error(FaultPoint::AfterLedgerAdmitRowBeforeCounter));
             }
 
-            match usage {
-                Some(usage) => {
-                    let next = LedgerUsageRow {
-                        row_count: checked_counter_add(usage.row_count, 1, "row_count")?,
-                        reserved_bytes: checked_counter_add(
-                            usage.reserved_bytes,
-                            reservation_bytes,
-                            "reserved_bytes",
-                        )?,
-                        settled_bytes: checked_nonnegative(usage.settled_bytes, "settled_bytes")?,
-                    };
-                    update_usage_row(conn, peer_fp, next)?;
-                }
-                None => {
-                    conn.execute(
-                        "INSERT INTO ledger_peer_usage
-                         (peer_fp, row_count, reserved_bytes, settled_bytes)
-                         VALUES (?1, 1, ?2, 0)",
-                        rusqlite::params![
-                            peer_fp,
-                            i64::try_from(reservation_bytes).map_err(|_| counter_error(
-                                "reservation_bytes does not fit sqlite INTEGER"
-                            ))?,
-                        ],
-                    )?;
+            if !quota_exempt {
+                match usage {
+                    Some(usage) => {
+                        let next = LedgerUsageRow {
+                            row_count: checked_counter_add(usage.row_count, 1, "row_count")?,
+                            reserved_bytes: checked_counter_add(
+                                usage.reserved_bytes,
+                                reservation_bytes,
+                                "reserved_bytes",
+                            )?,
+                            settled_bytes: checked_nonnegative(
+                                usage.settled_bytes,
+                                "settled_bytes",
+                            )?,
+                            superseded_through_generation: usage.superseded_through_generation,
+                        };
+                        update_usage_row(conn, peer_fp, next)?;
+                    }
+                    None => {
+                        conn.execute(
+                            "INSERT INTO ledger_peer_usage
+                             (peer_fp, row_count, reserved_bytes, settled_bytes,
+                              superseded_through_generation)
+                             VALUES (?1, 1, ?2, 0, '0')",
+                            rusqlite::params![
+                                peer_fp,
+                                i64::try_from(reservation_bytes).map_err(|_| counter_error(
+                                    "reservation_bytes does not fit sqlite INTEGER"
+                                ))?,
+                            ],
+                        )?;
+                    }
                 }
             }
             upsert_ledger_meta(conn, peer_fp, &effect.incarnation, &meta)?;
@@ -6049,14 +6097,29 @@ impl FedStore {
 
             let usage = query_usage_row(conn, peer_fp)?
                 .ok_or_else(|| counter_error("dedup row exists without ledger_peer_usage row"))?;
-            let next_usage = LedgerUsageRow {
-                row_count: checked_nonnegative(usage.row_count, "row_count")?,
-                reserved_bytes: checked_counter_sub(
-                    usage.reserved_bytes,
-                    reservation,
-                    "reserved_bytes",
-                )?,
-                settled_bytes: checked_counter_add(usage.settled_bytes, actual, "settled_bytes")?,
+            let quota_exempt = incarnation_is_quota_exempt(
+                conn,
+                peer_fp,
+                &effect.incarnation,
+                usage.superseded_through_generation,
+            )?;
+            let next_usage = if quota_exempt {
+                None
+            } else {
+                Some(LedgerUsageRow {
+                    row_count: checked_nonnegative(usage.row_count, "row_count")?,
+                    reserved_bytes: checked_counter_sub(
+                        usage.reserved_bytes,
+                        reservation,
+                        "reserved_bytes",
+                    )?,
+                    settled_bytes: checked_counter_add(
+                        usage.settled_bytes,
+                        actual,
+                        "settled_bytes",
+                    )?,
+                    superseded_through_generation: usage.superseded_through_generation,
+                })
             };
 
             accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
@@ -6088,7 +6151,9 @@ impl FedStore {
             {
                 return Err(fault_error(FaultPoint::AfterLedgerRecordRowBeforeCounter));
             }
-            update_usage_row(conn, peer_fp, next_usage)?;
+            if let Some(next_usage) = next_usage {
+                update_usage_row(conn, peer_fp, next_usage)?;
+            }
             #[cfg(any(test, feature = "fault-hooks"))]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
@@ -6306,7 +6371,106 @@ impl FedStore {
         })
     }
 
-    /// Current quota usage for one peer across all its ledgered incarnations.
+    /// Record the generation attested for a peer's origin-store incarnation.
+    ///
+    /// A missing supersession row intentionally leaves the incarnation unmapped:
+    /// only a durable authoritative generation can release quota.  This read and
+    /// the mapping write run during session admission, never on the call path.
+    pub(crate) fn ledger_note_attested_incarnation(
+        &self,
+        peer_fp: &str,
+        peer_pubkey: PublicKey,
+        incarnation: &str,
+    ) -> Result<(), StoreError> {
+        let Some(supersession) = self.rdv_supersession_for(peer_pubkey)? else {
+            return Ok(());
+        };
+        self.ledger_note_incarnation_generation(
+            peer_fp,
+            incarnation,
+            supersession.superseded_through_generation,
+        )
+    }
+
+    /// First-seen mappings are immutable.  The per-peer watermark is a cached
+    /// accounting boundary: it lets ordinary call admission keep using counters
+    /// while this cold session path removes only newly superseded rows once.
+    pub(crate) fn ledger_note_incarnation_generation(
+        &self,
+        peer_fp: &str,
+        incarnation: &str,
+        generation: u64,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |conn| {
+            let mapping_inserted = conn.execute(
+                "INSERT INTO ledger_incarnation_generation
+                 (peer_fp, incarnation, attested_generation)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(peer_fp, incarnation) DO NOTHING",
+                rusqlite::params![peer_fp, incarnation, generation.to_string()],
+            )? == 1;
+            let prior_usage = query_usage_row(conn, peer_fp)?;
+            let mut usage = prior_usage.unwrap_or_default();
+            let prior_generation = usage.superseded_through_generation;
+            let mappings = ledger_incarnation_generations(conn, peer_fp)?;
+            let mut newly_exempted = BTreeSet::new();
+
+            if generation > prior_generation {
+                newly_exempted.extend(
+                    mappings
+                        .iter()
+                        .filter(|(_, mapped_generation)| {
+                            *mapped_generation >= prior_generation
+                                && *mapped_generation < generation
+                        })
+                        .map(|(mapped_incarnation, _)| mapped_incarnation.clone()),
+                );
+                usage.superseded_through_generation = generation;
+            } else if mapping_inserted && generation < prior_generation {
+                newly_exempted.insert(incarnation.to_string());
+            }
+
+            for exempted_incarnation in newly_exempted {
+                let released = ledger_usage_for_incarnation(conn, peer_fp, &exempted_incarnation)?;
+                usage.row_count = checked_counter_sub(
+                    usage.row_count,
+                    checked_nonnegative(released.row_count, "row_count")? as u64,
+                    "row_count",
+                )?;
+                usage.reserved_bytes = checked_counter_sub(
+                    usage.reserved_bytes,
+                    checked_nonnegative(released.reserved_bytes, "reserved_bytes")? as u64,
+                    "reserved_bytes",
+                )?;
+                usage.settled_bytes = checked_counter_sub(
+                    usage.settled_bytes,
+                    checked_nonnegative(released.settled_bytes, "settled_bytes")? as u64,
+                    "settled_bytes",
+                )?;
+            }
+
+            if prior_usage.is_some() {
+                update_usage_row(conn, peer_fp, usage)?;
+            } else if generation > prior_generation {
+                conn.execute(
+                    "INSERT INTO ledger_peer_usage
+                     (peer_fp, row_count, reserved_bytes, settled_bytes,
+                      superseded_through_generation)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        peer_fp,
+                        usage.row_count,
+                        usage.reserved_bytes,
+                        usage.settled_bytes,
+                        usage.superseded_through_generation.to_string(),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Current quota usage for one peer across all non-superseded incarnations.
     pub fn ledger_quota_usage(&self, peer_fp: &str) -> Result<(u64, u64), StoreError> {
         let usage = self.ledger_usage(peer_fp)?;
         let committed = u64::try_from(usage.committed_bytes()).map_err(|_| {
@@ -6401,10 +6565,7 @@ impl FedStore {
             if !release_keys.is_empty() {
                 return Ok(true);
             }
-            let Some(usage) = query_usage_row(conn, peer_fp)? else {
-                return Ok(false);
-            };
-            if checked_nonnegative(usage.row_count, "row_count")? == 0 {
+            if !ledger_has_rows(conn, peer_fp)? {
                 return Ok(false);
             }
             match maintenance {
@@ -6426,10 +6587,7 @@ impl FedStore {
             )?;
             drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
 
-            let has_rows = query_usage_row(&transaction, peer_fp)?
-                .map(|usage| checked_nonnegative(usage.row_count, "row_count"))
-                .transpose()?
-                .is_some_and(|row_count| row_count > 0);
+            let has_rows = ledger_has_rows(&transaction, peer_fp)?;
             let has_work = if !release_keys.is_empty() {
                 true
             } else {
@@ -6458,6 +6616,15 @@ impl FedStore {
                 let candidates =
                     eligible_retention_candidates(&transaction, peer_fp, 0, retention_grace_ms)?;
                 for candidate in candidates {
+                    let quota_exempt = match query_usage_row(&transaction, peer_fp)? {
+                        Some(usage) => incarnation_is_quota_exempt(
+                            &transaction,
+                            peer_fp,
+                            &candidate.incarnation,
+                            usage.superseded_through_generation,
+                        )?,
+                        None => false,
+                    };
                     let pruned = delete_eligible_ledger_rows(
                         &transaction,
                         peer_fp,
@@ -6467,6 +6634,7 @@ impl FedStore {
                             .confirmed_watermark_seq
                             .expect("retention candidate must have a watermark"),
                         candidate.cutoff_reachable_ms,
+                        !quota_exempt,
                     )?;
                     if let Some(pruned_high) = pruned.high_seq {
                         let mut meta = candidate.meta;
@@ -6488,9 +6656,9 @@ impl FedStore {
             {
                 return Err(fault_error(FaultPoint::AfterLedgerPruneRowsBeforeCounter));
             }
-            if totals.row_count > 0 {
+            if totals.charged_row_count > 0 {
                 let usage = query_usage_row(&transaction, peer_fp)?.ok_or_else(|| {
-                    counter_error("pruned rows exist without ledger_peer_usage row")
+                    counter_error("pruned charged rows lack ledger_peer_usage row")
                 })?;
                 update_usage_row(
                     &transaction,
@@ -6498,19 +6666,20 @@ impl FedStore {
                     LedgerUsageRow {
                         row_count: checked_counter_sub(
                             usage.row_count,
-                            totals.row_count,
+                            totals.charged_row_count,
                             "row_count",
                         )?,
                         reserved_bytes: checked_counter_sub(
                             usage.reserved_bytes,
-                            totals.reserved_bytes,
+                            totals.charged_reserved_bytes,
                             "reserved_bytes",
                         )?,
                         settled_bytes: checked_counter_sub(
                             usage.settled_bytes,
-                            totals.settled_bytes,
+                            totals.charged_settled_bytes,
                             "settled_bytes",
                         )?,
+                        superseded_through_generation: usage.superseded_through_generation,
                     },
                 )?;
             }
@@ -6554,12 +6723,23 @@ impl FedStore {
                 return Ok(None);
             }
             let cutoff_reachable_ms = meta.reachable_time_ms - retention_grace_ms;
+            let usage = query_usage_row(conn, peer_fp)?;
+            let quota_exempt = match usage {
+                Some(usage) => incarnation_is_quota_exempt(
+                    conn,
+                    peer_fp,
+                    incarnation,
+                    usage.superseded_through_generation,
+                )?,
+                None => false,
+            };
             let pruned = delete_eligible_ledger_rows(
                 conn,
                 peer_fp,
                 incarnation,
                 up_to_seq,
                 cutoff_reachable_ms,
+                !quota_exempt,
             )?;
 
             #[cfg(any(test, feature = "fault-hooks"))]
@@ -6570,9 +6750,9 @@ impl FedStore {
             {
                 return Err(fault_error(FaultPoint::AfterLedgerPruneRowsBeforeCounter));
             }
-            if pruned.row_count > 0 {
-                let usage = query_usage_row(conn, peer_fp)?.ok_or_else(|| {
-                    counter_error("pruned rows exist without ledger_peer_usage row")
+            if pruned.charged_row_count > 0 {
+                let usage = usage.ok_or_else(|| {
+                    counter_error("pruned charged rows lack ledger_peer_usage row")
                 })?;
                 update_usage_row(
                     conn,
@@ -6580,19 +6760,20 @@ impl FedStore {
                     LedgerUsageRow {
                         row_count: checked_counter_sub(
                             usage.row_count,
-                            pruned.row_count,
+                            pruned.charged_row_count,
                             "row_count",
                         )?,
                         reserved_bytes: checked_counter_sub(
                             usage.reserved_bytes,
-                            pruned.reserved_bytes,
+                            pruned.charged_reserved_bytes,
                             "reserved_bytes",
                         )?,
                         settled_bytes: checked_counter_sub(
                             usage.settled_bytes,
-                            pruned.settled_bytes,
+                            pruned.charged_settled_bytes,
                             "settled_bytes",
                         )?,
+                        superseded_through_generation: usage.superseded_through_generation,
                     },
                 )?;
             }
@@ -6667,11 +6848,12 @@ const NONE_SEQ: i64 = -1;
 
 type LedgerRowState = (String, Option<String>, Option<Vec<u8>>, i64);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct LedgerUsageRow {
     row_count: i64,
     reserved_bytes: i64,
     settled_bytes: i64,
+    superseded_through_generation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -6690,8 +6872,9 @@ struct RetentionCandidate {
 struct PrunedLedgerRows {
     high_seq: Option<u64>,
     row_count: u64,
-    reserved_bytes: u64,
-    settled_bytes: u64,
+    charged_row_count: u64,
+    charged_reserved_bytes: u64,
+    charged_settled_bytes: u64,
 }
 
 impl PrunedLedgerRows {
@@ -6700,15 +6883,20 @@ impl PrunedLedgerRows {
             self.high_seq = Some(self.high_seq.map_or(high_seq, |high| high.max(high_seq)));
         }
         self.row_count = checked_u64_add(self.row_count, other.row_count, "pruned row_count")?;
-        self.reserved_bytes = checked_u64_add(
-            self.reserved_bytes,
-            other.reserved_bytes,
-            "pruned reserved_bytes",
+        self.charged_row_count = checked_u64_add(
+            self.charged_row_count,
+            other.charged_row_count,
+            "pruned charged row_count",
         )?;
-        self.settled_bytes = checked_u64_add(
-            self.settled_bytes,
-            other.settled_bytes,
-            "pruned settled_bytes",
+        self.charged_reserved_bytes = checked_u64_add(
+            self.charged_reserved_bytes,
+            other.charged_reserved_bytes,
+            "pruned charged reserved_bytes",
+        )?;
+        self.charged_settled_bytes = checked_u64_add(
+            self.charged_settled_bytes,
+            other.charged_settled_bytes,
+            "pruned charged settled_bytes",
         )?;
         Ok(())
     }
@@ -6798,6 +6986,7 @@ fn delete_eligible_ledger_rows(
     incarnation: &str,
     up_to_seq: u64,
     cutoff_reachable_ms: u64,
+    counts_toward_quota: bool,
 ) -> rusqlite::Result<PrunedLedgerRows> {
     let mut statement = conn.prepare_cached(
         "DELETE FROM dedup_ledger
@@ -6837,8 +7026,13 @@ fn delete_eligible_ledger_rows(
                 if settled.is_some() {
                     return Err(counter_error("admitted row has a non-NULL outcome body"));
                 }
-                pruned.reserved_bytes =
-                    checked_u64_add(pruned.reserved_bytes, reservation, "pruned reserved_bytes")?;
+                if counts_toward_quota {
+                    pruned.charged_reserved_bytes = checked_u64_add(
+                        pruned.charged_reserved_bytes,
+                        reservation,
+                        "pruned charged reserved_bytes",
+                    )?;
+                }
             }
             "recorded" => {
                 if reservation != 0 {
@@ -6846,18 +7040,32 @@ fn delete_eligible_ledger_rows(
                 }
                 let settled =
                     settled.ok_or_else(|| counter_error("recorded row has a NULL outcome body"))?;
-                pruned.settled_bytes = checked_u64_add(
-                    pruned.settled_bytes,
-                    checked_nonnegative(settled, "outcome body length")? as u64,
-                    "pruned settled_bytes",
-                )?;
+                if counts_toward_quota {
+                    pruned.charged_settled_bytes = checked_u64_add(
+                        pruned.charged_settled_bytes,
+                        checked_nonnegative(settled, "outcome body length")? as u64,
+                        "pruned charged settled_bytes",
+                    )?;
+                }
             }
             _ => return Err(counter_error("unknown serving-ledger row state")),
         }
         pruned.row_count = checked_u64_add(pruned.row_count, 1, "pruned row_count")?;
+        if counts_toward_quota {
+            pruned.charged_row_count =
+                checked_u64_add(pruned.charged_row_count, 1, "pruned charged row_count")?;
+        }
         pruned.high_seq = Some(pruned.high_seq.map_or(seq, |high| high.max(seq)));
     }
     Ok(pruned)
+}
+
+fn ledger_has_rows(conn: &rusqlite::Connection, peer_fp: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dedup_ledger WHERE peer_fp = ?1)",
+        rusqlite::params![peer_fp],
+        |row| row.get(0),
+    )
 }
 
 fn query_usage_row(
@@ -6865,18 +7073,100 @@ fn query_usage_row(
     peer_fp: &str,
 ) -> rusqlite::Result<Option<LedgerUsageRow>> {
     conn.query_row(
-        "SELECT row_count, reserved_bytes, settled_bytes
+        "SELECT row_count, reserved_bytes, settled_bytes, superseded_through_generation
          FROM ledger_peer_usage WHERE peer_fp = ?1",
         rusqlite::params![peer_fp],
+        |row| {
+            let generation = row.get::<_, String>(3)?;
+            let superseded_through_generation = generation.parse::<u64>().map_err(|error| {
+                counter_error(&format!(
+                    "superseded-through generation is invalid: {error}"
+                ))
+            })?;
+            Ok(LedgerUsageRow {
+                row_count: row.get(0)?,
+                reserved_bytes: row.get(1)?,
+                settled_bytes: row.get(2)?,
+                superseded_through_generation,
+            })
+        },
+    )
+    .optional()
+}
+
+fn ledger_incarnation_generations(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+) -> rusqlite::Result<Vec<(String, u64)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT incarnation, attested_generation
+         FROM ledger_incarnation_generation
+         WHERE peer_fp = ?1",
+    )?;
+    let mappings = statement
+        .query_map(rusqlite::params![peer_fp], |row| {
+            let generation = row.get::<_, String>(1)?;
+            let generation = generation.parse::<u64>().map_err(|error| {
+                counter_error(&format!("incarnation generation is invalid: {error}"))
+            })?;
+            Ok((row.get(0)?, generation))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(mappings)
+}
+
+fn ledger_usage_for_incarnation(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+) -> rusqlite::Result<LedgerUsageRow> {
+    conn.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN state = 'admitted' THEN reservation_bytes ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN state = 'recorded' THEN LENGTH(outcome_body) ELSE 0 END), 0)
+         FROM dedup_ledger
+         WHERE peer_fp = ?1 AND incarnation = ?2",
+        rusqlite::params![peer_fp, incarnation],
         |row| {
             Ok(LedgerUsageRow {
                 row_count: row.get(0)?,
                 reserved_bytes: row.get(1)?,
                 settled_bytes: row.get(2)?,
+                superseded_through_generation: 0,
             })
         },
     )
-    .optional()
+}
+
+fn incarnation_is_quota_exempt(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+    superseded_through_generation: u64,
+) -> rusqlite::Result<bool> {
+    if superseded_through_generation == 0 {
+        return Ok(false);
+    }
+    let mapped_generation: Option<String> = conn
+        .query_row(
+            "SELECT attested_generation
+             FROM ledger_incarnation_generation
+             WHERE peer_fp = ?1 AND incarnation = ?2",
+            rusqlite::params![peer_fp, incarnation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    mapped_generation
+        .map(|generation| {
+            generation
+                .parse::<u64>()
+                .map(|generation| generation < superseded_through_generation)
+                .map_err(|error| {
+                    counter_error(&format!("incarnation generation is invalid: {error}"))
+                })
+        })
+        .transpose()
+        .map(|exempt| exempt.unwrap_or(false))
 }
 
 fn update_usage_row(
@@ -6886,13 +7176,15 @@ fn update_usage_row(
 ) -> rusqlite::Result<()> {
     let changed = conn.execute(
         "UPDATE ledger_peer_usage
-         SET row_count = ?2, reserved_bytes = ?3, settled_bytes = ?4
-         WHERE peer_fp = ?1",
+          SET row_count = ?2, reserved_bytes = ?3, settled_bytes = ?4,
+              superseded_through_generation = ?5
+          WHERE peer_fp = ?1",
         rusqlite::params![
             peer_fp,
             usage.row_count,
             usage.reserved_bytes,
-            usage.settled_bytes
+            usage.settled_bytes,
+            usage.superseded_through_generation.to_string(),
         ],
     )?;
     if changed != 1 {
@@ -6907,6 +7199,7 @@ fn drain_orphan_releases(
     peer_fp: &str,
     keys: &[LedgerKey],
 ) -> rusqlite::Result<()> {
+    let usage = query_usage_row(conn, peer_fp)?;
     let mut released_bytes = 0_u64;
     for key in keys.iter().filter(|key| key.peer_fp == peer_fp) {
         let row: Option<(String, i64)> = conn
@@ -6952,7 +7245,19 @@ fn drain_orphan_releases(
                 "admitted row changed while draining orphan release",
             ));
         }
-        released_bytes = checked_u64_add(released_bytes, reservation, "abandoned reserved_bytes")?;
+        let quota_exempt = match usage {
+            Some(usage) => incarnation_is_quota_exempt(
+                conn,
+                peer_fp,
+                &key.incarnation,
+                usage.superseded_through_generation,
+            )?,
+            None => false,
+        };
+        if !quota_exempt {
+            released_bytes =
+                checked_u64_add(released_bytes, reservation, "abandoned reserved_bytes")?;
+        }
     }
 
     #[cfg(any(test, feature = "fault-hooks"))]
@@ -6966,8 +7271,8 @@ fn drain_orphan_releases(
     if released_bytes == 0 {
         return Ok(());
     }
-    let usage = query_usage_row(conn, peer_fp)?
-        .ok_or_else(|| counter_error("abandoned row exists without ledger_peer_usage row"))?;
+    let usage =
+        usage.ok_or_else(|| counter_error("abandoned row exists without ledger_peer_usage row"))?;
     update_usage_row(
         conn,
         peer_fp,
@@ -6979,6 +7284,7 @@ fn drain_orphan_releases(
                 "reserved_bytes",
             )?,
             settled_bytes: checked_nonnegative(usage.settled_bytes, "settled_bytes")?,
+            superseded_through_generation: usage.superseded_through_generation,
         },
     )
 }
@@ -10036,6 +10342,7 @@ pub enum FaultPoint {
     AfterRdvTombstoneBeforeSummary,
     RdvApplyAuthoritativeSnapshot,
     RdvApplyAuthoritativeRow,
+    RdvSupersessionRead,
     RosterCommit,
     BeforeRosterResyncBulkCommit,
     RosterRead,
@@ -14488,6 +14795,56 @@ mod tests {
     }
 
     #[test]
+    fn v29_maps_incarnations_without_touching_dedup_rows() {
+        let dir = temp_dir("ledger-incarnation-generation-v29");
+        let desc = descriptor(&dir);
+        let legacy = open_sqlite(&desc).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..28]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO dedup_ledger
+                     (peer_fp, incarnation, seq, state, outcome_kind, outcome_body, admitted_ms,
+                      recorded_ms, admitted_reachable_ms, recorded_reachable_ms, reservation_bytes)
+                     VALUES ('peer-v29', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 1,
+                             'recorded', 'response', x'01', 0, 0, 0, 0, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        legacy.migrate("fed", &MIGRATIONS[28..]).unwrap();
+        legacy
+            .with_conn(|conn| {
+                let mapped: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM ledger_incarnation_generation",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let dedup_rows: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM dedup_ledger WHERE peer_fp = 'peer-v29'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let dedup_columns = conn
+                    .prepare("PRAGMA table_info(dedup_ledger)")?
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(mapped, 0, "v29 must not backfill incarnation mappings");
+                assert_eq!(dedup_rows, 1, "v29 must retain existing dedup rows");
+                assert!(
+                    !dedup_columns.contains(&"attested_generation".to_string()),
+                    "v29 must not add a per-row generation stamp"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        drop(legacy);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn record_rejects_oversize_and_counter_underflow_without_mutation() {
         let dir = temp_dir("ledger-counter-invariants");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -15037,6 +15394,223 @@ mod tests {
             "the set of functions that force Local(Verified) changed; read this test's comment \
              before editing the expected list"
         );
+    }
+
+    #[test]
+    fn attested_lower_generation_releases_serving_quota() {
+        let dir = temp_dir("t4-quota-release");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-t4-release";
+        let abandoned = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
+            seq: 1,
+        };
+        let current = EffectRef {
+            incarnation: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_reserved(peer, &abandoned, 10, 0, None)
+            .unwrap();
+        store
+            .ledger_record(peer, &abandoned, "response", b"old", 0)
+            .unwrap();
+        assert!(matches!(
+            store
+                .ledger_admit_typed(peer, &current, 10, 1, 10, 0, None, &mut || true)
+                .unwrap()
+                .decision,
+            LedgerAdmitDecision::LedgerFull { .. }
+        ));
+
+        store
+            .ledger_note_incarnation_generation(peer, &abandoned.incarnation, 4)
+            .unwrap();
+        store
+            .ledger_note_incarnation_generation(peer, &current.incarnation, 5)
+            .unwrap();
+        assert_eq!(store.ledger_usage(peer).unwrap(), LedgerUsage::default());
+        assert_eq!(
+            store
+                .ledger_admit_typed(peer, &current, 10, 1, 10, 0, None, &mut || true)
+                .unwrap()
+                .decision,
+            LedgerAdmitDecision::Admit
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn equal_generation_keeps_serving_quota_charged() {
+        let dir = temp_dir("t4-equal-generation");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-t4-equal";
+        let first = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
+            seq: 1,
+        };
+        let reconnect = EffectRef {
+            incarnation: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_reserved(peer, &first, 10, 0, None)
+            .unwrap();
+        store
+            .ledger_note_incarnation_generation(peer, &first.incarnation, 4)
+            .unwrap();
+        store
+            .ledger_note_incarnation_generation(peer, &reconnect.incarnation, 4)
+            .unwrap();
+
+        assert!(matches!(
+            store
+                .ledger_admit_typed(peer, &reconnect, 10, 1, 10, 0, None, &mut || true)
+                .unwrap()
+                .decision,
+            LedgerAdmitDecision::LedgerFull { .. }
+        ));
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unmapped_incarnation_keeps_serving_quota_charged() {
+        let dir = temp_dir("t4-unmapped-incarnation");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-t4-unmapped";
+        let legacy = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
+            seq: 1,
+        };
+        let current_incarnation = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let legacy_retry = EffectRef {
+            incarnation: legacy.incarnation.clone(),
+            seq: 2,
+        };
+        store
+            .ledger_admit_reserved(peer, &legacy, 10, 0, None)
+            .unwrap();
+        store
+            .ledger_note_incarnation_generation(peer, current_incarnation, 5)
+            .unwrap();
+
+        assert!(matches!(
+            store
+                .ledger_admit_typed(peer, &legacy_retry, 10, 1, 10, 0, None, &mut || true)
+                .unwrap()
+                .decision,
+            LedgerAdmitDecision::LedgerFull { .. }
+        ));
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn exempted_incarnation_replays_recorded_outcome_byte_for_byte() {
+        let dir = temp_dir("t4-exempted-dedup");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-t4-dedup";
+        let abandoned = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
+            seq: 7,
+        };
+        let current_incarnation = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let body = vec![0, 1, 2, 0, 255, 17];
+        store
+            .ledger_admit_reserved(peer, &abandoned, body.len() as u64, 0, None)
+            .unwrap();
+        store
+            .ledger_record(peer, &abandoned, "response", &body, 0)
+            .unwrap();
+        let before = store.ledger_lookup(peer, &abandoned).unwrap();
+
+        store
+            .ledger_note_incarnation_generation(peer, &abandoned.incarnation, 4)
+            .unwrap();
+        store
+            .ledger_note_incarnation_generation(peer, current_incarnation, 5)
+            .unwrap();
+
+        assert_eq!(store.ledger_lookup(peer, &abandoned).unwrap(), before);
+        assert_eq!(
+            before,
+            LedgerAnswer::Recorded {
+                kind: "response".to_string(),
+                body,
+            }
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn incarnation_generation_mapping_is_first_admission_wins() {
+        let dir = temp_dir("t4-first-generation");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-t4-first";
+        let incarnation = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        store
+            .ledger_note_incarnation_generation(peer, incarnation, 4)
+            .unwrap();
+        store
+            .ledger_note_incarnation_generation(peer, incarnation, 9)
+            .unwrap();
+
+        let mappings = store
+            .store
+            .with_conn(|conn| ledger_incarnation_generations(conn, peer))
+            .unwrap();
+        assert_eq!(mappings, vec![(incarnation.to_string(), 4)]);
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn supersession_read_error_keeps_serving_quota_charged() {
+        let dir = temp_dir("t4-supersession-read-error");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-t4-read-error";
+        let peer = legacy_test_peer();
+        let abandoned = EffectRef {
+            incarnation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_string(),
+            seq: 1,
+        };
+        let current = EffectRef {
+            incarnation: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
+            seq: 1,
+        };
+        store
+            .ledger_admit_reserved(peer_fp, &abandoned, 10, 0, None)
+            .unwrap();
+        store
+            .ledger_note_incarnation_generation(peer_fp, &abandoned.incarnation, 4)
+            .unwrap();
+        store
+            .rdv_record_supersession(peer, 5, "reenrollment", 1)
+            .unwrap();
+        store.fault_hooks().arm(FaultPoint::RdvSupersessionRead);
+
+        assert!(store
+            .ledger_note_attested_incarnation(peer_fp, peer, &current.incarnation)
+            .is_err());
+        assert_eq!(store.ledger_usage(peer_fp).unwrap().row_count, 1);
+        assert!(matches!(
+            store
+                .ledger_admit_typed(peer_fp, &current, 10, 1, 10, 0, None, &mut || true)
+                .unwrap()
+                .decision,
+            LedgerAdmitDecision::LedgerFull { .. }
+        ));
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
