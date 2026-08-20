@@ -28,10 +28,14 @@ use fed_core::{
     },
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::time::{sleep, sleep_until, Instant};
+use tokio::{
+    sync::watch,
+    time::{sleep, sleep_until, Instant},
+};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{
@@ -144,13 +148,6 @@ struct SessionState {
     last_retry_sent_at: Option<Instant>,
     authoritative_peers: HashSet<PublicKey>,
     server_cursor: ServerCursor,
-    /// The candidate set this session last published to the rendezvous, used to
-    /// decide whether a periodic re-enumeration found a CHANGE worth publishing.
-    /// `None` means nothing has been published yet this session, so the first
-    /// enumeration always publishes. Kept as a set (not a count) so that two
-    /// addresses swapping simultaneously -- the DHCP-reassignment shape -- still
-    /// counts as a change.
-    last_published_candidates: Option<CandidateSet>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +204,6 @@ impl SessionState {
             last_retry_sent_at: None,
             authoritative_peers: HashSet::new(),
             server_cursor: ServerCursor::default(),
-            last_published_candidates: None,
         }
     }
 
@@ -685,6 +681,7 @@ pub fn spawn_control_client(
     shared: Arc<Shared>,
     runtime: Arc<RendezvousRuntime>,
     mut relay_requests: RelayControlReceiver,
+    mut candidate_updates: watch::Receiver<CandidateSet>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let config = shared.profile.rendezvous.clone()?;
     Some(tokio::spawn(async move {
@@ -698,6 +695,7 @@ pub fn spawn_control_client(
                 Arc::clone(&runtime),
                 &config,
                 &mut relay_requests,
+                &mut candidate_updates,
             )
             .await
             {
@@ -818,6 +816,7 @@ async fn run_control_session(
     runtime: Arc<RendezvousRuntime>,
     config: &fed_core::profile::RendezvousConfig,
     relay_requests: &mut RelayControlReceiver,
+    candidate_updates: &mut watch::Receiver<CandidateSet>,
 ) -> Result<(), ControlError> {
     let reconnect_generation = runtime.begin_control_reconnect();
     let credential = load_credential(&config.device_token_path).map_err(ControlError::Io)?;
@@ -904,6 +903,7 @@ async fn run_control_session(
         challenge,
         reconnect_generation,
         relay_requests,
+        candidate_updates,
     )
     .await
 }
@@ -919,6 +919,7 @@ async fn run_authenticated_control_session<W, E>(
     challenge: ChallengeBody,
     reconnect_generation: u64,
     relay_requests: &mut RelayControlReceiver,
+    candidate_updates: &mut watch::Receiver<CandidateSet>,
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
@@ -943,9 +944,8 @@ where
             x25519_proof_hex: proof.x25519_proof_hex,
         });
         send_client_message(ws, &hello).await?;
-        let advertised = send_candidate_update(ws, shared, &mut state)
-            .await?
-            .unwrap_or(0);
+        let initial_candidates = candidate_updates.borrow_and_update().clone();
+        let advertised = send_candidate_update(ws, &mut state, &initial_candidates).await?;
         // The reconnect-generation guard is installed before handshaking. Its roster
         // resync mark must be durable before the loop accepts freshness or reports Connected.
         commit_reconnect_resync(runtime, reconnect_generation).await?;
@@ -963,27 +963,22 @@ where
         );
 
         let mut pending_relay = PendingRelayGrants::new();
-        let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
         let mut ack_outbox_poll = tokio::time::interval(ACK_OUTBOX_POLL_INTERVAL);
-        // tokio::interval fires once immediately; drop those ticks so candidate
-        // refresh and ACK polling wait for reconnect setup and the first verified snapshot.
-        candidate_refresh.tick().await;
+        // Tokio intervals fire once immediately; drop the ACK tick so polling waits
+        // for reconnect setup and the first verified snapshot.
         ack_outbox_poll.tick().await;
         loop {
             tokio::select! {
-                _ = candidate_refresh.tick() => {
-                    pending_relay.prune_expired();
-                    // Re-enumerate local interfaces and publish ONLY when the
-                    // candidate set changed. An unchanged set publishes nothing, so
-                    // this is a change detector, not a keepalive. A change is logged
-                    // here because it is the event this loop exists to catch; the
-                    // connect-time line already reports the initial count.
-                    if let Some(advertised) = send_candidate_update(ws, shared, &mut state).await? {
-                        log::info!(
-                            "local address change detected; re-advertised {} candidate(s)",
-                            advertised
-                        );
+                changed = candidate_updates.changed() => {
+                    if changed.is_err() {
+                        break;
                     }
+                    let candidates = candidate_updates.borrow_and_update().clone();
+                    let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
+                    log::info!(
+                        "local address change detected; re-advertised {} candidate(s)",
+                        advertised
+                    );
                 }
                 _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() || state.server_cursor.legacy => {
                     pending_relay.prune_expired();
@@ -1732,72 +1727,24 @@ where
     Ok(())
 }
 
-/// Sends this node's candidate advertisement and returns HOW MANY candidates it
-/// carried, so callers can report what was actually sent rather than reading a
-/// field that holds something else.
-///
-/// Returns `Ok(None)` when nothing was published: either the freshly enumerated
-/// set is unchanged from the last published one (the periodic-refresh case, where
-/// publishing again would be a keepalive storm), or enumeration failed (in which
-/// case the last published set is retained rather than withdrawn).
+/// Sends a candidate set produced by the single local publication gate and
+/// returns how many candidates it carried for connection logging.
 async fn send_candidate_update<W>(
     ws: &mut W,
-    shared: &Arc<Shared>,
     state: &mut SessionState,
-) -> Result<Option<usize>, ControlError>
+    candidates: &CandidateSet,
+) -> Result<usize, ControlError>
 where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    publish_candidate_update(ws, state, || local_candidate_advertisement(shared)).await
-}
-
-/// The diff-and-publish core behind `send_candidate_update`, parameterised over
-/// the enumeration so tests can inject a fake interface table. Reuses the single
-/// candidate builder; there is deliberately no second one that could drift.
-async fn publish_candidate_update<W, F>(
-    ws: &mut W,
-    state: &mut SessionState,
-    enumerate: F,
-) -> Result<Option<usize>, ControlError>
-where
-    W: Sink<Message> + Unpin,
-    W::Error: fmt::Display,
-    F: FnOnce() -> Result<CandidateSet, String>,
-{
-    let current = match enumerate() {
-        Ok(set) => set,
-        Err(error) => {
-            // Enumeration failed. Keep the last published set: publishing an empty
-            // set here would withdraw every candidate and force every peer onto the
-            // relay, which is strictly worse than a stale address.
-            log::warn!("could not enumerate local interfaces for rendezvous candidates: {error}");
-            return Ok(None);
-        }
-    };
-    if state.last_published_candidates.as_ref() == Some(&current) {
-        // Unchanged set: no publication. This is a change detector, not a keepalive.
-        return Ok(None);
-    }
-
-    let listen_port = current.listen_port;
-    let lan_candidates = current.lan_candidates.clone();
-    let public_candidates = current.public_candidates.clone();
+    let listen_port = candidates.listen_port;
+    let lan_candidates = candidates.lan_candidates.clone();
+    let public_candidates = candidates.public_candidates.clone();
     // The only local record that this node advertised anything. What we publish is
     // built here and handed straight to the socket, so nothing durable holds it:
     // `rdv_candidates` stores what PEERS sent us, and the rendezvous registry that
-    // receives this lives in the cloud. Without this line, "published three
-    // addresses" and "published none" are indistinguishable from this machine, and
-    // an empty advertisement is exactly the failure this path once had — a wildcard
-    // bind address passes no publication predicate, so both vectors came out empty
-    // while everything else looked healthy.
-    // Counts stay SEPARATE rather than summed: a partial failure — one vector
-    // populated and the other empty — is only visible if the two are distinct, and
-    // a sum collapses exactly the case a future investigation would care about.
-    // The addresses themselves are logged at trace, because a count cannot
-    // distinguish three reachable addresses from three that are syntactically
-    // valid and unroutable, which is a live hazard here: a VM bridge interface
-    // passes every publication predicate and then silently times out on dial.
+    // receives this lives in the cloud.
     log::debug!(
         "publishing candidate advertisement: port {listen_port}, {} lan, {} public",
         lan_candidates.len(),
@@ -1808,11 +1755,11 @@ where
             "candidate advertisement addresses: lan {:?}, public {:?}",
             lan_candidates
                 .iter()
-                .map(|c| c.addr.as_str())
+                .map(|candidate| candidate.addr.as_str())
                 .collect::<Vec<_>>(),
             public_candidates
                 .iter()
-                .map(|c| c.addr.as_str())
+                .map(|candidate| candidate.addr.as_str())
                 .collect::<Vec<_>>()
         );
     }
@@ -1827,8 +1774,7 @@ where
     };
     let advertised = sent.lan_candidates.len() + sent.public_candidates.len();
     send_client_message(ws, &update).await?;
-    state.last_published_candidates = Some(current);
-    Ok(Some(advertised))
+    Ok(advertised)
 }
 
 const MAX_LAN_CANDIDATES: usize = 4;
@@ -1851,7 +1797,7 @@ struct InterfaceRecord {
 /// a reordering of the OS interface table does not look like a change, while two
 /// addresses swapping simultaneously -- the DHCP-reassignment shape -- still does.
 #[derive(Debug, Clone)]
-struct CandidateSet {
+pub struct CandidateSet {
     listen_port: u16,
     lan_candidates: Vec<LanCandidate>,
     public_candidates: Vec<PublicCandidate>,
@@ -1878,6 +1824,253 @@ impl PartialEq for CandidateSet {
 }
 
 impl Eq for CandidateSet {}
+
+const MDNS_SERVICE_TYPE: &str = "_cortexkit._tcp.local.";
+const MDNS_TXT_FINGERPRINT: &str = "fingerprint";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MdnsAdvertisement {
+    port: u16,
+    addresses: Vec<IpAddr>,
+    txt_fingerprint: String,
+}
+
+impl MdnsAdvertisement {
+    fn from_candidates(candidates: &CandidateSet, transport_pubkey: PublicKey) -> Option<Self> {
+        if candidates.listen_port == 0 {
+            return None;
+        }
+        let mut addresses = Vec::new();
+        for candidate in candidates
+            .lan_candidates
+            .iter()
+            .map(|candidate| candidate.addr.as_str())
+            .chain(
+                candidates
+                    .public_candidates
+                    .iter()
+                    .map(|candidate| candidate.addr.as_str()),
+            )
+        {
+            let Ok(address) = candidate.parse::<SocketAddr>() else {
+                continue;
+            };
+            if !addresses.contains(&address.ip()) {
+                addresses.push(address.ip());
+            }
+        }
+        if addresses.is_empty() {
+            return None;
+        }
+
+        // Use the same transport-key fingerprint derivation everywhere so one
+        // identity cannot silently acquire incompatible truncation schemes.
+        Some(Self {
+            port: candidates.listen_port,
+            addresses,
+            txt_fingerprint: transport_pubkey.fingerprint(),
+        })
+    }
+}
+
+trait MdnsPublisher {
+    fn set_advertisement(&mut self, advertisement: Option<MdnsAdvertisement>);
+
+    fn shutdown(&mut self) {}
+}
+
+enum LocalMdnsPublisher {
+    Disabled,
+    Active(MdnsSdPublisher),
+}
+
+impl LocalMdnsPublisher {
+    fn new(enabled: bool) -> Self {
+        if !enabled {
+            return Self::Disabled;
+        }
+        match MdnsSdPublisher::new() {
+            Ok(publisher) => Self::Active(publisher),
+            Err(error) => {
+                log::warn!("could not start local mDNS advertiser: {error}");
+                Self::Disabled
+            }
+        }
+    }
+}
+
+impl MdnsPublisher for LocalMdnsPublisher {
+    fn set_advertisement(&mut self, advertisement: Option<MdnsAdvertisement>) {
+        if let Self::Active(publisher) = self {
+            publisher.set_advertisement(advertisement);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Self::Active(publisher) = self {
+            publisher.shutdown();
+        }
+    }
+}
+
+struct MdnsSdPublisher {
+    daemon: ServiceDaemon,
+    fullname: Option<String>,
+}
+
+impl MdnsSdPublisher {
+    fn new() -> Result<Self, mdns_sd::Error> {
+        Ok(Self {
+            daemon: ServiceDaemon::new()?,
+            fullname: None,
+        })
+    }
+
+    fn set_advertisement(&mut self, advertisement: Option<MdnsAdvertisement>) {
+        let Some(advertisement) = advertisement else {
+            self.withdraw();
+            return;
+        };
+        let instance_name = format!("cortexkit-{}", advertisement.txt_fingerprint);
+        let host_name = format!("{instance_name}.local.");
+        let properties = [(MDNS_TXT_FINGERPRINT, advertisement.txt_fingerprint.as_str())];
+        let service = match ServiceInfo::new(
+            MDNS_SERVICE_TYPE,
+            &instance_name,
+            &host_name,
+            advertisement.addresses.as_slice(),
+            advertisement.port,
+            properties.as_slice(),
+        ) {
+            Ok(service) => service,
+            Err(error) => {
+                log::warn!("could not construct local mDNS advertisement: {error}");
+                return;
+            }
+        };
+        let fullname = service.get_fullname().to_string();
+        if let Err(error) = self.daemon.register(service) {
+            log::warn!("could not publish local mDNS advertisement: {error}");
+            return;
+        }
+        self.fullname = Some(fullname);
+    }
+
+    fn withdraw(&mut self) {
+        let Some(fullname) = self.fullname.take() else {
+            return;
+        };
+        if let Err(error) = self.daemon.unregister(&fullname) {
+            log::warn!("could not withdraw local mDNS advertisement: {error}");
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.withdraw();
+        if let Err(error) = self.daemon.shutdown() {
+            log::warn!("could not stop local mDNS advertiser: {error}");
+        }
+    }
+}
+
+/// Enumerates once and publishes the resulting set to both consumers only when
+/// it changed. mDNS is a hint; failure to announce it cannot block cloud
+/// candidate publication.
+fn publish_changed_local_candidates<M, F>(
+    last_published: &mut Option<CandidateSet>,
+    mdns_advertise: bool,
+    transport_pubkey: PublicKey,
+    mdns: &mut M,
+    enumerate: F,
+) -> Result<Option<CandidateSet>, String>
+where
+    M: MdnsPublisher,
+    F: FnOnce() -> Result<CandidateSet, String>,
+{
+    let current = enumerate()?;
+    if last_published.as_ref() == Some(&current) {
+        return Ok(None);
+    }
+    if mdns_advertise {
+        mdns.set_advertisement(MdnsAdvertisement::from_candidates(
+            &current,
+            transport_pubkey,
+        ));
+    }
+    *last_published = Some(current.clone());
+    Ok(Some(current))
+}
+
+/// Starts the one local interface enumeration loop used by cloud candidate
+/// publication and mDNS. It runs before control-WS connection attempts, so LAN
+/// discovery remains available when the internet is not.
+pub async fn spawn_local_candidate_advertiser(
+    shared: Arc<Shared>,
+) -> watch::Receiver<CandidateSet> {
+    let mdns_advertise = shared.profile.mdns_advertise && shared.profile.listen_addr.is_some();
+    let transport_pubkey = shared.keypair.public();
+    let (updates, receiver) = watch::channel(CandidateSet::empty());
+    let (ready, ready_receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut mdns = LocalMdnsPublisher::new(mdns_advertise);
+        let mut last_published = None;
+        let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
+        candidate_refresh.tick().await;
+        refresh_local_candidates(
+            &shared,
+            &mut last_published,
+            mdns_advertise,
+            transport_pubkey,
+            &mut mdns,
+            &updates,
+        );
+        let _ = ready.send(());
+
+        loop {
+            tokio::select! {
+                _ = candidate_refresh.tick() => refresh_local_candidates(
+                    &shared,
+                    &mut last_published,
+                    mdns_advertise,
+                    transport_pubkey,
+                    &mut mdns,
+                    &updates,
+                ),
+                () = shared.shutdown.cancelled() => break,
+            }
+        }
+        mdns.shutdown();
+    });
+    let _ = ready_receiver.await;
+    receiver
+}
+
+fn refresh_local_candidates<M>(
+    shared: &Shared,
+    last_published: &mut Option<CandidateSet>,
+    mdns_advertise: bool,
+    transport_pubkey: PublicKey,
+    mdns: &mut M,
+    updates: &watch::Sender<CandidateSet>,
+) where
+    M: MdnsPublisher,
+{
+    match publish_changed_local_candidates(
+        last_published,
+        mdns_advertise,
+        transport_pubkey,
+        mdns,
+        || local_candidate_advertisement(shared),
+    ) {
+        Ok(Some(candidates)) => {
+            let _ = updates.send(candidates);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            log::warn!("could not enumerate local interfaces for candidate publication: {error}");
+        }
+    }
+}
 
 fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
     let mut addrs: Vec<&str> = candidates
@@ -4082,6 +4275,7 @@ mod tests {
         let config =
             control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
         let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_hdr_async(stream, negotiate_rdv_subprotocol)
@@ -4104,6 +4298,7 @@ mod tests {
                 Arc::clone(&runtime),
                 &config,
                 &mut relay_requests,
+                &mut candidate_updates,
             ),
         )
         .await
@@ -4141,6 +4336,7 @@ mod tests {
         let config =
             control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
         let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_hdr_async(stream, negotiate_rdv_subprotocol)
@@ -4156,6 +4352,7 @@ mod tests {
                 Arc::clone(&runtime),
                 &config,
                 &mut relay_requests,
+                &mut candidate_updates,
             ),
         )
         .await
@@ -4192,6 +4389,7 @@ mod tests {
         let (mut stalled, write_blocked) =
             ScriptedControlSocket::blocked_after(2, vec![queued_tombstone]);
         let (relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
         let (credential, claims, config, challenge) =
             authenticated_session_inputs(&shared, &account_key);
         let first_generation = runtime.begin_control_reconnect();
@@ -4208,6 +4406,7 @@ mod tests {
                         challenge,
                         first_generation,
                         &mut relay_requests,
+                        &mut candidate_updates,
                     ),
                     relay_handle.request_grant(peer),
                     write_blocked,
@@ -4273,6 +4472,7 @@ mod tests {
             stranded_tombstone,
         ]);
         let (_relay_handle, mut replay_relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
         let (credential, claims, config, challenge) =
             authenticated_session_inputs(&shared, &account_key);
         let replay_generation = runtime.begin_control_reconnect();
@@ -4288,6 +4488,7 @@ mod tests {
                 challenge,
                 replay_generation,
                 &mut replay_relay_requests,
+                &mut candidate_updates,
             ),
         )
         .await
@@ -4325,6 +4526,7 @@ mod tests {
         let (root, shared, runtime) = test_runtime("control-write-health");
         let (mut stalled, write_blocked) = ScriptedControlSocket::blocked_after(2, Vec::new());
         let (relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
         let (credential, claims, config, challenge) =
             authenticated_session_inputs(&shared, &account_key);
         let reconnect_generation = runtime.begin_control_reconnect();
@@ -4342,6 +4544,7 @@ mod tests {
                         challenge,
                         reconnect_generation,
                         &mut relay_requests,
+                        &mut candidate_updates,
                     ),
                     relay_handle.request_grant(peer),
                     write_blocked,
@@ -6601,137 +6804,216 @@ mod tests {
         assert!(!lan_addresses(&second_advertisement.lan_candidates).contains(&"192.168.1.44:7841"));
     }
 
-    /// Counts the candidate_update frames a sink has sent, so tests can assert
-    /// that an unchanged set produced NO publication rather than a silent one.
-    fn sent_candidate_updates(sink: &RecordingSink) -> usize {
-        sink.sent
-            .iter()
-            .filter(|message| {
-                message_bytes((*message).clone())
-                    .ok()
-                    .and_then(|bytes| parse_client_message(&bytes).ok())
-                    .is_some_and(|message| matches!(message, ClientMessage::CandidateUpdate(_)))
-            })
-            .count()
+    #[derive(Default)]
+    struct RecordingMdnsPublisher {
+        advertisements: Vec<MdnsAdvertisement>,
+        withdrawals: usize,
+    }
+
+    impl MdnsPublisher for RecordingMdnsPublisher {
+        fn set_advertisement(&mut self, advertisement: Option<MdnsAdvertisement>) {
+            match advertisement {
+                Some(advertisement) => self.advertisements.push(advertisement),
+                None => self.withdrawals += 1,
+            }
+        }
     }
 
     /// Builds the `CandidateSet` the real enumeration path would produce for a
-    /// given interface table, so the publish tests exercise the same builder the
-    /// daemon uses rather than a hand-rolled second one.
+    /// given interface table, so mDNS and cloud publication exercise the same
+    /// builder rather than a hand-rolled second one.
     fn set_for_table(table: InterfaceTable) -> CandidateSet {
         candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap()
     }
 
-    #[tokio::test]
-    async fn unchanged_candidate_set_publishes_nothing_on_subsequent_ticks() {
-        let mut sink = RecordingSink::default();
-        let mut state = SessionState::new();
+    #[test]
+    fn mdns_advertises_listener_port_by_default() {
+        let keypair = DeviceKeypair::generate().unwrap();
+        let profile = Profile::parse(
+            r#"{"device_key_path":"/tmp/fed.key","listen_addr":"0.0.0.0:7841"}"#,
+            keypair.public(),
+        )
+        .unwrap();
         let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
+        let mut last_published = None;
+        let mut mdns = RecordingMdnsPublisher::default();
 
-        let first =
-            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(table.clone())))
-                .await;
-        assert_eq!(
-            first.unwrap(),
-            Some(1),
-            "the first enumeration must publish"
-        );
-        assert_eq!(sent_candidate_updates(&sink), 1);
+        let published = publish_changed_local_candidates(
+            &mut last_published,
+            profile.mdns_advertise,
+            keypair.public(),
+            &mut mdns,
+            || {
+                candidate_advertisement_from_listen_addr(profile.listen_addr.as_deref(), || {
+                    Ok(table)
+                })
+            },
+        )
+        .unwrap();
 
-        let second =
-            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(table.clone())))
-                .await;
-        assert_eq!(
-            second.unwrap(),
-            None,
-            "an unchanged set must publish nothing on the next tick"
+        assert!(
+            published.is_some(),
+            "the initial candidate set must publish"
         );
+        assert_eq!(mdns.advertisements.len(), 1);
+        let advertisement = &mdns.advertisements[0];
+        assert_eq!(advertisement.port, 7841, "mDNS must use the profile port");
         assert_eq!(
-            sent_candidate_updates(&sink),
-            1,
-            "an unchanged set must not add a publication"
+            advertisement.addresses,
+            ["192.168.1.44".parse::<IpAddr>().unwrap()]
         );
     }
 
-    #[tokio::test]
-    async fn changed_candidate_set_publishes() {
-        let mut sink = RecordingSink::default();
-        let mut state = SessionState::new();
+    #[test]
+    fn mdns_opt_out_advertises_nothing() {
+        let keypair = DeviceKeypair::generate().unwrap();
+        let profile = Profile::parse(
+            r#"{"device_key_path":"/tmp/fed.key","listen_addr":"0.0.0.0:7841","mdns_advertise":false}"#,
+            keypair.public(),
+        )
+        .unwrap();
+        let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
+        let mut last_published = None;
+        let mut mdns = RecordingMdnsPublisher::default();
+
+        let published = publish_changed_local_candidates(
+            &mut last_published,
+            profile.mdns_advertise,
+            keypair.public(),
+            &mut mdns,
+            || {
+                candidate_advertisement_from_listen_addr(profile.listen_addr.as_deref(), || {
+                    Ok(table)
+                })
+            },
+        )
+        .unwrap();
+
+        assert!(
+            published.is_some(),
+            "cloud publication still receives the set"
+        );
+        assert!(
+            mdns.advertisements.is_empty() && mdns.withdrawals == 0,
+            "mDNS opt-out must leave no advertised record"
+        );
+    }
+
+    #[test]
+    fn mdns_txt_fingerprint_uses_transport_key_fingerprint() {
+        let keypair = DeviceKeypair::generate().unwrap();
+        let mut last_published = None;
+        let mut mdns = RecordingMdnsPublisher::default();
+        let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
+
+        publish_changed_local_candidates(
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(set_for_table(table)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            mdns.advertisements[0].txt_fingerprint,
+            keypair.public().fingerprint(),
+            "the TXT identity must share the transport fingerprint helper"
+        );
+    }
+
+    #[test]
+    fn mdns_address_set_change_updates_once_and_unchanged_set_does_not_re_advertise() {
+        let keypair = DeviceKeypair::generate().unwrap();
         let first = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
         let second = fake_interface_table("en0", &[("en0", &["192.168.1.45"])]);
+        let mut last_published = None;
+        let mut mdns = RecordingMdnsPublisher::default();
 
-        publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(first)))
-            .await
-            .unwrap();
-        assert_eq!(sent_candidate_updates(&sink), 1);
+        assert!(publish_changed_local_candidates(
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(set_for_table(first.clone())),
+        )
+        .unwrap()
+        .is_some());
+        assert_eq!(mdns.advertisements.len(), 1);
 
-        let changed =
-            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(second))).await;
-        assert_eq!(changed.unwrap(), Some(1), "a changed set must publish");
-        assert_eq!(sent_candidate_updates(&sink), 2);
-    }
-
-    #[tokio::test]
-    async fn set_change_with_equal_count_still_publishes() {
-        // Two addresses swap simultaneously: the COUNT stays equal while the SET
-        // differs. This is the DHCP-reassignment shape a count comparison would
-        // miss, so it must still publish.
-        let mut sink = RecordingSink::default();
-        let mut state = SessionState::new();
-        let first = fake_interface_table("en0", &[("en0", &["192.168.1.44", "192.168.1.45"])]);
-        let second = fake_interface_table("en0", &[("en0", &["192.168.1.46", "192.168.1.47"])]);
-
-        publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(first)))
-            .await
-            .unwrap();
-        assert_eq!(sent_candidate_updates(&sink), 1);
-
-        let changed =
-            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(second))).await;
+        assert!(publish_changed_local_candidates(
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(set_for_table(first)),
+        )
+        .unwrap()
+        .is_none());
         assert_eq!(
-            changed.unwrap(),
-            Some(2),
-            "a set change with an equal count must still publish"
-        );
-        assert_eq!(sent_candidate_updates(&sink), 2);
-    }
-
-    #[tokio::test]
-    async fn enumeration_failure_publishes_nothing_and_keeps_last_set() {
-        let mut sink = RecordingSink::default();
-        let mut state = SessionState::new();
-        let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
-
-        publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(table.clone())))
-            .await
-            .unwrap();
-        assert_eq!(sent_candidate_updates(&sink), 1);
-
-        let failed = publish_candidate_update(&mut sink, &mut state, || {
-            Err("synthetic enumeration failure".to_string())
-        })
-        .await;
-        assert_eq!(
-            failed.unwrap(),
-            None,
-            "enumeration failure must not publish an empty set"
-        );
-        assert_eq!(
-            sent_candidate_updates(&sink),
+            mdns.advertisements.len(),
             1,
-            "enumeration failure must not add a publication"
+            "an unchanged address set must not re-advertise"
         );
 
-        // The last known set is retained: a subsequent successful enumeration that
-        // matches it must NOT publish (proving the failure did not clear it).
-        let after =
-            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(table))).await;
+        assert!(publish_changed_local_candidates(
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(set_for_table(second)),
+        )
+        .unwrap()
+        .is_some());
+        assert_eq!(mdns.advertisements.len(), 2);
         assert_eq!(
-            after.unwrap(),
-            None,
-            "the last published set must survive an enumeration failure"
+            mdns.advertisements[1].addresses,
+            ["192.168.1.45".parse::<IpAddr>().unwrap()]
         );
-        assert_eq!(sent_candidate_updates(&sink), 1);
+    }
+
+    #[test]
+    fn mdns_record_never_contains_raw_transport_public_key() {
+        let keypair = DeviceKeypair::generate().unwrap();
+        let raw_pubkey = keypair.public().to_hex();
+        let record = MdnsAdvertisement::from_candidates(
+            &set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])])),
+            keypair.public(),
+        )
+        .unwrap();
+
+        assert!(
+            !format!("{record:?}").contains(&raw_pubkey),
+            "the raw transport pubkey must not appear in an mDNS record"
+        );
+    }
+
+    #[test]
+    fn enumeration_failure_keeps_the_last_mdns_candidate_set() {
+        let keypair = DeviceKeypair::generate().unwrap();
+        let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
+        let mut last_published = None;
+        let mut mdns = RecordingMdnsPublisher::default();
+
+        publish_changed_local_candidates(
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(set_for_table(table.clone())),
+        )
+        .unwrap();
+        let failed = publish_changed_local_candidates(
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Err("synthetic enumeration failure".to_string()),
+        );
+
+        assert!(failed.is_err());
+        assert_eq!(mdns.advertisements.len(), 1);
+        assert_eq!(last_published, Some(set_for_table(table)));
     }
 
     #[test]

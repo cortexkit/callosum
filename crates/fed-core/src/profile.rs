@@ -43,6 +43,11 @@ pub const DEFAULT_MAX_LEDGER_BYTES_PER_PEER: u64 = 268_435_456;
 pub const DEFAULT_RECONNECT_GRACE_MS: u64 = 90_000;
 pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 2_592_000_000;
 pub const DEFAULT_AUDIT_MAX_ROWS: u64 = 500_000;
+pub const DEFAULT_MDNS_ADVERTISE: bool = true;
+
+fn default_mdns_advertise() -> bool {
+    DEFAULT_MDNS_ADVERTISE
+}
 
 /// Identifier rules from fed-wire §7.1, applied to module ids and tool names:
 /// 1–128 bytes of printable ASCII, no `:`, `.`, or whitespace.
@@ -130,6 +135,16 @@ pub struct Profile {
     pub device_key_path: PathBuf,
     /// Absent on a dial-only node.
     pub listen_addr: Option<String>,
+    /// Whether this listener is announced as `_cortexkit._tcp` on the local LAN.
+    ///
+    /// Defaults to on. Every other discovery path is account-scoped: addresses
+    /// reach only devices enrolled in the same account through a service that
+    /// authenticates the reader. This announcement is LAN-scoped and
+    /// unauthenticated, so everyone on the segment can learn that this machine
+    /// participates in a federation. It carries only the service details and a
+    /// truncated transport-key fingerprint, never the raw key; set this to false
+    /// on a shared LAN when that participation disclosure is not acceptable.
+    pub mdns_advertise: bool,
     /// Cloud rendezvous configuration. If absent, only profile-pinned peers and
     /// static addresses are used; no cloud discovery or control WebSocket starts.
     pub rendezvous: Option<RendezvousConfig>,
@@ -670,6 +685,8 @@ struct RawProfile {
     device_key_path: String,
     #[serde(default)]
     listen_addr: Option<String>,
+    #[serde(default = "default_mdns_advertise")]
+    mdns_advertise: bool,
     #[serde(default)]
     rendezvous: Option<RawRendezvousConfig>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
@@ -999,6 +1016,7 @@ impl Profile {
         Ok(Self {
             device_key_path: PathBuf::from(raw.device_key_path),
             listen_addr: raw.listen_addr,
+            mdns_advertise: raw.mdns_advertise,
             rendezvous,
             audit_retention_ms,
             audit_max_rows,
@@ -1024,6 +1042,13 @@ impl Profile {
     /// to remember would be the very thing this function exists to catch.
     pub fn non_default_settings(&self) -> Vec<NonDefaultSetting> {
         let mut out = Vec::new();
+        if self.mdns_advertise != DEFAULT_MDNS_ADVERTISE {
+            out.push(NonDefaultSetting::profile(
+                "mdns_advertise",
+                u64::from(self.mdns_advertise),
+                u64::from(DEFAULT_MDNS_ADVERTISE),
+            ));
+        }
         if self.audit_retention_ms != DEFAULT_AUDIT_RETENTION_MS {
             out.push(NonDefaultSetting::profile(
                 "audit_retention_ms",
@@ -1414,6 +1439,7 @@ mod tests {
         assert_eq!(peer.reconnect_grace_ms, DEFAULT_RECONNECT_GRACE_MS);
         assert_eq!(profile.audit_retention_ms, DEFAULT_AUDIT_RETENTION_MS);
         assert_eq!(profile.audit_max_rows, DEFAULT_AUDIT_MAX_ROWS);
+        assert!(profile.mdns_advertise);
         assert!(peer.exposes_tool("stub", "stub_echo", true, None));
         assert!(!peer.exposes_tool("stub", "stub_hidden", true, None));
         assert!(!peer.exposes_tool("aft", "stub_echo", true, None));
@@ -2471,6 +2497,26 @@ mod tests {
     /// The drill scenario that motivated this: a relaxed knob left behind after
     /// a WAN drill. Both the peer scope and the value must survive into the
     /// report, since "something is off-default somewhere" is not actionable.
+    #[test]
+    fn mdns_opt_out_is_reported_with_its_boolean_value() {
+        let hex = peer_key_hex();
+        let json = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed.key",
+              "mdns_advertise": false,
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}", "bind_identity": {{ "project_root": "/srv/fed", "harness": "h", "session": "s" }} }}
+              ]
+            }}"#
+        );
+        let profile = Profile::parse(&json, own_key()).unwrap();
+        assert!(!profile.mdns_advertise);
+        assert_eq!(
+            profile.non_default_settings(),
+            vec![NonDefaultSetting::profile("mdns_advertise", 0, 1)]
+        );
+    }
+
     #[test]
     fn a_relaxed_knob_is_reported_with_scope_and_value() {
         let hex = peer_key_hex();

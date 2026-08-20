@@ -20,7 +20,9 @@ use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
-use fed_module::rdv_control::{load_credential, spawn_control_client};
+use fed_module::rdv_control::{
+    load_credential, spawn_control_client, spawn_local_candidate_advertiser,
+};
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
@@ -359,6 +361,8 @@ async fn run_module() -> Result<(), String> {
         log::warn!("profile override in force: {setting}");
     }
 
+    let candidate_updates = spawn_local_candidate_advertiser(Arc::clone(&shared)).await;
+
     let router = Arc::new(router);
     if let Some(listener) = listener {
         log::info!(
@@ -383,6 +387,7 @@ async fn run_module() -> Result<(), String> {
         Arc::clone(&shared),
         Arc::clone(&rendezvous_runtime),
         relay_requests,
+        candidate_updates,
     );
     let roster_poller = rendezvous_runtime.spawn_roster_poller();
     let assertion_grace_sweeper = rendezvous_runtime.spawn_assertion_grace_sweeper();
