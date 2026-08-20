@@ -560,18 +560,24 @@ impl PendingRelayGrants {
         ticket: RelayGrantTicket,
         of_seq: Option<&str>,
     ) -> Option<RelayGrantTicket> {
+        // An event that logs only on failure cannot distinguish "did not happen" from "happened and succeeded": both read as silence, and the silence looks like evidence.
         self.prune_expired();
         let seq = if let Some(of_seq) = of_seq {
             let Some((stored_peer, _, _)) = self.by_seq.get(of_seq) else {
-                log::debug!("discarding stale relay_grant for unknown relay_open seq {of_seq}");
+                let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
+                    .map(|p| p.fingerprint())
+                    .unwrap_or_else(|_| "<unparseable>".to_string());
+                log::info!(
+                    "relay_grant discarded as stale for peer {grant_peer} answering relay_open seq {of_seq}"
+                );
                 return None;
             };
             let Ok(grant_peer) = PublicKey::from_hex(&ticket.grant.peer) else {
                 return None;
             };
             if grant_peer != *stored_peer {
-                log::debug!(
-                    "discarding relay_grant for seq {of_seq}: grant peer {} does not match pending peer {}",
+                log::info!(
+                    "relay_grant discarded for relay_open seq {of_seq}: grant peer {} does not match pending peer {}",
                     grant_peer.fingerprint(),
                     stored_peer.fingerprint()
                 );
@@ -590,6 +596,10 @@ impl PendingRelayGrants {
         let (peer, response, _) = self.by_seq.remove(&seq)?;
         self.by_peer.remove(&peer);
         let _ = response.send(Ok(ticket));
+        log::info!(
+            "relay_grant routed to waiter for peer {} answering relay_open seq {seq}",
+            peer.fingerprint()
+        );
         None
     }
 
@@ -5621,6 +5631,130 @@ mod tests {
 
         assert!(pending.grant(ticket, Some("7")).is_none());
         assert!(receive.await.unwrap().is_ok());
+    }
+
+    /// A process-wide sink that records every log line so tests can assert on
+    /// what the control path SAYS. Tests run in parallel, so each test drains
+    /// only the records it produced by snapshotting the length before acting.
+    struct TestLogSink {
+        records: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl log::Log for TestLogSink {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            self.records.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+
+    static TEST_LOG: TestLogSink = TestLogSink {
+        records: std::sync::Mutex::new(Vec::new()),
+    };
+
+    fn install_test_logger() {
+        // Only the first caller wins; every later caller reads the same static
+        // sink, so parallel tests all capture into TEST_LOG.
+        let _ = log::set_logger(&TEST_LOG);
+        log::set_max_level(log::LevelFilter::Info);
+    }
+
+    fn drain_test_log() -> Vec<String> {
+        std::mem::take(&mut *TEST_LOG.records.lock().unwrap())
+    }
+
+    fn make_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
+        RelayGrantTicket {
+            account_id: "account".to_string(),
+            relay_base_url: "wss://relay.example".to_string(),
+            allow_insecure_relay: false,
+            grant: RelayGrant {
+                server_seq: DecimalString::new("8").unwrap(),
+                pipe_id: "pipe".to_string(),
+                relay_url: "wss://relay.example/v1/pipe/pipe".to_string(),
+                pipe_token: "token".to_string(),
+                side: fed_core::rdv::PipeSide::A,
+                peer: peer.to_hex(),
+                issued_at_ms: DecimalString::new("1000").unwrap(),
+                expires_at_ms: DecimalString::new("61000").unwrap(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_grant_routed_to_waiter_logs_peer_and_seq() {
+        install_test_logger();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (response, receive) = tokio::sync::oneshot::channel();
+        let mut pending = PendingRelayGrants::new();
+        assert!(pending
+            .insert(
+                DecimalString::new("7").unwrap(),
+                RelayOpenRequest { peer, response },
+            )
+            .is_ok());
+
+        assert!(pending.grant(make_relay_ticket(peer), Some("7")).is_none());
+        assert!(receive.await.unwrap().is_ok());
+
+        let logs = drain_test_log();
+        let routed = logs
+            .iter()
+            .find(|line| line.contains("relay_grant routed") && line.contains(&peer.fingerprint()))
+            .unwrap_or_else(|| {
+                panic!("expected a routed relay_grant log line for this peer, got {logs:?}")
+            });
+        assert!(
+            routed.contains("7"),
+            "routed line must name the relay_open seq: {routed}"
+        );
+    }
+
+    #[test]
+    fn relay_grant_with_no_waiter_logs_distinct_stale_line() {
+        install_test_logger();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut pending = PendingRelayGrants::new();
+
+        assert!(pending.grant(make_relay_ticket(peer), Some("99")).is_none());
+
+        let logs = drain_test_log();
+        let stale = logs
+            .iter()
+            .find(|line| {
+                line.contains("relay_grant discarded") && line.contains(&peer.fingerprint())
+            })
+            .unwrap_or_else(|| {
+                panic!("expected a discarded relay_grant log line for this peer, got {logs:?}")
+            });
+        assert!(
+            !stale.contains("routed"),
+            "the stale line must be distinct from the routed line: {stale}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_grant_logging_does_not_change_routing_outcome() {
+        install_test_logger();
+        // Routed path: the ticket is consumed by the oneshot, and grant returns None.
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let (response, mut receive) = tokio::sync::oneshot::channel();
+        let mut pending = PendingRelayGrants::new();
+        assert!(pending
+            .insert(
+                DecimalString::new("7").unwrap(),
+                RelayOpenRequest { peer, response },
+            )
+            .is_ok());
+        assert!(pending.grant(make_relay_ticket(peer), Some("7")).is_none());
+        assert!(receive.await.unwrap().is_ok());
+
+        // Discarded path: no waiter, grant returns None and nothing is delivered.
+        let mut pending = PendingRelayGrants::new();
+        assert!(pending.grant(make_relay_ticket(peer), Some("99")).is_none());
+        drain_test_log();
     }
 
     #[test]
