@@ -54,7 +54,12 @@ const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const RDV_SUBPROTOCOL: &str = "rdv-v1";
-const CANDIDATE_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+// How often the control loop re-enumerates local interfaces to detect an address
+// change (e.g. DHCP reassignment). The cadence is deliberately short (tens of
+// seconds) so a moved address is re-advertised within a minute, but publication is
+// gated on the candidate SET actually changing, so an unchanged set produces no
+// traffic -- this is a change detector, not a keepalive.
+const CANDIDATE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const PENDING_RELAY_TTL: Duration = Duration::from_secs(60);
 const REQUEST_RETRY_TTL: Duration = Duration::from_secs(60);
@@ -139,6 +144,13 @@ struct SessionState {
     last_retry_sent_at: Option<Instant>,
     authoritative_peers: HashSet<PublicKey>,
     server_cursor: ServerCursor,
+    /// The candidate set this session last published to the rendezvous, used to
+    /// decide whether a periodic re-enumeration found a CHANGE worth publishing.
+    /// `None` means nothing has been published yet this session, so the first
+    /// enumeration always publishes. Kept as a set (not a count) so that two
+    /// addresses swapping simultaneously -- the DHCP-reassignment shape -- still
+    /// counts as a change.
+    last_published_candidates: Option<CandidateSet>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +207,7 @@ impl SessionState {
             last_retry_sent_at: None,
             authoritative_peers: HashSet::new(),
             server_cursor: ServerCursor::default(),
+            last_published_candidates: None,
         }
     }
 
@@ -920,7 +933,9 @@ where
             x25519_proof_hex: proof.x25519_proof_hex,
         });
         send_client_message(ws, &hello).await?;
-        let advertised = send_candidate_update(ws, shared, &mut state).await?;
+        let advertised = send_candidate_update(ws, shared, &mut state)
+            .await?
+            .unwrap_or(0);
         // The reconnect-generation guard is installed before handshaking. Its roster
         // resync mark must be durable before the loop accepts freshness or reports Connected.
         commit_reconnect_resync(runtime, reconnect_generation).await?;
@@ -948,11 +963,17 @@ where
             tokio::select! {
                 _ = candidate_refresh.tick() => {
                     pending_relay.prune_expired();
-                    // Deliberately not logged per refresh: this fires on an interval
-                    // for the life of the session, and the connect-time line already
-                    // reports the count. A change here would show up as a differing
-                    // count at the next reconnect.
-                    let _advertised = send_candidate_update(ws, shared, &mut state).await?;
+                    // Re-enumerate local interfaces and publish ONLY when the
+                    // candidate set changed. An unchanged set publishes nothing, so
+                    // this is a change detector, not a keepalive. A change is logged
+                    // here because it is the event this loop exists to catch; the
+                    // connect-time line already reports the initial count.
+                    if let Some(advertised) = send_candidate_update(ws, shared, &mut state).await? {
+                        log::info!(
+                            "local address change detected; re-advertised {} candidate(s)",
+                            advertised
+                        );
+                    }
                 }
                 _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() || state.server_cursor.legacy => {
                     pending_relay.prune_expired();
@@ -1704,16 +1725,54 @@ where
 /// Sends this node's candidate advertisement and returns HOW MANY candidates it
 /// carried, so callers can report what was actually sent rather than reading a
 /// field that holds something else.
+///
+/// Returns `Ok(None)` when nothing was published: either the freshly enumerated
+/// set is unchanged from the last published one (the periodic-refresh case, where
+/// publishing again would be a keepalive storm), or enumeration failed (in which
+/// case the last published set is retained rather than withdrawn).
 async fn send_candidate_update<W>(
     ws: &mut W,
     shared: &Arc<Shared>,
     state: &mut SessionState,
-) -> Result<usize, ControlError>
+) -> Result<Option<usize>, ControlError>
 where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    let (listen_port, lan_candidates, public_candidates) = local_candidate_advertisement(shared);
+    publish_candidate_update(ws, state, || local_candidate_advertisement(shared)).await
+}
+
+/// The diff-and-publish core behind `send_candidate_update`, parameterised over
+/// the enumeration so tests can inject a fake interface table. Reuses the single
+/// candidate builder; there is deliberately no second one that could drift.
+async fn publish_candidate_update<W, F>(
+    ws: &mut W,
+    state: &mut SessionState,
+    enumerate: F,
+) -> Result<Option<usize>, ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+    F: FnOnce() -> Result<CandidateSet, String>,
+{
+    let current = match enumerate() {
+        Ok(set) => set,
+        Err(error) => {
+            // Enumeration failed. Keep the last published set: publishing an empty
+            // set here would withdraw every candidate and force every peer onto the
+            // relay, which is strictly worse than a stale address.
+            log::warn!("could not enumerate local interfaces for rendezvous candidates: {error}");
+            return Ok(None);
+        }
+    };
+    if state.last_published_candidates.as_ref() == Some(&current) {
+        // Unchanged set: no publication. This is a change detector, not a keepalive.
+        return Ok(None);
+    }
+
+    let listen_port = current.listen_port;
+    let lan_candidates = current.lan_candidates.clone();
+    let public_candidates = current.public_candidates.clone();
     // The only local record that this node advertised anything. What we publish is
     // built here and handed straight to the socket, so nothing durable holds it:
     // `rdv_candidates` stores what PEERS sent us, and the rendezvous registry that
@@ -1758,7 +1817,8 @@ where
     };
     let advertised = sent.lan_candidates.len() + sent.public_candidates.len();
     send_client_message(ws, &update).await?;
-    Ok(advertised)
+    state.last_published_candidates = Some(current);
+    Ok(Some(advertised))
 }
 
 const MAX_LAN_CANDIDATES: usize = 4;
@@ -1776,9 +1836,58 @@ struct InterfaceRecord {
     addresses: Vec<IpAddr>,
 }
 
-fn local_candidate_advertisement(
-    shared: &Shared,
-) -> (u16, Vec<LanCandidate>, Vec<PublicCandidate>) {
+/// The candidate advertisement this node would publish: the listen port plus the
+/// LAN and public candidate vectors. Compared as a SET (order-independent) so that
+/// a reordering of the OS interface table does not look like a change, while two
+/// addresses swapping simultaneously -- the DHCP-reassignment shape -- still does.
+#[derive(Debug, Clone)]
+struct CandidateSet {
+    listen_port: u16,
+    lan_candidates: Vec<LanCandidate>,
+    public_candidates: Vec<PublicCandidate>,
+}
+
+impl CandidateSet {
+    fn empty() -> Self {
+        Self {
+            listen_port: 0,
+            lan_candidates: Vec::new(),
+            public_candidates: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq for CandidateSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.listen_port == other.listen_port
+            && sorted_candidate_addrs(&self.lan_candidates)
+                == sorted_candidate_addrs(&other.lan_candidates)
+            && sorted_public_candidate_addrs(&self.public_candidates)
+                == sorted_public_candidate_addrs(&other.public_candidates)
+    }
+}
+
+impl Eq for CandidateSet {}
+
+fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
+    let mut addrs: Vec<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.addr.as_str())
+        .collect();
+    addrs.sort_unstable();
+    addrs
+}
+
+fn sorted_public_candidate_addrs(candidates: &[PublicCandidate]) -> Vec<&str> {
+    let mut addrs: Vec<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.addr.as_str())
+        .collect();
+    addrs.sort_unstable();
+    addrs
+}
+
+fn local_candidate_advertisement(shared: &Shared) -> Result<CandidateSet, String> {
     candidate_advertisement_from_listen_addr(
         shared.profile.listen_addr.as_deref(),
         enumerate_interface_table,
@@ -1788,34 +1897,41 @@ fn local_candidate_advertisement(
 fn candidate_advertisement_from_listen_addr<F>(
     listen_addr: Option<&str>,
     enumerate: F,
-) -> (u16, Vec<LanCandidate>, Vec<PublicCandidate>)
+) -> Result<CandidateSet, String>
 where
     F: FnOnce() -> Result<InterfaceTable, String>,
 {
     let Some(addr) = listen_addr else {
-        return (0, Vec::new(), Vec::new());
+        return Ok(CandidateSet::empty());
     };
     let Ok(socket) = addr.parse::<SocketAddr>() else {
-        return (0, Vec::new(), Vec::new());
+        return Ok(CandidateSet::empty());
     };
     if socket.port() == 0 {
         // An ephemeral port cannot be dialled across a restart, so it has no
         // stable endpoint to advertise.
-        return (0, Vec::new(), Vec::new());
+        return Ok(CandidateSet::empty());
     }
 
     if !socket.ip().is_unspecified() {
         let (lan, public) = candidates_for_ip(socket.ip(), socket.port(), false);
-        return (socket.port(), lan, public);
+        return Ok(CandidateSet {
+            listen_port: socket.port(),
+            lan_candidates: lan,
+            public_candidates: public,
+        });
     }
 
     match enumerate() {
-        Ok(table) => candidates_from_interface_table(socket.port(), &table),
-        Err(error) => {
-            log::warn!("could not enumerate local interfaces for rendezvous candidates: {error}");
-            let (lan, public) = candidates_for_ip(socket.ip(), socket.port(), false);
-            (socket.port(), lan, public)
+        Ok(table) => {
+            let (port, lan, public) = candidates_from_interface_table(socket.port(), &table);
+            Ok(CandidateSet {
+                listen_port: port,
+                lan_candidates: lan,
+                public_candidates: public,
+            })
         }
+        Err(error) => Err(error),
     }
 }
 
@@ -6214,13 +6330,16 @@ mod tests {
             .flat_map(|interface| interface.addresses.iter().copied())
             .collect();
 
-        let (port, lan, public) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
-        assert_eq!(port, 7841, "the declared port must be carried through");
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        assert_eq!(
+            set.listen_port, 7841,
+            "the declared port must be carried through"
+        );
 
-        let advertised: Vec<&str> = lan_addresses(&lan)
+        let advertised: Vec<&str> = lan_addresses(&set.lan_candidates)
             .into_iter()
-            .chain(public_addresses(&public))
+            .chain(public_addresses(&set.public_candidates))
             .collect();
 
         for addr in &advertised {
@@ -6257,14 +6376,14 @@ mod tests {
                 ("awdl0", &["fe80::2"]),
             ],
         );
-        let (port, lan, public) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
 
-        assert_eq!(port, 7841);
-        assert_eq!(lan_addresses(&lan), ["192.168.1.44:7841"]);
-        assert!(public.is_empty());
-        assert!(!lan_addresses(&lan).contains(&"192.168.139.3:7841"));
-        assert!(!lan_addresses(&lan).contains(&"[fe80::1]:7841"));
+        assert_eq!(set.listen_port, 7841);
+        assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
+        assert!(set.public_candidates.is_empty());
+        assert!(!lan_addresses(&set.lan_candidates).contains(&"192.168.139.3:7841"));
+        assert!(!lan_addresses(&set.lan_candidates).contains(&"[fe80::1]:7841"));
     }
 
     #[test]
@@ -6273,11 +6392,11 @@ mod tests {
             "en0",
             &[("en0", &["10.0.0.8"]), ("docker0", &["172.17.0.1"])],
         );
-        let (_, lan, _) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
 
-        assert_eq!(lan_addresses(&lan), ["10.0.0.8:7841"]);
-        assert!(!lan_addresses(&lan).contains(&"172.17.0.1:7841"));
+        assert_eq!(lan_addresses(&set.lan_candidates), ["10.0.0.8:7841"]);
+        assert!(!lan_addresses(&set.lan_candidates).contains(&"172.17.0.1:7841"));
     }
 
     #[test]
@@ -6286,48 +6405,46 @@ mod tests {
         assert!(is_lan_advertisable(link_local));
         let table = fake_interface_table("en0", &[("en0", &["fe80::1"])]);
 
-        let (_, lan, public) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
 
-        assert!(lan.is_empty());
-        assert!(public.is_empty());
+        assert!(set.lan_candidates.is_empty());
+        assert!(set.public_candidates.is_empty());
     }
 
     #[test]
     fn concrete_listen_addr_skips_enumeration() {
         let enumerated = Cell::new(false);
-        let (port, lan, public) =
-            candidate_advertisement_from_listen_addr(Some("192.168.1.44:7841"), || {
-                enumerated.set(true);
-                Err("must not enumerate a concrete address".to_string())
-            });
+        let set = candidate_advertisement_from_listen_addr(Some("192.168.1.44:7841"), || {
+            enumerated.set(true);
+            Err("must not enumerate a concrete address".to_string())
+        })
+        .unwrap();
 
-        assert_eq!(port, 7841);
-        assert_eq!(lan_addresses(&lan), ["192.168.1.44:7841"]);
-        assert!(public.is_empty());
+        assert_eq!(set.listen_port, 7841);
+        assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
+        assert!(set.public_candidates.is_empty());
         assert!(!enumerated.get());
     }
 
     #[test]
-    fn enumeration_failure_falls_back_without_failing_the_session() {
-        let (_, lan, public) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
-                Err("synthetic enumeration failure".to_string())
-            });
+    fn enumeration_failure_is_reported_as_an_error() {
+        let result = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Err("synthetic enumeration failure".to_string())
+        });
 
-        assert!(lan.is_empty());
-        assert!(public.is_empty());
+        assert!(result.is_err());
     }
 
     #[test]
     fn ephemeral_port_publishes_no_candidates() {
         let table = fake_interface_table("en0", &[("en0", &["192.168.1.44", "2606:4700::1"])]);
-        let (port, lan, public) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:0"), || Ok(table));
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:0"), || Ok(table)).unwrap();
 
-        assert_eq!(port, 0);
-        assert!(lan.is_empty());
-        assert!(public.is_empty());
+        assert_eq!(set.listen_port, 0);
+        assert!(set.lan_candidates.is_empty());
+        assert!(set.public_candidates.is_empty());
     }
 
     #[test]
@@ -6335,16 +6452,152 @@ mod tests {
         let first = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
         let second = fake_interface_table("en0", &[("en0", &["192.168.1.45"])]);
         let first_advertisement =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(first));
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(first)).unwrap();
         let second_advertisement =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(second));
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(second)).unwrap();
 
-        assert_eq!(lan_addresses(&first_advertisement.1), ["192.168.1.44:7841"]);
         assert_eq!(
-            lan_addresses(&second_advertisement.1),
+            lan_addresses(&first_advertisement.lan_candidates),
+            ["192.168.1.44:7841"]
+        );
+        assert_eq!(
+            lan_addresses(&second_advertisement.lan_candidates),
             ["192.168.1.45:7841"]
         );
-        assert!(!lan_addresses(&second_advertisement.1).contains(&"192.168.1.44:7841"));
+        assert!(!lan_addresses(&second_advertisement.lan_candidates).contains(&"192.168.1.44:7841"));
+    }
+
+    /// Counts the candidate_update frames a sink has sent, so tests can assert
+    /// that an unchanged set produced NO publication rather than a silent one.
+    fn sent_candidate_updates(sink: &RecordingSink) -> usize {
+        sink.sent
+            .iter()
+            .filter(|message| {
+                message_bytes((*message).clone())
+                    .ok()
+                    .and_then(|bytes| parse_client_message(&bytes).ok())
+                    .is_some_and(|message| matches!(message, ClientMessage::CandidateUpdate(_)))
+            })
+            .count()
+    }
+
+    /// Builds the `CandidateSet` the real enumeration path would produce for a
+    /// given interface table, so the publish tests exercise the same builder the
+    /// daemon uses rather than a hand-rolled second one.
+    fn set_for_table(table: InterfaceTable) -> CandidateSet {
+        candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unchanged_candidate_set_publishes_nothing_on_subsequent_ticks() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new();
+        let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
+
+        let first =
+            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(table.clone())))
+                .await;
+        assert_eq!(
+            first.unwrap(),
+            Some(1),
+            "the first enumeration must publish"
+        );
+        assert_eq!(sent_candidate_updates(&sink), 1);
+
+        let second =
+            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(table.clone())))
+                .await;
+        assert_eq!(
+            second.unwrap(),
+            None,
+            "an unchanged set must publish nothing on the next tick"
+        );
+        assert_eq!(
+            sent_candidate_updates(&sink),
+            1,
+            "an unchanged set must not add a publication"
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_candidate_set_publishes() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new();
+        let first = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
+        let second = fake_interface_table("en0", &[("en0", &["192.168.1.45"])]);
+
+        publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(first)))
+            .await
+            .unwrap();
+        assert_eq!(sent_candidate_updates(&sink), 1);
+
+        let changed =
+            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(second))).await;
+        assert_eq!(changed.unwrap(), Some(1), "a changed set must publish");
+        assert_eq!(sent_candidate_updates(&sink), 2);
+    }
+
+    #[tokio::test]
+    async fn set_change_with_equal_count_still_publishes() {
+        // Two addresses swap simultaneously: the COUNT stays equal while the SET
+        // differs. This is the DHCP-reassignment shape a count comparison would
+        // miss, so it must still publish.
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new();
+        let first = fake_interface_table("en0", &[("en0", &["192.168.1.44", "192.168.1.45"])]);
+        let second = fake_interface_table("en0", &[("en0", &["192.168.1.46", "192.168.1.47"])]);
+
+        publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(first)))
+            .await
+            .unwrap();
+        assert_eq!(sent_candidate_updates(&sink), 1);
+
+        let changed =
+            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(second))).await;
+        assert_eq!(
+            changed.unwrap(),
+            Some(2),
+            "a set change with an equal count must still publish"
+        );
+        assert_eq!(sent_candidate_updates(&sink), 2);
+    }
+
+    #[tokio::test]
+    async fn enumeration_failure_publishes_nothing_and_keeps_last_set() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new();
+        let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
+
+        publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(table.clone())))
+            .await
+            .unwrap();
+        assert_eq!(sent_candidate_updates(&sink), 1);
+
+        let failed = publish_candidate_update(&mut sink, &mut state, || {
+            Err("synthetic enumeration failure".to_string())
+        })
+        .await;
+        assert_eq!(
+            failed.unwrap(),
+            None,
+            "enumeration failure must not publish an empty set"
+        );
+        assert_eq!(
+            sent_candidate_updates(&sink),
+            1,
+            "enumeration failure must not add a publication"
+        );
+
+        // The last known set is retained: a subsequent successful enumeration that
+        // matches it must NOT publish (proving the failure did not clear it).
+        let after =
+            publish_candidate_update(&mut sink, &mut state, || Ok(set_for_table(table))).await;
+        assert_eq!(
+            after.unwrap(),
+            None,
+            "the last published set must survive an enumeration failure"
+        );
+        assert_eq!(sent_candidate_updates(&sink), 1);
     }
 
     #[test]
@@ -6358,27 +6611,30 @@ mod tests {
                 ("other-v6", &["fd00::1"]),
             ],
         );
-        let (_, lan, public) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
 
         assert!(is_lan_advertisable("fd7a:115c:a1e0::1234".parse().unwrap()));
         assert!(!is_global_unicast("fd7a:115c:a1e0::1234".parse().unwrap()));
         assert_eq!(
-            lan_addresses(&lan),
+            lan_addresses(&set.lan_candidates),
             [
                 "192.168.1.44:7841",
                 "[fd7a:115c:a1e0::1234]:7841",
                 "100.64.42.73:7841",
             ]
         );
-        assert!(!lan_addresses(&lan).contains(&"100.80.1.2:7841"));
-        assert!(lan_addresses(&lan).contains(&"100.64.42.73:7841"));
-        assert!(!lan_addresses(&lan).contains(&"100.80.1.3:7841"));
-        assert!(!lan_addresses(&lan).contains(&"[fd00::1]:7841"));
-        assert_eq!(public_addresses(&public), ["[2606:4700::1]:7841"]);
-        assert!(!public_addresses(&public).contains(&"[fd7a:115c:a1e0::1234]:7841"));
-        assert!(!public_addresses(&public).contains(&"100.64.42.73:7841"));
-        assert!(!public_addresses(&public).contains(&"[fd00::1]:7841"));
+        assert!(!lan_addresses(&set.lan_candidates).contains(&"100.80.1.2:7841"));
+        assert!(lan_addresses(&set.lan_candidates).contains(&"100.64.42.73:7841"));
+        assert!(!lan_addresses(&set.lan_candidates).contains(&"100.80.1.3:7841"));
+        assert!(!lan_addresses(&set.lan_candidates).contains(&"[fd00::1]:7841"));
+        assert_eq!(
+            public_addresses(&set.public_candidates),
+            ["[2606:4700::1]:7841"]
+        );
+        assert!(!public_addresses(&set.public_candidates).contains(&"[fd7a:115c:a1e0::1234]:7841"));
+        assert!(!public_addresses(&set.public_candidates).contains(&"100.64.42.73:7841"));
+        assert!(!public_addresses(&set.public_candidates).contains(&"[fd00::1]:7841"));
     }
 
     #[test]
@@ -6396,12 +6652,12 @@ mod tests {
             "en0",
             &[("en0", &["192.168.1.44"]), ("wan0", &["100.80.1.3"])],
         );
-        let (_, lan, public) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
 
-        assert_eq!(lan_addresses(&lan), ["192.168.1.44:7841"]);
-        assert!(!lan_addresses(&lan).contains(&"100.80.1.3:7841"));
-        assert!(!public_addresses(&public).contains(&"100.80.1.3:7841"));
+        assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
+        assert!(!lan_addresses(&set.lan_candidates).contains(&"100.80.1.3:7841"));
+        assert!(!public_addresses(&set.public_candidates).contains(&"100.80.1.3:7841"));
     }
 
     #[test]
@@ -6413,11 +6669,11 @@ mod tests {
                 ("utun7", &["fd7a:115c:a1e0::1234", "192.168.1.44"]),
             ],
         );
-        let (_, lan, _) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
 
         assert_eq!(
-            lan_addresses(&lan),
+            lan_addresses(&set.lan_candidates),
             ["192.168.1.44:7841", "[fd7a:115c:a1e0::1234]:7841"]
         );
     }
@@ -6431,12 +6687,12 @@ mod tests {
                 &["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"],
             )],
         );
-        let (_, lan, _) =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table));
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
 
-        assert_eq!(lan.len(), MAX_LAN_CANDIDATES);
+        assert_eq!(set.lan_candidates.len(), MAX_LAN_CANDIDATES);
         assert_eq!(
-            lan_addresses(&lan),
+            lan_addresses(&set.lan_candidates),
             [
                 "10.0.0.1:7841",
                 "10.0.0.2:7841",
@@ -6444,6 +6700,6 @@ mod tests {
                 "10.0.0.4:7841",
             ]
         );
-        assert!(!lan_addresses(&lan).contains(&"10.0.0.5:7841"));
+        assert!(!lan_addresses(&set.lan_candidates).contains(&"10.0.0.5:7841"));
     }
 }
