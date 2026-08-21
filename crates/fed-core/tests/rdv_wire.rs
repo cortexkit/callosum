@@ -19,7 +19,7 @@ use fed_core::{
         RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, RelayChallenge, RelayGrant,
         RelayHello, RelayOpen, RelayPopContext, RelayReady, ResyncRequired, ServerMessage,
         SessionCandidate, SessionWinner, SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
-        A4_TTL_MS,
+        A4_TTL_MS, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES, MAX_RELAY_CANDIDATES,
     },
 };
 use serde::Deserialize;
@@ -75,6 +75,13 @@ struct CandidateRecordVector {
     value: RegistryRow,
     canonical: String,
     expected_public_dial_order: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CandidateCapVector {
+    lan_candidates: usize,
+    public_candidates: usize,
+    relay_candidates: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,6 +329,14 @@ fn candidate_record_vectors() -> Vec<CandidateRecordVector> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn candidate_cap_vector() -> CandidateCapVector {
+    serde_json::from_str(
+        &fs::read_to_string(vectors_dir().join("candidate-cap.json"))
+            .expect("candidate cap vector is present"),
+    )
+    .expect("candidate cap vector is valid JSON")
 }
 
 fn generated_signed_fixture_lines() -> Vec<String> {
@@ -1507,6 +1522,14 @@ fn print_generated_rdv_fixtures() {
         "relay_proof={:?}",
         prove_relay_context(&device, &relay).unwrap()
     );
+}
+
+#[test]
+fn shared_candidate_cap_vector_matches_fed_core_limits() {
+    let caps = candidate_cap_vector();
+    assert_eq!(MAX_LAN_CANDIDATES, caps.lan_candidates);
+    assert_eq!(MAX_PUBLIC_CANDIDATES, caps.public_candidates);
+    assert_eq!(MAX_RELAY_CANDIDATES, caps.relay_candidates);
 }
 
 #[test]

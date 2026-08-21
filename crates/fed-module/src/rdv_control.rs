@@ -4,6 +4,8 @@
 //! add candidates or tombstone a peer, but a control-plane failure must not
 //! touch the data-plane SessionDriver or its staleness reaper.
 
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, fs,
@@ -14,7 +16,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use fed_core::rdv::message::CandidateKind;
+use fed_core::rdv::message::{CandidateKind, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
 use fed_core::{
     identity::{sync_parent_directory, PublicKey},
     rdv::{
@@ -640,6 +642,7 @@ enum ControlError {
     SequenceViolation,
     ResyncRequired,
     ControlWriteTimeout,
+    CandidateUpdateRefused(String),
 }
 
 #[derive(Debug, Default)]
@@ -650,21 +653,23 @@ struct ConsecutiveDeterministicRefusal {
 
 impl ConsecutiveDeterministicRefusal {
     fn observe(&mut self, error: &ControlError) -> bool {
-        let Some(reason) = (match error {
+        let reason = match error {
             ControlError::Protocol(message) if message.starts_with("signed payload parse:") => {
-                Some(message.as_str())
+                Some(message.clone())
             }
+            ControlError::CandidateUpdateRefused(message) => Some(message.clone()),
             _ => None,
-        }) else {
+        };
+        let Some(reason) = reason else {
             self.reason = None;
             self.count = 0;
             return false;
         };
 
-        if self.reason.as_deref() == Some(reason) {
+        if self.reason.as_deref() == Some(reason.as_str()) {
             self.count += 1;
         } else {
-            self.reason = Some(reason.to_string());
+            self.reason = Some(reason);
             self.count = 1;
         }
         self.count >= DETERMINISTIC_REFUSAL_THRESHOLD
@@ -721,6 +726,9 @@ impl fmt::Display for ControlError {
             Self::ResyncRequired => write!(f, "rendezvous requested a fresh registry snapshot"),
             Self::ControlWriteTimeout => {
                 write!(f, "rendezvous control websocket write timed out")
+            }
+            Self::CandidateUpdateRefused(message) => {
+                write!(f, "rendezvous refused candidate_update: {message}")
             }
         }
     }
@@ -1305,6 +1313,13 @@ where
                         refusal.message
                     );
                 }
+            } else if refusal.of_type == "candidate_update"
+                && refusal.code != "rendezvous_unreachable"
+            {
+                return Err(ControlError::CandidateUpdateRefused(format!(
+                    "{}: {}",
+                    refusal.code, refusal.message
+                )));
             } else {
                 log::warn!(
                     "rendezvous refused {} seq {} with {}: {}",
@@ -1845,8 +1860,27 @@ where
     W::Error: fmt::Display,
 {
     let listen_port = candidates.listen_port;
-    let lan_candidates = candidates.lan_candidates.clone();
-    let public_candidates = candidates.public_candidates.clone();
+    let found_lan = candidates.lan_candidates.len();
+    let found_public = candidates.public_candidates.len();
+    let lan_candidates = candidates
+        .lan_candidates
+        .iter()
+        .take(MAX_LAN_CANDIDATES)
+        .cloned()
+        .collect::<Vec<_>>();
+    let public_candidates = candidates
+        .public_candidates
+        .iter()
+        .take(MAX_PUBLIC_CANDIDATES)
+        .cloned()
+        .collect::<Vec<_>>();
+    if found_lan != lan_candidates.len() || found_public != public_candidates.len() {
+        log::warn!(
+            "truncated local candidate advertisement: found {found_lan} lan and {found_public} public candidates; sent {} lan and {} public",
+            lan_candidates.len(),
+            public_candidates.len()
+        );
+    }
     // The only local record that this node advertised anything. What we publish is
     // built here and handed straight to the socket, so nothing durable holds it:
     // `rdv_candidates` stores what PEERS sent us, and the rendezvous registry that
@@ -1883,7 +1917,6 @@ where
     Ok(advertised)
 }
 
-const MAX_LAN_CANDIDATES: usize = 4;
 const TAILNET_ULA_PREFIX: [u8; 6] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1896,6 +1929,7 @@ struct InterfaceTable {
 struct InterfaceRecord {
     name: String,
     addresses: Vec<IpAddr>,
+    deprecated_addresses: HashSet<IpAddr>,
 }
 
 /// The candidate advertisement this node would publish: the listen port plus the
@@ -2247,15 +2281,21 @@ where
 fn enumerate_interface_table() -> Result<InterfaceTable, String> {
     let default_interface = default_net::get_default_interface()
         .map_err(|error| format!("default-route interface lookup failed: {error}"))?;
+    let deprecated_by_interface = deprecated_ipv6_addresses_by_interface().unwrap_or_else(|error| {
+        log::warn!(
+            "could not read macOS IPv6 deprecation flags; deprecated addresses will not be deprioritized: {error}"
+        );
+        HashMap::new()
+    });
     let interfaces = default_net::get_interfaces();
 
     Ok(InterfaceTable {
         default_interface: default_interface.name,
         interfaces: interfaces
             .into_iter()
-            .map(|interface| InterfaceRecord {
-                name: interface.name,
-                addresses: interface
+            .map(|interface| {
+                let name = interface.name;
+                let addresses = interface
                     .ipv4
                     .into_iter()
                     .map(|network| IpAddr::V4(network.addr))
@@ -2265,10 +2305,75 @@ fn enumerate_interface_table() -> Result<InterfaceTable, String> {
                             .into_iter()
                             .map(|network| IpAddr::V6(network.addr)),
                     )
-                    .collect(),
+                    .collect();
+                InterfaceRecord {
+                    deprecated_addresses: deprecated_by_interface
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or_default(),
+                    name,
+                    addresses,
+                }
             })
             .collect(),
     })
+}
+
+/// macOS exposes deprecation per IPv6 address, not in `getifaddrs` interface
+/// flags. `ifconfig -a` reports the kernel's authoritative per-address flag, so
+/// retain only entries explicitly marked `deprecated` for truncation ranking.
+#[cfg(target_os = "macos")]
+fn deprecated_ipv6_addresses_by_interface() -> Result<HashMap<String, HashSet<IpAddr>>, String> {
+    let output = Command::new("/sbin/ifconfig")
+        .arg("-a")
+        .output()
+        .map_err(|error| format!("run /sbin/ifconfig: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("/sbin/ifconfig exited with {}", output.status));
+    }
+    let output = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("decode /sbin/ifconfig output: {error}"))?;
+    Ok(parse_deprecated_ipv6_addresses_by_interface(output))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_deprecated_ipv6_addresses_by_interface(output: &str) -> HashMap<String, HashSet<IpAddr>> {
+    let mut deprecated = HashMap::<String, HashSet<IpAddr>>::new();
+    let mut current_interface = None;
+    for line in output.lines() {
+        if !line.chars().next().is_some_and(char::is_whitespace) {
+            current_interface = line
+                .split_once(':')
+                .map(|(interface, _)| interface.to_string());
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("inet6") {
+            continue;
+        }
+        let Some(raw_address) = fields.next() else {
+            continue;
+        };
+        if !fields.any(|field| field == "deprecated") {
+            continue;
+        }
+        let Some(interface) = current_interface.as_ref() else {
+            continue;
+        };
+        let Ok(address) = raw_address.split('%').next().unwrap_or(raw_address).parse() else {
+            continue;
+        };
+        deprecated
+            .entry(interface.clone())
+            .or_default()
+            .insert(IpAddr::V6(address));
+    }
+    deprecated
+}
+
+#[cfg(not(target_os = "macos"))]
+fn deprecated_ipv6_addresses_by_interface() -> Result<HashMap<String, HashSet<IpAddr>>, String> {
+    Ok(HashMap::new())
 }
 
 fn candidates_from_interface_table(
@@ -2285,27 +2390,52 @@ fn candidates_from_interface_table(
     let mut lan = Vec::new();
     let mut public = Vec::new();
 
+    // The control WebSocket's local address is not retained at this point, so
+    // using it as a first-choice signal would require invasive connection-state
+    // plumbing. Prefer the operating system's deprecation flag, then its known
+    // default-route interface, before deterministic address order.
     for interface in &table.interfaces {
         if interface.name != table.default_interface
             && !tailnet_interfaces.contains(interface.name.as_str())
         {
             continue;
         }
+        let is_default_route = interface.name == table.default_interface;
         for &ip in &interface.addresses {
             if !seen.insert(ip) {
                 continue;
             }
             let is_tailnet_interface = tailnet_interfaces.contains(interface.name.as_str());
-            let (mut address_lan, mut address_public) =
-                candidates_for_ip(ip, port, is_tailnet_interface);
-            if lan.len() < MAX_LAN_CANDIDATES {
-                lan.append(&mut address_lan);
-            }
-            public.append(&mut address_public);
+            let (address_lan, address_public) = candidates_for_ip(ip, port, is_tailnet_interface);
+            let is_deprecated = interface.deprecated_addresses.contains(&ip);
+            lan.extend(
+                address_lan
+                    .into_iter()
+                    .map(|candidate| (candidate, is_deprecated, is_default_route)),
+            );
+            public.extend(
+                address_public
+                    .into_iter()
+                    .map(|candidate| (candidate, is_deprecated, is_default_route)),
+            );
         }
     }
 
-    (port, lan, public)
+    lan.sort_by(|left, right| {
+        (left.1, !left.2, left.0.addr.as_str()).cmp(&(right.1, !right.2, right.0.addr.as_str()))
+    });
+    public.sort_by(|left, right| {
+        (left.1, !left.2, left.0.addr.as_str()).cmp(&(right.1, !right.2, right.0.addr.as_str()))
+    });
+
+    (
+        port,
+        lan.into_iter().map(|(candidate, _, _)| candidate).collect(),
+        public
+            .into_iter()
+            .map(|(candidate, _, _)| candidate)
+            .collect(),
+    )
 }
 
 fn candidates_for_ip(
@@ -2542,7 +2672,7 @@ mod tests {
         rdv::{
             parse_client_message, AccountSigningKeyPair, CandidateKind, CandidateProvenance,
             ConnectAccepted, ConnectOffer, DeviceJoined, EpochPush, EpochPushClaims,
-            EpochPushReason, HelloChallenge, LocalTombstoneRecord, RawSignedEnvelope,
+            EpochPushReason, HelloChallenge, LocalTombstoneRecord, RawSignedEnvelope, Refusal,
             RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, RelayGrant,
             SignedEnvelope, Tombstone,
         },
@@ -3543,7 +3673,7 @@ mod tests {
         let account_key = AccountSigningKeyPair::from_seed("snapshot-row-tolerance", [35; 32]);
         let oversized_peer = DeviceKeypair::generate().unwrap().public();
         let valid_peer = DeviceKeypair::generate().unwrap().public();
-        let oversized_addresses = (1..=5)
+        let oversized_addresses = (1..=MAX_PUBLIC_CANDIDATES + 1)
             .map(|octet| format!("203.0.113.{octet}:7841"))
             .collect::<Vec<_>>();
         let oversized = registry_row(
@@ -6064,6 +6194,60 @@ mod tests {
         assert_eq!(health.status(), (true, true));
     }
 
+    #[tokio::test]
+    async fn candidate_update_refusal_reaches_rendezvous_health_after_persistent_retries() {
+        let (root, shared, runtime) = test_runtime("candidate-update-refusal-health");
+        let account_key = AccountSigningKeyPair::from_seed("test-key", [0x55; 32]);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+        let error = deliver_server_message(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            ServerMessage::Refusal(Refusal {
+                server_seq: DecimalString::from(1),
+                of_type: "candidate_update".to_string(),
+                of_seq: DecimalString::from(2),
+                code: "bad_request".to_string(),
+                message: "public_candidates must be an array with at most 4 entries".to_string(),
+                retry_after_ms: None,
+            }),
+        )
+        .await
+        .expect_err("candidate_update refusal must end the session for retry");
+        assert!(matches!(error, ControlError::CandidateUpdateRefused(_)));
+
+        let mut tracker = ConsecutiveDeterministicRefusal::default();
+        for attempt in 1..DETERMINISTIC_REFUSAL_THRESHOLD {
+            assert!(!record_control_failure_health(
+                &mut tracker,
+                &shared.health,
+                &error
+            ));
+            assert_eq!(
+                shared.health.snapshot()["rendezvous"].as_str(),
+                Some("unreachable"),
+                "attempt {attempt} must surface the failed publication before it is persistent"
+            );
+        }
+        assert!(record_control_failure_health(
+            &mut tracker,
+            &shared.health,
+            &error
+        ));
+        assert_eq!(
+            shared.health.snapshot()["rendezvous"].as_str(),
+            Some("refused")
+        );
+        assert_eq!(shared.health.status(), (true, true));
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[test]
     fn a_single_transport_failure_does_not_surface_as_a_deterministic_refusal() {
         let health = crate::runtime::HealthState::default();
@@ -6832,6 +7016,7 @@ mod tests {
                         .iter()
                         .map(|address| address.parse().unwrap())
                         .collect(),
+                    deprecated_addresses: HashSet::new(),
                 })
                 .collect(),
         }
@@ -7268,8 +7453,8 @@ mod tests {
             lan_addresses(&set.lan_candidates),
             [
                 "192.168.1.44:7841",
-                "[fd7a:115c:a1e0::1234]:7841",
                 "100.64.42.73:7841",
+                "[fd7a:115c:a1e0::1234]:7841",
             ]
         );
         assert!(!lan_addresses(&set.lan_candidates).contains(&"100.80.1.2:7841"));
@@ -7327,27 +7512,129 @@ mod tests {
     }
 
     #[test]
-    fn lan_candidates_are_capped_at_four() {
-        let table = fake_interface_table(
-            "en0",
-            &[(
-                "en0",
-                &["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"],
-            )],
+    fn macos_deprecated_ipv6_parser_reads_the_authoritative_ifconfig_marker() {
+        let parsed = parse_deprecated_ipv6_addresses_by_interface(
+            "en0: flags=8863<UP,BROADCAST>\n\
+\tinet6 2606:4700::591 prefixlen 64 deprecated autoconf secured\n\
+\tinet6 2606:4700::140c prefixlen 64 autoconf temporary\n",
         );
+        let deprecated = parsed.get("en0").expect("en0 has one deprecated address");
+        assert!(deprecated.contains(&"2606:4700::591".parse().unwrap()));
+        assert!(!deprecated.contains(&"2606:4700::140c".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn enumeration_over_the_cap_sends_only_imported_candidate_limits() {
+        install_test_logger();
+        let _ = drain_test_log();
+        let addresses = (1..=MAX_LAN_CANDIDATES + 1)
+            .map(|octet| format!("10.0.0.{octet}"))
+            .collect::<Vec<_>>();
+        let address_refs = addresses.iter().map(String::as_str).collect::<Vec<_>>();
+        let table = fake_interface_table("en0", &[("en0", &address_refs)]);
         let set =
             candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        assert_eq!(set.lan_candidates.len(), MAX_LAN_CANDIDATES + 1);
 
-        assert_eq!(set.lan_candidates.len(), MAX_LAN_CANDIDATES);
-        assert_eq!(
-            lan_addresses(&set.lan_candidates),
-            [
-                "10.0.0.1:7841",
-                "10.0.0.2:7841",
-                "10.0.0.3:7841",
-                "10.0.0.4:7841",
-            ]
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new();
+        let advertised = send_candidate_update(&mut sink, &mut state, &set)
+            .await
+            .unwrap();
+        let Message::Text(text) = sink.sent.pop().expect("candidate update was sent") else {
+            panic!("candidate update must be text")
+        };
+        let ClientMessage::CandidateUpdate(update) = parse_client_message(text.as_bytes()).unwrap()
+        else {
+            panic!("sent message must be candidate_update")
+        };
+        assert_eq!(advertised, MAX_LAN_CANDIDATES);
+        assert_eq!(update.lan_candidates.len(), MAX_LAN_CANDIDATES);
+        assert!(update.public_candidates.len() <= MAX_PUBLIC_CANDIDATES);
+        assert!(drain_test_log().iter().any(|line| {
+            line.contains("found 17 lan and 0 public candidates; sent 16 lan and 0 public")
+        }));
+    }
+
+    #[tokio::test]
+    async fn truncation_prefers_non_deprecated_and_default_route_public_addresses() {
+        install_test_logger();
+        let _ = drain_test_log();
+        let deprecated = (1..=16)
+            .map(|host| format!("2606:4700::{host}"))
+            .collect::<Vec<_>>();
+        let default_addresses = deprecated
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once("2606:4700::100"))
+            .collect::<Vec<_>>();
+        let mut table = fake_interface_table(
+            "en0",
+            &[
+                ("en0", &default_addresses),
+                (
+                    "utun7",
+                    &[
+                        "fd7a:115c:a1e0::1234",
+                        "2606:4700::200",
+                        "2606:4700::201",
+                        "2606:4700::202",
+                    ],
+                ),
+            ],
         );
-        assert!(!lan_addresses(&set.lan_candidates).contains(&"10.0.0.5:7841"));
+        table.interfaces[0].deprecated_addresses = deprecated
+            .iter()
+            .map(|address| address.parse().unwrap())
+            .collect();
+        let set =
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        assert_eq!(set.public_candidates.len(), 20);
+
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new();
+        send_candidate_update(&mut sink, &mut state, &set)
+            .await
+            .unwrap();
+        let Message::Text(text) = sink.sent.pop().expect("candidate update was sent") else {
+            panic!("candidate update must be text")
+        };
+        let ClientMessage::CandidateUpdate(update) = parse_client_message(text.as_bytes()).unwrap()
+        else {
+            panic!("sent message must be candidate_update")
+        };
+        let sent = public_addresses(&update.public_candidates);
+        let default_route_address = "[2606:4700::100]:7841";
+        assert!(sent.contains(&default_route_address));
+        for address in [
+            "[2606:4700::200]:7841",
+            "[2606:4700::201]:7841",
+            "[2606:4700::202]:7841",
+        ] {
+            assert!(
+                sent.contains(&address),
+                "non-deprecated address was dropped: {address}"
+            );
+        }
+        let sent_deprecated = sent
+            .iter()
+            .filter(|sent_address| {
+                deprecated
+                    .iter()
+                    .any(|address| format!("[{address}]:7841") == **sent_address)
+            })
+            .count();
+        assert_eq!(sent_deprecated, MAX_PUBLIC_CANDIDATES - 4);
+        assert!(update.public_candidates.len() <= MAX_PUBLIC_CANDIDATES);
+        let logs = drain_test_log();
+        assert!(
+            logs.iter().any(|line| {
+                line.contains(&format!(
+                    "found 1 lan and 20 public candidates; sent 1 lan and {} public",
+                    MAX_PUBLIC_CANDIDATES
+                ))
+            }),
+            "truncation log missing from {logs:?}"
+        );
     }
 }

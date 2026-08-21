@@ -25,9 +25,15 @@ const PIPE_TOKEN_LAYOUT_VERSION: u8 = 0x01;
 const PIPE_TOKEN_BODY_LEN: usize = 92;
 const PIPE_TOKEN_TOTAL_LEN: usize = PIPE_TOKEN_BODY_LEN + 32;
 const MAX_REGISTRY_DEVICES: usize = 50;
-const MAX_LAN_CANDIDATES: usize = 4;
-const MAX_PUBLIC_CANDIDATES: usize = 4;
-const MAX_RELAY_CANDIDATES: usize = 1;
+/// A live developer Mac held 14 non-loopback addresses, including six public
+/// IPv6 addresses on one interface during prefix rotation (three old addresses
+/// were deprecated). Sixteen leaves ordinary hosts headroom while keeping each
+/// candidate kind to only a few KiB of bounded JSON.
+pub const MAX_LAN_CANDIDATES: usize = 16;
+pub const MAX_PUBLIC_CANDIDATES: usize = 16;
+/// A relay endpoint is minted by the service as a single authoritative endpoint,
+/// so the registry needs room for one rather than an enumerated relay list.
+pub const MAX_RELAY_CANDIDATES: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -936,15 +942,15 @@ impl ClientMessage {
             }
             Self::RelayHello(_) => {}
             Self::CandidateUpdate(update) => {
-                if update.lan_candidates.len() > 4 {
-                    return Err(MessageError::Validation(
-                        "candidate_update allows at most 4 lan_candidates".into(),
-                    ));
+                if update.lan_candidates.len() > MAX_LAN_CANDIDATES {
+                    return Err(MessageError::Validation(format!(
+                        "candidate_update allows at most {MAX_LAN_CANDIDATES} lan_candidates"
+                    )));
                 }
-                if update.public_candidates.len() > 4 {
-                    return Err(MessageError::Validation(
-                        "candidate_update allows at most 4 public_candidates".into(),
-                    ));
+                if update.public_candidates.len() > MAX_PUBLIC_CANDIDATES {
+                    return Err(MessageError::Validation(format!(
+                        "candidate_update allows at most {MAX_PUBLIC_CANDIDATES} public_candidates"
+                    )));
                 }
                 for candidate in &update.lan_candidates {
                     candidate.validate()?;
@@ -1576,7 +1582,7 @@ mod tests {
 
     #[test]
     fn candidate_caps_are_independent_between_kinds() {
-        let addresses = (1..=4)
+        let addresses = (1..=MAX_PUBLIC_CANDIDATES)
             .map(|octet| format!("203.0.113.{octet}:7841"))
             .collect::<Vec<_>>();
         let mut candidates = addresses
@@ -1599,8 +1605,8 @@ mod tests {
     }
 
     #[test]
-    fn five_distinct_public_addresses_still_fail_validation() {
-        let addresses = (1..=5)
+    fn candidate_update_accepts_sixteen_public_candidates_and_refuses_seventeen() {
+        let addresses = (1..=MAX_PUBLIC_CANDIDATES)
             .map(|octet| format!("203.0.113.{octet}:7841"))
             .collect::<Vec<_>>();
         let candidates = addresses
@@ -1614,9 +1620,18 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
+        assert!(validate_candidates(&candidates).is_ok());
+
+        let mut one_over = candidates;
+        let extra = "203.0.114.1:7841";
+        one_over.push(candidate(
+            CandidateKind::Public,
+            CandidateProvenance::Observed,
+            Some(extra),
+        ));
         assert!(matches!(
-            validate_candidates(&candidates),
-            Err(MessageError::Validation(message)) if message.contains("4 public")
+            validate_candidates(&one_over),
+            Err(MessageError::Validation(message)) if message.contains(&format!("{MAX_PUBLIC_CANDIDATES} public"))
         ));
     }
 
@@ -1672,7 +1687,7 @@ mod tests {
 
     #[test]
     fn oversized_snapshot_row_is_dropped_without_dropping_valid_rows() {
-        let addresses = (1..=5)
+        let addresses = (1..=MAX_PUBLIC_CANDIDATES + 1)
             .map(|octet| format!("203.0.113.{octet}:7841"))
             .collect::<Vec<_>>();
         let oversized = registry_row(
@@ -1775,7 +1790,7 @@ mod tests {
         assert!(matches!(
             parse_signed_payload_value(raw.payload),
             Err(MessageError::Validation(message))
-                if message.contains("at most 4 lan")
+                if message.contains(&format!("at most {MAX_LAN_CANDIDATES} lan"))
         ));
     }
 }
