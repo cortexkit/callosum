@@ -47,6 +47,10 @@ agree on behaviour.
   expected_public_dial_order}`: a shared registry-row fixture for the
   candidate schema, canonical byte form, mandatory per-candidate
   provenance, and observed-before-self_reported public dial ordering.
+- `candidate-cap.json` — the independently consumed LAN, public, and relay
+  candidate limits. Rust asserts its exported wire constants match this file;
+  the worker conformance runner pins the same values and its socket tests
+  prove the worker accepts the public boundary and refuses one more.
 - `device-record.jsonl` — TS-authored A4 fed-cloud assertions covering
   signature-domain separation, temporal checks, account binding, and the
   device-epoch rollback/conflict rules. Rust and TypeScript consume every
