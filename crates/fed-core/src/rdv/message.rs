@@ -1,6 +1,6 @@
 //! rdv-wire message vocabulary, signing, PoP helpers, and pipe tokens.
 
-use std::{error::Error, fmt, net::SocketAddr, str::FromStr};
+use std::{collections::HashSet, error::Error, fmt, net::SocketAddr, str::FromStr};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
@@ -233,6 +233,13 @@ pub struct RegistryRow {
 impl RegistryRow {
     fn validate(&self) -> Result<(), MessageError> {
         validate_candidates(&self.candidates)?;
+        self.validate_structure()
+    }
+
+    fn validate_structure(&self) -> Result<(), MessageError> {
+        for candidate in &self.candidates {
+            candidate.validate()?;
+        }
         if let Some(generation) = &self.supersession_generation {
             generation.parse_u64()?;
             if self.enrollment_id.is_empty() {
@@ -246,6 +253,10 @@ impl RegistryRow {
             ));
         }
         Ok(())
+    }
+
+    fn candidate_cap_exceeded(&self) -> bool {
+        candidate_counts_exceed_caps(&self.candidates)
     }
 }
 
@@ -972,6 +983,39 @@ pub fn parse_signed_payload_value(value: Value) -> Result<SignedPayload, Message
     Ok(payload)
 }
 
+/// Decode a signed payload while isolating an oversized registry row from the
+/// rest of an otherwise valid snapshot. Cardinality is the only row error that
+/// is tolerated: candidate shapes and all other row fields remain fail-closed.
+/// The returned rows are for the control client to name in its warning.
+pub fn parse_signed_payload_value_tolerating_oversized_snapshot_rows(
+    value: Value,
+) -> Result<(SignedPayload, Vec<RegistryRow>), MessageError> {
+    let payload: SignedPayload = serde_json::from_value(value)
+        .map_err(|e| MessageError::Serde(format!("decode signed payload: {e}")))?;
+    let SignedPayload::RegistrySnapshot(mut snapshot) = payload else {
+        payload.validate()?;
+        return Ok((payload, Vec::new()));
+    };
+
+    let mut kept = Vec::with_capacity(snapshot.devices.len());
+    let mut dropped = Vec::new();
+    for row in snapshot.devices {
+        // Validate every non-cardinality property before considering a row for
+        // dropping. An oversized row with a malformed address or lineage must
+        // still reject the whole signed payload.
+        row.validate_structure()?;
+        if row.candidate_cap_exceeded() {
+            dropped.push(row);
+        } else {
+            kept.push(row);
+        }
+    }
+    snapshot.devices = kept;
+    let payload = SignedPayload::RegistrySnapshot(snapshot);
+    payload.validate()?;
+    Ok((payload, dropped))
+}
+
 fn deserialize_optional_u64_decimal<'de, D>(
     deserializer: D,
 ) -> Result<Option<DecimalString>, D::Error>
@@ -997,30 +1041,50 @@ fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, MessageError> {
     serde_json::from_value(value).map_err(|e| MessageError::Serde(format!("decode rdv json: {e}")))
 }
 
-fn validate_candidates(candidates: &[Candidate]) -> Result<(), MessageError> {
-    let mut lan = 0;
-    let mut public = 0;
-    let mut relay = 0;
+fn candidate_counts_exceed_caps(candidates: &[Candidate]) -> bool {
+    let mut lan = HashSet::new();
+    let mut public = HashSet::new();
+    let mut relay = HashSet::new();
+    let mut lan_without_addr = 0;
+    let mut public_without_addr = 0;
+    let mut relay_without_addr = 0;
     for candidate in candidates {
-        let over_cap = match candidate.kind {
+        match candidate.kind {
             CandidateKind::Lan => {
-                lan += 1;
-                lan > MAX_LAN_CANDIDATES
+                if let Some(addr) = candidate.addr.as_deref() {
+                    lan.insert(addr);
+                } else {
+                    lan_without_addr += 1;
+                }
             }
             CandidateKind::Public => {
-                public += 1;
-                public > MAX_PUBLIC_CANDIDATES
+                if let Some(addr) = candidate.addr.as_deref() {
+                    public.insert(addr);
+                } else {
+                    public_without_addr += 1;
+                }
             }
             CandidateKind::Relay => {
-                relay += 1;
-                relay > MAX_RELAY_CANDIDATES
+                if let Some(addr) = candidate.addr.as_deref() {
+                    relay.insert(addr);
+                } else {
+                    relay_without_addr += 1;
+                }
             }
-        };
-        if over_cap {
-            return Err(MessageError::Validation(format!(
-                "candidate list allows at most {MAX_LAN_CANDIDATES} lan, {MAX_PUBLIC_CANDIDATES} public, and {MAX_RELAY_CANDIDATES} relay candidates"
-            )));
         }
+    }
+    lan.len() + lan_without_addr > MAX_LAN_CANDIDATES
+        || public.len() + public_without_addr > MAX_PUBLIC_CANDIDATES
+        || relay.len() + relay_without_addr > MAX_RELAY_CANDIDATES
+}
+
+fn validate_candidates(candidates: &[Candidate]) -> Result<(), MessageError> {
+    if candidate_counts_exceed_caps(candidates) {
+        return Err(MessageError::Validation(format!(
+            "candidate list allows at most {MAX_LAN_CANDIDATES} lan, {MAX_PUBLIC_CANDIDATES} public, and {MAX_RELAY_CANDIDATES} relay candidates"
+        )));
+    }
+    for candidate in candidates {
         candidate.validate()?;
     }
     Ok(())
@@ -1421,6 +1485,21 @@ mod tests {
         }
     }
 
+    fn candidate(
+        kind: CandidateKind,
+        provenance: CandidateProvenance,
+        addr: Option<&str>,
+    ) -> Candidate {
+        Candidate {
+            kind,
+            provenance,
+            addr: addr.map(str::to_string),
+            generation: DecimalString::from(1),
+            observed_at_ms: DecimalString::from(1),
+            expires_at_ms: DecimalString::from(2),
+        }
+    }
+
     fn signed_snapshot(devices: Vec<RegistryRow>) -> Vec<u8> {
         let payload = SignedPayload::RegistrySnapshot(RegistrySnapshot {
             server_seq: DecimalString::from(1),
@@ -1463,6 +1542,213 @@ mod tests {
     }
 
     #[test]
+    fn candidate_cap_counts_distinct_addresses_per_kind() {
+        let candidates = vec![
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.1:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::SelfReported,
+                Some("203.0.113.1:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.2:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.3:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.4:7841"),
+            ),
+        ];
+
+        assert!(validate_candidates(&candidates).is_ok());
+    }
+
+    #[test]
+    fn candidate_caps_are_independent_between_kinds() {
+        let addresses = (1..=4)
+            .map(|octet| format!("203.0.113.{octet}:7841"))
+            .collect::<Vec<_>>();
+        let mut candidates = addresses
+            .iter()
+            .map(|address| {
+                candidate(
+                    CandidateKind::Public,
+                    CandidateProvenance::Observed,
+                    Some(address),
+                )
+            })
+            .collect::<Vec<_>>();
+        candidates.push(candidate(
+            CandidateKind::Lan,
+            CandidateProvenance::Observed,
+            Some("192.168.1.1:7841"),
+        ));
+
+        assert!(validate_candidates(&candidates).is_ok());
+    }
+
+    #[test]
+    fn five_distinct_public_addresses_still_fail_validation() {
+        let addresses = (1..=5)
+            .map(|octet| format!("203.0.113.{octet}:7841"))
+            .collect::<Vec<_>>();
+        let candidates = addresses
+            .iter()
+            .map(|address| {
+                candidate(
+                    CandidateKind::Public,
+                    CandidateProvenance::Observed,
+                    Some(address),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert!(matches!(
+            validate_candidates(&candidates),
+            Err(MessageError::Validation(message)) if message.contains("4 public")
+        ));
+    }
+
+    #[test]
+    fn duplicate_addresses_do_not_remove_rows_from_parsed_output() {
+        let candidates = vec![
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.1:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::SelfReported,
+                Some("203.0.113.1:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.2:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.3:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.4:7841"),
+            ),
+        ];
+        let bytes = signed_snapshot(vec![registry_row(candidates)]);
+        let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
+            panic!("expected signed registry snapshot");
+        };
+        let SignedPayload::RegistrySnapshot(snapshot) =
+            parse_signed_payload_value(raw.payload).unwrap()
+        else {
+            panic!("expected signed registry snapshot");
+        };
+
+        assert_eq!(snapshot.devices[0].candidates.len(), 5);
+        assert!(snapshot.devices[0].candidates.iter().any(|candidate| {
+            candidate.provenance == CandidateProvenance::Observed
+                && candidate.addr.as_deref() == Some("203.0.113.1:7841")
+        }));
+        assert!(snapshot.devices[0].candidates.iter().any(|candidate| {
+            candidate.provenance == CandidateProvenance::SelfReported
+                && candidate.addr.as_deref() == Some("203.0.113.1:7841")
+        }));
+    }
+
+    #[test]
+    fn oversized_snapshot_row_is_dropped_without_dropping_valid_rows() {
+        let addresses = (1..=5)
+            .map(|octet| format!("203.0.113.{octet}:7841"))
+            .collect::<Vec<_>>();
+        let oversized = registry_row(
+            addresses
+                .iter()
+                .map(|address| {
+                    candidate(
+                        CandidateKind::Public,
+                        CandidateProvenance::Observed,
+                        Some(address),
+                    )
+                })
+                .collect(),
+        );
+        let valid = registry_row(Vec::new());
+        let bytes = signed_snapshot(vec![oversized, valid.clone()]);
+        let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
+            panic!("expected signed registry snapshot");
+        };
+
+        let (SignedPayload::RegistrySnapshot(snapshot), dropped) =
+            parse_signed_payload_value_tolerating_oversized_snapshot_rows(raw.payload).unwrap()
+        else {
+            panic!("expected signed registry snapshot");
+        };
+        assert_eq!(snapshot.devices, vec![valid]);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].name, "device");
+    }
+
+    #[test]
+    fn within_cap_snapshot_rows_are_unchanged_by_tolerance() {
+        let row = registry_row(vec![
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.1:7841"),
+            ),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::SelfReported,
+                Some("203.0.113.1:7841"),
+            ),
+        ]);
+        let bytes = signed_snapshot(vec![row.clone()]);
+        let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
+            panic!("expected signed registry snapshot");
+        };
+
+        let (SignedPayload::RegistrySnapshot(snapshot), dropped) =
+            parse_signed_payload_value_tolerating_oversized_snapshot_rows(raw.payload).unwrap()
+        else {
+            panic!("expected signed registry snapshot");
+        };
+        assert_eq!(snapshot.devices, vec![row]);
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn candidates_without_addresses_are_counted_separately() {
+        let candidates = vec![
+            candidate(CandidateKind::Relay, CandidateProvenance::Observed, None),
+            candidate(
+                CandidateKind::Relay,
+                CandidateProvenance::SelfReported,
+                None,
+            ),
+        ];
+
+        assert!(matches!(
+            validate_candidates(&candidates),
+            Err(MessageError::Validation(message)) if message.contains("1 relay")
+        ));
+    }
+
+    #[test]
     fn registry_row_rejects_over_cap_before_validating_excess_candidate() {
         let candidate = Candidate {
             kind: CandidateKind::Lan,
@@ -1472,7 +1758,12 @@ mod tests {
             observed_at_ms: DecimalString::from(1),
             expires_at_ms: DecimalString::from(2),
         };
-        let mut candidates = vec![candidate.clone(); MAX_LAN_CANDIDATES];
+        let mut candidates = (1..=MAX_LAN_CANDIDATES)
+            .map(|octet| Candidate {
+                addr: Some(format!("192.168.1.{octet}:7841")),
+                ..candidate.clone()
+            })
+            .collect::<Vec<_>>();
         candidates.push(Candidate {
             addr: Some("not-a-socket-address".to_string()),
             ..candidate
