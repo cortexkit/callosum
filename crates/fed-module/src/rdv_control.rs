@@ -57,6 +57,10 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 // Established writes get substantially more time than the connect handshake: even the
 // largest candidate advertisement is small, while 30 seconds tolerates a very slow uplink.
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+// The long-lived control WebSocket is usually idle. Probe it every 30 seconds,
+// then give its Pong one 10-second scheduler tick to arrive before reconnecting.
+const CONTROL_PING_INTERVAL: Duration = Duration::from_secs(30);
+const CONTROL_PONG_STALENESS: Duration = Duration::from_secs(10);
 const CONTROL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const RDV_SUBPROTOCOL: &str = "rdv-v1";
@@ -642,6 +646,7 @@ enum ControlError {
     SequenceViolation,
     ResyncRequired,
     ControlWriteTimeout,
+    ControlPongStale,
     CandidateUpdateRefused(String),
 }
 
@@ -726,6 +731,9 @@ impl fmt::Display for ControlError {
             Self::ResyncRequired => write!(f, "rendezvous requested a fresh registry snapshot"),
             Self::ControlWriteTimeout => {
                 write!(f, "rendezvous control websocket write timed out")
+            }
+            Self::ControlPongStale => {
+                write!(f, "rendezvous control websocket pong became stale")
             }
             Self::CandidateUpdateRefused(message) => {
                 write!(f, "rendezvous refused candidate_update: {message}")
@@ -977,6 +985,42 @@ async fn run_control_session(
     .await
 }
 
+struct ControlSocketLiveness {
+    last_ping_at: Instant,
+    last_pong_at: Instant,
+}
+
+impl ControlSocketLiveness {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            last_ping_at: now,
+            last_pong_at: now,
+        }
+    }
+
+    fn record_pong(&mut self) {
+        self.last_pong_at = Instant::now();
+    }
+
+    // Returns whether this scheduler tick must send a Ping. A Pong only updates
+    // `last_pong_at`; it is never awaited, so a swallowed response cannot stall
+    // the session loop.
+    fn ping_due(&mut self) -> Result<bool, ControlError> {
+        let now = Instant::now();
+        if self.last_pong_at < self.last_ping_at
+            && now.duration_since(self.last_ping_at) >= CONTROL_PONG_STALENESS
+        {
+            return Err(ControlError::ControlPongStale);
+        }
+        if now.duration_since(self.last_ping_at) >= CONTROL_PING_INTERVAL {
+            self.last_ping_at = now;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_authenticated_control_session<W, E>(
     ws: &mut W,
@@ -1036,6 +1080,11 @@ where
         // Tokio intervals fire once immediately; drop the ACK tick so polling waits
         // for reconnect setup and the first verified snapshot.
         ack_outbox_poll.tick().await;
+        let mut heartbeat_tick = tokio::time::interval(CONTROL_PONG_STALENESS);
+        // The first probe is due after the full ping interval, not immediately
+        // after authentication.
+        heartbeat_tick.tick().await;
+        let mut liveness = ControlSocketLiveness::new();
         loop {
             tokio::select! {
                 changed = candidate_updates.changed() => {
@@ -1060,6 +1109,11 @@ where
                 _ = sleep_until(state.retry_not_before.unwrap_or_else(Instant::now)),
                     if state.retry_not_before.is_some() && !state.connect_retries.is_empty() => {
                     send_next_connect_retry(ws, local_pubkey, &mut state).await?;
+                }
+                _ = heartbeat_tick.tick() => {
+                    if liveness.ping_due()? {
+                        write_control_message(ws, Message::Ping(Vec::new().into())).await?;
+                    }
                 }
                 message = ws.next() => {
                     let Some(message) = message else { break; };
@@ -1094,7 +1148,11 @@ where
                         }
                     }
                     let bytes = match message {
-                        Message::Ping(_) | Message::Pong(_) => continue,
+                        Message::Ping(_) => continue,
+                        Message::Pong(_) => {
+                            liveness.record_pong();
+                            continue;
+                        }
                         message => message_bytes(message)?,
                     };
                     let server = parse_server_message(&bytes).map_err(ControlError::Message)?;
@@ -2793,6 +2851,9 @@ mod tests {
         close_when_drained: bool,
         block_after_sends: Option<usize>,
         write_blocked: Option<tokio::sync::oneshot::Sender<()>>,
+        pong_delay: Option<Duration>,
+        pending_pong: Option<Pin<Box<tokio::time::Sleep>>>,
+        close_after_pongs: Option<usize>,
     }
 
     impl ScriptedControlSocket {
@@ -2809,6 +2870,9 @@ mod tests {
                     close_when_drained: false,
                     block_after_sends: Some(completed_sends),
                     write_blocked: Some(write_blocked),
+                    pong_delay: None,
+                    pending_pong: None,
+                    close_after_pongs: None,
                 },
                 receive_blocked,
             )
@@ -2822,6 +2886,9 @@ mod tests {
                 close_when_drained: true,
                 block_after_sends: None,
                 write_blocked: None,
+                pong_delay: None,
+                pending_pong: None,
+                close_after_pongs: None,
             }
         }
 
@@ -2833,6 +2900,37 @@ mod tests {
                 close_when_drained: false,
                 block_after_sends: Some(0),
                 write_blocked: None,
+                pong_delay: None,
+                pending_pong: None,
+                close_after_pongs: None,
+            }
+        }
+
+        fn silent() -> Self {
+            Self {
+                sent: Vec::new(),
+                incoming: VecDeque::new(),
+                reads_released: false,
+                close_when_drained: false,
+                block_after_sends: None,
+                write_blocked: None,
+                pong_delay: None,
+                pending_pong: None,
+                close_after_pongs: None,
+            }
+        }
+
+        fn ponging(pong_delay: Duration, close_after_pongs: usize) -> Self {
+            Self {
+                sent: Vec::new(),
+                incoming: VecDeque::new(),
+                reads_released: true,
+                close_when_drained: false,
+                block_after_sends: None,
+                write_blocked: None,
+                pong_delay: Some(pong_delay),
+                pending_pong: None,
+                close_after_pongs: Some(close_after_pongs),
             }
         }
     }
@@ -2858,6 +2956,11 @@ mod tests {
         }
 
         fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            if matches!(&item, Message::Ping(_)) {
+                if let Some(delay) = self.pong_delay {
+                    self.pending_pong = Some(Box::pin(sleep(delay)));
+                }
+            }
             self.sent.push(item);
             Ok(())
         }
@@ -2880,7 +2983,19 @@ mod tests {
     impl Stream for ScriptedControlSocket {
         type Item = Result<Message, Infallible>;
 
-        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if let Some(pending_pong) = self.pending_pong.as_mut() {
+                if pending_pong.as_mut().poll(cx).is_ready() {
+                    self.pending_pong = None;
+                    if let Some(remaining) = self.close_after_pongs.as_mut() {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            self.close_when_drained = true;
+                        }
+                    }
+                    return Poll::Ready(Some(Ok(Message::Pong(Vec::new().into()))));
+                }
+            }
             if !self.reads_released {
                 return Poll::Pending;
             }
@@ -2940,7 +3055,7 @@ mod tests {
     }
 
     fn test_runtime(tag: &str) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
-        test_runtime_with_peer(tag, None)
+        test_runtime_with_peer_and_control(tag, None, None)
     }
 
     #[test]
@@ -3075,6 +3190,21 @@ mod tests {
         tag: &str,
         peer: Option<(PublicKey, bool)>,
     ) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
+        test_runtime_with_peer_and_control(tag, peer, None)
+    }
+
+    fn test_runtime_with_control(
+        tag: &str,
+        control_address: std::net::SocketAddr,
+    ) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
+        test_runtime_with_peer_and_control(tag, None, Some(control_address))
+    }
+
+    fn test_runtime_with_peer_and_control(
+        tag: &str,
+        peer: Option<(PublicKey, bool)>,
+        control_address: Option<std::net::SocketAddr>,
+    ) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
         let root = std::env::temp_dir().join(format!(
             "fed-rdv-control-{tag}-{}-{}",
             std::process::id(),
@@ -3099,11 +3229,20 @@ mod tests {
                 })]
             })
             .unwrap_or_default();
-        let profile_raw = serde_json::json!({
+        let mut profile_raw = serde_json::json!({
             "device_key_path": "/tmp/fed-rdv-control.key",
             "peers": peers
-        })
-        .to_string();
+        });
+        if let Some(control_address) = control_address {
+            profile_raw["rendezvous"] = serde_json::json!({
+                "account": true,
+                "control_url": format!("ws://{control_address}/v1/ws"),
+                "relay_base_url": "ws://relay.example",
+                "allow_insecure_relay": true,
+                "device_token_path": root.join("device-token.json"),
+            });
+        }
+        let profile_raw = profile_raw.to_string();
         let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();
         let store = Arc::new(
             FedStore::open(&StorageDescriptor {
@@ -3225,6 +3364,31 @@ mod tests {
                 expires_at_ms: DecimalString::new("4102444800000").unwrap(),
             },
         )
+    }
+
+    async fn run_liveness_session(
+        socket: &mut ScriptedControlSocket,
+        shared: &Arc<Shared>,
+        runtime: &Arc<RendezvousRuntime>,
+        account_key: &AccountSigningKeyPair,
+    ) -> Result<(), ControlError> {
+        let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
+        let (credential, claims, config, challenge) =
+            authenticated_session_inputs(shared, account_key);
+        run_authenticated_control_session(
+            socket,
+            shared,
+            runtime,
+            &config,
+            &credential,
+            &claims,
+            challenge,
+            runtime.begin_control_reconnect(),
+            &mut relay_requests,
+            &mut candidate_updates,
+        )
+        .await
     }
 
     async fn deliver_signed_value(
@@ -4621,6 +4785,245 @@ mod tests {
     #[tokio::test]
     async fn pong_mid_session_is_skipped_and_next_data_frame_is_processed() {
         assert_control_frame_is_skipped("pong-control-frame", Message::Pong(vec![1].into())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_pong_exits_authenticated_session_with_staleness_error() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [26; 32]);
+        let (root, shared, runtime) = test_runtime("pong-stale");
+        let task = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let runtime = Arc::clone(&runtime);
+            async move {
+                let mut socket = ScriptedControlSocket::silent();
+                let result =
+                    run_liveness_session(&mut socket, &shared, &runtime, &account_key).await;
+                (result, socket)
+            }
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONTROL_PING_INTERVAL).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONTROL_PONG_STALENESS).await;
+        tokio::task::yield_now().await;
+        assert!(
+            task.is_finished(),
+            "a missing Pong must end the authenticated session after its staleness window"
+        );
+        let (result, socket) = task.await.unwrap();
+        assert!(matches!(result, Err(ControlError::ControlPongStale)));
+        assert_eq!(
+            socket
+                .sent
+                .iter()
+                .filter(|message| matches!(message, Message::Ping(_)))
+                .count(),
+            1,
+            "the stale session must have sent exactly one liveness Ping"
+        );
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pongs_across_several_heartbeat_intervals_keep_session_alive() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [27; 32]);
+        let (root, shared, runtime) = test_runtime("pong-healthy");
+        let task = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let runtime = Arc::clone(&runtime);
+            async move {
+                let mut socket = ScriptedControlSocket::ponging(Duration::from_secs(5), 3);
+                let result =
+                    run_liveness_session(&mut socket, &shared, &runtime, &account_key).await;
+                (result, socket)
+            }
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONTROL_PING_INTERVAL).await;
+        tokio::task::yield_now().await;
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            tokio::time::advance(CONTROL_PING_INTERVAL - Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            task.is_finished(),
+            "three promptly answered heartbeat intervals must not declare the socket stale"
+        );
+        let (result, socket) = task.await.unwrap();
+        assert!(result.is_ok());
+        assert_eq!(
+            socket
+                .sent
+                .iter()
+                .filter(|message| matches!(message, Message::Ping(_)))
+                .count(),
+            3
+        );
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pong_within_staleness_window_keeps_session_alive() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [28; 32]);
+        let (root, shared, runtime) = test_runtime("pong-late");
+        let task = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let runtime = Arc::clone(&runtime);
+            async move {
+                let mut socket = ScriptedControlSocket::ponging(
+                    CONTROL_PONG_STALENESS - Duration::from_secs(1),
+                    2,
+                );
+                let result =
+                    run_liveness_session(&mut socket, &shared, &runtime, &account_key).await;
+                (result, socket)
+            }
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONTROL_PING_INTERVAL).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONTROL_PONG_STALENESS - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "a Pong just inside the staleness window must keep the session alive"
+        );
+        tokio::time::advance(CONTROL_PING_INTERVAL - CONTROL_PONG_STALENESS).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONTROL_PONG_STALENESS - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            task.is_finished(),
+            "a second late-but-valid Pong must also avoid a false-positive staleness exit"
+        );
+        let (result, _) = task.await.unwrap();
+        assert!(result.is_ok());
+
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [29; 32]);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (root, shared, runtime) =
+            test_runtime_with_control("pong-stale-reconnect", listener.local_addr().unwrap());
+        let _config =
+            control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
+        let (first_authenticated, first_authenticated_rx) = tokio::sync::oneshot::channel();
+        let (session_loop_ready, session_loop_ready_rx) = tokio::sync::oneshot::channel();
+        let first_ping_seen = Arc::new(AtomicBool::new(false));
+        let server_hold_cancel = CancellationToken::new();
+        let server = tokio::spawn({
+            let first_ping_seen = Arc::clone(&first_ping_seen);
+            let server_hold_cancel = server_hold_cancel.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut first = accept_hdr_async(stream, negotiate_rdv_subprotocol)
+                    .await
+                    .unwrap();
+                first.send(hello_challenge_frame()).await.unwrap();
+                for _ in 0..2 {
+                    first.next().await.unwrap().unwrap();
+                }
+                first_authenticated.send(()).unwrap();
+                // The extra candidate update is sent only after the client has entered
+                // its select loop, which also means the heartbeat interval is installed.
+                first.next().await.unwrap().unwrap();
+                session_loop_ready.send(()).unwrap();
+                assert!(matches!(
+                    first.next().await.unwrap().unwrap(),
+                    Message::Ping(_)
+                ));
+                first_ping_seen.store(true, Ordering::SeqCst);
+
+                // Reading another server-side frame would flush tungstenite's automatic
+                // Pong. Keep this socket parked after its Ping so the client observes
+                // the same half-open condition as an evicted durable object.
+                let first_holder = tokio::spawn({
+                    let server_hold_cancel = server_hold_cancel.clone();
+                    async move {
+                        server_hold_cancel.cancelled().await;
+                        drop(first);
+                    }
+                });
+
+                server_hold_cancel.cancelled().await;
+                first_holder.await.unwrap();
+            }
+        });
+        let (_relay_handle, relay_requests) = crate::rdv_relay::relay_control_channel();
+        let (candidate_sender, candidate_updates) = watch::channel(CandidateSet::empty());
+        let control = spawn_control_client(
+            Arc::clone(&shared),
+            Arc::clone(&runtime),
+            relay_requests,
+            candidate_updates,
+        )
+        .expect("test profile configures control");
+
+        first_authenticated_rx.await.unwrap();
+        candidate_sender.send(CandidateSet::empty()).unwrap();
+        session_loop_ready_rx.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(CONTROL_PING_INTERVAL).await;
+        tokio::task::yield_now().await;
+        // Let the virtual runtime drive the client write through the TCP server.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            first_ping_seen.load(Ordering::SeqCst),
+            "the heartbeat must send its first Ping after the configured interval"
+        );
+        tokio::time::advance(CONTROL_PONG_STALENESS).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            shared.health.snapshot()["rendezvous"],
+            "unreachable",
+            "the missing Pong must end the first authenticated session before backoff"
+        );
+        // Reconnect backoff is jittered between 0.8 and 1.2 seconds. The first
+        // advance lets the failed session install that sleep; the second expires it.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !control.is_finished(),
+            "the stale-Pong error must not terminate the control client task"
+        );
+        assert_eq!(
+            shared.roster.reconnect_generation(),
+            2,
+            "the stale session must begin a fresh reconnect generation"
+        );
+
+        shared.shutdown.cancel();
+        server_hold_cancel.cancel();
+        server.await.unwrap();
+        control.abort();
+        let _ = control.await;
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
