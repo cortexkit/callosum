@@ -1013,6 +1013,7 @@ pub enum RendezvousHealth {
     Connected,
     Unreachable,
     Disabled,
+    Refused,
     #[serde(rename = "account_key_mismatch")]
     AccountKeyMismatch,
 }
@@ -1355,6 +1356,8 @@ impl HealthState {
     ///   tunnels reports Ok, with the per-peer tunnel detail still visible in
     ///   the metrics snapshot emitted by `snapshot()`.
     pub fn status(&self) -> (bool, bool) {
+        let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
+        let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
         let available = peers
@@ -1368,8 +1371,8 @@ impl HealthState {
             })
             .count();
         let dormant = peers.values().any(|p| p.tunnel == "dormant");
-        let all_down = total > 0 && available == 0 && down > 0;
-        let degraded = down > 0 || dormant;
+        let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
+        let degraded = down > 0 || dormant || rendezvous_down;
         (all_down, degraded)
     }
 }

@@ -19,9 +19,9 @@ use fed_core::{
     identity::{sync_parent_directory, PublicKey},
     rdv::{
         canonical_json, is_global_unicast, parse_epoch_push_jws, parse_server_message,
-        parse_signed_payload_value, prove_hello_context, verify_payload_signature,
-        AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody, ClientMessage,
-        ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedReceipt,
+        parse_signed_payload_value_tolerating_oversized_snapshot_rows, prove_hello_context,
+        verify_payload_signature, AccountSigningKeyPin, Candidate, CandidateUpdate, ChallengeBody,
+        ClientMessage, ConnectAccept, ConnectRequest, DecimalString, DeviceJoinedReceipt,
         EnvelopeVerificationError, Hello, HelloPopContext, LanCandidate, LocalTombstoneRecord,
         MessageError, PublicCandidate, RawSignedEnvelope, Refusal, RegistryRow, RelayOpen,
         ServerMessage, SignedPayload, TombstoneAck,
@@ -70,6 +70,7 @@ const REQUEST_RETRY_TTL: Duration = Duration::from_secs(60);
 const CONNECT_RETRY_PACE: Duration = Duration::from_millis(6_000);
 const MAX_CONNECT_RETRY_PEERS: usize = 50;
 const SERVER_CURSOR_WINDOW: usize = 4096;
+const DETERMINISTIC_REFUSAL_THRESHOLD: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RendezvousCredential {
@@ -641,6 +642,54 @@ enum ControlError {
     ControlWriteTimeout,
 }
 
+#[derive(Debug, Default)]
+struct ConsecutiveDeterministicRefusal {
+    reason: Option<String>,
+    count: usize,
+}
+
+impl ConsecutiveDeterministicRefusal {
+    fn observe(&mut self, error: &ControlError) -> bool {
+        let Some(reason) = (match error {
+            ControlError::Protocol(message) if message.starts_with("signed payload parse:") => {
+                Some(message.as_str())
+            }
+            _ => None,
+        }) else {
+            self.reason = None;
+            self.count = 0;
+            return false;
+        };
+
+        if self.reason.as_deref() == Some(reason) {
+            self.count += 1;
+        } else {
+            self.reason = Some(reason.to_string());
+            self.count = 1;
+        }
+        self.count >= DETERMINISTIC_REFUSAL_THRESHOLD
+    }
+
+    fn reset(&mut self) {
+        self.reason = None;
+        self.count = 0;
+    }
+}
+
+fn record_control_failure_health(
+    tracker: &mut ConsecutiveDeterministicRefusal,
+    health: &crate::runtime::HealthState,
+    error: &ControlError,
+) -> bool {
+    let deterministic = tracker.observe(error);
+    health.set_rendezvous(if deterministic {
+        RendezvousHealth::Refused
+    } else {
+        RendezvousHealth::Unreachable
+    });
+    deterministic
+}
+
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -686,6 +735,7 @@ pub fn spawn_control_client(
     let config = shared.profile.rendezvous.clone()?;
     Some(tokio::spawn(async move {
         let mut backoff = CONTROL_BACKOFF_INITIAL;
+        let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
         loop {
             if shared.shutdown.is_cancelled() {
                 return;
@@ -700,6 +750,7 @@ pub fn spawn_control_client(
             .await
             {
                 Ok(()) => {
+                    deterministic_refusal.reset();
                     shared.health.set_rendezvous(RendezvousHealth::Unreachable);
                     backoff = CONTROL_BACKOFF_INITIAL;
                 }
@@ -714,7 +765,17 @@ pub fn spawn_control_client(
                 }
                 Err(e) => {
                     log::warn!("rendezvous control websocket unavailable: {e}");
-                    shared.health.set_rendezvous(RendezvousHealth::Unreachable);
+                    let deterministic = record_control_failure_health(
+                        &mut deterministic_refusal,
+                        &shared.health,
+                        &e,
+                    );
+                    if deterministic {
+                        log::error!(
+                            "rendezvous control plane is down after {} consecutive identical refusals: {e}",
+                            DETERMINISTIC_REFUSAL_THRESHOLD
+                        );
+                    }
                 }
             }
 
@@ -1070,8 +1131,31 @@ struct ControlSessionContext<'a> {
     claims: &'a DeviceTokenClaims,
 }
 
+struct ParsedSignedPayload {
+    payload: SignedPayload,
+    dropped_registry_rows: Vec<RegistryRow>,
+}
+
+fn parse_control_signed_payload(value: Value) -> Result<ParsedSignedPayload, MessageError> {
+    parse_signed_payload_value_tolerating_oversized_snapshot_rows(value).map(
+        |(payload, dropped_registry_rows)| ParsedSignedPayload {
+            payload,
+            dropped_registry_rows,
+        },
+    )
+}
+
+#[cfg(test)]
+fn parse_strict_signed_payload(value: Value) -> Result<ParsedSignedPayload, MessageError> {
+    fed_core::rdv::message::parse_signed_payload_value(value).map(|payload| ParsedSignedPayload {
+        payload,
+        dropped_registry_rows: Vec::new(),
+    })
+}
+
 struct AuthenticatedSignedPayload {
     payload: SignedPayload,
+    dropped_registry_rows: Vec<RegistryRow>,
     join_event_id: Option<String>,
     is_snapshot: bool,
 }
@@ -1084,7 +1168,7 @@ fn authenticate_signed_payload<P>(
     parse_payload: P,
 ) -> Result<Option<AuthenticatedSignedPayload>, ControlError>
 where
-    P: FnOnce(Value) -> Result<SignedPayload, MessageError>,
+    P: FnOnce(Value) -> Result<ParsedSignedPayload, MessageError>,
 {
     // Authentication must precede cursor mutation and typed payload parsing.
     verify_signed_payload(pin, &raw.key_id, &raw.payload, &raw.sig_hex)?;
@@ -1100,13 +1184,33 @@ where
         .then(|| raw.payload.get("join_event_id").and_then(Value::as_str))
         .flatten()
         .map(str::to_owned);
-    let payload = parse_payload(raw.payload)
+    let ParsedSignedPayload {
+        payload,
+        dropped_registry_rows,
+    } = parse_payload(raw.payload)
         .map_err(|e| ControlError::Protocol(format!("signed payload parse: {e}")))?;
     Ok(Some(AuthenticatedSignedPayload {
         payload,
+        dropped_registry_rows,
         join_event_id,
         is_snapshot,
     }))
+}
+
+fn log_dropped_registry_rows(rows: &[RegistryRow], local_pubkey: PublicKey) {
+    for row in rows {
+        log::warn!(
+            "dropped registry row for device '{}' ({}): candidate list exceeds protocol caps",
+            row.name,
+            row.x25519_pubkey_hex
+        );
+        if row.x25519_pubkey_hex == local_pubkey.to_hex() {
+            log::warn!(
+                "dropped our own registry row for device '{}': rendezvous is holding more candidates than this daemon published",
+                row.name
+            );
+        }
+    }
 }
 
 async fn handle_server_message<W>(
@@ -1128,16 +1232,18 @@ where
                 state,
                 raw,
                 bytes,
-                parse_signed_payload_value,
+                parse_control_signed_payload,
             )?
             else {
                 return Ok(());
             };
             let AuthenticatedSignedPayload {
                 payload,
+                dropped_registry_rows,
                 join_event_id,
                 is_snapshot,
             } = authenticated;
+            log_dropped_registry_rows(&dropped_registry_rows, context.shared.keypair.public());
             handle_signed_payload(
                 ws,
                 context.shared,
@@ -3305,7 +3411,7 @@ mod tests {
         let authenticated =
             authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
                 parse_count.set(parse_count.get() + 1);
-                parse_signed_payload_value(value)
+                parse_strict_signed_payload(value)
             })
             .unwrap()
             .unwrap();
@@ -3358,7 +3464,7 @@ mod tests {
             &mut state,
             raw,
             &bytes,
-            parse_signed_payload_value,
+            parse_strict_signed_payload,
         );
 
         // Describe the outcome without requiring Debug on the success type,
@@ -3396,7 +3502,7 @@ mod tests {
                 &mut fresh,
                 good,
                 &good_bytes,
-                parse_signed_payload_value,
+                parse_strict_signed_payload,
             )
             .is_ok(),
             "a correctly keyed envelope must still authenticate"
@@ -3422,7 +3528,7 @@ mod tests {
         let result =
             authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
                 parse_count.set(parse_count.get() + 1);
-                parse_signed_payload_value(value)
+                parse_strict_signed_payload(value)
             });
 
         assert!(matches!(result, Err(ControlError::Protocol(_))));
@@ -3431,18 +3537,77 @@ mod tests {
         assert!(!state.server_cursor.legacy);
     }
 
+    #[tokio::test]
+    async fn oversized_snapshot_row_is_dropped_and_valid_rows_are_applied() {
+        let (root, shared, runtime) = test_runtime("snapshot-row-tolerance");
+        let account_key = AccountSigningKeyPair::from_seed("snapshot-row-tolerance", [35; 32]);
+        let oversized_peer = DeviceKeypair::generate().unwrap().public();
+        let valid_peer = DeviceKeypair::generate().unwrap().public();
+        let oversized_addresses = (1..=5)
+            .map(|octet| format!("203.0.113.{octet}:7841"))
+            .collect::<Vec<_>>();
+        let oversized = registry_row(
+            oversized_peer,
+            oversized_addresses
+                .iter()
+                .enumerate()
+                .map(|(index, address)| {
+                    registry_candidate(CandidateKind::Public, Some(address), (index + 1) as u64)
+                })
+                .collect(),
+        );
+        let valid = registry_row(
+            valid_peer,
+            vec![registry_candidate(
+                CandidateKind::Public,
+                Some("203.0.113.20:7841"),
+                1,
+            )],
+        );
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![oversized, valid.clone()],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            shared.store.rdv_candidates(valid_peer).unwrap(),
+            valid.candidates
+        );
+        assert!(shared
+            .store
+            .rdv_candidates(oversized_peer)
+            .unwrap()
+            .is_empty());
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn malformed_signed_payload_is_rejected_by_single_post_signature_parse() {
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [33; 32]);
-        let candidate = registry_candidate(CandidateKind::Lan, Some("192.168.1.70:7841"), 1);
-        let payload = serde_json::json!({
-            "type": "registry_snapshot",
-            "server_seq": "1",
-            "devices": [registry_row(
-                DeviceKeypair::generate().unwrap().public(),
-                vec![candidate; 5]
-            )]
-        });
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut payload = serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices: vec![registry_row(peer, Vec::new())],
+        }))
+        .unwrap();
+        payload["devices"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
         let (_, bytes) = signed_raw(&account_key, payload);
         let ServerMessage::Signed(raw) = parse_server_message(&bytes).unwrap() else {
             panic!("outer parser must retain the signed envelope");
@@ -3453,12 +3618,12 @@ mod tests {
         let result =
             authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
                 parse_count.set(parse_count.get() + 1);
-                parse_signed_payload_value(value)
+                parse_control_signed_payload(value)
             });
 
         assert!(matches!(
             result,
-            Err(ControlError::Protocol(message)) if message.contains("at most 4 lan")
+            Err(ControlError::Protocol(message)) if message.contains("decode signed payload")
         ));
         assert_eq!(parse_count.get(), 1);
         assert_eq!(state.server_cursor.expected_next, Some(2));
@@ -5866,6 +6031,73 @@ mod tests {
 
     fn drain_test_log() -> Vec<String> {
         std::mem::take(&mut *TEST_LOG.records.lock().unwrap())
+    }
+
+    #[test]
+    fn repeated_identical_control_plane_refusals_surface_a_health_signal() {
+        let health = crate::runtime::HealthState::default();
+        let mut tracker = ConsecutiveDeterministicRefusal::default();
+        let error = ControlError::Protocol(
+            "signed payload parse: candidate list allows at most 4 public".to_string(),
+        );
+
+        assert!(!record_control_failure_health(
+            &mut tracker,
+            &health,
+            &error
+        ));
+        assert_eq!(
+            health.snapshot()["rendezvous"].as_str(),
+            Some("unreachable")
+        );
+        assert!(!record_control_failure_health(
+            &mut tracker,
+            &health,
+            &error
+        ));
+        assert_eq!(
+            health.snapshot()["rendezvous"].as_str(),
+            Some("unreachable")
+        );
+        assert!(record_control_failure_health(&mut tracker, &health, &error));
+        assert_eq!(health.snapshot()["rendezvous"].as_str(), Some("refused"));
+        assert_eq!(health.status(), (true, true));
+    }
+
+    #[test]
+    fn a_single_transport_failure_does_not_surface_as_a_deterministic_refusal() {
+        let health = crate::runtime::HealthState::default();
+        let mut tracker = ConsecutiveDeterministicRefusal::default();
+        let error = ControlError::Protocol("websocket connect: connection reset".to_string());
+
+        assert!(!record_control_failure_health(
+            &mut tracker,
+            &health,
+            &error
+        ));
+        assert_eq!(
+            health.snapshot()["rendezvous"].as_str(),
+            Some("unreachable")
+        );
+        assert_eq!(health.status(), (false, false));
+    }
+
+    #[test]
+    fn dropped_registry_row_is_named_in_warning() {
+        install_test_logger();
+        let _ = drain_test_log();
+        let local = DeviceKeypair::generate().unwrap().public();
+        let mut row = registry_row(local, Vec::new());
+        row.name = "oversized-device".to_string();
+
+        log_dropped_registry_rows(std::slice::from_ref(&row), local);
+        let logs = drain_test_log();
+        assert!(logs.iter().any(|line| {
+            line.contains("oversized-device") && line.contains(&row.x25519_pubkey_hex)
+        }));
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("dropped our own registry row")));
     }
 
     fn make_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
