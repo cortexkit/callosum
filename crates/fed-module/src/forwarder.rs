@@ -2134,6 +2134,11 @@ enum DispatchFrame {
 }
 
 const AUDIT_DETAIL_MAX_BYTES: usize = 128;
+// When a message is present, reserve half the detail budget for the code. The
+// message receives the remaining bytes after the ": " separator, so it can
+// never crowd the code out of the audit detail.
+const AUDIT_DETAIL_CODE_MAX_BYTES: usize = AUDIT_DETAIL_MAX_BYTES / 2;
+const AUDIT_DETAIL_SEPARATOR: &str = ": ";
 
 /// The two ErrorBody fields the relay needs without materializing module data it
 /// will otherwise pass through untouched.
@@ -2310,13 +2315,36 @@ fn parse_module_error_metadata(body: &[u8]) -> Option<ModuleErrorMetadata> {
     parsed.ok()
 }
 
-fn bounded_module_error_code(metadata: &ModuleErrorMetadata) -> Option<String> {
-    let code = metadata.code.as_deref()?;
-    let mut end = code.len().min(AUDIT_DETAIL_MAX_BYTES);
-    while end > 0 && !code.is_char_boundary(end) {
+fn bounded_utf8_prefix(value: &str, max_bytes: usize) -> String {
+    let mut end = value.len().min(max_bytes);
+    while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
     }
-    Some(code[..end].to_string())
+    value[..end].to_string()
+}
+
+fn bounded_module_error_detail(metadata: &ModuleErrorMetadata) -> Option<String> {
+    let code = metadata.code.as_deref()?;
+    let Some(message) = metadata
+        .message
+        .as_deref()
+        .filter(|message| !message.is_empty())
+    else {
+        // When no message is supplied, keep `detail` as the code alone and
+        // allow the code to use the full detail budget.
+        return Some(bounded_utf8_prefix(code, AUDIT_DETAIL_MAX_BYTES));
+    };
+
+    let code = bounded_utf8_prefix(code, AUDIT_DETAIL_CODE_MAX_BYTES);
+    let message_budget = AUDIT_DETAIL_MAX_BYTES
+        .saturating_sub(code.len())
+        .saturating_sub(AUDIT_DETAIL_SEPARATOR.len());
+    let message = bounded_utf8_prefix(message, message_budget);
+    if message.is_empty() {
+        Some(code)
+    } else {
+        Some(format!("{code}{AUDIT_DETAIL_SEPARATOR}{message}"))
+    }
 }
 
 fn reserved_module_error_body(metadata: &ModuleErrorMetadata) -> Vec<u8> {
@@ -2416,7 +2444,7 @@ fn dispatch_outcome_to_frame(
         ),
         DispatchOutcome::ModuleError(bytes) => {
             let metadata = parse_module_error_metadata(&bytes);
-            let detail = metadata.as_ref().and_then(bounded_module_error_code);
+            let detail = metadata.as_ref().and_then(bounded_module_error_detail);
             let body = match metadata.as_ref() {
                 Some(metadata)
                     if metadata
@@ -4079,7 +4107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ledgered_module_error_records_code_and_relays_verbatim() {
+    async fn ledgered_module_error_records_code_and_message_and_relays_verbatim() {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let module_error = br#"{"code":"ledger_tool_failed","message":"private detail"}"#;
@@ -4103,7 +4131,7 @@ mod tests {
         assert_eq!(frame.body, module_error);
         assert_eq!(
             audit_details(&dir, &effect(1)),
-            vec![None, Some("ledger_tool_failed".to_string())]
+            vec![None, Some("ledger_tool_failed: private detail".to_string())]
         );
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
@@ -4111,6 +4139,28 @@ mod tests {
                 kind: "error".to_string(),
                 body: module_error.to_vec(),
             }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn module_error_without_message_keeps_code_only_audit_detail() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let module_error = br#"{"code":"ledger_tool_failed"}"#;
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+            module_error.to_vec(),
+        )));
+        let (store, dir) = temp_store("module-error-code-only");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = rx.recv().await.expect("module error must get a terminal");
+        assert_eq!(frame.kind, "error");
+        assert_eq!(frame.body, module_error);
+        assert_eq!(
+            audit_details(&dir, &effect(1)),
+            vec![Some("ledger_tool_failed".to_string())]
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -5496,7 +5546,9 @@ mod tests {
         );
         assert_eq!(
             audit_details(&dir, &effect(1)),
-            vec![Some("fed_busy".to_string())]
+            vec![Some(
+                "fed_busy: module completed the mutation before returning this error".to_string()
+            )]
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -5564,16 +5616,18 @@ mod tests {
     async fn ordinary_module_errors_relay_byte_identical() {
         let profile = test_peer();
         let peer = &profile.peers[0];
-        for (seq, module_error, code) in [
+        for (seq, module_error, code, message) in [
             (
                 1,
                 br#"{ "message" : "already wrapped", "code" : "executor_error" }"#.as_slice(),
                 "executor_error",
+                "already wrapped",
             ),
             (
                 2,
                 br#"{"code":"invalid_request","message":"ordinary rejection","details":{"field":"name"}}"#.as_slice(),
                 "invalid_request",
+                "ordinary rejection",
             ),
         ] {
             let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
@@ -5592,7 +5646,7 @@ mod tests {
             );
             assert_eq!(
                 audit_details(&dir, &effect(seq)),
-                vec![Some(code.to_string())]
+                vec![Some(format!("{code}: {message}"))]
             );
             std::fs::remove_dir_all(&dir).ok();
         }
@@ -5740,7 +5794,7 @@ mod tests {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let code = "x".repeat(AUDIT_DETAIL_MAX_BYTES + 17);
-        let module_error = serde_json::json!({"code": code, "message": "ignored"});
+        let module_error = serde_json::json!({"code": code});
         let module_error = serde_json::to_vec(&module_error).unwrap();
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
             module_error.clone(),
@@ -5763,13 +5817,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_module_error_message_preserves_code_and_utf8_boundary() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let code = "c".repeat(AUDIT_DETAIL_CODE_MAX_BYTES + 17);
+        let message_budget =
+            AUDIT_DETAIL_MAX_BYTES - AUDIT_DETAIL_CODE_MAX_BYTES - AUDIT_DETAIL_SEPARATOR.len();
+        let message = format!(
+            "{}é{}",
+            "m".repeat(message_budget - 1),
+            "m".repeat(AUDIT_DETAIL_MAX_BYTES),
+        );
+        let module_error =
+            serde_json::to_vec(&serde_json::json!({"code": code, "message": message})).unwrap();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+            module_error.clone(),
+        )));
+        let (store, dir) = temp_store("module-error-long-message");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("long message must not suppress the terminal")
+            .expect("long message still gets a terminal");
+        assert_eq!(frame.kind, "error");
+        assert_eq!(frame.body, module_error);
+        assert_eq!(
+            audit_details(&dir, &effect(1)),
+            vec![Some(format!(
+                "{}{}{}",
+                "c".repeat(AUDIT_DETAIL_CODE_MAX_BYTES),
+                AUDIT_DETAIL_SEPARATOR,
+                "m".repeat(message_budget - 1),
+            ))]
+        );
+        assert!(
+            audit_details(&dir, &effect(1))[0]
+                .as_ref()
+                .expect("message detail")
+                .len()
+                <= AUDIT_DETAIL_MAX_BYTES
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn multibyte_module_error_code_truncates_at_utf8_boundary() {
         let profile = test_peer();
         let peer = &profile.peers[0];
         let code = format!("{}é", "x".repeat(AUDIT_DETAIL_MAX_BYTES - 1));
         assert_eq!(code.len(), AUDIT_DETAIL_MAX_BYTES + 1);
-        let module_error =
-            serde_json::to_vec(&serde_json::json!({"code": code, "message": "ignored"})).unwrap();
+        let module_error = serde_json::to_vec(&serde_json::json!({"code": code})).unwrap();
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
             module_error.clone(),
         )));

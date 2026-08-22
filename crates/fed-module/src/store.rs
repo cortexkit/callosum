@@ -1150,8 +1150,9 @@ pub fn compare_authority_version(
 /// One audit event (fed-wire §8.4). `outcome`/`duration_ms` are None for the
 /// initial `allowed` append and set by [`FedStore::settle_audit`] when the
 /// effect settles; refusals append with the refusal code as decision and an
-/// immediate outcome. `detail` stores only a bounded module error code, never
-/// the module's free-form error message.
+/// immediate outcome. `detail` stores a bounded module error code and, when
+/// supplied, a bounded message alongside it; without a message it remains code
+/// alone.
 #[derive(Debug, Clone)]
 pub struct AuditEvent {
     pub ts_unix_ms: u64,
