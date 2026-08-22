@@ -1976,6 +1976,30 @@ where
 }
 
 const TAILNET_ULA_PREFIX: [u8; 6] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
+/// Twelve 30-second refreshes give a network transition six minutes to recover,
+/// well beyond the observed 90-second default-route outage.
+const CANDIDATE_ENUMERATION_FAILURE_BOUND: usize = 12;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CandidateEnumerationError {
+    DefaultRouteUnavailable(String),
+    Other(String),
+}
+
+impl CandidateEnumerationError {
+    fn implies_unreachability(&self) -> bool {
+        matches!(self, Self::DefaultRouteUnavailable(_))
+    }
+}
+
+impl fmt::Display for CandidateEnumerationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DefaultRouteUnavailable(error) | Self::Other(error) => f.write_str(error),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InterfaceTable {
@@ -2180,10 +2204,10 @@ fn publish_changed_local_candidates<M, F>(
     transport_pubkey: PublicKey,
     mdns: &mut M,
     enumerate: F,
-) -> Result<Option<CandidateSet>, String>
+) -> Result<Option<CandidateSet>, CandidateEnumerationError>
 where
     M: MdnsPublisher,
-    F: FnOnce() -> Result<CandidateSet, String>,
+    F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
 {
     let current = enumerate()?;
     if last_published.as_ref() == Some(&current) {
@@ -2212,6 +2236,7 @@ pub async fn spawn_local_candidate_advertiser(
     tokio::spawn(async move {
         let mut mdns = LocalMdnsPublisher::new(mdns_advertise);
         let mut last_published = None;
+        let mut consecutive_failures = 0;
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
         candidate_refresh.tick().await;
         refresh_local_candidates(
@@ -2221,6 +2246,7 @@ pub async fn spawn_local_candidate_advertiser(
             transport_pubkey,
             &mut mdns,
             &updates,
+            &mut consecutive_failures,
         );
         let _ = ready.send(());
 
@@ -2233,6 +2259,7 @@ pub async fn spawn_local_candidate_advertiser(
                     transport_pubkey,
                     &mut mdns,
                     &updates,
+                    &mut consecutive_failures,
                 ),
                 () = shared.shutdown.cancelled() => break,
             }
@@ -2250,22 +2277,80 @@ fn refresh_local_candidates<M>(
     transport_pubkey: PublicKey,
     mdns: &mut M,
     updates: &watch::Sender<CandidateSet>,
+    consecutive_failures: &mut usize,
 ) where
     M: MdnsPublisher,
+{
+    refresh_local_candidates_with(
+        shared,
+        last_published,
+        mdns_advertise,
+        transport_pubkey,
+        mdns,
+        updates,
+        consecutive_failures,
+        || local_candidate_advertisement(shared),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_local_candidates_with<M, F>(
+    shared: &Shared,
+    last_published: &mut Option<CandidateSet>,
+    mdns_advertise: bool,
+    transport_pubkey: PublicKey,
+    mdns: &mut M,
+    updates: &watch::Sender<CandidateSet>,
+    consecutive_failures: &mut usize,
+    enumerate: F,
+) where
+    M: MdnsPublisher,
+    F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
 {
     match publish_changed_local_candidates(
         last_published,
         mdns_advertise,
         transport_pubkey,
         mdns,
-        || local_candidate_advertisement(shared),
+        enumerate,
     ) {
         Ok(Some(candidates)) => {
+            if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
+                shared.health.set_rendezvous(RendezvousHealth::Connected);
+            }
+            *consecutive_failures = 0;
             let _ = updates.send(candidates);
         }
-        Ok(None) => {}
+        Ok(None) => {
+            if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
+                shared.health.set_rendezvous(RendezvousHealth::Connected);
+            }
+            *consecutive_failures = 0;
+        }
         Err(error) => {
+            *consecutive_failures = consecutive_failures.saturating_add(1);
             log::warn!("could not enumerate local interfaces for candidate publication: {error}");
+            if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
+                shared.health.set_rendezvous(RendezvousHealth::Unreachable);
+                if *consecutive_failures == CANDIDATE_ENUMERATION_FAILURE_BOUND {
+                    log::error!(
+                        "local candidate enumeration reached the failure bound after {} consecutive failures; health is being escalated and route-unavailable candidates will be withdrawn",
+                        CANDIDATE_ENUMERATION_FAILURE_BOUND
+                    );
+                }
+                if error.implies_unreachability() {
+                    let empty = CandidateSet::empty();
+                    if let Ok(Some(candidates)) = publish_changed_local_candidates(
+                        last_published,
+                        mdns_advertise,
+                        transport_pubkey,
+                        mdns,
+                        || Ok(empty),
+                    ) {
+                        let _ = updates.send(candidates);
+                    }
+                }
+            }
         }
     }
 }
@@ -2288,7 +2373,9 @@ fn sorted_public_candidate_addrs(candidates: &[PublicCandidate]) -> Vec<&str> {
     addrs
 }
 
-fn local_candidate_advertisement(shared: &Shared) -> Result<CandidateSet, String> {
+fn local_candidate_advertisement(
+    shared: &Shared,
+) -> Result<CandidateSet, CandidateEnumerationError> {
     candidate_advertisement_from_listen_addr(
         shared.profile.listen_addr.as_deref(),
         enumerate_interface_table,
@@ -2298,9 +2385,9 @@ fn local_candidate_advertisement(shared: &Shared) -> Result<CandidateSet, String
 fn candidate_advertisement_from_listen_addr<F>(
     listen_addr: Option<&str>,
     enumerate: F,
-) -> Result<CandidateSet, String>
+) -> Result<CandidateSet, CandidateEnumerationError>
 where
-    F: FnOnce() -> Result<InterfaceTable, String>,
+    F: FnOnce() -> Result<InterfaceTable, CandidateEnumerationError>,
 {
     let Some(addr) = listen_addr else {
         return Ok(CandidateSet::empty());
@@ -2336,9 +2423,12 @@ where
     }
 }
 
-fn enumerate_interface_table() -> Result<InterfaceTable, String> {
-    let default_interface = default_net::get_default_interface()
-        .map_err(|error| format!("default-route interface lookup failed: {error}"))?;
+fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationError> {
+    let default_interface = default_net::get_default_interface().map_err(|error| {
+        CandidateEnumerationError::DefaultRouteUnavailable(format!(
+            "default-route interface lookup failed: {error}"
+        ))
+    })?;
     let deprecated_by_interface = deprecated_ipv6_addresses_by_interface().unwrap_or_else(|error| {
         log::warn!(
             "could not read macOS IPv6 deprecation flags; deprecated addresses will not be deprioritized: {error}"
@@ -7487,8 +7577,10 @@ mod tests {
             .flat_map(|interface| interface.addresses.iter().copied())
             .collect();
 
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
         assert_eq!(
             set.listen_port, 7841,
             "the declared port must be carried through"
@@ -7533,8 +7625,10 @@ mod tests {
                 ("awdl0", &["fe80::2"]),
             ],
         );
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
 
         assert_eq!(set.listen_port, 7841);
         assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
@@ -7549,8 +7643,10 @@ mod tests {
             "en0",
             &[("en0", &["10.0.0.8"]), ("docker0", &["172.17.0.1"])],
         );
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
 
         assert_eq!(lan_addresses(&set.lan_candidates), ["10.0.0.8:7841"]);
         assert!(!lan_addresses(&set.lan_candidates).contains(&"172.17.0.1:7841"));
@@ -7562,8 +7658,10 @@ mod tests {
         assert!(is_lan_advertisable(link_local));
         let table = fake_interface_table("en0", &[("en0", &["fe80::1"])]);
 
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
 
         assert!(set.lan_candidates.is_empty());
         assert!(set.public_candidates.is_empty());
@@ -7574,7 +7672,9 @@ mod tests {
         let enumerated = Cell::new(false);
         let set = candidate_advertisement_from_listen_addr(Some("192.168.1.44:7841"), || {
             enumerated.set(true);
-            Err("must not enumerate a concrete address".to_string())
+            Err(CandidateEnumerationError::Other(
+                "must not enumerate a concrete address".to_string(),
+            ))
         })
         .unwrap();
 
@@ -7587,7 +7687,9 @@ mod tests {
     #[test]
     fn enumeration_failure_is_reported_as_an_error() {
         let result = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
-            Err("synthetic enumeration failure".to_string())
+            Err(CandidateEnumerationError::Other(
+                "synthetic enumeration failure".to_string(),
+            ))
         });
 
         assert!(result.is_err());
@@ -7596,8 +7698,10 @@ mod tests {
     #[test]
     fn ephemeral_port_publishes_no_candidates() {
         let table = fake_interface_table("en0", &[("en0", &["192.168.1.44", "2606:4700::1"])]);
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:0"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:0"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
 
         assert_eq!(set.listen_port, 0);
         assert!(set.lan_candidates.is_empty());
@@ -7609,9 +7713,15 @@ mod tests {
         let first = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
         let second = fake_interface_table("en0", &[("en0", &["192.168.1.45"])]);
         let first_advertisement =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(first)).unwrap();
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+                Ok::<_, CandidateEnumerationError>(first)
+            })
+            .unwrap();
         let second_advertisement =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(second)).unwrap();
+            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+                Ok::<_, CandidateEnumerationError>(second)
+            })
+            .unwrap();
 
         assert_eq!(
             lan_addresses(&first_advertisement.lan_candidates),
@@ -7643,7 +7753,10 @@ mod tests {
     /// given interface table, so mDNS and cloud publication exercise the same
     /// builder rather than a hand-rolled second one.
     fn set_for_table(table: InterfaceTable) -> CandidateSet {
-        candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap()
+        candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap()
     }
 
     #[test]
@@ -7828,12 +7941,162 @@ mod tests {
             true,
             keypair.public(),
             &mut mdns,
-            || Err("synthetic enumeration failure".to_string()),
+            || {
+                Err(CandidateEnumerationError::Other(
+                    "synthetic enumeration failure".to_string(),
+                ))
+            },
         );
 
         assert!(failed.is_err());
         assert_eq!(mdns.advertisements.len(), 1);
         assert_eq!(last_published, Some(set_for_table(table)));
+    }
+
+    fn exercise_candidate_refresh(
+        error: CandidateEnumerationError,
+        failures: usize,
+    ) -> (
+        PathBuf,
+        Arc<Shared>,
+        watch::Sender<CandidateSet>,
+        watch::Receiver<CandidateSet>,
+        Option<CandidateSet>,
+        RecordingMdnsPublisher,
+    ) {
+        let (root, shared, _) = test_runtime("candidate-refresh-bound");
+        let keypair = DeviceKeypair::generate().unwrap();
+        let published = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+        let mut last_published = Some(published.clone());
+        let mut mdns = RecordingMdnsPublisher::default();
+        let (updates, receiver) = watch::channel(CandidateSet::empty());
+        let mut consecutive_failures = 0;
+        for _ in 0..failures {
+            refresh_local_candidates_with(
+                &shared,
+                &mut last_published,
+                true,
+                keypair.public(),
+                &mut mdns,
+                &updates,
+                &mut consecutive_failures,
+                || Err(error.clone()),
+            );
+        }
+        (root, shared, updates, receiver, last_published, mdns)
+    }
+
+    #[test]
+    fn candidate_enumeration_failures_below_bound_keep_last_set() {
+        let (root, shared, _updates, receiver, last_published, mdns) = exercise_candidate_refresh(
+            CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
+            CANDIDATE_ENUMERATION_FAILURE_BOUND - 1,
+        );
+        assert_eq!(last_published.as_ref().unwrap().listen_port, 7841);
+        assert_eq!(receiver.borrow().listen_port, 0);
+        assert_eq!(mdns.withdrawals, 0);
+        assert_eq!(
+            shared.health.snapshot()["rendezvous"].as_str(),
+            Some("disabled")
+        );
+        shared.shutdown.cancel();
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn candidate_enumeration_failure_bound_withdraws_and_surfaces_health() {
+        let (root, shared, _updates, receiver, last_published, mdns) = exercise_candidate_refresh(
+            CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
+            CANDIDATE_ENUMERATION_FAILURE_BOUND,
+        );
+        assert_eq!(last_published, Some(CandidateSet::empty()));
+        assert_eq!(receiver.borrow().listen_port, 0);
+        assert_eq!(mdns.withdrawals, 1);
+        assert_eq!(
+            shared.health.snapshot()["rendezvous"].as_str(),
+            Some("unreachable")
+        );
+        shared.shutdown.cancel();
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn candidate_enumeration_recovery_republishes_and_clears_health() {
+        let (root, shared, updates, mut receiver, mut last_published, mut mdns) =
+            exercise_candidate_refresh(
+                CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
+                CANDIDATE_ENUMERATION_FAILURE_BOUND,
+            );
+        let keypair = DeviceKeypair::generate().unwrap();
+        receiver.borrow_and_update();
+        let mut consecutive_failures = CANDIDATE_ENUMERATION_FAILURE_BOUND;
+        let recovered = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
+        refresh_local_candidates_with(
+            &shared,
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            &updates,
+            &mut consecutive_failures,
+            || Ok(recovered.clone()),
+        );
+        assert_eq!(last_published, Some(recovered));
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(mdns.advertisements.len(), 1);
+        assert_eq!(
+            mdns.advertisements[0].addresses,
+            ["192.168.1.45".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(receiver.borrow().listen_port, 7841);
+        assert_eq!(
+            shared.health.snapshot()["rendezvous"].as_str(),
+            Some("connected")
+        );
+        shared.shutdown.cancel();
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn candidate_enumeration_give_up_log_is_distinct_from_failure_warning() {
+        install_test_logger();
+        let _ = drain_test_log();
+        let (root, shared, _updates, _receiver, _last_published, _mdns) =
+            exercise_candidate_refresh(
+                CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
+                CANDIDATE_ENUMERATION_FAILURE_BOUND,
+            );
+        let logs = drain_test_log();
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("could not enumerate local interfaces")));
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("reached the failure bound")));
+        shared.shutdown.cancel();
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn non_route_candidate_enumeration_failures_escalate_without_withdrawing() {
+        let (root, shared, _updates, receiver, last_published, mdns) = exercise_candidate_refresh(
+            CandidateEnumerationError::Other("permission denied".to_string()),
+            CANDIDATE_ENUMERATION_FAILURE_BOUND,
+        );
+        assert!(last_published.is_some_and(|set| set.listen_port == 7841));
+        assert_eq!(receiver.borrow().listen_port, 0);
+        assert_eq!(mdns.withdrawals, 0);
+        assert_eq!(
+            shared.health.snapshot()["rendezvous"].as_str(),
+            Some("unreachable")
+        );
+        shared.shutdown.cancel();
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -7847,8 +8110,10 @@ mod tests {
                 ("other-v6", &["fd00::1"]),
             ],
         );
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
 
         assert!(is_lan_advertisable("fd7a:115c:a1e0::1234".parse().unwrap()));
         assert!(!is_global_unicast("fd7a:115c:a1e0::1234".parse().unwrap()));
@@ -7888,8 +8153,10 @@ mod tests {
             "en0",
             &[("en0", &["192.168.1.44"]), ("wan0", &["100.80.1.3"])],
         );
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
 
         assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
         assert!(!lan_addresses(&set.lan_candidates).contains(&"100.80.1.3:7841"));
@@ -7905,8 +8172,10 @@ mod tests {
                 ("utun7", &["fd7a:115c:a1e0::1234", "192.168.1.44"]),
             ],
         );
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
 
         assert_eq!(
             lan_addresses(&set.lan_candidates),
@@ -7935,8 +8204,10 @@ mod tests {
             .collect::<Vec<_>>();
         let address_refs = addresses.iter().map(String::as_str).collect::<Vec<_>>();
         let table = fake_interface_table("en0", &[("en0", &address_refs)]);
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
         assert_eq!(set.lan_candidates.len(), MAX_LAN_CANDIDATES + 1);
 
         let mut sink = RecordingSink::default();
@@ -7990,8 +8261,10 @@ mod tests {
             .iter()
             .map(|address| address.parse().unwrap())
             .collect();
-        let set =
-            candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || Ok(table)).unwrap();
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
         assert_eq!(set.public_candidates.len(), 20);
 
         let mut sink = RecordingSink::default();

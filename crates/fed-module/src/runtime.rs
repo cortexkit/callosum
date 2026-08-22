@@ -28,6 +28,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -1538,6 +1539,110 @@ enum PeerOrigin {
     RendezvousDiscovered,
 }
 
+const INBOUND_SUBNET_HISTORY_CAPACITY: usize = 64;
+
+/// The prefix is deliberately coarser than a socket address: IPv4 uses /24
+/// and IPv6 uses /64 so privacy-address rotation does not erase reachability
+/// evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InboundSubnet {
+    Ipv4([u8; 3]),
+    Ipv6([u16; 4]),
+}
+
+impl InboundSubnet {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(ip) => {
+                let octets = ip.octets();
+                Self::Ipv4([octets[0], octets[1], octets[2]])
+            }
+            IpAddr::V6(ip) => {
+                let segments = ip.segments();
+                Self::Ipv6([segments[0], segments[1], segments[2], segments[3]])
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InboundSubnetObservation {
+    subnet: InboundSubnet,
+    recorded_at_ms: u64,
+}
+
+/// Recently reached local prefixes are kept in insertion order so the table
+/// remains bounded and the oldest observation can be discarded first.
+#[derive(Debug)]
+struct InboundSubnetHistory {
+    entries: VecDeque<InboundSubnetObservation>,
+    capacity: usize,
+}
+
+impl Default for InboundSubnetHistory {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity: INBOUND_SUBNET_HISTORY_CAPACITY,
+        }
+    }
+}
+
+impl InboundSubnetHistory {
+    fn record(&mut self, local_addr: SocketAddr, recorded_at_ms: u64) -> Result<(), &'static str> {
+        if self.capacity == 0 {
+            return Err("inbound subnet history capacity is zero");
+        }
+        let subnet = InboundSubnet::from_ip(local_addr.ip());
+        if let Some(index) = self.entries.iter().position(|entry| entry.subnet == subnet) {
+            self.entries.remove(index);
+        }
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(InboundSubnetObservation {
+            subnet,
+            recorded_at_ms,
+        });
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn entries(&self) -> Vec<InboundSubnetObservation> {
+        self.entries.iter().copied().collect()
+    }
+}
+
+#[derive(Debug)]
+struct InboundSubnetTable {
+    history: StdMutex<InboundSubnetHistory>,
+}
+
+impl Default for InboundSubnetTable {
+    fn default() -> Self {
+        Self {
+            history: StdMutex::new(InboundSubnetHistory::default()),
+        }
+    }
+}
+
+impl InboundSubnetTable {
+    fn record(&self, local_addr: SocketAddr, recorded_at_ms: u64) -> Result<(), &'static str> {
+        self.history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(local_addr, recorded_at_ms)
+    }
+
+    #[cfg(test)]
+    fn entries(&self) -> Vec<InboundSubnetObservation> {
+        self.history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries()
+    }
+}
+
 struct RendezvousPeerEntry {
     admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
@@ -1589,6 +1694,7 @@ struct AcceptRouterInner {
     store: Arc<FedStore>,
     roster: Arc<RosterAuthority>,
     local_membership: Option<Arc<LocalMembershipAuthority>>,
+    inbound_subnets: InboundSubnetTable,
 }
 
 impl AcceptRouter {
@@ -1616,6 +1722,7 @@ impl AcceptRouter {
                 store,
                 roster,
                 local_membership,
+                inbound_subnets: InboundSubnetTable::default(),
             }),
         }
     }
@@ -1966,6 +2073,16 @@ impl AcceptRouter {
     }
 
     pub fn route(&self, stream: TcpStream, session: NoiseSession) {
+        let local_addr = stream.local_addr().map_err(|error| error.to_string());
+        self.route_with_local_addr(stream, session, local_addr);
+    }
+
+    fn route_with_local_addr(
+        &self,
+        stream: TcpStream,
+        session: NoiseSession,
+        local_addr: Result<SocketAddr, String>,
+    ) {
         let peer_static = session.peer_static();
         let _local_barrier = self
             .inner
@@ -2037,6 +2154,32 @@ impl AcceptRouter {
             .get(&peer_static)
             .cloned();
         if let Some(tx) = sender {
+            match local_addr {
+                Ok(local_addr) => {
+                    let recorded_at_ms = unix_now_ms();
+                    match self
+                        .inner
+                        .inbound_subnets
+                        .record(local_addr, recorded_at_ms)
+                    {
+                        Ok(()) => log::debug!(
+                            "inbound peer {} reached local subnet {:?} at {recorded_at_ms}ms",
+                            peer_static.fingerprint(),
+                            InboundSubnet::from_ip(local_addr.ip())
+                        ),
+                        Err(error) => log::debug!(
+                            "could not record inbound local subnet for peer {}: {error}",
+                            peer_static.fingerprint()
+                        ),
+                    }
+                }
+                Err(error) => {
+                    log::debug!(
+                        "could not read inbound local address for peer {}: {error}",
+                        peer_static.fingerprint()
+                    );
+                }
+            }
             // try_send: a peer runtime mid-session refuses extra accepts by
             // dropping them (bounded at 2 queued, §3.5 tolerance).
             let _ = tx.try_send((Box::new(stream), session));
@@ -19443,6 +19586,94 @@ mod tests {
         assert!(!router.transiently_tombstoned(peer));
         drop(store);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    async fn route_one_for_inbound_subnet_test(
+        local_addr_override: Option<Result<SocketAddr, String>>,
+    ) -> (bool, Vec<InboundSubnetObservation>) {
+        let root = temp_dir("inbound-subnet-route");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let peer_public = peer_key.public();
+        store
+            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        let local_membership = LocalMembershipAuthority::new();
+        local_membership.publish_entry(RosterEntry::local(LocalTrust::Verified, 0));
+        let router = AcceptRouter::new_with_roster(
+            Arc::clone(&store),
+            RosterAuthority::new(),
+            Some(local_membership),
+        );
+        let (accepted_tx, mut accepted_rx) = mpsc::channel(1);
+        router.register(peer_public, accepted_tx);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener_key = DeviceKeypair::generate().unwrap();
+        let listener_public = listener_key.public();
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let session = respond(&mut stream, &listener_key, &[peer_public])
+                .await
+                .unwrap();
+            if let Some(local_addr) = local_addr_override {
+                router.route_with_local_addr(stream, session, local_addr);
+            } else {
+                router.route(stream, session);
+            }
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let _session = initiate(&mut stream, &peer_key, listener_public)
+                .await
+                .unwrap();
+        };
+        tokio::join!(accept, dial);
+        let accepted = matches!(
+            timeout(Duration::from_millis(200), accepted_rx.recv()).await,
+            Ok(Some(_))
+        );
+        let entries = router.inner.inbound_subnets.entries();
+        drop(router);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+        (accepted, entries)
+    }
+
+    #[tokio::test]
+    async fn accepted_connection_records_local_subnet_not_peer_address() {
+        let (accepted, entries) = route_one_for_inbound_subnet_test(None).await;
+        assert!(
+            accepted,
+            "recording must not prevent an accepted connection"
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].subnet, InboundSubnet::Ipv4([127, 0, 0]));
+        assert!(entries[0].recorded_at_ms > 0);
+    }
+
+    #[test]
+    fn inbound_subnet_history_drops_oldest_entries_at_capacity() {
+        let mut history = InboundSubnetHistory {
+            entries: VecDeque::new(),
+            capacity: 2,
+        };
+        history.record("10.0.0.7:7841".parse().unwrap(), 1).unwrap();
+        history.record("10.0.1.7:7841".parse().unwrap(), 2).unwrap();
+        history.record("10.0.2.7:7841".parse().unwrap(), 3).unwrap();
+        assert_eq!(history.entries()[0].subnet, InboundSubnet::Ipv4([10, 0, 1]));
+        assert_eq!(history.entries()[1].subnet, InboundSubnet::Ipv4([10, 0, 2]));
+        assert_eq!(history.entries()[0].recorded_at_ms, 2);
+    }
+
+    #[tokio::test]
+    async fn inbound_subnet_recording_failure_does_not_refuse_connection() {
+        let (accepted, entries) = route_one_for_inbound_subnet_test(Some(Err(
+            "synthetic local address lookup failure".to_string(),
+        )))
+        .await;
+        assert!(accepted, "a diagnostic failure must never refuse a peer");
+        assert!(entries.is_empty());
     }
 
     /// Fence each refusal in the PRE-SESSION accept gate individually.
