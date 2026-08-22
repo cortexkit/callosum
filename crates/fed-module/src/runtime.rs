@@ -1358,28 +1358,38 @@ impl HealthState {
         })
     }
 
-    /// Overall status derived from per-peer tunnel state, classified three ways:
-    /// AVAILABLE (`established` | `dormant`), NEUTRAL (`awaiting_dial`), and DOWN
-    /// (everything else: `dialing`, `closed:<reason>`).
+    /// Overall status is derived from per-peer tunnel, rendezvous, and
+    /// candidate-publication health. Peer tunnels are classified three ways:
+    /// AVAILABLE (`established` | `dormant`), NEUTRAL (`awaiting_dial`), and
+    /// DOWN (everything else: `dialing`, `closed:<reason>`).
     ///
     /// - Failing (first bool): every configured peer is non-available AND at
-    ///   least one is genuinely DOWN. Peers parked in `awaiting_dial` are
-    ///   NEUTRAL, not down: an accept-only peer (e.g. a phone that dials in)
-    ///   sits in `awaiting_dial` forever by design while it waits for the remote
-    ///   to dial. Reporting Failing for that idle listener would be a lie —
-    ///   nothing has failed — and a Failing self-report is one policy step from
-    ///   a supervisor reap that would drop the listener mid-connect. Genuine
-    ///   dial failures surface as `dialing` transitions and `closed:<reason>`,
-    ///   which DO count as down, so neutrality here does not mask an unreachable
-    ///   dial-capable peer.
-    /// - Degraded (second bool): any DOWN peer, or any `dormant` peer (dormant
-    ///   is deliberately first-class degraded). `awaiting_dial` peers do not
-    ///   count toward degraded: an idle listener with no failed or dormant
-    ///   tunnels reports Ok, with the per-peer tunnel detail still visible in
-    ///   the metrics snapshot emitted by `snapshot()`.
+    ///   least one is genuinely DOWN. With no configured peers, a refused
+    ///   rendezvous also makes the status Failing. Peers parked in
+    ///   `awaiting_dial` are NEUTRAL, not down: an accept-only peer (e.g. a
+    ///   phone that dials in) sits there forever by design while it waits for
+    ///   the remote to dial. Reporting Failing for that idle listener would
+    ///   misclassify an intentional wait as a failure. Genuine dial failures
+    ///   surface as `dialing` transitions and `closed:<reason>`, which DO count
+    ///   as down, so neutrality here does not mask an unreachable dial-capable
+    ///   peer.
+    /// - Degraded (second bool): any DOWN peer, any `dormant` peer (dormant
+    ///   is deliberately first-class degraded), a refused rendezvous, or
+    ///   candidate publication that cannot enumerate local interfaces.
+    ///   `awaiting_dial` peers do not count toward degraded: an idle listener
+    ///   with no failed or dormant tunnels reports Ok, with the per-peer tunnel
+    ///   detail still visible in the metrics snapshot emitted by `snapshot()`.
     pub fn status(&self) -> (bool, bool) {
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
+        let candidate_publication = *self
+            .candidate_publication
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let candidate_publication_down = matches!(
+            candidate_publication,
+            CandidatePublicationHealth::CannotEnumerate
+        );
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
         let available = peers
@@ -1394,7 +1404,7 @@ impl HealthState {
             .count();
         let dormant = peers.values().any(|p| p.tunnel == "dormant");
         let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
-        let degraded = down > 0 || dormant || rendezvous_down;
+        let degraded = down > 0 || dormant || rendezvous_down || candidate_publication_down;
         (all_down, degraded)
     }
 }
@@ -20833,14 +20843,61 @@ mod tests {
     }
 
     #[test]
+    fn cannot_enumerate_candidate_publication_is_degraded_not_ok() {
+        let health = HealthState::default();
+        health.set_rendezvous(RendezvousHealth::Connected);
+        health.set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
+
+        // Candidate publication is a separate health axis from peer tunnels and
+        // rendezvous, so this condition is degraded rather than fully failing.
+        // Even without dialable candidates, the failing flag stays clear while
+        // the degraded flag is set.
+        assert_eq!(health.status(), (false, true));
+    }
+
+    #[test]
+    fn candidate_publication_recovery_restores_prior_status() {
+        let health = HealthState::default();
+        health.set_rendezvous(RendezvousHealth::Connected);
+        health.set_established("peer-a", CarrierKind::Tcp);
+        let prior_status = health.status();
+
+        health.set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
+        assert_ne!(health.status(), prior_status);
+        health.set_candidate_publication(CandidatePublicationHealth::Healthy);
+        assert_eq!(health.status(), prior_status);
+    }
+
+    #[test]
+    fn healthy_candidate_publication_and_rendezvous_are_ok() {
+        let health = HealthState::default();
+        health.set_rendezvous(RendezvousHealth::Connected);
+        health.set_candidate_publication(CandidatePublicationHealth::Healthy);
+
+        // Candidate publication is healthy in this control-plane case, so it
+        // must not by itself mark health as degraded.
+        assert_eq!(health.status(), (false, false));
+    }
+
+    #[test]
+    fn health_snapshot_distinguishes_rendezvous_and_candidate_publication() {
+        let health = HealthState::default();
+        health.set_rendezvous(RendezvousHealth::Connected);
+        health.set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
+
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot["rendezvous"], "connected");
+        assert_eq!(snapshot["candidate_publication"], "cannot_enumerate");
+    }
+
+    #[test]
     fn idle_listener_awaiting_dial_is_ok_not_failing() {
         // An accept-only peer (e.g. a phone that dials in) parks in
         // `awaiting_dial` forever by design while it waits for the remote to
         // dial. That idle steady state is NEUTRAL, not a failure: no dial
         // attempt has failed (genuine failures surface as `dialing` transitions
-        // and `closed:<reason>`). The module must report Ok, not Failing — a
-        // Failing self-report is one policy step from a supervisor reap that
-        // would drop the listener mid-connect.
+        // and `closed:<reason>`). The module must report Ok, not Failing: an
+        // intentional wait must not be misclassified as a failed tunnel.
         //
         // MUTATION CHECK: classifying `awaiting_dial` as DOWN (instead of
         // NEUTRAL) makes down_count == 1 here, which flips all_down to true and
