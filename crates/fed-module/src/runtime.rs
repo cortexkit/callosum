@@ -987,6 +987,7 @@ pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandl
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
+    candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,
@@ -999,6 +1000,7 @@ impl Default for HealthState {
         Self {
             peers: std::sync::Mutex::new(HashMap::new()),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
+            candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
@@ -1017,6 +1019,13 @@ pub enum RendezvousHealth {
     Refused,
     #[serde(rename = "account_key_mismatch")]
     AccountKeyMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidatePublicationHealth {
+    Healthy,
+    CannotEnumerate,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -1313,6 +1322,13 @@ impl HealthState {
         *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner()) = status;
     }
 
+    pub fn set_candidate_publication(&self, status: CandidatePublicationHealth) {
+        *self
+            .candidate_publication
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = status;
+    }
+
     fn set_last_successful_poll_ms(&self, timestamp_ms: u64) {
         self.last_successful_poll_ms
             .store(timestamp_ms, Ordering::Relaxed);
@@ -1327,11 +1343,16 @@ impl HealthState {
     pub fn snapshot(&self) -> serde_json::Value {
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
+        let candidate_publication = *self
+            .candidate_publication
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
         let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
         serde_json::json!({
             "peers": peers.clone(),
             "rendezvous": rendezvous,
+            "candidate_publication": candidate_publication,
             "last_successful_poll_ms": last_successful_poll_ms,
             "unverified_offers_dropped": unverified_offers_dropped,
         })

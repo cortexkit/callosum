@@ -50,7 +50,7 @@ use tokio_tungstenite::{
 
 use crate::{
     rdv_relay::{RelayControlError, RelayControlReceiver, RelayGrantTicket, RelayOpenRequest},
-    runtime::{RendezvousHealth, RendezvousRuntime, Shared},
+    runtime::{CandidatePublicationHealth, RendezvousHealth, RendezvousRuntime, Shared},
 };
 
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2316,14 +2316,18 @@ fn refresh_local_candidates_with<M, F>(
     ) {
         Ok(Some(candidates)) => {
             if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
-                shared.health.set_rendezvous(RendezvousHealth::Connected);
+                shared
+                    .health
+                    .set_candidate_publication(CandidatePublicationHealth::Healthy);
             }
             *consecutive_failures = 0;
             let _ = updates.send(candidates);
         }
         Ok(None) => {
             if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
-                shared.health.set_rendezvous(RendezvousHealth::Connected);
+                shared
+                    .health
+                    .set_candidate_publication(CandidatePublicationHealth::Healthy);
             }
             *consecutive_failures = 0;
         }
@@ -2331,7 +2335,9 @@ fn refresh_local_candidates_with<M, F>(
             *consecutive_failures = consecutive_failures.saturating_add(1);
             log::warn!("could not enumerate local interfaces for candidate publication: {error}");
             if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
-                shared.health.set_rendezvous(RendezvousHealth::Unreachable);
+                shared
+                    .health
+                    .set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
                 if *consecutive_failures == CANDIDATE_ENUMERATION_FAILURE_BOUND {
                     log::error!(
                         "local candidate enumeration reached the failure bound after {} consecutive failures; health is being escalated and route-unavailable candidates will be withdrawn",
@@ -7964,7 +7970,22 @@ mod tests {
         Option<CandidateSet>,
         RecordingMdnsPublisher,
     ) {
-        let (root, shared, _) = test_runtime("candidate-refresh-bound");
+        exercise_candidate_refresh_with_tag("candidate-refresh-bound", error, failures)
+    }
+
+    fn exercise_candidate_refresh_with_tag(
+        tag: &str,
+        error: CandidateEnumerationError,
+        failures: usize,
+    ) -> (
+        PathBuf,
+        Arc<Shared>,
+        watch::Sender<CandidateSet>,
+        watch::Receiver<CandidateSet>,
+        Option<CandidateSet>,
+        RecordingMdnsPublisher,
+    ) {
+        let (root, shared, _) = test_runtime(tag);
         let keypair = DeviceKeypair::generate().unwrap();
         let published = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
         let mut last_published = Some(published.clone());
@@ -7995,17 +8016,17 @@ mod tests {
         assert_eq!(last_published.as_ref().unwrap().listen_port, 7841);
         assert_eq!(receiver.borrow().listen_port, 0);
         assert_eq!(mdns.withdrawals, 0);
-        assert_eq!(
-            shared.health.snapshot()["rendezvous"].as_str(),
-            Some("disabled")
-        );
+        let health = shared.health.snapshot();
+        assert_eq!(health["rendezvous"].as_str(), Some("disabled"));
+        assert_eq!(health["candidate_publication"].as_str(), Some("healthy"));
         shared.shutdown.cancel();
         drop(shared);
         std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
-    fn candidate_enumeration_failure_bound_withdraws_and_surfaces_health() {
+    fn candidate_enumeration_failure_bound_sets_enumeration_health_without_touching_control_plane()
+    {
         let (root, shared, _updates, receiver, last_published, mdns) = exercise_candidate_refresh(
             CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
             CANDIDATE_ENUMERATION_FAILURE_BOUND,
@@ -8013,9 +8034,11 @@ mod tests {
         assert_eq!(last_published, Some(CandidateSet::empty()));
         assert_eq!(receiver.borrow().listen_port, 0);
         assert_eq!(mdns.withdrawals, 1);
+        let health = shared.health.snapshot();
+        assert_eq!(health["rendezvous"].as_str(), Some("disabled"));
         assert_eq!(
-            shared.health.snapshot()["rendezvous"].as_str(),
-            Some("unreachable")
+            health["candidate_publication"].as_str(),
+            Some("cannot_enumerate")
         );
         shared.shutdown.cancel();
         drop(shared);
@@ -8023,7 +8046,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_enumeration_recovery_republishes_and_clears_health() {
+    fn candidate_enumeration_recovery_republishes_and_clears_enumeration_health() {
         let (root, shared, updates, mut receiver, mut last_published, mut mdns) =
             exercise_candidate_refresh(
                 CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
@@ -8051,13 +8074,79 @@ mod tests {
             ["192.168.1.45".parse::<IpAddr>().unwrap()]
         );
         assert_eq!(receiver.borrow().listen_port, 7841);
-        assert_eq!(
-            shared.health.snapshot()["rendezvous"].as_str(),
-            Some("connected")
-        );
+        let health = shared.health.snapshot();
+        assert_eq!(health["rendezvous"].as_str(), Some("disabled"));
+        assert_eq!(health["candidate_publication"].as_str(), Some("healthy"));
         shared.shutdown.cancel();
         drop(shared);
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn account_key_mismatch_survives_candidate_enumeration_failure_and_recovery() {
+        let error = CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string());
+        let (root, shared, updates, mut receiver, mut last_published, mut mdns) =
+            exercise_candidate_refresh_with_tag(
+                "candidate-refresh-account-mismatch",
+                error.clone(),
+                0,
+            );
+        shared
+            .health
+            .set_rendezvous(RendezvousHealth::AccountKeyMismatch);
+        let keypair = DeviceKeypair::generate().unwrap();
+        let mut consecutive_failures = 0;
+        for _ in 0..CANDIDATE_ENUMERATION_FAILURE_BOUND {
+            refresh_local_candidates_with(
+                &shared,
+                &mut last_published,
+                true,
+                keypair.public(),
+                &mut mdns,
+                &updates,
+                &mut consecutive_failures,
+                || Err(error.clone()),
+            );
+        }
+        let health = shared.health.snapshot();
+        assert_eq!(health["rendezvous"].as_str(), Some("account_key_mismatch"));
+        assert_eq!(
+            health["candidate_publication"].as_str(),
+            Some("cannot_enumerate")
+        );
+
+        receiver.borrow_and_update();
+        let recovered = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
+        refresh_local_candidates_with(
+            &shared,
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            &updates,
+            &mut consecutive_failures,
+            || Ok(recovered),
+        );
+        let health = shared.health.snapshot();
+        assert_eq!(health["rendezvous"].as_str(), Some("account_key_mismatch"));
+        assert_eq!(health["candidate_publication"].as_str(), Some("healthy"));
+        shared.shutdown.cancel();
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn health_snapshot_distinguishes_control_plane_and_candidate_publication() {
+        let health = HealthState::default();
+        health.set_rendezvous(RendezvousHealth::AccountKeyMismatch);
+        health.set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
+
+        let metrics = health.snapshot();
+        assert_eq!(metrics["rendezvous"].as_str(), Some("account_key_mismatch"));
+        assert_eq!(
+            metrics["candidate_publication"].as_str(),
+            Some("cannot_enumerate")
+        );
     }
 
     #[test]
@@ -8090,9 +8179,11 @@ mod tests {
         assert!(last_published.is_some_and(|set| set.listen_port == 7841));
         assert_eq!(receiver.borrow().listen_port, 0);
         assert_eq!(mdns.withdrawals, 0);
+        let health = shared.health.snapshot();
+        assert_eq!(health["rendezvous"].as_str(), Some("disabled"));
         assert_eq!(
-            shared.health.snapshot()["rendezvous"].as_str(),
-            Some("unreachable")
+            health["candidate_publication"].as_str(),
+            Some("cannot_enumerate")
         );
         shared.shutdown.cancel();
         drop(shared);
