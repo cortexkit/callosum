@@ -217,14 +217,17 @@ async fn run_module() -> Result<(), String> {
         module_version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_ver: subc_protocol::PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
+        capabilities: None,
         provides: vec![ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {
                     name: "fed.effect_status".to_string(),
+                    description: Some("Returns whether a specific mutating call was executed, so a caller can decide whether retrying is safe.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
                     name: PUSH_DEVICE_READ_OPERATION.to_string(),
+                    description: Some("Queries push-device state for a target public key through rendezvous access, exposing that device's state without changing federation state.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
             ],
