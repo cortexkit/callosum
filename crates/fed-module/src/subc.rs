@@ -610,6 +610,21 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
         CallError::StaleRouteHandle(handle) => {
             DispatchOutcome::Unavailable(format!("route handle went stale: {handle:?}"))
         }
+        // Capability lookup found no registered provider before it selected a
+        // route, so no target module could have received the call.
+        CallError::CapabilityUnprovided { capability } => {
+            DispatchOutcome::Unavailable(format!("capability was not provided: {capability}"))
+        }
+        // Capability lookup found multiple providers before it selected a
+        // route, so the SDK did not dispatch to any target module.
+        CallError::CapabilityAmbiguous { capability, .. } => DispatchOutcome::Unavailable(format!(
+            "capability matched multiple providers: {capability}"
+        )),
+        // The SDK rejects an invalid capability name while validating the
+        // request, before resolving or dispatching it to a target module.
+        CallError::InvalidCapabilityIdentifier { capability } => {
+            DispatchOutcome::Unavailable(format!("invalid capability identifier: {capability}"))
+        }
     }
 }
 
@@ -769,6 +784,37 @@ mod tests {
         // real difference and worth keeping correct; it is not an exactly-once
         // hazard, which is why it does not justify a cross-repo change to reach
         // it.
+    }
+
+    #[test]
+    fn capability_unprovided_is_proven_not_sent() {
+        assert!(matches!(
+            classify_call_error(CallError::CapabilityUnprovided {
+                capability: "required-capability".to_string(),
+            }),
+            DispatchOutcome::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn capability_ambiguous_is_proven_not_sent() {
+        assert!(matches!(
+            classify_call_error(CallError::CapabilityAmbiguous {
+                capability: "required-capability".to_string(),
+                claimants: vec!["first-provider".to_string(), "second-provider".to_string()],
+            }),
+            DispatchOutcome::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn invalid_capability_identifier_is_proven_not_sent() {
+        assert!(matches!(
+            classify_call_error(CallError::InvalidCapabilityIdentifier {
+                capability: "invalid capability".to_string(),
+            }),
+            DispatchOutcome::Unavailable(_)
+        ));
     }
 
     use subc_protocol::manifest::{
@@ -973,10 +1019,12 @@ mod tests {
             operations: vec![
                 ManagementOperation {
                     name: "usage.get".to_string(),
+                    description: Some("Read usage.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
                     name: "usage.reset".to_string(),
+                    description: Some("Reset usage.".to_string()),
                     kind: ManagementOperationKind::Mutate,
                 },
             ],
@@ -997,6 +1045,7 @@ mod tests {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "quota".to_string(),
             module_version: None,
+            capabilities: None,
             roles: vec![management_role(Concurrency::ModuleManaged)],
             control_ops: vec![],
         })
@@ -1021,6 +1070,7 @@ mod tests {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "quota".to_string(),
             module_version: None,
+            capabilities: None,
             roles: vec![tool_role(), management_role(Concurrency::StatelessParallel)],
             control_ops: vec![],
         })
@@ -1037,6 +1087,7 @@ mod tests {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "quota".to_string(),
             module_version: Some("1.0.0".to_string()),
+            capabilities: None,
             roles: vec![tool_role()],
             control_ops: vec![],
         })
@@ -1050,6 +1101,7 @@ mod tests {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "quota".to_string(),
             module_version: None,
+            capabilities: None,
             roles: vec![tool_role()],
             control_ops: vec![],
         })
@@ -1063,6 +1115,7 @@ mod tests {
         let module = local_module_from_catalog_entry(CatalogEntry {
             module_id: "pipeline".to_string(),
             module_version: None,
+            capabilities: None,
             roles: vec![ProviderRole::PipelineStage {
                 stage: PipelineStageKind::Transform,
                 applies_to: PipelineAppliesTo {

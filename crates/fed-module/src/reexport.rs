@@ -5,6 +5,7 @@
 //! local subc provider connections.
 
 use fed_core::catalog::RemoteModule;
+use fed_core::catalog::WireOpKind;
 use subc_protocol::manifest::{
     Bindings, Concurrency, IdentityBinding, ManagementOperation, ModuleManifest, ProviderRole,
     StorageBinding, StorageKind, StorageScope, Tool, TrustTier,
@@ -114,6 +115,7 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
         protocol_ver: subc_protocol::PROTOCOL_VERSION,
         // The remote's trust claims are never copied: v0 stamps untrusted.
         trust_tier: TrustTier::Untrusted,
+        capabilities: None,
         provides,
         consumes: vec![],
         bindings: Bindings {
@@ -187,6 +189,13 @@ fn management_provider_role(
             .iter()
             .map(|operation| ManagementOperation {
                 name: operation.name.clone(),
+                description: Some(
+                    match operation.kind {
+                        WireOpKind::Query => "Forwards this query to the remote module and returns its response without changing local federation state.",
+                        WireOpKind::Mutate => "Forwards this mutation to the remote module, where it may change the peer module's state.",
+                    }
+                    .to_string(),
+                ),
                 kind: to_subc_operation_kind(operation.kind),
             })
             .collect(),
@@ -296,6 +305,7 @@ mod tests {
                 ..
             } if operations.len() == 1
                 && operations[0].name == "usage.get"
+                && operations[0].description.as_deref() == Some("Forwards this query to the remote module and returns its response without changing local federation state.")
                 && operations[0].kind == ManagementOperationKind::Query
                 && *config_schema == json!({ "type": "object" })
                 && observability.is_empty()
