@@ -218,6 +218,11 @@ async fn run_module() -> Result<(), String> {
         protocol_ver: subc_protocol::PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
         capabilities: None,
+        // This daemon's own manifest, so this is the site build-time provenance
+        // injection should populate when it lands. None is the honest value
+        // until then -- unlike the re-export manifest, which describes a module
+        // on another machine and must stay None permanently.
+        provenance: None,
         provides: vec![ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {

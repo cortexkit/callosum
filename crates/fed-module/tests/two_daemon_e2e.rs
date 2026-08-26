@@ -360,6 +360,7 @@ fn mode_flip_manifest(execution_mode: ExecutionMode) -> ModuleManifest {
         protocol_ver: subc_protocol::PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
         capabilities: None,
+        provenance: None,
         provides: mode_flip_provides(execution_mode),
         consumes: vec![],
         bindings: Bindings {

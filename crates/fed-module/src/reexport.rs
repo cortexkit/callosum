@@ -116,6 +116,13 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
         // The remote's trust claims are never copied: v0 stamps untrusted.
         trust_tier: TrustTier::Untrusted,
         capabilities: None,
+        // Stays None permanently, for the same reason trust_tier is pinned above:
+        // this manifest describes a module on another machine, whose build this
+        // one cannot observe or verify. When build-time provenance injection
+        // lands, it belongs on manifests for locally built modules -- populating
+        // it here would attest to a build we have no evidence about, and a
+        // forwarded claim reads identically to a verified one.
+        provenance: None,
         provides,
         consumes: vec![],
         bindings: Bindings {
