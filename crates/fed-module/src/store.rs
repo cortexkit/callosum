@@ -54,6 +54,8 @@ const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
 const AUTHORITY_RETENTION_SKEW_MS: u64 = 120_000;
 const AUTHORITY_RETAIN_MS: u64 = ASSERTION_TTL_MS + AUTHORITY_RETENTION_SKEW_MS;
+/// Bound text copied from a relay close frame into diagnostic storage.
+const MAX_RELAY_ATTEMPT_TEXT_BYTES: usize = 256;
 /// Maximum total on-disk bytes allowed for the authority tables and their indexes.
 pub const MAX_AUTHORITY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_AUTHORITY_ROWS: i64 = 100_000;
@@ -748,6 +750,38 @@ const MIGRATIONS: &[Migration] = &[
                 ADD COLUMN superseded_through_generation TEXT NOT NULL DEFAULT '0';
         ",
     },
+    Migration {
+        version: 30,
+        statements: "
+            -- Relay-attempt diagnostics are capture-never-restore: a restored
+            -- backup would assert attempt history this daemon did not observe.
+            -- `service_issued_at_ms` is the service clock; every `local_*`
+            -- stamp is this daemon's clock and must not be subtracted from it.
+            CREATE TABLE rdv_relay_attempts (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pipe_id TEXT NOT NULL,
+                service_issued_at_ms TEXT NOT NULL,
+                local_grant_received_at_ms INTEGER NOT NULL
+                    CHECK (local_grant_received_at_ms >= 0),
+                local_dial_started_at_ms INTEGER NULL
+                    CHECK (local_dial_started_at_ms IS NULL OR local_dial_started_at_ms >= 0),
+                receipt_to_dial_monotonic_ms INTEGER NULL
+                    CHECK (receipt_to_dial_monotonic_ms IS NULL OR receipt_to_dial_monotonic_ms >= 0),
+                outcome TEXT NULL CHECK (outcome IS NULL OR outcome IN ('success', 'failure')),
+                failure_class TEXT NULL,
+                relay_close_code INTEGER NULL
+                    CHECK (relay_close_code IS NULL OR relay_close_code BETWEEN 0 AND 65535),
+                relay_refusal_site TEXT NULL,
+                relay_close_stage TEXT NULL,
+                CHECK (outcome IS NOT NULL OR failure_class IS NULL),
+                CHECK (outcome != 'success' OR failure_class IS NULL),
+                CHECK (outcome != 'failure' OR failure_class IS NOT NULL)
+            );
+            CREATE INDEX rdv_relay_attempts_terminal_by_receipt
+                ON rdv_relay_attempts (local_grant_received_at_ms, row_id)
+                WHERE outcome IS NOT NULL;
+        ",
+    },
 ];
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
@@ -1233,6 +1267,43 @@ pub struct DeviceJoinedNoticeRow {
 pub struct JoinAckOutboxRow {
     pub join_event_id: String,
     pub requested_at_ms: u64,
+}
+
+/// One locally observed relay grant redemption attempt.
+///
+/// `service_issued_at_ms` comes from the relay grant and uses the service's
+/// clock. The `local_*` fields come from this daemon. They are stored beside
+/// one another to make clock-domain skew visible rather than silently treating
+/// their difference as a latency measurement. The monotonic interval measures
+/// only local reaction after receipt; it cannot attribute grant delivery before
+/// this daemon received it or the phone's own abandonment moment. Matching this
+/// row to the peer's attempt also depends on comparable fields in that peer's
+/// target-side grant, which this table cannot supply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayAttemptRow {
+    pub row_id: i64,
+    pub pipe_id: String,
+    pub service_issued_at_ms: String,
+    pub local_grant_received_at_ms: u64,
+    pub local_dial_started_at_ms: Option<u64>,
+    pub receipt_to_dial_monotonic_ms: Option<u64>,
+    pub outcome: Option<String>,
+    pub failure_class: Option<String>,
+    pub relay_close_code: Option<u16>,
+    pub relay_refusal_site: Option<String>,
+    pub relay_close_stage: Option<String>,
+}
+
+/// The terminal result recorded for one relay redemption attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayAttemptOutcome {
+    Success,
+    Failure {
+        class: String,
+        relay_close_code: Option<u16>,
+        relay_refusal_site: Option<String>,
+        relay_close_stage: Option<String>,
+    },
 }
 
 /// The durable, authoritative watermark that a registry row has published for
@@ -3965,6 +4036,241 @@ impl FedStore {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
+        })
+    }
+
+    /// Start one relay attempt when the control socket receives its grant.
+    ///
+    /// Each call appends rather than upserts by pipe or session: a new grant is
+    /// evidence of a new redemption attempt, even when a retry happens to reuse
+    /// a pipe id. A caller treats errors as diagnostic loss and continues dialing.
+    pub fn rdv_begin_relay_attempt(
+        &self,
+        pipe_id: &str,
+        service_issued_at_ms: &str,
+        local_grant_received_at_ms: u64,
+    ) -> Result<i64, StoreError> {
+        let local_grant_received_at_ms = decimal_sql_value(
+            local_grant_received_at_ms,
+            "relay grant local receipt timestamp",
+        )?;
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RdvRelayAttemptWrite) {
+            return Err(StoreError::Backend(
+                "fault injected at relay-attempt stamp write".to_string(),
+            ));
+        }
+        with_write_transaction(self, |tx| {
+            tx.execute(
+                "INSERT INTO rdv_relay_attempts
+                    (pipe_id, service_issued_at_ms, local_grant_received_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    bounded_relay_attempt_text(pipe_id),
+                    bounded_relay_attempt_text(service_issued_at_ms),
+                    local_grant_received_at_ms,
+                ],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+    }
+
+    /// Record the locally started dial and its monotonic delay from receipt.
+    pub fn rdv_mark_relay_attempt_dial_started(
+        &self,
+        row_id: i64,
+        local_dial_started_at_ms: u64,
+        receipt_to_dial_monotonic_ms: u64,
+    ) -> Result<(), StoreError> {
+        let local_dial_started_at_ms =
+            decimal_sql_value(local_dial_started_at_ms, "relay dial local timestamp")?;
+        let receipt_to_dial_monotonic_ms = decimal_sql_value(
+            receipt_to_dial_monotonic_ms,
+            "relay receipt-to-dial monotonic interval",
+        )?;
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RdvRelayAttemptWrite) {
+            return Err(StoreError::Backend(
+                "fault injected at relay-attempt stamp write".to_string(),
+            ));
+        }
+        with_write_transaction(self, |tx| {
+            let changed = tx.execute(
+                "UPDATE rdv_relay_attempts
+                    SET local_dial_started_at_ms = ?2,
+                        receipt_to_dial_monotonic_ms = ?3
+                  WHERE row_id = ?1
+                    AND local_dial_started_at_ms IS NULL
+                    AND outcome IS NULL",
+                rusqlite::params![
+                    row_id,
+                    local_dial_started_at_ms,
+                    receipt_to_dial_monotonic_ms,
+                ],
+            )?;
+            if changed == 1 {
+                Ok(())
+            } else {
+                Err(rusqlite::Error::QueryReturnedNoRows)
+            }
+        })
+    }
+
+    /// Finish one relay attempt without replacing an earlier terminal outcome.
+    pub fn rdv_finish_relay_attempt(
+        &self,
+        row_id: i64,
+        outcome: RelayAttemptOutcome,
+    ) -> Result<(), StoreError> {
+        let (outcome, failure_class, relay_close_code, relay_refusal_site, relay_close_stage) =
+            match outcome {
+                RelayAttemptOutcome::Success => ("success", None, None, None, None),
+                RelayAttemptOutcome::Failure {
+                    class,
+                    relay_close_code,
+                    relay_refusal_site,
+                    relay_close_stage,
+                } => (
+                    "failure",
+                    Some(bounded_relay_attempt_text(&class)),
+                    relay_close_code.map(i64::from),
+                    relay_refusal_site
+                        .as_deref()
+                        .map(bounded_relay_attempt_text),
+                    relay_close_stage.as_deref().map(bounded_relay_attempt_text),
+                ),
+            };
+        #[cfg(any(test, feature = "fault-hooks"))]
+        if self.fault_hooks.fail(FaultPoint::RdvRelayAttemptWrite) {
+            return Err(StoreError::Backend(
+                "fault injected at relay-attempt stamp write".to_string(),
+            ));
+        }
+        with_write_transaction(self, |tx| {
+            let changed = tx.execute(
+                "UPDATE rdv_relay_attempts
+                    SET outcome = ?2,
+                        failure_class = ?3,
+                        relay_close_code = ?4,
+                        relay_refusal_site = ?5,
+                        relay_close_stage = ?6
+                  WHERE row_id = ?1 AND outcome IS NULL",
+                rusqlite::params![
+                    row_id,
+                    outcome,
+                    failure_class,
+                    relay_close_code,
+                    relay_refusal_site,
+                    relay_close_stage,
+                ],
+            )?;
+            if changed == 1 {
+                Ok(())
+            } else {
+                Err(rusqlite::Error::QueryReturnedNoRows)
+            }
+        })
+    }
+
+    /// Return every relay-attempt row in oldest local-receipt order.
+    pub fn rdv_relay_attempts(&self) -> Result<Vec<RelayAttemptRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT row_id, pipe_id, service_issued_at_ms,
+                        local_grant_received_at_ms, local_dial_started_at_ms,
+                        receipt_to_dial_monotonic_ms, outcome, failure_class,
+                        relay_close_code, relay_refusal_site, relay_close_stage
+                   FROM rdv_relay_attempts
+                  ORDER BY local_grant_received_at_ms ASC, row_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(RelayAttemptRow {
+                        row_id: row.get(0)?,
+                        pipe_id: row.get(1)?,
+                        service_issued_at_ms: row.get(2)?,
+                        local_grant_received_at_ms: row.get::<_, i64>(3)? as u64,
+                        local_dial_started_at_ms: row
+                            .get::<_, Option<i64>>(4)?
+                            .map(|value| value as u64),
+                        receipt_to_dial_monotonic_ms: row
+                            .get::<_, Option<i64>>(5)?
+                            .map(|value| value as u64),
+                        outcome: row.get(6)?,
+                        failure_class: row.get(7)?,
+                        relay_close_code: row.get::<_, Option<i64>>(8)?.map(|value| value as u16),
+                        relay_refusal_site: row.get(9)?,
+                        relay_close_stage: row.get(10)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Remove at most `batch_rows` terminal diagnostic rows, oldest first.
+    ///
+    /// The same age/cap policy as the operational audit table is supplied by
+    /// its worker. In-flight attempts have no outcome, so they are deliberately
+    /// absent from every candidate set even under cap pressure.
+    pub fn rdv_relay_attempt_prune_batch(
+        &self,
+        cutoff_unix_ms: i64,
+        max_rows: u64,
+        low_water: u64,
+        batch_rows: u64,
+    ) -> Result<u64, StoreError> {
+        if batch_rows == 0 {
+            return Err(StoreError::Backend(
+                "rdv_relay_attempt_prune_batch: batch_rows must be > 0".to_string(),
+            ));
+        }
+        let max_rows = decimal_sql_value(max_rows, "relay-attempt max_rows")?;
+        let low_water = decimal_sql_value(low_water, "relay-attempt low_water")?;
+        let batch_rows = decimal_sql_value(batch_rows, "relay-attempt batch_rows")?;
+        with_maybe_write_transaction(self, |tx| {
+            let count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM rdv_relay_attempts", [], |row| {
+                    row.get(0)
+                })?;
+            let cap_delete_limit = if count > max_rows && count > low_water {
+                count - low_water
+            } else {
+                0
+            };
+            let deleted = tx.execute(
+                "WITH terminal AS MATERIALIZED (
+                     SELECT row_id, local_grant_received_at_ms
+                       FROM rdv_relay_attempts
+                      WHERE outcome IS NOT NULL
+                 ),
+                 age_candidates AS MATERIALIZED (
+                     SELECT row_id FROM terminal
+                      WHERE local_grant_received_at_ms < ?1
+                 ),
+                 cap_candidates AS MATERIALIZED (
+                     SELECT row_id FROM terminal
+                      WHERE ?2 > 0
+                      ORDER BY local_grant_received_at_ms ASC, row_id ASC
+                      LIMIT ?2
+                 ),
+                 eligible AS MATERIALIZED (
+                     SELECT row_id FROM age_candidates
+                     UNION
+                     SELECT row_id FROM cap_candidates
+                 ),
+                 batch AS (
+                     SELECT terminal.row_id
+                       FROM terminal
+                       JOIN eligible ON eligible.row_id = terminal.row_id
+                      ORDER BY terminal.local_grant_received_at_ms ASC, terminal.row_id ASC
+                      LIMIT ?3
+                 )
+                 DELETE FROM rdv_relay_attempts
+                  WHERE row_id IN (SELECT row_id FROM batch)",
+                rusqlite::params![cutoff_unix_ms, cap_delete_limit, batch_rows],
+            )?;
+            Ok((deleted as u64, deleted > 0))
         })
     }
 
@@ -9299,6 +9605,14 @@ fn parse_sql_u64(value: &str, name: &str) -> Result<u64, StoreError> {
         .map_err(|error| StoreError::Backend(format!("{name} is invalid: {error}")))
 }
 
+fn bounded_relay_attempt_text(value: &str) -> String {
+    let mut end = value.len().min(MAX_RELAY_ATTEMPT_TEXT_BYTES);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
 fn record_generation_text(record: &LocalTombstoneRecord) -> Option<&str> {
     record
         .supersession_generation
@@ -10344,6 +10658,8 @@ pub enum FaultPoint {
     RdvApplyAuthoritativeSnapshot,
     RdvApplyAuthoritativeRow,
     RdvSupersessionRead,
+    /// Fail one relay-attempt diagnostic write without changing the dial path.
+    RdvRelayAttemptWrite,
     RosterCommit,
     BeforeRosterResyncBulkCommit,
     RosterRead,
@@ -14483,6 +14799,149 @@ mod tests {
         store.rdv_mark_join_receipt("join-1", 3000).unwrap();
         assert!(store.rdv_ack_outbox().unwrap().is_empty());
         assert_eq!(store.rdv_join_notices().unwrap()[0].acked_at_ms, Some(3000));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn successful_relay_attempt_records_service_and_local_clock_stamps() {
+        let dir = temp_dir("relay-attempt-success");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let row_id = store
+            .rdv_begin_relay_attempt("pipe-success", "1000", 1001)
+            .unwrap();
+        store
+            .rdv_mark_relay_attempt_dial_started(row_id, 1002, 1)
+            .unwrap();
+        store
+            .rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
+            .unwrap();
+
+        let rows = store.rdv_relay_attempts().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.pipe_id, "pipe-success");
+        assert_eq!(row.service_issued_at_ms, "1000");
+        assert_eq!(row.local_grant_received_at_ms, 1001);
+        assert_eq!(row.local_dial_started_at_ms, Some(1002));
+        assert_eq!(row.receipt_to_dial_monotonic_ms, Some(1));
+        assert_eq!(row.outcome.as_deref(), Some("success"));
+        assert!(row.failure_class.is_none());
+        assert!(row.relay_close_code.is_none());
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refused_relay_attempt_records_4004_site_not_only_code() {
+        let dir = temp_dir("relay-attempt-refusal");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let row_id = store
+            .rdv_begin_relay_attempt("pipe-refused", "1000", 1001)
+            .unwrap();
+        store
+            .rdv_finish_relay_attempt(
+                row_id,
+                RelayAttemptOutcome::Failure {
+                    class: "relay_closed".to_string(),
+                    relay_close_code: Some(4004),
+                    relay_refusal_site: Some("consumed".to_string()),
+                    relay_close_stage: Some("challenge".to_string()),
+                },
+            )
+            .unwrap();
+
+        let row = store.rdv_relay_attempts().unwrap().pop().unwrap();
+        assert_eq!(row.outcome.as_deref(), Some("failure"));
+        assert_eq!(row.failure_class.as_deref(), Some("relay_closed"));
+        assert_eq!(row.relay_close_code, Some(4004));
+        assert_eq!(row.relay_refusal_site.as_deref(), Some("consumed"));
+        assert_eq!(row.relay_close_stage.as_deref(), Some("challenge"));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_relay_attempts_in_one_session_append_two_rows() {
+        let dir = temp_dir("relay-attempt-per-attempt");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let first = store
+            .rdv_begin_relay_attempt("pipe-reused", "1000", 1001)
+            .unwrap();
+        let second = store
+            .rdv_begin_relay_attempt("pipe-reused", "1000", 1002)
+            .unwrap();
+        store
+            .rdv_finish_relay_attempt(first, RelayAttemptOutcome::Success)
+            .unwrap();
+        store
+            .rdv_finish_relay_attempt(second, RelayAttemptOutcome::Success)
+            .unwrap();
+
+        let rows = store.rdv_relay_attempts().unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "attempts must append instead of upserting by session"
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert!(rows.iter().all(|row| row.pipe_id == "pipe-reused"));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn relay_attempt_retention_evicts_oldest_terminal_rows_and_keeps_live_attempts() {
+        let dir = temp_dir("relay-attempt-retention");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let live = store
+            .rdv_begin_relay_attempt("live-oldest", "1000", 1)
+            .unwrap();
+        let oldest_terminal = store
+            .rdv_begin_relay_attempt("terminal-oldest", "1000", 2)
+            .unwrap();
+        let newer_terminal = store
+            .rdv_begin_relay_attempt("terminal-newer", "1000", 3)
+            .unwrap();
+        let newest_terminal = store
+            .rdv_begin_relay_attempt("terminal-newest", "1000", 4)
+            .unwrap();
+        for row_id in [oldest_terminal, newer_terminal, newest_terminal] {
+            store
+                .rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
+                .unwrap();
+        }
+
+        // Age-based pruning selects the oldest completed row while leaving the
+        // older live row alone; only terminal rows are eligible for eviction.
+        assert_eq!(
+            store.rdv_relay_attempt_prune_batch(3, 10, 8, 10).unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .rdv_relay_attempts()
+                .unwrap()
+                .iter()
+                .map(|row| row.row_id)
+                .collect::<Vec<_>>(),
+            vec![live, newer_terminal, newest_terminal]
+        );
+        // Cap pressure then removes the remaining completed rows in their local
+        // receipt order, even though the live attempt is the oldest row overall.
+        assert_eq!(store.rdv_relay_attempt_prune_batch(0, 2, 1, 10).unwrap(), 2);
+        let rows = store.rdv_relay_attempts().unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.row_id).collect::<Vec<_>>(),
+            vec![live]
+        );
+        assert!(
+            rows[0].outcome.is_none(),
+            "a live attempt must never be evicted"
+        );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
