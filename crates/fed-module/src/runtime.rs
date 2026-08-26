@@ -102,7 +102,9 @@ use crate::{
         OutboundCallFrame, PureDedupTracker, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
-    rdv_relay::{connect_relay_noise, RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
+    rdv_relay::{
+        connect_relay_noise, RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole,
+    },
     recovery::{
         pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
         RecoveryContext, RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
@@ -119,7 +121,7 @@ use crate::{
         AuditPruneContinuation, AuthorityBootSnapshot, AuthorityRegressionLatch, AuthoritySeverity,
         CappedLedgerAnswer, CappedLedgerBody, DurableExposureRecord, FedStore,
         RdvReenrollmentResetRequirement, RdvSupersessionDisposition, RdvSupersessionReconciliation,
-        SettlementTransition,
+        RelayAttemptOutcome, SettlementTransition,
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
@@ -921,7 +923,48 @@ async fn run_audit_retention_wake_with_clock(
     }
 }
 
-/// Run the single process-global audit retention worker. It is deliberately
+/// Prune terminal relay-attempt diagnostics with the audit table's bounded
+/// operational-data policy. A row still awaiting a dial outcome is live and the
+/// store excludes it from this sweep.
+async fn run_relay_attempt_retention_wake(
+    store: &Arc<FedStore>,
+    retention_ms: u64,
+    max_rows: u64,
+    shutdown: &CancellationToken,
+    max_batches_per_wake: usize,
+) {
+    let cutoff_unix_ms = audit_cutoff_unix_ms(unix_now_ms(), retention_ms);
+    let low_water = audit_low_water(max_rows);
+    for _ in 0..max_batches_per_wake {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let batch_store = Arc::clone(store);
+        let outcome = tokio::task::spawn_blocking(move || {
+            batch_store.rdv_relay_attempt_prune_batch(
+                cutoff_unix_ms,
+                max_rows,
+                low_water,
+                AUDIT_PRUNE_BATCH_ROWS,
+            )
+        })
+        .await;
+        match outcome {
+            Ok(Ok(0)) => return,
+            Ok(Ok(_)) => tokio::task::yield_now().await,
+            Ok(Err(error)) => {
+                log::error!("relay-attempt retention prune failed: {error}");
+                return;
+            }
+            Err(error) => {
+                log::error!("relay-attempt retention task failed: {error}");
+                return;
+            }
+        }
+    }
+}
+
+/// Run the single process-global operational retention worker. It is deliberately
 /// parameterized for tests so the real loop can use short poll intervals and a
 /// small wake ceiling without changing production policy.
 async fn run_audit_retention_task(
@@ -954,6 +997,14 @@ async fn run_audit_retention_task(
         )
         .await;
         continuation_target = outcome.continuation_target;
+        run_relay_attempt_retention_wake(
+            &store,
+            retention_ms,
+            max_rows,
+            &shutdown,
+            max_batches_per_wake,
+        )
+        .await;
         if outcome.self_reschedule {
             // Notify coalescing makes this a near-term self-reschedule without
             // allocating another timer for every bounded batch.
@@ -963,7 +1014,7 @@ async fn run_audit_retention_task(
     }
 }
 
-/// Spawn the one process-global audit retention worker and register its
+/// Spawn the one process-global operational retention worker and register its
 /// best-effort append wake with the shared store.
 pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let wake = Arc::new(Notify::new());
@@ -1467,6 +1518,25 @@ fn unix_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Persist grant receipt before routing it to the dial worker.
+///
+/// A diagnostic write is deliberately fail-open: the daemon still redeems the
+/// grant when storage is unavailable, while the missing row truthfully reports
+/// that this store captured no evidence for that attempt.
+pub(crate) fn capture_relay_attempt_receipt(store: &FedStore, ticket: &mut RelayGrantTicket) {
+    match store.rdv_begin_relay_attempt(
+        &ticket.grant.pipe_id,
+        ticket.grant.issued_at_ms.as_str(),
+        ticket.receipt.local_received_at_ms,
+    ) {
+        Ok(row_id) => ticket.receipt.set_relay_attempt_row_id(row_id),
+        Err(error) => log::warn!(
+            "dropping relay-attempt receipt stamp for pipe {}: {error}",
+            ticket.grant.pipe_id
+        ),
+    }
 }
 
 /// Per-peer state machine handle.
@@ -3039,7 +3109,7 @@ impl RendezvousRuntime {
         self.live_candidate_applications.load(Ordering::SeqCst)
     }
 
-    pub async fn apply_relay_grant(&self, ticket: RelayGrantTicket) {
+    pub async fn apply_relay_grant(&self, mut ticket: RelayGrantTicket) {
         let pubkey = match PublicKey::from_hex(&ticket.grant.peer) {
             Ok(pubkey) => pubkey,
             Err(e) => {
@@ -3054,6 +3124,7 @@ impl RendezvousRuntime {
             .get(&pubkey)
             .map(|entry| entry.control.clone());
         if let Some(control) = control {
+            capture_relay_attempt_receipt(&self.shared.store, &mut ticket);
             control
                 .send(PeerControl::RelayGrant(Box::new(ticket)))
                 .await;
@@ -9073,6 +9144,59 @@ impl PeerLink {
     }
 }
 
+fn relay_attempt_failure(error: &RelayDialError) -> RelayAttemptOutcome {
+    match error {
+        RelayDialError::BadGrant(_) => RelayAttemptOutcome::Failure {
+            class: "bad_grant".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
+        RelayDialError::WebSocket(_) => RelayAttemptOutcome::Failure {
+            class: "websocket".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
+        RelayDialError::Protocol(_) => RelayAttemptOutcome::Failure {
+            class: "protocol".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
+        RelayDialError::RelayClosed {
+            code,
+            reason,
+            stage,
+        } => RelayAttemptOutcome::Failure {
+            class: "relay_closed".to_string(),
+            relay_close_code: *code,
+            relay_refusal_site: reason.clone(),
+            relay_close_stage: Some((*stage).to_string()),
+        },
+        RelayDialError::ReadyTimeout => RelayAttemptOutcome::Failure {
+            class: "ready_timeout".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: Some("ready".to_string()),
+        },
+        RelayDialError::Pop(_) => RelayAttemptOutcome::Failure {
+            class: "pop".to_string(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
+        RelayDialError::Noise(_) => RelayAttemptOutcome::Failure {
+            class: "noise".to_string(),
+            relay_close_code: None,
+            // `TransportError::WsClosed` retains only the close code after the
+            // relay is ready, so there is no site to fabricate for this stage.
+            relay_refusal_site: None,
+            relay_close_stage: Some("noise".to_string()),
+        },
+    }
+}
+
 struct ConnectionManager {
     runtime: PeerRuntime,
     link: Arc<PeerLink>,
@@ -9922,6 +10046,7 @@ impl ConnectionManager {
                 let pipe_id = ticket.grant.pipe_id.clone();
                 match Self::relay_ticket_to_raw(
                     &keypair,
+                    &store,
                     peer_key,
                     ticket,
                     Some(attempt_id),
@@ -10010,6 +10135,7 @@ impl ConnectionManager {
         // transport opened by this attempt but not attached to a session.
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let peer_key = self.peer().public_key;
+        let store = Arc::clone(&self.runtime.shared.store);
         #[cfg(test)]
         let test_attempt = self.take_test_relay_grant_attempt();
         async move {
@@ -10018,27 +10144,68 @@ impl ConnectionManager {
                 let _ = attempt.entered.send(());
                 return attempt.result.await.unwrap_or(None);
             }
-            Self::relay_ticket_to_raw(&keypair, peer_key, ticket, local_attempt_id, source).await
+            Self::relay_ticket_to_raw(&keypair, &store, peer_key, ticket, local_attempt_id, source)
+                .await
         }
     }
 
     async fn relay_ticket_to_raw(
         keypair: &DeviceKeypair,
+        store: &FedStore,
         peer_key: PublicKey,
         ticket: RelayGrantTicket,
         local_attempt_id: Option<String>,
         source: CandidateSource,
     ) -> Option<RawConnection> {
+        let dial_started_monotonic = Instant::now();
+        if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+            if let Err(error) = store.rdv_mark_relay_attempt_dial_started(
+                row_id,
+                unix_now_ms(),
+                ticket
+                    .receipt
+                    .receipt_to_dial_monotonic_ms(dial_started_monotonic.into()),
+            ) {
+                // The dial remains authoritative; this row is diagnostic only.
+                log::warn!(
+                    "dropping relay-attempt dial-start stamp for pipe {}: {error}",
+                    ticket.grant.pipe_id
+                );
+            }
+        }
+
         let role = RelayNoiseRole::for_side(ticket.grant.side);
         match connect_relay_noise(keypair, peer_key, &ticket, role).await {
-            Ok((stream, noise)) => Some(RawConnection {
-                stream: Box::new(stream),
-                noise,
-                local_attempt_id,
-                source,
-                carrier: CarrierKind::RelayWs,
-            }),
+            Ok((stream, noise)) => {
+                if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+                    if let Err(error) =
+                        store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
+                    {
+                        log::warn!(
+                            "dropping relay-attempt success stamp for pipe {}: {error}",
+                            ticket.grant.pipe_id
+                        );
+                    }
+                }
+                Some(RawConnection {
+                    stream: Box::new(stream),
+                    noise,
+                    local_attempt_id,
+                    source,
+                    carrier: CarrierKind::RelayWs,
+                })
+            }
             Err(error) => {
+                if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+                    if let Err(record_error) =
+                        store.rdv_finish_relay_attempt(row_id, relay_attempt_failure(&error))
+                    {
+                        log::warn!(
+                            "dropping relay-attempt failure stamp for pipe {}: {record_error}",
+                            ticket.grant.pipe_id
+                        );
+                    }
+                }
                 log::warn!(
                     "relay websocket dial to {} for pipe {} failed: {error}",
                     ticket.grant.peer,
@@ -14662,7 +14829,7 @@ mod tests {
         store::{
             AuditChainState, AuditEvent, AuthorityAccountFence, AuthorityAccountStandingWrite,
             AuthorityBootAccount, AuthorityCeiling, AuthorityDeviceBinding, AuthorityLocalOrg,
-            AuthorityPolicyInput, AuthoritySeverity, LedgerMeta,
+            AuthorityPolicyInput, AuthoritySeverity, FaultPoint, LedgerMeta,
         },
         subc::ScriptedCatalogResult,
     };
@@ -21741,11 +21908,11 @@ mod tests {
     }
 
     fn dormant_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
-        RelayGrantTicket {
-            account_id: "test-account".to_string(),
-            relay_base_url: "ws://127.0.0.1:1".to_string(),
-            allow_insecure_relay: true,
-            grant: fed_core::rdv::RelayGrant {
+        RelayGrantTicket::received_now(
+            "test-account".to_string(),
+            "ws://127.0.0.1:1".to_string(),
+            true,
+            fed_core::rdv::RelayGrant {
                 server_seq: DecimalString::from(1),
                 pipe_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
                 relay_url: "ws://127.0.0.1:1/v1/pipe/01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
@@ -21755,7 +21922,68 @@ mod tests {
                 issued_at_ms: DecimalString::from(1),
                 expires_at_ms: DecimalString::from(60_001),
             },
-        }
+        )
+    }
+
+    #[tokio::test]
+    async fn relay_attempt_stamp_write_failure_does_not_fail_dial() {
+        let root = temp_dir("relay-attempt-stamp-failure");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut ticket = RelayGrantTicket::received_now(
+            "test-account".to_string(),
+            format!("ws://{address}"),
+            true,
+            fed_core::rdv::RelayGrant {
+                server_seq: DecimalString::from(1),
+                pipe_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
+                relay_url: format!("ws://{address}/v1/pipe/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                pipe_token: "test-token".to_string(),
+                side: fed_core::rdv::PipeSide::A,
+                peer: peer.public().to_hex(),
+                issued_at_ms: DecimalString::from(1),
+                expires_at_ms: DecimalString::from(4_102_444_800_000_u64),
+            },
+        );
+        capture_relay_attempt_receipt(&store, &mut ticket);
+        assert!(ticket.receipt.relay_attempt_row_id().is_some());
+        store.fault_hooks().arm(FaultPoint::RdvRelayAttemptWrite);
+        let relay_connect = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+        });
+
+        let result = timeout(
+            Duration::from_secs(1),
+            ConnectionManager::relay_ticket_to_raw(
+                &local,
+                &store,
+                peer.public(),
+                ticket,
+                None,
+                CandidateSource::LiveOffer,
+            ),
+        )
+        .await
+        .expect("dial must continue to the relay despite a stamp-write failure");
+        assert!(
+            result.is_none(),
+            "the test relay intentionally closes the dial"
+        );
+        timeout(Duration::from_secs(1), relay_connect)
+            .await
+            .expect("relay never received the dial after the stamp-write failure")
+            .unwrap();
+        assert!(
+            store.rdv_relay_attempts().unwrap()[0]
+                .local_dial_started_at_ms
+                .is_none(),
+            "the injected write failure must affect only the diagnostic stamp"
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }
 
     fn peer_link_is(link: &PeerLink, expected: &str) -> bool {

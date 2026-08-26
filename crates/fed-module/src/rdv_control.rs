@@ -558,11 +558,15 @@ impl PendingRelayGrants {
         Ok(())
     }
 
-    fn grant(
+    fn grant<F>(
         &mut self,
-        ticket: RelayGrantTicket,
+        mut ticket: RelayGrantTicket,
         of_seq: Option<&str>,
-    ) -> Option<RelayGrantTicket> {
+        mut capture_receipt: F,
+    ) -> Option<RelayGrantTicket>
+    where
+        F: FnMut(&mut RelayGrantTicket),
+    {
         // An event that logs only on failure cannot distinguish "did not happen" from "happened and succeeded": both read as silence, and the silence looks like evidence.
         self.prune_expired();
         let seq = if let Some(of_seq) = of_seq {
@@ -598,6 +602,7 @@ impl PendingRelayGrants {
         };
         let (peer, response, _) = self.by_seq.remove(&seq)?;
         self.by_peer.remove(&peer);
+        capture_receipt(&mut ticket);
         let _ = response.send(Ok(ticket));
         log::info!(
             "relay_grant routed to waiter for peer {} answering relay_open seq {seq}",
@@ -1412,13 +1417,15 @@ where
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 });
-            let ticket = RelayGrantTicket {
-                account_id: context.claims.account_id.clone(),
-                relay_base_url: context.config.relay_base_url.clone(),
-                allow_insecure_relay: context.config.allow_insecure_relay,
+            let ticket = RelayGrantTicket::received_now(
+                context.claims.account_id.clone(),
+                context.config.relay_base_url.clone(),
+                context.config.allow_insecure_relay,
                 grant,
-            };
-            if let Some(ticket) = pending_relay.grant(ticket, of_seq.as_deref()) {
+            );
+            if let Some(ticket) = pending_relay.grant(ticket, of_seq.as_deref(), |ticket| {
+                crate::runtime::capture_relay_attempt_receipt(&context.shared.store, ticket);
+            }) {
                 context.runtime.apply_relay_grant(ticket).await;
             }
         }
@@ -6597,11 +6604,11 @@ mod tests {
                 RelayOpenRequest { peer, response },
             )
             .is_ok());
-        let ticket = RelayGrantTicket {
-            account_id: "account".to_string(),
-            relay_base_url: "wss://relay.example".to_string(),
-            allow_insecure_relay: false,
-            grant: RelayGrant {
+        let ticket = RelayGrantTicket::received_now(
+            "account".to_string(),
+            "wss://relay.example".to_string(),
+            false,
+            RelayGrant {
                 server_seq: DecimalString::new("8").unwrap(),
                 pipe_id: "pipe".to_string(),
                 relay_url: "wss://relay.example/v1/pipe/pipe".to_string(),
@@ -6611,14 +6618,16 @@ mod tests {
                 issued_at_ms: DecimalString::new("1000").unwrap(),
                 expires_at_ms: DecimalString::new("61000").unwrap(),
             },
-        };
-        assert!(pending.grant(ticket.clone(), Some("stale")).is_none());
+        );
+        assert!(pending
+            .grant(ticket.clone(), Some("stale"), |_| {})
+            .is_none());
         assert!(pending.by_seq.contains_key("7"));
 
         let wrong_peer = DeviceKeypair::generate().unwrap().public();
         let mut wrong_ticket = ticket.clone();
         wrong_ticket.grant.peer = wrong_peer.to_hex();
-        assert!(pending.grant(wrong_ticket, Some("7")).is_none());
+        assert!(pending.grant(wrong_ticket, Some("7"), |_| {}).is_none());
         assert!(pending.by_seq.contains_key("7"));
         assert_eq!(pending.by_peer.get(&peer).map(String::as_str), Some("7"));
         assert!(matches!(
@@ -6626,7 +6635,7 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
 
-        assert!(pending.grant(ticket, Some("7")).is_none());
+        assert!(pending.grant(ticket, Some("7"), |_| {}).is_none());
         assert!(receive.await.unwrap().is_ok());
     }
 
@@ -6784,11 +6793,11 @@ mod tests {
     }
 
     fn make_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
-        RelayGrantTicket {
-            account_id: "account".to_string(),
-            relay_base_url: "wss://relay.example".to_string(),
-            allow_insecure_relay: false,
-            grant: RelayGrant {
+        RelayGrantTicket::received_now(
+            "account".to_string(),
+            "wss://relay.example".to_string(),
+            false,
+            RelayGrant {
                 server_seq: DecimalString::new("8").unwrap(),
                 pipe_id: "pipe".to_string(),
                 relay_url: "wss://relay.example/v1/pipe/pipe".to_string(),
@@ -6798,7 +6807,7 @@ mod tests {
                 issued_at_ms: DecimalString::new("1000").unwrap(),
                 expires_at_ms: DecimalString::new("61000").unwrap(),
             },
-        }
+        )
     }
 
     #[tokio::test]
@@ -6814,7 +6823,9 @@ mod tests {
             )
             .is_ok());
 
-        assert!(pending.grant(make_relay_ticket(peer), Some("7")).is_none());
+        assert!(pending
+            .grant(make_relay_ticket(peer), Some("7"), |_| {})
+            .is_none());
         assert!(receive.await.unwrap().is_ok());
 
         let logs = drain_test_log();
@@ -6836,7 +6847,9 @@ mod tests {
         let peer = DeviceKeypair::generate().unwrap().public();
         let mut pending = PendingRelayGrants::new();
 
-        assert!(pending.grant(make_relay_ticket(peer), Some("99")).is_none());
+        assert!(pending
+            .grant(make_relay_ticket(peer), Some("99"), |_| {})
+            .is_none());
 
         let logs = drain_test_log();
         let stale = logs
@@ -6866,12 +6879,16 @@ mod tests {
                 RelayOpenRequest { peer, response },
             )
             .is_ok());
-        assert!(pending.grant(make_relay_ticket(peer), Some("7")).is_none());
+        assert!(pending
+            .grant(make_relay_ticket(peer), Some("7"), |_| {})
+            .is_none());
         assert!(receive.await.unwrap().is_ok());
 
         // Discarded path: no waiter, grant returns None and nothing is delivered.
         let mut pending = PendingRelayGrants::new();
-        assert!(pending.grant(make_relay_ticket(peer), Some("99")).is_none());
+        assert!(pending
+            .grant(make_relay_ticket(peer), Some("99"), |_| {})
+            .is_none());
         drain_test_log();
     }
 

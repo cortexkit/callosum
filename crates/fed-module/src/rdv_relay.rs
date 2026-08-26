@@ -39,12 +39,71 @@ const RELAY_READY_TIMEOUT_CAP: Duration = Duration::from_secs(60);
 pub type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type RelayCarrier = WsCarrier<RelayWebSocket>;
 
+/// Local receipt evidence carried from the control socket to the dial worker.
+///
+/// The wall-clock stamp is durable and inspectable beside the service clock.
+/// The monotonic instant only measures local reaction from receipt to dial; it
+/// cannot measure grant delivery across the network or the peer's abandonment.
+#[derive(Debug, Clone)]
+pub struct RelayGrantReceipt {
+    pub local_received_at_ms: u64,
+    received_at: Instant,
+    relay_attempt_row_id: Option<i64>,
+}
+
+impl RelayGrantReceipt {
+    pub fn now() -> Self {
+        let local_received_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            local_received_at_ms,
+            received_at: Instant::now(),
+            relay_attempt_row_id: None,
+        }
+    }
+
+    pub(crate) fn set_relay_attempt_row_id(&mut self, row_id: i64) {
+        self.relay_attempt_row_id = Some(row_id);
+    }
+
+    pub(crate) fn relay_attempt_row_id(&self) -> Option<i64> {
+        self.relay_attempt_row_id
+    }
+
+    pub(crate) fn receipt_to_dial_monotonic_ms(&self, dial_started_at: Instant) -> u64 {
+        dial_started_at
+            .saturating_duration_since(self.received_at)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RelayGrantTicket {
     pub account_id: String,
     pub relay_base_url: String,
     pub allow_insecure_relay: bool,
     pub grant: RelayGrant,
+    pub receipt: RelayGrantReceipt,
+}
+
+impl RelayGrantTicket {
+    pub fn received_now(
+        account_id: String,
+        relay_base_url: String,
+        allow_insecure_relay: bool,
+        grant: RelayGrant,
+    ) -> Self {
+        Self {
+            account_id,
+            relay_base_url,
+            allow_insecure_relay,
+            grant,
+            receipt: RelayGrantReceipt::now(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +192,9 @@ pub enum RelayDialError {
     Protocol(String),
     RelayClosed {
         code: Option<u16>,
+        /// Relay's fixed close reason names its refusal site (for example,
+        /// `retired` or `consumed`) when the service supplied one.
+        reason: Option<String>,
         stage: &'static str,
     },
     ReadyTimeout,
@@ -146,9 +208,20 @@ impl fmt::Display for RelayDialError {
             Self::BadGrant(message) => write!(f, "bad relay grant: {message}"),
             Self::WebSocket(message) => write!(f, "relay websocket: {message}"),
             Self::Protocol(message) => write!(f, "relay protocol: {message}"),
-            Self::RelayClosed { code, stage } => match code {
-                Some(code) => write!(f, "relay closed with code {code} during {stage}"),
-                None => write!(f, "relay closed without a close code during {stage}"),
+            Self::RelayClosed {
+                code,
+                reason,
+                stage,
+            } => match (code, reason.as_deref()) {
+                (Some(code), Some(reason)) => {
+                    write!(
+                        f,
+                        "relay closed with code {code} at {reason} during {stage}"
+                    )
+                }
+                (Some(code), None) => write!(f, "relay closed with code {code} during {stage}"),
+                (None, Some(reason)) => write!(f, "relay closed at {reason} during {stage}"),
+                (None, None) => write!(f, "relay closed without a close code during {stage}"),
             },
             Self::ReadyTimeout => write!(f, "relay timed out waiting for relay_ready"),
             Self::Pop(message) => write!(f, "relay PoP: {message}"),
@@ -445,13 +518,21 @@ async fn read_relay_server_message(
     let message = ws
         .next()
         .await
-        .ok_or(RelayDialError::RelayClosed { code: None, stage })?
+        .ok_or(RelayDialError::RelayClosed {
+            code: None,
+            reason: None,
+            stage,
+        })?
         .map_err(|e| RelayDialError::WebSocket(format!("{stage} read: {e}")))?;
     match message {
         Message::Text(text) => Ok(text.to_string().into_bytes()),
         Message::Binary(bytes) => Ok(bytes.to_vec()),
         Message::Close(frame) => Err(RelayDialError::RelayClosed {
-            code: frame.map(|frame| u16::from(frame.code)),
+            code: frame.as_ref().map(|frame| u16::from(frame.code)),
+            reason: frame.and_then(|frame| {
+                let reason = frame.reason.to_string();
+                (!reason.is_empty()).then_some(reason)
+            }),
             stage,
         }),
         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Err(RelayDialError::Protocol(
@@ -464,6 +545,7 @@ fn map_noise_error(error: TransportError) -> RelayDialError {
     match error {
         TransportError::WsClosed { code } => RelayDialError::RelayClosed {
             code,
+            reason: None,
             stage: "noise",
         },
         other => RelayDialError::Noise(other.to_string()),
@@ -861,6 +943,7 @@ mod tests {
             error,
             RelayDialError::RelayClosed {
                 code: Some(4003),
+                reason: Some("auth_failed".to_string()),
                 stage: "ready"
             }
         );
@@ -899,6 +982,7 @@ mod tests {
             error,
             RelayDialError::RelayClosed {
                 code: Some(4003),
+                reason: Some("auth_failed".to_string()),
                 stage: "challenge"
             }
         );
@@ -916,11 +1000,11 @@ mod tests {
             .next()
             .expect("test relay URL has a base origin")
             .to_string();
-        RelayGrantTicket {
-            account_id: "acct-test".to_string(),
+        RelayGrantTicket::received_now(
+            "acct-test".to_string(),
             relay_base_url,
-            allow_insecure_relay: true,
-            grant: RelayGrant {
+            true,
+            RelayGrant {
                 server_seq: DecimalString::new("1").unwrap(),
                 pipe_id: PIPE_ID.to_string(),
                 relay_url,
@@ -930,7 +1014,7 @@ mod tests {
                 issued_at_ms: DecimalString::new("1700000000000").unwrap(),
                 expires_at_ms: DecimalString::new("4102444800000").unwrap(),
             },
-        }
+        )
     }
 
     fn hello_params(name: &str) -> HelloParams {
