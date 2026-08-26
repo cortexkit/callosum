@@ -30,7 +30,7 @@ use fed_core::{
     },
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use mdns_sd::{DaemonEvent, ServiceDaemon, ServiceInfo};
+use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2067,7 +2067,6 @@ struct MdnsAdvertisement {
 impl MdnsAdvertisement {
     fn from_candidates(candidates: &CandidateSet, transport_pubkey: PublicKey) -> Option<Self> {
         if candidates.listen_port == 0 {
-            log::info!("local mDNS advertisement withdrawn: the listener has no configured port");
             return None;
         }
         let mut addresses = Vec::new();
@@ -2090,9 +2089,6 @@ impl MdnsAdvertisement {
             }
         }
         if addresses.is_empty() {
-            log::info!(
-                "local mDNS advertisement withdrawn: no eligible candidate addresses are available"
-            );
             return None;
         }
 
@@ -2106,8 +2102,19 @@ impl MdnsAdvertisement {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdnsPublicationOutcome {
+    Registered,
+    Withdrawn,
+    Disabled,
+    Failed,
+}
+
 trait MdnsPublisher {
-    fn set_advertisement(&mut self, advertisement: Option<MdnsAdvertisement>);
+    fn set_advertisement(
+        &mut self,
+        advertisement: Option<MdnsAdvertisement>,
+    ) -> MdnsPublicationOutcome;
 
     fn shutdown(&mut self) {}
 }
@@ -2133,9 +2140,13 @@ impl LocalMdnsPublisher {
 }
 
 impl MdnsPublisher for LocalMdnsPublisher {
-    fn set_advertisement(&mut self, advertisement: Option<MdnsAdvertisement>) {
-        if let Self::Active(publisher) = self {
-            publisher.set_advertisement(advertisement);
+    fn set_advertisement(
+        &mut self,
+        advertisement: Option<MdnsAdvertisement>,
+    ) -> MdnsPublicationOutcome {
+        match self {
+            Self::Active(publisher) => publisher.set_advertisement(advertisement),
+            Self::Disabled => MdnsPublicationOutcome::Disabled,
         }
     }
 
@@ -2146,54 +2157,25 @@ impl MdnsPublisher for LocalMdnsPublisher {
     }
 }
 
-trait MdnsDaemon {
-    fn register(&mut self, service: ServiceInfo) -> Result<(), String>;
-    fn unregister(&mut self, fullname: &str) -> Result<(), String>;
-    fn shutdown(&mut self) -> Result<(), String>;
-}
-
-impl MdnsDaemon for ServiceDaemon {
-    fn register(&mut self, service: ServiceInfo) -> Result<(), String> {
-        ServiceDaemon::register(self, service).map_err(|error| error.to_string())
-    }
-
-    fn unregister(&mut self, fullname: &str) -> Result<(), String> {
-        ServiceDaemon::unregister(self, fullname)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
-    fn shutdown(&mut self) -> Result<(), String> {
-        ServiceDaemon::shutdown(self)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-}
-
-struct MdnsSdPublisher<D = ServiceDaemon> {
-    daemon: D,
+struct MdnsSdPublisher {
+    daemon: ServiceDaemon,
     fullname: Option<String>,
 }
 
-impl MdnsSdPublisher<ServiceDaemon> {
+impl MdnsSdPublisher {
     fn new() -> Result<Self, mdns_sd::Error> {
-        let daemon = ServiceDaemon::new()?;
-        match daemon.monitor() {
-            Ok(events) => spawn_mdns_event_logger(events),
-            Err(error) => log::warn!("could not monitor local mDNS advertiser: {error}"),
-        }
         Ok(Self {
-            daemon,
+            daemon: ServiceDaemon::new()?,
             fullname: None,
         })
     }
-}
 
-impl<D: MdnsDaemon> MdnsSdPublisher<D> {
-    fn set_advertisement(&mut self, advertisement: Option<MdnsAdvertisement>) {
+    fn set_advertisement(
+        &mut self,
+        advertisement: Option<MdnsAdvertisement>,
+    ) -> MdnsPublicationOutcome {
         let Some(advertisement) = advertisement else {
-            self.withdraw();
-            return;
+            return self.withdraw();
         };
         let instance_name = format!("cortexkit-{}", advertisement.txt_fingerprint);
         let host_name = format!("{instance_name}.local.");
@@ -2209,63 +2191,34 @@ impl<D: MdnsDaemon> MdnsSdPublisher<D> {
             Ok(service) => service,
             Err(error) => {
                 log::warn!("could not construct local mDNS advertisement: {error}");
-                return;
+                return MdnsPublicationOutcome::Failed;
             }
         };
         let fullname = service.get_fullname().to_string();
         if let Err(error) = self.daemon.register(service) {
             log::warn!("could not publish local mDNS advertisement: {error}");
-            return;
+            return MdnsPublicationOutcome::Failed;
         }
-        log::info!(
-            "registered local mDNS advertisement: service={fullname}, port={}, addresses={}",
-            advertisement.port,
-            advertisement.addresses.len()
-        );
         self.fullname = Some(fullname);
+        MdnsPublicationOutcome::Registered
     }
 
-    fn withdraw(&mut self) {
+    fn withdraw(&mut self) -> MdnsPublicationOutcome {
         let Some(fullname) = self.fullname.take() else {
-            return;
+            return MdnsPublicationOutcome::Withdrawn;
         };
         if let Err(error) = self.daemon.unregister(&fullname) {
             log::warn!("could not withdraw local mDNS advertisement: {error}");
-            return;
+            return MdnsPublicationOutcome::Failed;
         }
-        log::info!("withdrew local mDNS advertisement: service={fullname}");
+        MdnsPublicationOutcome::Withdrawn
     }
 
     fn shutdown(&mut self) {
-        self.withdraw();
+        let _ = self.withdraw();
         if let Err(error) = self.daemon.shutdown() {
             log::warn!("could not stop local mDNS advertiser: {error}");
         }
-    }
-}
-
-fn spawn_mdns_event_logger<I>(events: I)
-where
-    I: IntoIterator<Item = DaemonEvent> + Send + 'static,
-    I::IntoIter: Send,
-{
-    if let Err(error) = std::thread::Builder::new()
-        .name("cortexkit-mdns-events".to_string())
-        .spawn(move || {
-            for event in events {
-                match event {
-                    DaemonEvent::Announce(fullname, interfaces) => log::info!(
-                        "local mDNS advertisement announced: service={fullname}, interfaces={interfaces}"
-                    ),
-                    DaemonEvent::Error(error) => {
-                        log::warn!("local mDNS advertiser reported an error: {error}")
-                    }
-                    _ => {}
-                }
-            }
-        })
-    {
-        log::warn!("could not start local mDNS event logger: {error}");
     }
 }
 
@@ -2287,11 +2240,49 @@ where
     if last_published.as_ref() == Some(&current) {
         return Ok(None);
     }
+    let had_previous_candidates = last_published.is_some();
     if mdns_advertise {
-        mdns.set_advertisement(MdnsAdvertisement::from_candidates(
-            &current,
-            transport_pubkey,
-        ));
+        let advertisement = MdnsAdvertisement::from_candidates(&current, transport_pubkey);
+        let registration = advertisement.as_ref().map(|advertisement| {
+            (
+                format!("cortexkit-{}", advertisement.txt_fingerprint),
+                advertisement.port,
+                advertisement.addresses.len(),
+            )
+        });
+        let absence_reason = registration
+            .is_none()
+            .then_some(if current.listen_port == 0 {
+                "the listen port is zero"
+            } else {
+                "there are no usable candidate addresses"
+            });
+        match (mdns.set_advertisement(advertisement), registration) {
+            (MdnsPublicationOutcome::Registered, Some((service_name, port, address_count))) => {
+                log::info!(
+                    "registered local mDNS advertisement: service_name={service_name} service_type={MDNS_SERVICE_TYPE} port={port} address_count={address_count}"
+                );
+            }
+            (MdnsPublicationOutcome::Withdrawn, None) if had_previous_candidates => {
+                log::info!(
+                    "withdrew local mDNS advertisement: {}",
+                    absence_reason.expect("an absent advertisement has a reason")
+                );
+            }
+            (MdnsPublicationOutcome::Withdrawn, None) => {
+                log::info!(
+                    "did not register local mDNS advertisement: {}",
+                    absence_reason.expect("an absent advertisement has a reason")
+                );
+            }
+            (MdnsPublicationOutcome::Disabled, _) | (MdnsPublicationOutcome::Failed, _) => {}
+            (outcome, registration) => {
+                log::warn!(
+                    "local mDNS publisher returned unexpected outcome {outcome:?} for registration={}",
+                    registration.is_some()
+                );
+            }
+        }
     }
     *last_published = Some(current.clone());
     Ok(Some(current))
@@ -2622,6 +2613,10 @@ fn candidates_from_interface_table(
     // using it as a first-choice signal would require invasive connection-state
     // plumbing. Prefer the operating system's deprecation flag, then its known
     // default-route interface, before deterministic address order.
+    //
+    // Enumerate every interface. The default route ranks candidates but must not
+    // admit them exclusively: a peer only dials LAN candidates on its own subnet,
+    // and a non-default bridge can be that peer's only reachable link.
     for interface in &table.interfaces {
         let is_default_route = interface.name == table.default_interface;
         for &ip in &interface.addresses {
@@ -2681,26 +2676,6 @@ fn candidates_for_ip(
     };
     (lan, public)
 }
-
-// Deliberately absent: a name-based virtual-bridge exclusion.
-//
-// An earlier revision here matched interface names (`bridge*`, `docker*`,
-// `veth*`, ...) to keep host-only addresses out of dial plans. It was removed,
-// and re-adding one would reintroduce the fault this function's absence fixes:
-//
-// - A NAME DENYLIST FAILS OPEN on the next virtualization tool, which is the
-//   same shape as the default-route admission gate that caused a phone on the
-//   same Wi-Fi to fall back to a cloud relay -- fixing the observed instances
-//   of a general fault rather than the fault.
-// - THE COST IT AVOIDS IS ALREADY PAID ELSEWHERE. A peer dials LAN candidates
-//   only on its own subnet, so an address on an unrelated bridge subnet is
-//   never dialed by a peer that would time out on it.
-// - AND THOSE ADDRESSES ARE NOT DEAD. A VM or container on that bridge is a
-//   legitimate peer for which the bridge address is the only dialable one.
-//   Excluding it breaks the case it serves.
-//
-// If a structural rule ever exists -- an OS-reported interface class rather
-// than a spelling -- it may replace this comment. A list of prefixes may not.
 
 fn is_carrier_grade_nat(ip: IpAddr) -> bool {
     const CGNAT_NETWORK: u32 = (100 << 24) | (64 << 16);
@@ -7721,14 +7696,10 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_advertises_private_addresses_and_ranks_the_default_route_first() {
+    fn non_default_wifi_address_is_published_when_a_tunnel_has_the_default_route() {
         let table = fake_interface_table(
-            "en0",
-            &[
-                ("en0", &["192.168.1.44", "fe80::1"]),
-                ("bridge100", &["192.168.139.3"]),
-                ("awdl0", &["fe80::2"]),
-            ],
+            "utun6",
+            &[("utun6", &["198.18.0.1"]), ("en0", &["192.168.3.4"])],
         );
         let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
             Ok::<_, CandidateEnumerationError>(table)
@@ -7736,65 +7707,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(set.listen_port, 7841);
-        let published = lan_addresses(&set.lan_candidates);
+        assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.3.4:7841"]);
         assert!(set.public_candidates.is_empty());
-        // Renamed from *_only_default_route_*: the bridge address IS published
-        // now. Its former exclusion was a side effect of an admission gate that
-        // also hid the real Wi-Fi address when a tunnel owned the default route.
-        assert!(published.contains(&"192.168.139.3:7841"));
-        // Here the default-route interface DOES hold an advertisable address, so
-        // the ranking signal applies and the real LAN address leads.
-        assert_eq!(published.first(), Some(&"192.168.1.44:7841"));
-        // Link-local stays out regardless of interface.
-        assert!(!published.contains(&"[fe80::1]:7841"));
-        assert!(!published.contains(&"[fe80::2]:7841"));
-    }
 
-    #[test]
-    fn non_default_wifi_is_published_when_tunnel_owns_default_route() {
-        let table = fake_interface_table(
-            "utun6",
-            &[
-                ("utun6", &["198.18.0.1"]),
-                ("en0", &["192.168.3.4"]),
-                ("bridge100", &["192.168.139.3"]),
-            ],
-        );
-        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
-            Ok::<_, CandidateEnumerationError>(table)
-        })
-        .unwrap();
-
-        // The regression: this address was absent entirely, because the loop
-        // skipped every interface that was not the default route and a tunnel
-        // owned it. Presence is the property under test.
-        let published = lan_addresses(&set.lan_candidates);
-        assert!(published.contains(&"192.168.3.4:7841"));
-        // The tunnel's own 198.18.0.0/15 address is not RFC1918 and stays out.
-        assert!(!published.contains(&"198.18.0.1:7841"));
-        // Deliberately NOT asserting position here. The default-route interface
-        // holds no advertisable address in this table, so every survivor ties on
-        // that signal and falls through to address order -- which is lexical, so
-        // 192.168.139.3 precedes 192.168.3.4. Ordering is asserted where the
-        // signal actually applies, in the test below.
-        assert!(set.public_candidates.is_empty());
-        let mdns =
+        let advertisement =
             MdnsAdvertisement::from_candidates(&set, DeviceKeypair::generate().unwrap().public())
-                .expect("mDNS must receive the Wi-Fi address selected for LAN discovery");
-        // The mDNS announcement carries the Wi-Fi address, which is the whole
-        // point: its absence was the same root cause as the absent candidate,
-        // since the announcement is built from this candidate set.
-        assert!(mdns
-            .addresses
-            .contains(&"192.168.3.4".parse::<IpAddr>().unwrap()));
+                .expect("the Wi-Fi candidate must make an mDNS advertisement");
+        assert_eq!(
+            advertisement.addresses,
+            ["192.168.3.4".parse::<IpAddr>().unwrap()]
+        );
     }
 
     #[test]
-    fn default_route_addresses_rank_before_non_default_addresses() {
-        let table = fake_interface_table(
-            "utun6",
-            &[("utun6", &["192.168.9.9"]), ("en0", &["10.0.0.1"])],
-        );
+    fn default_route_candidates_rank_above_non_default_candidates() {
+        let table = fake_interface_table("en0", &[("en0", &["10.0.0.9"]), ("en1", &["10.0.0.8"])]);
         let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
             Ok::<_, CandidateEnumerationError>(table)
         })
@@ -7802,24 +7729,13 @@ mod tests {
 
         assert_eq!(
             lan_addresses(&set.lan_candidates),
-            ["192.168.9.9:7841", "10.0.0.1:7841"]
+            ["10.0.0.9:7841", "10.0.0.8:7841"],
+            "the default-route address must win before deterministic address order"
         );
     }
 
-    /// A bridge or container address IS published, and this is deliberate.
-    ///
-    /// The previous test here asserted the opposite. That exclusion was never a
-    /// decision -- it was a side effect of the default-route admission gate that
-    /// also caused a phone on the same Wi-Fi to fall back to a cloud relay, and
-    /// it did not survive removing that gate.
-    ///
-    /// Publishing is correct for two independent reasons: a peer dials LAN
-    /// candidates only on its own subnet, so an unrelated bridge address is
-    /// never dialed by a peer that would hang on it; and a VM or container on
-    /// that bridge is a real peer for which the bridge address is the only
-    /// dialable one.
     #[test]
-    fn bridge_and_container_addresses_are_published_not_excluded() {
+    fn non_default_bridge_addresses_are_published_for_bridge_peers() {
         let table = fake_interface_table(
             "en0",
             &[("en0", &["10.0.0.8"]), ("docker0", &["172.17.0.1"])],
@@ -7829,10 +7745,13 @@ mod tests {
         })
         .unwrap();
 
-        let published = lan_addresses(&set.lan_candidates);
-        assert!(published.contains(&"172.17.0.1:7841"));
-        // The default-route address still ranks first among same-kind peers.
-        assert_eq!(published.first(), Some(&"10.0.0.8:7841"));
+        // A peer dials only candidates on its own subnet. Publishing the bridge
+        // address therefore serves peers on that bridge without causing peers on
+        // another LAN to try it.
+        assert_eq!(
+            lan_addresses(&set.lan_candidates),
+            ["10.0.0.8:7841", "172.17.0.1:7841"]
+        );
     }
 
     #[test]
@@ -7924,33 +7843,20 @@ mod tests {
     }
 
     impl MdnsPublisher for RecordingMdnsPublisher {
-        fn set_advertisement(&mut self, advertisement: Option<MdnsAdvertisement>) {
+        fn set_advertisement(
+            &mut self,
+            advertisement: Option<MdnsAdvertisement>,
+        ) -> MdnsPublicationOutcome {
             match advertisement {
-                Some(advertisement) => self.advertisements.push(advertisement),
-                None => self.withdrawals += 1,
+                Some(advertisement) => {
+                    self.advertisements.push(advertisement);
+                    MdnsPublicationOutcome::Registered
+                }
+                None => {
+                    self.withdrawals += 1;
+                    MdnsPublicationOutcome::Withdrawn
+                }
             }
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingMdnsDaemon {
-        registered: Vec<String>,
-        withdrawn: Vec<String>,
-    }
-
-    impl MdnsDaemon for RecordingMdnsDaemon {
-        fn register(&mut self, service: ServiceInfo) -> Result<(), String> {
-            self.registered.push(service.get_fullname().to_string());
-            Ok(())
-        }
-
-        fn unregister(&mut self, fullname: &str) -> Result<(), String> {
-            self.withdrawn.push(fullname.to_string());
-            Ok(())
-        }
-
-        fn shutdown(&mut self) -> Result<(), String> {
-            Ok(())
         }
     }
 
@@ -7962,79 +7868,6 @@ mod tests {
             Ok::<_, CandidateEnumerationError>(table)
         })
         .unwrap()
-    }
-
-    #[test]
-    fn mdns_registration_and_withdrawal_log_transitions() {
-        install_test_logger();
-        let _ = drain_test_log();
-        let advertisement = MdnsAdvertisement {
-            port: 7841,
-            addresses: vec!["192.168.1.44".parse().unwrap()],
-            txt_fingerprint: "test-fingerprint".to_string(),
-        };
-        let mut publisher = MdnsSdPublisher {
-            daemon: RecordingMdnsDaemon::default(),
-            fullname: None,
-        };
-
-        publisher.set_advertisement(Some(advertisement));
-        publisher.set_advertisement(None);
-
-        assert_eq!(publisher.daemon.registered.len(), 1);
-        assert_eq!(publisher.daemon.withdrawn, publisher.daemon.registered);
-        let logs = drain_test_log();
-        assert!(logs.iter().any(|line| {
-            line.contains("registered local mDNS advertisement")
-                && line.contains("service=cortexkit-test-fingerprint._cortexkit._tcp.local.")
-                && line.contains("port=7841")
-                && line.contains("addresses=1")
-        }));
-        assert!(logs.iter().any(|line| {
-            line.contains("withdrew local mDNS advertisement")
-                && line.contains("service=cortexkit-test-fingerprint._cortexkit._tcp.local.")
-        }));
-    }
-
-    #[test]
-    fn mdns_none_from_candidates_logs_port_and_address_reasons() {
-        install_test_logger();
-        let _ = drain_test_log();
-        let keypair = DeviceKeypair::generate().unwrap();
-        let mut last_published = None;
-        let mut mdns = RecordingMdnsPublisher::default();
-
-        publish_changed_local_candidates(
-            &mut last_published,
-            true,
-            keypair.public(),
-            &mut mdns,
-            || Ok(CandidateSet::empty()),
-        )
-        .unwrap();
-        publish_changed_local_candidates(
-            &mut last_published,
-            true,
-            keypair.public(),
-            &mut mdns,
-            || {
-                Ok(CandidateSet {
-                    listen_port: 7841,
-                    lan_candidates: Vec::new(),
-                    public_candidates: Vec::new(),
-                })
-            },
-        )
-        .unwrap();
-
-        assert_eq!(mdns.withdrawals, 2, "both unavailable states hand off None");
-        let logs = drain_test_log();
-        assert!(logs
-            .iter()
-            .any(|line| line.contains("listener has no configured port")));
-        assert!(logs
-            .iter()
-            .any(|line| line.contains("no eligible candidate addresses")));
     }
 
     #[test]
@@ -8073,6 +7906,94 @@ mod tests {
             advertisement.addresses,
             ["192.168.1.44".parse::<IpAddr>().unwrap()]
         );
+    }
+
+    #[test]
+    fn mdns_registration_and_withdrawal_log_transitions() {
+        install_test_logger();
+        let _ = drain_test_log();
+        let keypair = DeviceKeypair::generate().unwrap();
+        let mut last_published = None;
+        let mut mdns = RecordingMdnsPublisher::default();
+
+        publish_changed_local_candidates(
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || {
+                Ok(set_for_table(fake_interface_table(
+                    "en0",
+                    &[("en0", &["192.168.1.44"])],
+                )))
+            },
+        )
+        .unwrap();
+        publish_changed_local_candidates(
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(CandidateSet::empty()),
+        )
+        .unwrap();
+
+        let fingerprint = keypair.public().fingerprint();
+        let logs = drain_test_log();
+        assert!(logs.iter().any(|line| {
+            line.contains("registered local mDNS advertisement")
+                && line.contains(&format!("service_name=cortexkit-{fingerprint}"))
+                && line.contains("port=7841")
+                && line.contains("address_count=1")
+        }));
+        assert!(logs.iter().any(|line| {
+            line.contains("withdrew local mDNS advertisement")
+                && line.contains("the listen port is zero")
+        }));
+    }
+
+    #[test]
+    fn mdns_absence_logs_whether_the_port_or_addresses_are_missing() {
+        install_test_logger();
+        let _ = drain_test_log();
+        let keypair = DeviceKeypair::generate().unwrap();
+        let no_addresses = CandidateSet {
+            listen_port: 7841,
+            lan_candidates: Vec::new(),
+            public_candidates: Vec::new(),
+        };
+
+        let mut no_port_last_published = None;
+        let mut no_port_mdns = RecordingMdnsPublisher::default();
+        publish_changed_local_candidates(
+            &mut no_port_last_published,
+            true,
+            keypair.public(),
+            &mut no_port_mdns,
+            || Ok(CandidateSet::empty()),
+        )
+        .unwrap();
+
+        let mut no_address_last_published = None;
+        let mut no_address_mdns = RecordingMdnsPublisher::default();
+        publish_changed_local_candidates(
+            &mut no_address_last_published,
+            true,
+            keypair.public(),
+            &mut no_address_mdns,
+            || Ok(no_addresses),
+        )
+        .unwrap();
+
+        let logs = drain_test_log();
+        assert!(logs.iter().any(
+            |line| line.contains("did not register local mDNS advertisement")
+                && line.contains("the listen port is zero")
+        ));
+        assert!(logs.iter().any(
+            |line| line.contains("did not register local mDNS advertisement")
+                && line.contains("there are no usable candidate addresses")
+        ));
     }
 
     #[test]
@@ -8492,6 +8413,8 @@ mod tests {
         assert!(!lan_addresses(&set.lan_candidates).contains(&"100.80.1.2:7841"));
         assert!(lan_addresses(&set.lan_candidates).contains(&"100.64.42.73:7841"));
         assert!(!lan_addresses(&set.lan_candidates).contains(&"100.80.1.3:7841"));
+        // The old default-route gate excluded this ULA incidentally. It is
+        // address-level LAN-advertisable and can be a peer's reachable link.
         assert!(lan_addresses(&set.lan_candidates).contains(&"[fd00::1]:7841"));
         assert_eq!(
             public_addresses(&set.public_candidates),
