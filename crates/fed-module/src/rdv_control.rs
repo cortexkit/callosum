@@ -2624,9 +2624,6 @@ fn candidates_from_interface_table(
     // default-route interface, before deterministic address order.
     for interface in &table.interfaces {
         let is_default_route = interface.name == table.default_interface;
-        if !is_default_route && is_virtual_bridge_interface(&interface.name) {
-            continue;
-        }
         for &ip in &interface.addresses {
             if !seen.insert(ip) {
                 continue;
@@ -2685,19 +2682,25 @@ fn candidates_for_ip(
     (lan, public)
 }
 
-/// Virtual bridge interfaces carry host-only or container-only addresses. Keep
-/// them out of peer dial plans while allowing a bridge that owns the default
-/// route, which can be the host's actual LAN interface.
-fn is_virtual_bridge_interface(name: &str) -> bool {
-    name.starts_with("bridge")
-        || name.starts_with("docker")
-        || name.starts_with("br-")
-        || name.starts_with("virbr")
-        || name.starts_with("veth")
-        || name.starts_with("cni")
-        || name.starts_with("flannel")
-        || name.starts_with("lxc")
-}
+// Deliberately absent: a name-based virtual-bridge exclusion.
+//
+// An earlier revision here matched interface names (`bridge*`, `docker*`,
+// `veth*`, ...) to keep host-only addresses out of dial plans. It was removed,
+// and re-adding one would reintroduce the fault this function's absence fixes:
+//
+// - A NAME DENYLIST FAILS OPEN on the next virtualization tool, which is the
+//   same shape as the default-route admission gate that caused a phone on the
+//   same Wi-Fi to fall back to a cloud relay -- fixing the observed instances
+//   of a general fault rather than the fault.
+// - THE COST IT AVOIDS IS ALREADY PAID ELSEWHERE. A peer dials LAN candidates
+//   only on its own subnet, so an address on an unrelated bridge subnet is
+//   never dialed by a peer that would time out on it.
+// - AND THOSE ADDRESSES ARE NOT DEAD. A VM or container on that bridge is a
+//   legitimate peer for which the bridge address is the only dialable one.
+//   Excluding it breaks the case it serves.
+//
+// If a structural rule ever exists -- an OS-reported interface class rather
+// than a spelling -- it may replace this comment. A list of prefixes may not.
 
 fn is_carrier_grade_nat(ip: IpAddr) -> bool {
     const CGNAT_NETWORK: u32 = (100 << 24) | (64 << 16);
@@ -7718,7 +7721,7 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_advertises_only_default_route_private_address() {
+    fn wildcard_advertises_private_addresses_and_ranks_the_default_route_first() {
         let table = fake_interface_table(
             "en0",
             &[
@@ -7733,10 +7736,18 @@ mod tests {
         .unwrap();
 
         assert_eq!(set.listen_port, 7841);
-        assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
+        let published = lan_addresses(&set.lan_candidates);
         assert!(set.public_candidates.is_empty());
-        assert!(!lan_addresses(&set.lan_candidates).contains(&"192.168.139.3:7841"));
-        assert!(!lan_addresses(&set.lan_candidates).contains(&"[fe80::1]:7841"));
+        // Renamed from *_only_default_route_*: the bridge address IS published
+        // now. Its former exclusion was a side effect of an admission gate that
+        // also hid the real Wi-Fi address when a tunnel owned the default route.
+        assert!(published.contains(&"192.168.139.3:7841"));
+        // Here the default-route interface DOES hold an advertisable address, so
+        // the ranking signal applies and the real LAN address leads.
+        assert_eq!(published.first(), Some(&"192.168.1.44:7841"));
+        // Link-local stays out regardless of interface.
+        assert!(!published.contains(&"[fe80::1]:7841"));
+        assert!(!published.contains(&"[fe80::2]:7841"));
     }
 
     #[test]
@@ -7754,12 +7765,28 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.3.4:7841"]);
+        // The regression: this address was absent entirely, because the loop
+        // skipped every interface that was not the default route and a tunnel
+        // owned it. Presence is the property under test.
+        let published = lan_addresses(&set.lan_candidates);
+        assert!(published.contains(&"192.168.3.4:7841"));
+        // The tunnel's own 198.18.0.0/15 address is not RFC1918 and stays out.
+        assert!(!published.contains(&"198.18.0.1:7841"));
+        // Deliberately NOT asserting position here. The default-route interface
+        // holds no advertisable address in this table, so every survivor ties on
+        // that signal and falls through to address order -- which is lexical, so
+        // 192.168.139.3 precedes 192.168.3.4. Ordering is asserted where the
+        // signal actually applies, in the test below.
         assert!(set.public_candidates.is_empty());
         let mdns =
             MdnsAdvertisement::from_candidates(&set, DeviceKeypair::generate().unwrap().public())
                 .expect("mDNS must receive the Wi-Fi address selected for LAN discovery");
-        assert_eq!(mdns.addresses, ["192.168.3.4".parse::<IpAddr>().unwrap()]);
+        // The mDNS announcement carries the Wi-Fi address, which is the whole
+        // point: its absence was the same root cause as the absent candidate,
+        // since the announcement is built from this candidate set.
+        assert!(mdns
+            .addresses
+            .contains(&"192.168.3.4".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
@@ -7779,8 +7806,20 @@ mod tests {
         );
     }
 
+    /// A bridge or container address IS published, and this is deliberate.
+    ///
+    /// The previous test here asserted the opposite. That exclusion was never a
+    /// decision -- it was a side effect of the default-route admission gate that
+    /// also caused a phone on the same Wi-Fi to fall back to a cloud relay, and
+    /// it did not survive removing that gate.
+    ///
+    /// Publishing is correct for two independent reasons: a peer dials LAN
+    /// candidates only on its own subnet, so an unrelated bridge address is
+    /// never dialed by a peer that would hang on it; and a VM or container on
+    /// that bridge is a real peer for which the bridge address is the only
+    /// dialable one.
     #[test]
-    fn non_default_bridge_is_excluded_with_default_positive_control() {
+    fn bridge_and_container_addresses_are_published_not_excluded() {
         let table = fake_interface_table(
             "en0",
             &[("en0", &["10.0.0.8"]), ("docker0", &["172.17.0.1"])],
@@ -7790,8 +7829,10 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(lan_addresses(&set.lan_candidates), ["10.0.0.8:7841"]);
-        assert!(!lan_addresses(&set.lan_candidates).contains(&"172.17.0.1:7841"));
+        let published = lan_addresses(&set.lan_candidates);
+        assert!(published.contains(&"172.17.0.1:7841"));
+        // The default-route address still ranks first among same-kind peers.
+        assert_eq!(published.first(), Some(&"10.0.0.8:7841"));
     }
 
     #[test]
