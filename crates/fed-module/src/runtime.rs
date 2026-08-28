@@ -102,6 +102,7 @@ use crate::{
         OutboundCallFrame, PureDedupTracker, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
+    profile_health::{ProfileHealthGauge, ProfileHealthStatus},
     rdv_relay::{
         connect_relay_noise, RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole,
     },
@@ -1037,6 +1038,7 @@ pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandl
 /// health from day one — per-peer tunnel state, keepalive freshness proxy).
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<String, PeerHealthEntry>>,
+    profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
@@ -1050,6 +1052,7 @@ impl Default for HealthState {
     fn default() -> Self {
         Self {
             peers: std::sync::Mutex::new(HashMap::new()),
+            profile: std::sync::Mutex::new(None),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
@@ -1369,6 +1372,19 @@ impl HealthState {
             .sum()
     }
 
+    pub fn set_profile(&self, path: PathBuf, boot_bytes: &[u8]) {
+        *self.profile.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Arc::new(ProfileHealthGauge::new(path, boot_bytes)));
+    }
+
+    fn profile_snapshot(&self) -> Option<crate::profile_health::ProfileHealthReport> {
+        self.profile
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|gauge| gauge.check())
+    }
+
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
         *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner()) = status;
     }
@@ -1392,6 +1408,7 @@ impl HealthState {
 
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
+        let profile = self.profile_snapshot();
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let candidate_publication = *self
@@ -1402,6 +1419,7 @@ impl HealthState {
         let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
         serde_json::json!({
             "peers": peers.clone(),
+            "profile": profile,
             "rendezvous": rendezvous,
             "candidate_publication": candidate_publication,
             "last_successful_poll_ms": last_successful_poll_ms,
@@ -1409,8 +1427,8 @@ impl HealthState {
         })
     }
 
-    /// Overall status is derived from per-peer tunnel, rendezvous, and
-    /// candidate-publication health. Peer tunnels are classified three ways:
+    /// Overall status is derived from per-peer tunnel, rendezvous,
+    /// candidate-publication, and profile health. Peer tunnels are classified three ways:
     /// AVAILABLE (`established` | `dormant`), NEUTRAL (`awaiting_dial`), and
     /// DOWN (everything else: `dialing`, `closed:<reason>`).
     ///
@@ -1425,12 +1443,19 @@ impl HealthState {
     ///   as down, so neutrality here does not mask an unreachable dial-capable
     ///   peer.
     /// - Degraded (second bool): any DOWN peer, any `dormant` peer (dormant
-    ///   is deliberately first-class degraded), a refused rendezvous, or
-    ///   candidate publication that cannot enumerate local interfaces.
+    ///   is deliberately first-class degraded), a refused rendezvous, candidate
+    ///   publication that cannot enumerate local interfaces, or a profile that
+    ///   drifted or became unreadable after boot.
     ///   `awaiting_dial` peers do not count toward degraded: an idle listener
     ///   with no failed or dormant tunnels reports Ok, with the per-peer tunnel
     ///   detail still visible in the metrics snapshot emitted by `snapshot()`.
     pub fn status(&self) -> (bool, bool) {
+        let profile_down = self.profile_snapshot().is_some_and(|profile| {
+            matches!(
+                profile.status,
+                ProfileHealthStatus::Drifted | ProfileHealthStatus::Unreadable
+            )
+        });
         let rendezvous = *self.rendezvous.lock().unwrap_or_else(|p| p.into_inner());
         let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
         let candidate_publication = *self
@@ -1455,7 +1480,8 @@ impl HealthState {
             .count();
         let dormant = peers.values().any(|p| p.tunnel == "dormant");
         let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
-        let degraded = down > 0 || dormant || rendezvous_down || candidate_publication_down;
+        let degraded =
+            down > 0 || dormant || rendezvous_down || candidate_publication_down || profile_down;
         (all_down, degraded)
     }
 }
@@ -20996,6 +21022,28 @@ mod tests {
             .send_all(&mut harness.peer_stream, &frame)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn profile_drift_is_degraded_not_failing() {
+        let root =
+            std::env::temp_dir().join(format!("fed-profile-health-runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("profile.json");
+        let original = br#"{"peers":[]}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let health = HealthState::default();
+        health.set_rendezvous(RendezvousHealth::Connected);
+        health.set_profile(path.clone(), original);
+        std::fs::write(&path, br#"{"peers":[1]}"#).unwrap();
+
+        let (failing, degraded) = health.status();
+        assert!(!failing);
+        assert!(degraded);
+        assert_eq!(health.snapshot()["profile"]["status"], "drifted");
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

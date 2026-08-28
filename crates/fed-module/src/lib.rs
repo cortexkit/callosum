@@ -11,6 +11,7 @@ pub mod admission;
 pub mod cli;
 pub mod forwarder;
 pub mod ledger;
+mod profile_health;
 pub mod rdv_control;
 pub mod rdv_relay;
 pub mod recovery;
