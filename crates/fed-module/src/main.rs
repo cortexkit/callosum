@@ -296,6 +296,7 @@ async fn run_module() -> Result<(), String> {
     let profile_raw = migrate_profile_legacy_verified(&store, &profile_raw, &profile_path)?;
     let profile =
         Profile::parse(&profile_raw, keypair.public()).map_err(|e| format!("profile: {e}"))?;
+    health.set_profile(PathBuf::from(&profile_path), profile_raw.as_bytes());
     health.set_rendezvous(if profile.rendezvous.is_some() {
         RendezvousHealth::Unreachable
     } else {
