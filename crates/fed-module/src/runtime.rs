@@ -1825,8 +1825,7 @@ struct AcceptRouterInner {
 }
 
 impl AcceptRouter {
-    #[cfg(test)]
-    fn new(store: Arc<FedStore>) -> Self {
+    pub fn new(store: Arc<FedStore>) -> Self {
         Self::new_with_roster(store, RosterAuthority::new(), None)
     }
 
@@ -4611,9 +4610,9 @@ fn default_synthetic_bind_identity() -> BindIdentityConfig {
 
 /// The WAN listener: accept → handshake (pinned keys) → route to peer.
 ///
-/// Handshake failures close silently (I2). Each accept handshakes in its own
-/// task so a slow-loris handshake cannot block the accept loop; the global
-/// half-open cap bounds concurrent tasks.
+/// Handshake failures close without a wire response (I2). Each accept handshakes
+/// in its own task so a slow-loris handshake cannot block the accept loop; the
+/// global half-open cap bounds concurrent tasks.
 pub async fn run_listener(
     listener: TcpListener,
     keypair: Arc<DeviceKeypair>,
@@ -4627,7 +4626,7 @@ pub async fn run_listener(
             r = listener.accept() => r,
             () = shutdown.cancelled() => return,
         };
-        let Ok((stream, _addr)) = accepted else {
+        let Ok((stream, addr)) = accepted else {
             continue;
         };
         // Interactive data plane: never trade latency for coalescing.
@@ -4651,9 +4650,26 @@ pub async fn run_listener(
             let result =
                 tokio::time::timeout(HANDSHAKE_TIMEOUT, respond(&mut stream, &keypair, &all_pins))
                     .await;
-            // Timeout or refusal: the connection drops silently (I2).
-            if let Ok(Ok(session)) = result {
-                router.route(stream, session);
+            // I2 mandates wire silence for the PIN-layer refusal only; local
+            // logging is deliberately outside that scope. The authority layer
+            // above it (including "has no roster authority") already logs loudly,
+            // so this completes refusal observability without making scanners
+            // noisy at WARN.
+            match result {
+                Ok(Ok(session)) => router.route(stream, session),
+                Ok(Err(fed_core::transport::TransportError::UnknownInitiator { key })) => {
+                    log::warn!(
+                        "refused inbound connection from unrostered device (fp {}, {}); if this device is yours, roster it: ck callosum pair",
+                        key.fingerprint(),
+                        addr
+                    );
+                }
+                Ok(Err(error)) => {
+                    log::debug!("inbound handshake failed from {}: {}", addr, error);
+                }
+                Err(_) => {
+                    log::debug!("inbound handshake timed out from {}", addr);
+                }
             }
         });
     }

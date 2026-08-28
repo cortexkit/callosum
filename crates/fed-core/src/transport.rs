@@ -48,11 +48,11 @@ pub const NONCE_HARD_LIMIT: u64 = 1 << 48;
 
 /// Outcome of responder-side pin checking during msg1 processing.
 ///
-/// `Unknown` deliberately carries nothing: fed-wire I2 — no error oracle, the
-/// caller drops the connection without a wire response.
+/// `Unknown` carries the initiator static for local observability. fed-wire I2
+/// still requires the caller to drop the connection without a wire response.
 enum PinCheck {
     Pinned(PublicKey),
-    Unknown,
+    Unknown(PublicKey),
 }
 
 /// Typed framing violations for the WebSocket outer carrier (fed-wire r5).
@@ -507,6 +507,7 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
 /// the handshake with `TransportError::UnknownInitiator` and the caller MUST
 /// close the connection without writing anything (I2) — msg2 is only sent for
 /// pinned peers, so an unpinned prober learns nothing (not even "wrong key").
+/// The key is retained in the local error for refusal logging.
 pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: &DeviceKeypair,
@@ -532,7 +533,7 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         // Pin check BEFORE msg2: unknown static → drop, no response bytes.
         let initiator_static = match pin_check(&hs, pinned)? {
             PinCheck::Pinned(key) => key,
-            PinCheck::Unknown => return Err(TransportError::UnknownInitiator),
+            PinCheck::Unknown(key) => return Err(TransportError::UnknownInitiator { key }),
         };
 
         // <- e, ee, se
@@ -566,7 +567,7 @@ fn pin_check(hs: &HandshakeState, pinned: &[PublicKey]) -> Result<PinCheck, Tran
     if pinned.contains(&key) {
         Ok(PinCheck::Pinned(key))
     } else {
-        Ok(PinCheck::Unknown)
+        Ok(PinCheck::Unknown(key))
     }
 }
 
@@ -752,8 +753,11 @@ fn unexpected_eof() -> TransportError {
 
 #[derive(Debug)]
 pub enum TransportError {
-    /// Initiator static not in the pinned set — caller drops silently (I2).
-    UnknownInitiator,
+    /// Initiator static not in the pinned set; the caller logs locally and
+    /// drops without writing a response (I2).
+    UnknownInitiator {
+        key: PublicKey,
+    },
     /// Handshake message carried a payload where the spec requires none.
     HandshakePayload,
     HandshakeTimeout,
@@ -798,7 +802,7 @@ impl TransportError {
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownInitiator => write!(f, "initiator static key is not pinned"),
+            Self::UnknownInitiator { .. } => write!(f, "initiator static key is not pinned"),
             Self::HandshakePayload => write!(f, "handshake message carried a payload"),
             Self::HandshakeTimeout => write!(f, "handshake did not complete in time"),
             Self::OversizeRecord { declared } => {
@@ -1083,7 +1087,7 @@ mod tests {
         );
 
         assert!(
-            matches!(bob_res, Err(TransportError::UnknownInitiator)),
+            matches!(bob_res, Err(TransportError::UnknownInitiator { .. })),
             "responder must classify the unpinned initiator: {bob_res:?}"
         );
         // Mallory never gets a msg2: her handshake cannot complete. (The read
