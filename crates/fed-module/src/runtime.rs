@@ -1799,8 +1799,7 @@ struct AcceptRouterInner {
 }
 
 impl AcceptRouter {
-    #[cfg(test)]
-    fn new(store: Arc<FedStore>) -> Self {
+    pub fn new(store: Arc<FedStore>) -> Self {
         Self::new_with_roster(store, RosterAuthority::new(), None)
     }
 
