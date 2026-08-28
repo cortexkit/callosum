@@ -2019,6 +2019,7 @@ struct InterfaceRecord {
     name: String,
     addresses: Vec<IpAddr>,
     deprecated_addresses: HashSet<IpAddr>,
+    temporary_addresses: HashSet<IpAddr>,
 }
 
 /// The candidate advertisement this node would publish: the listen port plus the
@@ -2053,6 +2054,22 @@ impl PartialEq for CandidateSet {
 }
 
 impl Eq for CandidateSet {}
+
+/// Tracks the last cloud and mDNS advertisement plus a candidate set awaiting
+/// confirmation by the next interface poll.
+#[derive(Default)]
+struct CandidatePublicationState {
+    last_published: Option<CandidateSet>,
+    pending: Option<CandidateSet>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidatePublicationMode {
+    /// Interface polls wait one interval to absorb a one-poll address flap.
+    Settle,
+    /// A sustained route-enumeration failure withdraws candidates for safety.
+    Immediate,
+}
 
 const MDNS_SERVICE_TYPE: &str = "_cortexkit._tcp.local.";
 const MDNS_TXT_FINGERPRINT: &str = "fingerprint";
@@ -2222,11 +2239,13 @@ impl MdnsSdPublisher {
     }
 }
 
-/// Enumerates once and publishes the resulting set to both consumers only when
-/// it changed. mDNS is a hint; failure to announce it cannot block cloud
-/// candidate publication.
+/// Enumerates once and publishes the resulting set to both consumers. The first
+/// successful enumeration publishes immediately; later enumerated changes must
+/// remain unchanged for one full poll interval. mDNS is a hint, so failure to
+/// announce it cannot block cloud candidate publication.
 fn publish_changed_local_candidates<M, F>(
-    last_published: &mut Option<CandidateSet>,
+    state: &mut CandidatePublicationState,
+    mode: CandidatePublicationMode,
     mdns_advertise: bool,
     transport_pubkey: PublicKey,
     mdns: &mut M,
@@ -2237,10 +2256,20 @@ where
     F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
 {
     let current = enumerate()?;
-    if last_published.as_ref() == Some(&current) {
+    let had_previous_candidates = state.last_published.is_some();
+    if state.last_published.as_ref() == Some(&current) {
+        state.pending = None;
         return Ok(None);
     }
-    let had_previous_candidates = last_published.is_some();
+    if had_previous_candidates
+        && mode == CandidatePublicationMode::Settle
+        && state.pending.as_ref() != Some(&current)
+    {
+        state.pending = Some(current);
+        return Ok(None);
+    }
+
+    state.pending = None;
     if mdns_advertise {
         let advertisement = MdnsAdvertisement::from_candidates(&current, transport_pubkey);
         let registration = advertisement.as_ref().map(|advertisement| {
@@ -2284,7 +2313,7 @@ where
             }
         }
     }
-    *last_published = Some(current.clone());
+    state.last_published = Some(current.clone());
     Ok(Some(current))
 }
 
@@ -2300,13 +2329,13 @@ pub async fn spawn_local_candidate_advertiser(
     let (ready, ready_receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut mdns = LocalMdnsPublisher::new(mdns_advertise);
-        let mut last_published = None;
+        let mut candidate_publication = CandidatePublicationState::default();
         let mut consecutive_failures = 0;
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
         candidate_refresh.tick().await;
         refresh_local_candidates(
             &shared,
-            &mut last_published,
+            &mut candidate_publication,
             mdns_advertise,
             transport_pubkey,
             &mut mdns,
@@ -2319,7 +2348,7 @@ pub async fn spawn_local_candidate_advertiser(
             tokio::select! {
                 _ = candidate_refresh.tick() => refresh_local_candidates(
                     &shared,
-                    &mut last_published,
+                    &mut candidate_publication,
                     mdns_advertise,
                     transport_pubkey,
                     &mut mdns,
@@ -2337,7 +2366,7 @@ pub async fn spawn_local_candidate_advertiser(
 
 fn refresh_local_candidates<M>(
     shared: &Shared,
-    last_published: &mut Option<CandidateSet>,
+    candidate_publication: &mut CandidatePublicationState,
     mdns_advertise: bool,
     transport_pubkey: PublicKey,
     mdns: &mut M,
@@ -2348,7 +2377,7 @@ fn refresh_local_candidates<M>(
 {
     refresh_local_candidates_with(
         shared,
-        last_published,
+        candidate_publication,
         mdns_advertise,
         transport_pubkey,
         mdns,
@@ -2361,7 +2390,7 @@ fn refresh_local_candidates<M>(
 #[allow(clippy::too_many_arguments)]
 fn refresh_local_candidates_with<M, F>(
     shared: &Shared,
-    last_published: &mut Option<CandidateSet>,
+    candidate_publication: &mut CandidatePublicationState,
     mdns_advertise: bool,
     transport_pubkey: PublicKey,
     mdns: &mut M,
@@ -2373,7 +2402,8 @@ fn refresh_local_candidates_with<M, F>(
     F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
 {
     match publish_changed_local_candidates(
-        last_published,
+        candidate_publication,
+        CandidatePublicationMode::Settle,
         mdns_advertise,
         transport_pubkey,
         mdns,
@@ -2412,7 +2442,8 @@ fn refresh_local_candidates_with<M, F>(
                 if error.implies_unreachability() {
                     let empty = CandidateSet::empty();
                     if let Ok(Some(candidates)) = publish_changed_local_candidates(
-                        last_published,
+                        candidate_publication,
+                        CandidatePublicationMode::Immediate,
                         mdns_advertise,
                         transport_pubkey,
                         mdns,
@@ -2500,11 +2531,11 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
             "default-route interface lookup failed: {error}"
         ))
     })?;
-    let deprecated_by_interface = deprecated_ipv6_addresses_by_interface().unwrap_or_else(|error| {
+    let address_flags = ipv6_address_flags_by_interface().unwrap_or_else(|error| {
         log::warn!(
-            "could not read macOS IPv6 deprecation flags; deprecated addresses will not be deprioritized: {error}"
+            "could not read macOS IPv6 address flags; deprecated addresses will not be deprioritized and temporary addresses will not be excluded: {error}"
         );
-        HashMap::new()
+        Ipv6AddressFlagsByInterface::default()
     });
     let interfaces = default_net::get_interfaces();
 
@@ -2526,7 +2557,13 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
                     )
                     .collect();
                 InterfaceRecord {
-                    deprecated_addresses: deprecated_by_interface
+                    deprecated_addresses: address_flags
+                        .deprecated
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or_default(),
+                    temporary_addresses: address_flags
+                        .temporary
                         .get(&name)
                         .cloned()
                         .unwrap_or_default(),
@@ -2538,11 +2575,18 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
     })
 }
 
-/// macOS exposes deprecation per IPv6 address, not in `getifaddrs` interface
-/// flags. `ifconfig -a` reports the kernel's authoritative per-address flag, so
-/// retain only entries explicitly marked `deprecated` for truncation ranking.
+/// The operating system exposes deprecation and privacy per IPv6 address, not
+/// in `getifaddrs` interface flags. On macOS, `ifconfig -a` reports the
+/// kernel's authoritative per-address flags. Unknown platforms deliberately
+/// return no flags so address shape is never used as a privacy heuristic.
+#[derive(Default)]
+struct Ipv6AddressFlagsByInterface {
+    deprecated: HashMap<String, HashSet<IpAddr>>,
+    temporary: HashMap<String, HashSet<IpAddr>>,
+}
+
 #[cfg(target_os = "macos")]
-fn deprecated_ipv6_addresses_by_interface() -> Result<HashMap<String, HashSet<IpAddr>>, String> {
+fn ipv6_address_flags_by_interface() -> Result<Ipv6AddressFlagsByInterface, String> {
     let output = Command::new("/sbin/ifconfig")
         .arg("-a")
         .output()
@@ -2552,12 +2596,12 @@ fn deprecated_ipv6_addresses_by_interface() -> Result<HashMap<String, HashSet<Ip
     }
     let output = std::str::from_utf8(&output.stdout)
         .map_err(|error| format!("decode /sbin/ifconfig output: {error}"))?;
-    Ok(parse_deprecated_ipv6_addresses_by_interface(output))
+    Ok(parse_ipv6_address_flags_by_interface(output))
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_deprecated_ipv6_addresses_by_interface(output: &str) -> HashMap<String, HashSet<IpAddr>> {
-    let mut deprecated = HashMap::<String, HashSet<IpAddr>>::new();
+fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInterface {
+    let mut address_flags = Ipv6AddressFlagsByInterface::default();
     let mut current_interface = None;
     for line in output.lines() {
         if !line.chars().next().is_some_and(char::is_whitespace) {
@@ -2573,7 +2617,8 @@ fn parse_deprecated_ipv6_addresses_by_interface(output: &str) -> HashMap<String,
         let Some(raw_address) = fields.next() else {
             continue;
         };
-        if !fields.any(|field| field == "deprecated") {
+        let flags: HashSet<_> = fields.collect();
+        if !flags.contains("deprecated") && !flags.contains("temporary") {
             continue;
         }
         let Some(interface) = current_interface.as_ref() else {
@@ -2582,17 +2627,28 @@ fn parse_deprecated_ipv6_addresses_by_interface(output: &str) -> HashMap<String,
         let Ok(address) = raw_address.split('%').next().unwrap_or(raw_address).parse() else {
             continue;
         };
-        deprecated
-            .entry(interface.clone())
-            .or_default()
-            .insert(IpAddr::V6(address));
+        let address = IpAddr::V6(address);
+        if flags.contains("deprecated") {
+            address_flags
+                .deprecated
+                .entry(interface.clone())
+                .or_default()
+                .insert(address);
+        }
+        if flags.contains("temporary") {
+            address_flags
+                .temporary
+                .entry(interface.clone())
+                .or_default()
+                .insert(address);
+        }
     }
-    deprecated
+    address_flags
 }
 
 #[cfg(not(target_os = "macos"))]
-fn deprecated_ipv6_addresses_by_interface() -> Result<HashMap<String, HashSet<IpAddr>>, String> {
-    Ok(HashMap::new())
+fn ipv6_address_flags_by_interface() -> Result<Ipv6AddressFlagsByInterface, String> {
+    Ok(Ipv6AddressFlagsByInterface::default())
 }
 
 fn candidates_from_interface_table(
@@ -2620,7 +2676,9 @@ fn candidates_from_interface_table(
     for interface in &table.interfaces {
         let is_default_route = interface.name == table.default_interface;
         for &ip in &interface.addresses {
-            if !seen.insert(ip) {
+            // RFC 4941 privacy addresses rotate by design, so they cannot remain
+            // dependable inbound dial candidates for either cloud discovery or mDNS.
+            if interface.temporary_addresses.contains(&ip) || !seen.insert(ip) {
                 continue;
             }
             let is_tailnet_interface = tailnet_interfaces.contains(interface.name.as_str());
@@ -7590,6 +7648,7 @@ mod tests {
                         .map(|address| address.parse().unwrap())
                         .collect(),
                     deprecated_addresses: HashSet::new(),
+                    temporary_addresses: HashSet::new(),
                 })
                 .collect(),
         }
@@ -7871,6 +7930,166 @@ mod tests {
     }
 
     #[test]
+    fn temporary_ipv6_addresses_are_excluded_from_candidates() {
+        let stable = "2606:4700::591";
+        let temporary = "2606:4700::140c";
+        let mut table = fake_interface_table("en0", &[("en0", &[stable, temporary])]);
+        table.interfaces[0]
+            .temporary_addresses
+            .insert(temporary.parse().unwrap());
+
+        let set = set_for_table(table);
+        let public = public_addresses(&set.public_candidates);
+        assert!(public.contains(&"[2606:4700::591]:7841"));
+        assert!(
+            !public.contains(&"[2606:4700::140c]:7841"),
+            "temporary IPv6 addresses must not be cloud dial candidates"
+        );
+    }
+
+    #[test]
+    fn temporary_ipv6_addresses_are_excluded_from_mdns_advertisements() {
+        let stable = "2606:4700::591";
+        let temporary = "2606:4700::140c";
+        let mut table = fake_interface_table("en0", &[("en0", &[stable, temporary])]);
+        table.interfaces[0]
+            .temporary_addresses
+            .insert(temporary.parse().unwrap());
+        let keypair = DeviceKeypair::generate().unwrap();
+        let mut candidate_publication = CandidatePublicationState::default();
+        let mut mdns = RecordingMdnsPublisher::default();
+
+        let published = publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(set_for_table(table)),
+        )
+        .unwrap();
+
+        assert!(
+            published.is_some(),
+            "the initial candidate set must publish"
+        );
+        assert_eq!(
+            mdns.advertisements[0].addresses,
+            [stable.parse::<IpAddr>().unwrap()],
+            "mDNS must consume the same filtered candidate set as cloud publication"
+        );
+    }
+
+    #[test]
+    fn initial_candidate_enumeration_publishes_immediately() {
+        let keypair = DeviceKeypair::generate().unwrap();
+        let mut candidate_publication = CandidatePublicationState::default();
+        let mut mdns = RecordingMdnsPublisher::default();
+        let initial = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+
+        assert!(publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            false,
+            keypair.public(),
+            &mut mdns,
+            || Ok(initial.clone()),
+        )
+        .unwrap()
+        .is_some());
+        assert_eq!(candidate_publication.last_published, Some(initial));
+        assert!(candidate_publication.pending.is_none());
+    }
+
+    #[test]
+    fn candidate_set_flap_does_not_publish() {
+        let keypair = DeviceKeypair::generate().unwrap();
+        let first = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+        let changed = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
+        let mut candidate_publication = CandidatePublicationState::default();
+        let mut mdns = RecordingMdnsPublisher::default();
+
+        assert!(publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(first.clone()),
+        )
+        .unwrap()
+        .is_some());
+        assert!(publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(changed),
+        )
+        .unwrap()
+        .is_none());
+        assert!(publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(first.clone()),
+        )
+        .unwrap()
+        .is_none());
+
+        assert_eq!(candidate_publication.last_published, Some(first));
+        assert!(candidate_publication.pending.is_none());
+        assert_eq!(mdns.advertisements.len(), 1);
+    }
+
+    #[test]
+    fn candidate_set_publishes_after_two_identical_enumerations() {
+        let keypair = DeviceKeypair::generate().unwrap();
+        let first = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+        let changed = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
+        let mut candidate_publication = CandidatePublicationState::default();
+        let mut mdns = RecordingMdnsPublisher::default();
+
+        assert!(publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(first),
+        )
+        .unwrap()
+        .is_some());
+        assert!(publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(changed.clone()),
+        )
+        .unwrap()
+        .is_none());
+        assert!(publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(changed.clone()),
+        )
+        .unwrap()
+        .is_some());
+
+        assert_eq!(candidate_publication.last_published, Some(changed));
+        assert!(candidate_publication.pending.is_none());
+        assert_eq!(mdns.advertisements.len(), 2);
+    }
+
+    #[test]
     fn mdns_advertises_listener_port_by_default() {
         let keypair = DeviceKeypair::generate().unwrap();
         let profile = Profile::parse(
@@ -7879,11 +8098,12 @@ mod tests {
         )
         .unwrap();
         let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
-        let mut last_published = None;
+        let mut candidate_publication = CandidatePublicationState::default();
         let mut mdns = RecordingMdnsPublisher::default();
 
         let published = publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             profile.mdns_advertise,
             keypair.public(),
             &mut mdns,
@@ -7913,11 +8133,12 @@ mod tests {
         install_test_logger();
         let _ = drain_test_log();
         let keypair = DeviceKeypair::generate().unwrap();
-        let mut last_published = None;
+        let mut candidate_publication = CandidatePublicationState::default();
         let mut mdns = RecordingMdnsPublisher::default();
 
         publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -7930,7 +8151,17 @@ mod tests {
         )
         .unwrap();
         publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(CandidateSet::empty()),
+        )
+        .unwrap();
+        publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -7963,10 +8194,11 @@ mod tests {
             public_candidates: Vec::new(),
         };
 
-        let mut no_port_last_published = None;
+        let mut no_port_candidate_publication = CandidatePublicationState::default();
         let mut no_port_mdns = RecordingMdnsPublisher::default();
         publish_changed_local_candidates(
-            &mut no_port_last_published,
+            &mut no_port_candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut no_port_mdns,
@@ -7974,10 +8206,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut no_address_last_published = None;
+        let mut no_address_candidate_publication = CandidatePublicationState::default();
         let mut no_address_mdns = RecordingMdnsPublisher::default();
         publish_changed_local_candidates(
-            &mut no_address_last_published,
+            &mut no_address_candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut no_address_mdns,
@@ -8005,11 +8238,12 @@ mod tests {
         )
         .unwrap();
         let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
-        let mut last_published = None;
+        let mut candidate_publication = CandidatePublicationState::default();
         let mut mdns = RecordingMdnsPublisher::default();
 
         let published = publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             profile.mdns_advertise,
             keypair.public(),
             &mut mdns,
@@ -8034,12 +8268,13 @@ mod tests {
     #[test]
     fn mdns_txt_fingerprint_uses_transport_key_fingerprint() {
         let keypair = DeviceKeypair::generate().unwrap();
-        let mut last_published = None;
+        let mut candidate_publication = CandidatePublicationState::default();
         let mut mdns = RecordingMdnsPublisher::default();
         let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
 
         publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8059,11 +8294,12 @@ mod tests {
         let keypair = DeviceKeypair::generate().unwrap();
         let first = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
         let second = fake_interface_table("en0", &[("en0", &["192.168.1.45"])]);
-        let mut last_published = None;
+        let mut candidate_publication = CandidatePublicationState::default();
         let mut mdns = RecordingMdnsPublisher::default();
 
         assert!(publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8074,7 +8310,8 @@ mod tests {
         assert_eq!(mdns.advertisements.len(), 1);
 
         assert!(publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8089,7 +8326,20 @@ mod tests {
         );
 
         assert!(publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
+            true,
+            keypair.public(),
+            &mut mdns,
+            || Ok(set_for_table(second.clone())),
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(mdns.advertisements.len(), 1);
+
+        assert!(publish_changed_local_candidates(
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8124,11 +8374,12 @@ mod tests {
     fn enumeration_failure_keeps_the_last_mdns_candidate_set() {
         let keypair = DeviceKeypair::generate().unwrap();
         let table = fake_interface_table("en0", &[("en0", &["192.168.1.44"])]);
-        let mut last_published = None;
+        let mut candidate_publication = CandidatePublicationState::default();
         let mut mdns = RecordingMdnsPublisher::default();
 
         publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8136,7 +8387,8 @@ mod tests {
         )
         .unwrap();
         let failed = publish_changed_local_candidates(
-            &mut last_published,
+            &mut candidate_publication,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8149,7 +8401,10 @@ mod tests {
 
         assert!(failed.is_err());
         assert_eq!(mdns.advertisements.len(), 1);
-        assert_eq!(last_published, Some(set_for_table(table)));
+        assert_eq!(
+            candidate_publication.last_published,
+            Some(set_for_table(table))
+        );
     }
 
     fn exercise_candidate_refresh(
@@ -8160,7 +8415,7 @@ mod tests {
         Arc<Shared>,
         watch::Sender<CandidateSet>,
         watch::Receiver<CandidateSet>,
-        Option<CandidateSet>,
+        CandidatePublicationState,
         RecordingMdnsPublisher,
     ) {
         exercise_candidate_refresh_with_tag("candidate-refresh-bound", error, failures)
@@ -8175,20 +8430,23 @@ mod tests {
         Arc<Shared>,
         watch::Sender<CandidateSet>,
         watch::Receiver<CandidateSet>,
-        Option<CandidateSet>,
+        CandidatePublicationState,
         RecordingMdnsPublisher,
     ) {
         let (root, shared, _) = test_runtime(tag);
         let keypair = DeviceKeypair::generate().unwrap();
         let published = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
-        let mut last_published = Some(published.clone());
+        let mut candidate_publication = CandidatePublicationState {
+            last_published: Some(published.clone()),
+            pending: None,
+        };
         let mut mdns = RecordingMdnsPublisher::default();
         let (updates, receiver) = watch::channel(CandidateSet::empty());
         let mut consecutive_failures = 0;
         for _ in 0..failures {
             refresh_local_candidates_with(
                 &shared,
-                &mut last_published,
+                &mut candidate_publication,
                 true,
                 keypair.public(),
                 &mut mdns,
@@ -8197,7 +8455,7 @@ mod tests {
                 || Err(error.clone()),
             );
         }
-        (root, shared, updates, receiver, last_published, mdns)
+        (root, shared, updates, receiver, candidate_publication, mdns)
     }
 
     #[test]
@@ -8206,7 +8464,10 @@ mod tests {
             CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
             CANDIDATE_ENUMERATION_FAILURE_BOUND - 1,
         );
-        assert_eq!(last_published.as_ref().unwrap().listen_port, 7841);
+        assert_eq!(
+            last_published.last_published.as_ref().unwrap().listen_port,
+            7841
+        );
         assert_eq!(receiver.borrow().listen_port, 0);
         assert_eq!(mdns.withdrawals, 0);
         let health = shared.health.snapshot();
@@ -8224,7 +8485,7 @@ mod tests {
             CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
             CANDIDATE_ENUMERATION_FAILURE_BOUND,
         );
-        assert_eq!(last_published, Some(CandidateSet::empty()));
+        assert_eq!(last_published.last_published, Some(CandidateSet::empty()));
         assert_eq!(receiver.borrow().listen_port, 0);
         assert_eq!(mdns.withdrawals, 1);
         let health = shared.health.snapshot();
@@ -8259,7 +8520,19 @@ mod tests {
             &mut consecutive_failures,
             || Ok(recovered.clone()),
         );
-        assert_eq!(last_published, Some(recovered));
+        assert!(last_published.pending.is_some());
+        assert!(!receiver.has_changed().unwrap());
+        refresh_local_candidates_with(
+            &shared,
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            &updates,
+            &mut consecutive_failures,
+            || Ok(recovered.clone()),
+        );
+        assert_eq!(last_published.last_published, Some(recovered));
         assert!(receiver.has_changed().unwrap());
         assert_eq!(mdns.advertisements.len(), 1);
         assert_eq!(
@@ -8310,6 +8583,16 @@ mod tests {
 
         receiver.borrow_and_update();
         let recovered = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
+        refresh_local_candidates_with(
+            &shared,
+            &mut last_published,
+            true,
+            keypair.public(),
+            &mut mdns,
+            &updates,
+            &mut consecutive_failures,
+            || Ok(recovered.clone()),
+        );
         refresh_local_candidates_with(
             &shared,
             &mut last_published,
@@ -8369,7 +8652,9 @@ mod tests {
             CandidateEnumerationError::Other("permission denied".to_string()),
             CANDIDATE_ENUMERATION_FAILURE_BOUND,
         );
-        assert!(last_published.is_some_and(|set| set.listen_port == 7841));
+        assert!(last_published
+            .last_published
+            .is_some_and(|set| set.listen_port == 7841));
         assert_eq!(receiver.borrow().listen_port, 0);
         assert_eq!(mdns.withdrawals, 0);
         let health = shared.health.snapshot();
@@ -8471,15 +8756,24 @@ mod tests {
     }
 
     #[test]
-    fn macos_deprecated_ipv6_parser_reads_the_authoritative_ifconfig_marker() {
-        let parsed = parse_deprecated_ipv6_addresses_by_interface(
+    fn macos_ipv6_address_flag_parser_reads_authoritative_ifconfig_markers() {
+        let parsed = parse_ipv6_address_flags_by_interface(
             "en0: flags=8863<UP,BROADCAST>\n\
 \tinet6 2606:4700::591 prefixlen 64 deprecated autoconf secured\n\
 \tinet6 2606:4700::140c prefixlen 64 autoconf temporary\n",
         );
-        let deprecated = parsed.get("en0").expect("en0 has one deprecated address");
+        let deprecated = parsed
+            .deprecated
+            .get("en0")
+            .expect("en0 has one deprecated address");
+        let temporary = parsed
+            .temporary
+            .get("en0")
+            .expect("en0 has one temporary address");
         assert!(deprecated.contains(&"2606:4700::591".parse().unwrap()));
         assert!(!deprecated.contains(&"2606:4700::140c".parse().unwrap()));
+        assert!(temporary.contains(&"2606:4700::140c".parse().unwrap()));
+        assert!(!temporary.contains(&"2606:4700::591".parse().unwrap()));
     }
 
     #[tokio::test]
