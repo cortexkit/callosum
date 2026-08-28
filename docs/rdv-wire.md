@@ -844,6 +844,33 @@ never by an ad-hoc vendor denylist:
   relay only. This is the SSRF/port-scan closure (design [#9]): a
   malicious sibling cannot make the dialer probe internal addresses.
 
+### 6.5.2 Serving vs dial-only devices (normative)
+
+**A device that accepts inbound peer sessions MUST publish at least one
+candidate. A device that publishes zero candidates is dial-only, BY CONTRACT.**
+
+This is stated so consumers may depend on it. Without it, "zero candidates"
+is merely an observation that has so far coincided with dial-only devices --
+absence-shaped evidence, which is indistinguishable from an enumeration failure,
+a refused candidate update, or a serving device that has not yet published. Each
+of those has occurred in production on this fleet.
+
+So the contract binds BOTH directions, and the second half is the load-bearing
+one:
+
+- A serving device publishes candidates. If it cannot enumerate any, that is a
+  fault it MUST surface on its health surface rather than resolve by publishing
+  nothing -- silently becoming indistinguishable from a phone is the failure this
+  clause exists to prevent.
+- A dial-only device publishes none, and this is not a degraded state. A phone
+  behind carrier NAT has no dialable endpoint to offer and is not expected to
+  acquire one.
+
+**Consumers MAY therefore treat candidate-emptiness as the serving/dial-only
+discriminator, and MUST NOT use the `platform` or `name` fields for it.** Those
+are enrollment-bound strings the enroller chose; nothing validates their values,
+so they carry a convention rather than a property.
+
 ### 6.6 `relay_open` → `relay_grant`
 
 `{type:"relay_open", seq, to:"<pubkey>", nonce:"<16B hex>"}` —
