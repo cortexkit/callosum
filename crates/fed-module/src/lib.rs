@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+/// Local management operation that reads this device's public federation identity.
+pub const IDENTITY_READ_OPERATION: &str = "callosum.identity_read";
+
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 
