@@ -41,10 +41,14 @@ const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
 const FED_MUTABILITY_STALE: &str = "fed_mutability_stale";
 const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 
-/// Locally-served operations whose sensitive results must never cross federation.
-/// The peer expose list is not trusted for these because an accidental entry
-/// would disclose account-scoped secrets to a remote device.
-const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[crate::PUSH_DEVICE_READ_OPERATION];
+/// Locally-served operations that are never callable through federation.
+/// `identity_read` returns public values, but has no legitimate remote caller;
+/// `push_device_read` can expose account-scoped state. The peer expose list is
+/// not trusted for either operation, so accidental entries cannot widen access.
+const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
+    crate::IDENTITY_READ_OPERATION,
+    crate::PUSH_DEVICE_READ_OPERATION,
+];
 
 /// The loopback route surface the forwarder dispatches to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6103,6 +6107,28 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&observed[0].2).unwrap();
         assert_eq!(doc["future_field"], json!({ "nested": true }));
         assert_eq!(doc["params"], json!({ "scope": "self" }));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn federated_identity_read_is_refused_even_when_exposed() {
+        let profile = profile_with_expose(&format!(
+            r#"{{ "module": "callosum", "operation": "{}" }}"#,
+            crate::IDENTITY_READ_OPERATION
+        ));
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("never-federate-identity-read");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(
+            peer,
+            management_call(1, "callosum", crate::IDENTITY_READ_OPERATION),
+        )
+        .await;
+
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 
