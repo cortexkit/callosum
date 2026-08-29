@@ -123,6 +123,12 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
         // it here would attest to a build we have no evidence about, and a
         // forwarded claim reads identically to a verified one.
         provenance: None,
+        // None, same rule as provenance: a self-signal declaration attests to the
+        // module's own runtime behavior, which this side cannot observe for a
+        // module running on another machine. The fed catalog snapshot does not
+        // carry the remote's declarations, and forwarding a fabricated block
+        // would read identically to a verified one. Absent means zero signals.
+        self_signals: None,
         provides,
         consumes: vec![],
         bindings: Bindings {

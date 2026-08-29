@@ -1048,6 +1048,7 @@ mod tests {
             capabilities: None,
             roles: vec![management_role(Concurrency::ModuleManaged)],
             control_ops: vec![],
+            self_signals: None,
         })
         .expect("management-only module should survive catalog mapping");
 
@@ -1073,6 +1074,7 @@ mod tests {
             capabilities: None,
             roles: vec![tool_role(), management_role(Concurrency::StatelessParallel)],
             control_ops: vec![],
+            self_signals: None,
         })
         .expect("mixed module should survive catalog mapping");
 
@@ -1090,6 +1092,7 @@ mod tests {
             capabilities: None,
             roles: vec![tool_role()],
             control_ops: vec![],
+            self_signals: None,
         })
         .expect("tool module should survive catalog mapping");
 
@@ -1104,6 +1107,7 @@ mod tests {
             capabilities: None,
             roles: vec![tool_role()],
             control_ops: vec![],
+            self_signals: None,
         })
         .expect("tool module should survive catalog mapping");
 
@@ -1128,6 +1132,7 @@ mod tests {
                 conformance_class: "lossless".to_string(),
             }],
             control_ops: vec![],
+            self_signals: None,
         });
 
         assert!(module.is_none());
