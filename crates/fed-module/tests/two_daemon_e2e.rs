@@ -354,17 +354,11 @@ fn mode_flip_provides(execution_mode: ExecutionMode) -> Vec<ProviderRole> {
 }
 
 fn mode_flip_manifest(execution_mode: ExecutionMode) -> ModuleManifest {
-    ModuleManifest {
-        module_id: "modeflip".to_string(),
-        module_version: "1.0.0".to_string(),
-        protocol_ver: subc_protocol::PROTOCOL_VERSION,
-        trust_tier: TrustTier::FirstParty,
-        capabilities: None,
-        self_signals: None,
-        provenance: None,
-        provides: mode_flip_provides(execution_mode),
-        consumes: vec![],
-        bindings: Bindings {
+    ModuleManifest::builder(
+        "modeflip",
+        "1.0.0",
+        TrustTier::FirstParty,
+        Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
                 scope: StorageScope::Project,
@@ -376,7 +370,10 @@ fn mode_flip_manifest(execution_mode: ExecutionMode) -> ModuleManifest {
                 optional: vec![],
             },
         },
-    }
+    )
+    .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+    .provides(mode_flip_provides(execution_mode))
+    .build()
 }
 
 async fn wait_for_tool_mode(

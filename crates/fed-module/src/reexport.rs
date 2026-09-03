@@ -109,29 +109,19 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     let module_id = format!("fed:{fp}:{}", module.module_id);
     let provides = provider_roles(fp, module);
 
-    ModuleManifest {
+    // Capabilities, provenance, and self_signals stay at the builder's None
+    // defaults, deliberately and permanently: this manifest describes a module
+    // on another machine. The remote's trust claims are never copied
+    // (trust_tier pins Untrusted), a provenance block would attest to a build
+    // this side cannot observe, and a self-signal declaration attests to
+    // runtime behavior it cannot observe either. The fed catalog snapshot does
+    // not carry the remote's declarations, and a forwarded fabrication reads
+    // identically to a verified one. Absent means zero signals.
+    ModuleManifest::builder(
         module_id,
-        module_version: module.module_version.clone(),
-        protocol_ver: subc_protocol::PROTOCOL_VERSION,
-        // The remote's trust claims are never copied: v0 stamps untrusted.
-        trust_tier: TrustTier::Untrusted,
-        capabilities: None,
-        // Stays None permanently, for the same reason trust_tier is pinned above:
-        // this manifest describes a module on another machine, whose build this
-        // one cannot observe or verify. When build-time provenance injection
-        // lands, it belongs on manifests for locally built modules -- populating
-        // it here would attest to a build we have no evidence about, and a
-        // forwarded claim reads identically to a verified one.
-        provenance: None,
-        // None, same rule as provenance: a self-signal declaration attests to the
-        // module's own runtime behavior, which this side cannot observe for a
-        // module running on another machine. The fed catalog snapshot does not
-        // carry the remote's declarations, and forwarding a fabricated block
-        // would read identically to a verified one. Absent means zero signals.
-        self_signals: None,
-        provides,
-        consumes: vec![],
-        bindings: Bindings {
+        module.module_version.clone(),
+        TrustTier::Untrusted,
+        Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
                 scope: StorageScope::Project,
@@ -143,7 +133,10 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
                 optional: vec![],
             },
         },
-    }
+    )
+    .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+    .provides(provides)
+    .build()
 }
 
 fn provider_roles(fp: &str, module: &RemoteModule) -> Vec<ProviderRole> {

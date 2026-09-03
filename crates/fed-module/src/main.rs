@@ -212,22 +212,33 @@ async fn run_module() -> Result<(), String> {
 
     // Register the federation control surface on this module's own id. Remote
     // tools still appear as separately registered fed:* providers.
-    let manifest = ModuleManifest {
-        module_id: module_id.clone(),
-        module_version: env!("CARGO_PKG_VERSION").to_string(),
-        protocol_ver: subc_protocol::PROTOCOL_VERSION,
-        trust_tier: TrustTier::FirstParty,
-        capabilities: None,
-        // None until this module declares self-signals; absent means zero
-        // signals, and declaring an empty block would carry the same meaning
-        // with more bytes.
-        self_signals: None,
-        // This daemon's own manifest, so this is the site build-time provenance
-        // injection should populate when it lands. None is the honest value
-        // until then -- unlike the re-export manifest, which describes a module
-        // on another machine and must stay None permanently.
-        provenance: None,
-        provides: vec![ProviderRole::ManagementSurface {
+    // Capabilities, self_signals, and provenance stay at the builder's None
+    // defaults. Self-signals: this module declares none, and an empty block
+    // would carry the same meaning with more bytes. Provenance: this is the
+    // daemon's own manifest, so this is the site build-time provenance
+    // injection should populate when it lands -- unlike the re-export
+    // manifest, which describes a module on another machine and must stay
+    // None permanently.
+    let manifest_bindings = Bindings {
+        storage: StorageBinding {
+            kind: StorageKind::Sqlite,
+            scope: StorageScope::Project,
+            owns_schema: true,
+        },
+        vault_grants: vec![],
+        identity: IdentityBinding {
+            requires: vec![],
+            optional: vec![],
+        },
+    };
+    let manifest = ModuleManifest::builder(
+        module_id.clone(),
+        env!("CARGO_PKG_VERSION").to_string(),
+        TrustTier::FirstParty,
+        manifest_bindings,
+    )
+    .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+    .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {
                     name: "fed.effect_status".to_string(),
@@ -249,21 +260,11 @@ async fn run_module() -> Result<(), String> {
             observability: vec![],
             identity_scope: vec![],
             concurrency: Concurrency::ModuleManaged,
-        }],
-        consumes: vec![subc_protocol::manifest::ConsumerRole::ToolClient { of: vec![] }],
-        bindings: Bindings {
-            storage: StorageBinding {
-                kind: StorageKind::Sqlite,
-                scope: StorageScope::Project,
-                owns_schema: true,
-            },
-            vault_grants: vec![],
-            identity: IdentityBinding {
-                requires: vec![],
-                optional: vec![],
-            },
-        },
-    };
+    }])
+    .consumes(vec![subc_protocol::manifest::ConsumerRole::ToolClient {
+        of: vec![],
+    }])
+    .build();
 
     // Register: the storage descriptor arrives on HELLO_ACK.
     let health = Arc::new(HealthState::default());
