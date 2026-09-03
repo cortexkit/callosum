@@ -70,6 +70,14 @@ const RDV_SUBPROTOCOL: &str = "rdv-v1";
 // gated on the candidate SET actually changing, so an unchanged set produces no
 // traffic -- this is a change detector, not a keepalive.
 const CANDIDATE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+// The rendezvous worker stamps every published candidate with a 24h TTL.
+// Only a candidate_update refreshes expiry; hello/last_seen does not. A
+// connected daemon must republish well inside that window or it expires out
+// of discovery while last_seen stays fresh. 6h is TTL/4: four refresh
+// opportunities per TTL window. The producer change-gate is the churn fix
+// and stays untouched; this timer lives in the session loop because
+// republish only matters while a socket is connected.
+const CANDIDATE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const PENDING_RELAY_TTL: Duration = Duration::from_secs(60);
 const REQUEST_RETRY_TTL: Duration = Duration::from_secs(60);
@@ -1064,6 +1072,7 @@ where
         send_client_message(ws, &hello).await?;
         let initial_candidates = candidate_updates.borrow_and_update().clone();
         let advertised = send_candidate_update(ws, &mut state, &initial_candidates).await?;
+        let mut next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
         // The reconnect-generation guard is installed before handshaking. Its roster
         // resync mark must be durable before the loop accepts freshness or reports Connected.
         commit_reconnect_resync(runtime, reconnect_generation).await?;
@@ -1098,8 +1107,20 @@ where
                     }
                     let candidates = candidate_updates.borrow_and_update().clone();
                     let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
+                    next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
                     log::info!(
                         "local address change detected; re-advertised {} candidate(s)",
+                        advertised
+                    );
+                }
+                // Re-send the last settled advertisement so a stable address set
+                // cannot expire out of discovery while this socket stays up.
+                _ = sleep_until(next_candidate_keepalive) => {
+                    let candidates = candidate_updates.borrow().clone();
+                    let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
+                    next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
+                    log::debug!(
+                        "candidate advertisement keepalive; re-advertised {} candidate(s)",
                         advertised
                     );
                 }
@@ -8893,5 +8914,355 @@ mod tests {
             }),
             "truncation log missing from {logs:?}"
         );
+    }
+
+    /// Wraps `ScriptedControlSocket` so a test can read frames while the
+    /// authenticated session still holds the sink. Pings are answered on the
+    /// next read so a 6h virtual-time jump cannot trip pong-staleness before
+    /// the keepalive arm runs.
+    struct ObservingControlSocket {
+        inner: ScriptedControlSocket,
+        sent: Arc<std::sync::Mutex<Vec<Message>>>,
+        pending_pong: bool,
+    }
+
+    impl ObservingControlSocket {
+        fn auto_ponging() -> (Self, Arc<std::sync::Mutex<Vec<Message>>>) {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    inner: ScriptedControlSocket::silent(),
+                    sent: Arc::clone(&sent),
+                    pending_pong: false,
+                },
+                sent,
+            )
+        }
+    }
+
+    impl Sink<Message> for ObservingControlSocket {
+        type Error = Infallible;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.inner).poll_ready(cx)
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            if matches!(&item, Message::Ping(_)) {
+                self.pending_pong = true;
+            }
+            self.sent.lock().unwrap().push(item.clone());
+            Pin::new(&mut self.inner).start_send(item)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.inner).poll_close(cx)
+        }
+    }
+
+    impl Stream for ObservingControlSocket {
+        type Item = Result<Message, Infallible>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.pending_pong {
+                self.pending_pong = false;
+                return Poll::Ready(Some(Ok(Message::Pong(Vec::new().into()))));
+            }
+            Pin::new(&mut self.inner).poll_next(cx)
+        }
+    }
+
+    fn lan_candidate_set(addr: &str) -> CandidateSet {
+        CandidateSet {
+            listen_port: 7841,
+            lan_candidates: vec![LanCandidate {
+                addr: addr.to_string(),
+            }],
+            public_candidates: Vec::new(),
+        }
+    }
+
+    fn wire_candidate_updates(sent: &[Message]) -> Vec<CandidateUpdate> {
+        sent.iter()
+            .filter_map(|message| {
+                let Message::Text(text) = message else {
+                    return None;
+                };
+                match parse_client_message(text.as_bytes()) {
+                    Ok(ClientMessage::CandidateUpdate(update)) => Some(update),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn snapshot_candidate_updates(sent: &std::sync::Mutex<Vec<Message>>) -> Vec<CandidateUpdate> {
+        wire_candidate_updates(&sent.lock().unwrap())
+    }
+
+    async fn wait_for_wire_candidate_updates(
+        sent: &std::sync::Mutex<Vec<Message>>,
+        count: usize,
+    ) -> Vec<CandidateUpdate> {
+        for _ in 0..10_000 {
+            let updates = snapshot_candidate_updates(sent);
+            if updates.len() >= count {
+                return updates;
+            }
+            tokio::task::yield_now().await;
+        }
+        let updates = snapshot_candidate_updates(sent);
+        panic!(
+            "timed out waiting for {count} candidate_update(s); had {}",
+            updates.len()
+        );
+    }
+
+    async fn settle_wire_candidate_updates(
+        sent: &std::sync::Mutex<Vec<Message>>,
+    ) -> Vec<CandidateUpdate> {
+        let mut last = snapshot_candidate_updates(sent).len();
+        let mut stable_rounds = 0;
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+            let now = snapshot_candidate_updates(sent).len();
+            if now == last {
+                stable_rounds += 1;
+                if stable_rounds == 64 {
+                    break;
+                }
+            } else {
+                last = now;
+                stable_rounds = 0;
+            }
+        }
+        snapshot_candidate_updates(sent)
+    }
+
+    async fn advance_authenticated_session(duration: Duration) {
+        tokio::time::advance(duration).await;
+    }
+
+    struct CandidateKeepaliveHarness {
+        root: PathBuf,
+        shared: Arc<Shared>,
+        runtime: Arc<RendezvousRuntime>,
+        candidate_sender: watch::Sender<CandidateSet>,
+        sent: Arc<std::sync::Mutex<Vec<Message>>>,
+        session: tokio::task::JoinHandle<Result<(), ControlError>>,
+    }
+
+    fn spawn_candidate_keepalive_session(
+        tag: &str,
+        initial: CandidateSet,
+        account_seed: u8,
+    ) -> CandidateKeepaliveHarness {
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [account_seed; 32]);
+        let (root, shared, runtime) = test_runtime(tag);
+        let (candidate_sender, candidate_updates) = watch::channel(initial);
+        let (socket, sent) = ObservingControlSocket::auto_ponging();
+        let session = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            let runtime = Arc::clone(&runtime);
+            async move {
+                let mut socket = socket;
+                let mut candidate_updates = candidate_updates;
+                let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+                let (credential, claims, config, challenge) =
+                    authenticated_session_inputs(&shared, &account_key);
+                run_authenticated_control_session(
+                    &mut socket,
+                    &shared,
+                    &runtime,
+                    &config,
+                    &credential,
+                    &claims,
+                    challenge,
+                    runtime.begin_control_reconnect(),
+                    &mut relay_requests,
+                    &mut candidate_updates,
+                )
+                .await
+            }
+        });
+        CandidateKeepaliveHarness {
+            root,
+            shared,
+            runtime,
+            candidate_sender,
+            sent,
+            session,
+        }
+    }
+
+    async fn finish_candidate_keepalive_session(harness: CandidateKeepaliveHarness) {
+        let CandidateKeepaliveHarness {
+            root,
+            shared,
+            runtime,
+            session,
+            ..
+        } = harness;
+        if session.is_finished() {
+            panic!(
+                "keepalive must keep the authenticated session connected: {:?}",
+                session.await
+            );
+        }
+        shared.shutdown.cancel();
+        session.abort();
+        let _ = session.await;
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    fn lan_addrs(update: &CandidateUpdate) -> Vec<&str> {
+        lan_addresses(&update.lan_candidates)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_candidate_set_keepalive_republishes_after_six_hours() {
+        let harness = spawn_candidate_keepalive_session(
+            "candidate-keepalive-fires",
+            lan_candidate_set("192.168.1.10:7841"),
+            40,
+        );
+
+        let first = wait_for_wire_candidate_updates(&harness.sent, 1).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(lan_addrs(&first[0]), ["192.168.1.10:7841"]);
+
+        advance_authenticated_session(CANDIDATE_KEEPALIVE_INTERVAL).await;
+        let _ = wait_for_wire_candidate_updates(&harness.sent, 2).await;
+        let after_first = {
+            let settled = settle_wire_candidate_updates(&harness.sent).await;
+            assert_eq!(
+                settled.len(),
+                2,
+                "keepalive must re-arm itself rather than repeatedly firing"
+            );
+            settled
+        };
+        assert_eq!(lan_addrs(&after_first[1]), ["192.168.1.10:7841"]);
+
+        advance_authenticated_session(CANDIDATE_KEEPALIVE_INTERVAL).await;
+        let _ = wait_for_wire_candidate_updates(&harness.sent, 3).await;
+        let after_second = {
+            let settled = settle_wire_candidate_updates(&harness.sent).await;
+            assert_eq!(
+                settled.len(),
+                3,
+                "keepalive must fire again 6h after the previous keepalive send"
+            );
+            settled
+        };
+        assert_eq!(lan_addrs(&after_second[2]), ["192.168.1.10:7841"]);
+
+        finish_candidate_keepalive_session(harness).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn candidate_keepalive_does_not_fire_before_the_interval() {
+        let harness = spawn_candidate_keepalive_session(
+            "candidate-keepalive-early",
+            lan_candidate_set("192.168.1.10:7841"),
+            41,
+        );
+
+        let first = wait_for_wire_candidate_updates(&harness.sent, 1).await;
+        assert_eq!(first.len(), 1);
+
+        advance_authenticated_session(CANDIDATE_KEEPALIVE_INTERVAL - Duration::from_secs(1)).await;
+        let settled = settle_wire_candidate_updates(&harness.sent).await;
+        assert_eq!(
+            settled.len(),
+            1,
+            "only the connect-time candidate_update may be on the wire before 6h"
+        );
+
+        finish_candidate_keepalive_session(harness).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn address_change_resets_candidate_keepalive_clock() {
+        let harness = spawn_candidate_keepalive_session(
+            "candidate-keepalive-reset",
+            lan_candidate_set("192.168.1.10:7841"),
+            42,
+        );
+
+        let first = wait_for_wire_candidate_updates(&harness.sent, 1).await;
+        assert_eq!(lan_addrs(&first[0]), ["192.168.1.10:7841"]);
+
+        advance_authenticated_session(Duration::from_secs(3 * 60 * 60)).await;
+        harness
+            .candidate_sender
+            .send(lan_candidate_set("192.168.1.20:7841"))
+            .unwrap();
+        let after_change = wait_for_wire_candidate_updates(&harness.sent, 2).await;
+        assert_eq!(lan_addrs(&after_change[1]), ["192.168.1.20:7841"]);
+
+        // Connect+6h is only 3h after the change; keepalive is anchored to the
+        // last send, so this instant must not produce a third update.
+        advance_authenticated_session(Duration::from_secs(3 * 60 * 60)).await;
+        let at_connect_plus_six = settle_wire_candidate_updates(&harness.sent).await;
+        assert_eq!(
+            at_connect_plus_six.len(),
+            2,
+            "keepalive must not fire 6h after connect when a change reset the clock"
+        );
+
+        advance_authenticated_session(Duration::from_secs(3 * 60 * 60)).await;
+        let _ = wait_for_wire_candidate_updates(&harness.sent, 3).await;
+        let after_keepalive = {
+            let settled = settle_wire_candidate_updates(&harness.sent).await;
+            assert_eq!(settled.len(), 3);
+            settled
+        };
+        assert_eq!(lan_addrs(&after_keepalive[2]), ["192.168.1.20:7841"]);
+
+        finish_candidate_keepalive_session(harness).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_candidate_set_keepalive_reasserts_withdrawal() {
+        let harness = spawn_candidate_keepalive_session(
+            "candidate-keepalive-empty",
+            CandidateSet::empty(),
+            43,
+        );
+
+        let first = wait_for_wire_candidate_updates(&harness.sent, 1).await;
+        assert!(first[0].lan_candidates.is_empty());
+        assert!(first[0].public_candidates.is_empty());
+
+        advance_authenticated_session(CANDIDATE_KEEPALIVE_INTERVAL).await;
+        let _ = wait_for_wire_candidate_updates(&harness.sent, 2).await;
+        let after_keepalive = {
+            let settled = settle_wire_candidate_updates(&harness.sent).await;
+            assert_eq!(settled.len(), 2);
+            settled
+        };
+        assert!(
+            after_keepalive[1].lan_candidates.is_empty()
+                && after_keepalive[1].public_candidates.is_empty(),
+            "keepalive must re-send the empty withdrawal rather than skipping"
+        );
+
+        finish_candidate_keepalive_session(harness).await;
     }
 }
