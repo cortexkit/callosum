@@ -1704,8 +1704,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                 // Pure calls now append their terminal-complete audit in one row. Historical
                 // pure calls have an `allowed` row plus a `settled` row, so counts of
                 // `decision = 'settled'` change at this deployment boundary. Counting
-                // `decision = 'allowed'` remains a correct per-call count across both eras,
-                // since every call has had exactly one allowed row throughout.
+                // `decision = 'allowed'` counts each EXECUTED call exactly once across
+                // both eras -- but not each handled call: refused calls write a single
+                // row whose decision is the refusal code itself (never `allowed`), and
+                // dedup replays write a `replayed` row for a call whose original
+                // execution already produced the one `allowed` row.
                 let audit_events = [AuditEvent {
                     ts_unix_ms: now_unix_ms(),
                     peer_fingerprint,
