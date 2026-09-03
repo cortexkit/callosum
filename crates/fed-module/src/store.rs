@@ -19315,6 +19315,49 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A mutating call writes TWO rows (pre-dispatch `allowed`, then `settled`)
+    /// while pruning deletes a pair-unaware row_id prefix, so an age boundary
+    /// can land strictly between the halves of one call. That split must be
+    /// safe: the settled half survives with the chain verifiable from the seal.
+    /// No production reader assumes the pair is co-retained; this test is the
+    /// fence that keeps the split HONEST rather than preventing it.
+    #[test]
+    fn audit_prune_boundary_may_split_a_mutating_pair_and_the_chain_stays_honest() {
+        let dir = temp_dir("audit-prune-split-pair");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        // One mutating call: allowed at ts=1000, settled at ts=3000, same
+        // (incarnation, seq). A neighboring pure call's single terminal row
+        // sits before it so the prefix is non-trivial.
+        store.append_audit(&audit_event(1, 500)).unwrap();
+        let mut allowed = audit_event(2, 1_000);
+        allowed.decision = "allowed".to_string();
+        store.append_audit(&allowed).unwrap();
+        let mut settled = audit_event(2, 3_000);
+        settled.decision = "settled".to_string();
+        settled.outcome = Some("ok".to_string());
+        store.append_audit(&settled).unwrap();
+
+        // cutoff=2000 lands strictly between the pair's timestamps: rows 1-2
+        // (the pure row and the allowed half) are age-eligible, row 3 is not.
+        let outcome = store
+            .fed_audit_prune_batch(2_000, NO_CAP, 0, 10, None)
+            .unwrap();
+        assert_eq!(outcome.deleted_rows, 2, "prefix through the allowed half");
+        assert_eq!(outcome.sealed_row_id, Some(2), "seal is the allowed row");
+
+        let remaining = stored_audit_rows(&dir);
+        assert_eq!(remaining.len(), 1, "only the settled half survives");
+        assert_eq!(remaining[0].row_id, 3);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::Intact,
+            "the surviving settled half must chain from the seal (its \
+             back-pointer is the pruned allowed row's hash)"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// T9 (large backlog): a big pre-existing chain drains to exhaustion across
     /// repeated bounded batches, every batch <= batch_rows, no single giant
     /// DELETE.
