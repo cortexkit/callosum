@@ -53,6 +53,7 @@ use crate::{
     runtime::{CandidatePublicationHealth, RendezvousHealth, RendezvousRuntime, Shared},
     wan_mapping::{
         BoundInterface, NativeIgdPortMapper, PortMappingController, RendezvousAddressEcho,
+        StoredReachabilityMemory,
     },
 };
 
@@ -2059,6 +2060,14 @@ impl Ipv4Subnet {
         let mask = u32::from(self.netmask);
         u32::from(self.address) & mask == u32::from(address) & mask
     }
+
+    fn network(self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.address) & u32::from(self.netmask))
+    }
+
+    fn prefix_len(self) -> u8 {
+        u32::from(self.netmask).count_ones() as u8
+    }
 }
 
 /// The candidate advertisement this node would publish: the listen port plus the
@@ -2412,7 +2421,9 @@ pub async fn spawn_local_candidate_advertiser(
 
 fn mapping_controller(
     shared: &Shared,
-) -> Option<PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho>> {
+) -> Option<
+    PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho, StoredReachabilityMemory>,
+> {
     let listen_port = shared
         .profile
         .wan_port_mapping
@@ -2437,6 +2448,8 @@ fn mapping_controller(
     Some(PortMappingController::new(
         NativeIgdPortMapper::new(),
         echo,
+        StoredReachabilityMemory::new(Arc::clone(&shared.store)),
+        shared.probe_watch.clone(),
         listen_port,
         Instant::now(),
     ))
@@ -2451,7 +2464,13 @@ async fn refresh_local_candidates_with_mapping<M>(
     mdns: &mut M,
     updates: &watch::Sender<CandidateSet>,
     consecutive_failures: &mut usize,
-    mapping: Option<&mut PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho>>,
+    mapping: Option<
+        &mut PortMappingController<
+            NativeIgdPortMapper,
+            RendezvousAddressEcho,
+            StoredReachabilityMemory,
+        >,
+    >,
 ) where
     M: MdnsPublisher,
 {
@@ -2780,15 +2799,19 @@ pub(crate) fn bound_interface_for_gateway(gateway: Ipv4Addr) -> Result<BoundInte
     table
         .interfaces
         .iter()
-        .find(|interface| {
+        .find_map(|interface| {
             interface
                 .ipv4_subnets
                 .iter()
-                .any(|subnet| subnet.contains(gateway))
-        })
-        .map(|interface| BoundInterface {
-            name: interface.name.clone(),
-            index: interface.index,
+                .copied()
+                .find(|subnet| subnet.contains(gateway))
+                .map(|subnet| BoundInterface {
+                    name: interface.name.clone(),
+                    index: interface.index,
+                    gateway_ip: gateway,
+                    subnet: subnet.network(),
+                    prefix_len: subnet.prefix_len(),
+                })
         })
         .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
 }
@@ -3641,6 +3664,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-rdv-control-test".to_string(),
             health: Arc::new(HealthState::default()),
+            probe_watch: crate::reachability::ProbeWatch::default(),
             shutdown: CancellationToken::new(),
             catalog_credit_pool: crate::runtime::new_catalog_credit_pool(),
             catalog_parse_permits: crate::runtime::new_catalog_parse_permits(),

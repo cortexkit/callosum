@@ -1,0 +1,165 @@
+//! Listener-side attribution for externally requested WAN reachability probes.
+
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::oneshot,
+    time::Instant,
+};
+
+pub const PROBE_MAGIC: &[u8; 8] = b"CKPROBE\0";
+pub const PROBE_NONCE_BYTES: usize = 24;
+pub const PROBE_PREFACE_BYTES: usize = PROBE_MAGIC.len() + PROBE_NONCE_BYTES;
+
+struct ArmedProbe {
+    nonce: [u8; PROBE_NONCE_BYTES],
+    armed_at: Instant,
+    tx: oneshot::Sender<()>,
+}
+
+/// One serialized reachability attribution slot shared by a listener and its
+/// mapping lifecycle.
+#[derive(Clone, Default)]
+pub struct ProbeWatch {
+    armed: Arc<Mutex<Option<ArmedProbe>>>,
+}
+
+impl ProbeWatch {
+    /// Arms one nonce. A listener cannot attribute overlapping probe windows.
+    pub fn arm(
+        &self,
+        nonce: [u8; PROBE_NONCE_BYTES],
+        armed_at: Instant,
+    ) -> Result<oneshot::Receiver<()>, String> {
+        let (tx, rx) = oneshot::channel();
+        let mut armed = self
+            .armed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if armed.is_some() {
+            return Err("a reachability probe is already armed for this listener".to_string());
+        }
+        *armed = Some(ArmedProbe {
+            nonce,
+            armed_at,
+            tx,
+        });
+        Ok(rx)
+    }
+
+    /// Ends this nonce's attribution window without disturbing a later arm.
+    pub fn disarm(&self, nonce: &[u8; PROBE_NONCE_BYTES]) {
+        let mut armed = self
+            .armed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if armed.as_ref().is_some_and(|probe| &probe.nonce == nonce) {
+            *armed = None;
+        }
+    }
+
+    /// Consumes and signals an armed probe only when both magic and nonce match.
+    pub(crate) fn match_preface(&self, preface: &[u8; PROBE_PREFACE_BYTES]) -> bool {
+        if &preface[..PROBE_MAGIC.len()] != PROBE_MAGIC {
+            return false;
+        }
+        let mut armed = self
+            .armed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(probe) = armed.as_ref() else {
+            return false;
+        };
+        if preface[PROBE_MAGIC.len()..] != probe.nonce {
+            return false;
+        }
+        let probe = armed.take().expect("armed probe was checked");
+        let elapsed = Instant::now().saturating_duration_since(probe.armed_at);
+        let _ = probe.tx.send(());
+        log::debug!(
+            "attributed WAN reachability probe after {}ms",
+            elapsed.as_millis()
+        );
+        true
+    }
+}
+
+/// Replays bytes consumed for probe attribution before delegating to the
+/// original stream, preserving the Noise responder's exact input.
+pub(crate) struct PrefixedStream<S> {
+    prefix: [u8; PROBE_PREFACE_BYTES],
+    consumed: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    pub(crate) fn new(prefix: [u8; PROBE_PREFACE_BYTES], inner: S) -> Self {
+        Self {
+            prefix,
+            consumed: 0,
+            inner,
+        }
+    }
+
+    pub(crate) fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.consumed < self.prefix.len() && buf.remaining() > 0 {
+            let count = (self.prefix.len() - self.consumed).min(buf.remaining());
+            let start = self.consumed;
+            buf.put_slice(&self.prefix[start..start + count]);
+            self.consumed += count;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_probe_arm_is_refused_until_the_window_ends() {
+        let watch = ProbeWatch::default();
+        let now = Instant::now();
+        let first = [1; PROBE_NONCE_BYTES];
+        let second = [2; PROBE_NONCE_BYTES];
+        let _rx = watch.arm(first, now).unwrap();
+        assert!(watch.arm(second, now).is_err());
+        watch.disarm(&first);
+        assert!(watch.arm(second, now).is_ok());
+    }
+}
