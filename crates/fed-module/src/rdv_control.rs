@@ -2125,17 +2125,15 @@ impl MdnsAdvertisement {
         if candidates.listen_port == 0 {
             return None;
         }
+        // mDNS is link-scoped by definition: only addresses a same-segment
+        // peer can reach belong in the record. A public candidate resolves to
+        // the WAN side and would send a LAN resolver out through the edge
+        // router and back, or into a void where hairpin NAT is unsupported.
         let mut addresses = Vec::new();
         for candidate in candidates
             .lan_candidates
             .iter()
             .map(|candidate| candidate.addr.as_str())
-            .chain(
-                candidates
-                    .public_candidates
-                    .iter()
-                    .map(|candidate| candidate.addr.as_str()),
-            )
         {
             let Ok(address) = candidate.parse::<SocketAddr>() else {
                 continue;
@@ -2865,7 +2863,7 @@ fn candidates_for_ip(
 ) -> (Vec<LanCandidate>, Vec<PublicCandidate>) {
     let addr = SocketAddr::new(ip, port).to_string();
     let lan = if (is_lan_advertisable(ip) || (is_tailnet_interface && is_carrier_grade_nat(ip)))
-        && !is_ipv6_link_local(ip)
+        && !is_link_local(ip)
     {
         vec![LanCandidate { addr: addr.clone() }]
     } else {
@@ -2893,8 +2891,17 @@ fn is_tailnet_address(ip: IpAddr) -> bool {
     }
 }
 
-fn is_ipv6_link_local(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+// Link-local addresses of either family are never advertised. An IPv4
+// 169.254/16 address is self-assigned when DHCP failed, so nothing else on the
+// segment can be assumed to share it; a peer that also self-assigned would pass
+// its own-subnet filter and dial a dead address. IPv6 fe80:: needs a scope id
+// the wire cannot carry. `is_lan_advertisable` still classifies both as LAN so
+// the exclusion stays explicit here rather than hidden in the predicate.
+fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    }
 }
 
 fn is_lan_advertisable(ip: IpAddr) -> bool {
@@ -7961,6 +7968,42 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_link_local_is_excluded_even_when_lan_predicate_accepts_it() {
+        let link_local: IpAddr = "169.254.168.3".parse().unwrap();
+        assert!(is_lan_advertisable(link_local));
+        let table = fake_interface_table("en0", &[("en0", &["169.254.168.3"])]);
+
+        let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
+            Ok::<_, CandidateEnumerationError>(table)
+        })
+        .unwrap();
+
+        assert!(set.lan_candidates.is_empty());
+        assert!(set.public_candidates.is_empty());
+    }
+
+    #[test]
+    fn mdns_advertisement_carries_lan_addresses_only() {
+        let set = CandidateSet {
+            listen_port: 7841,
+            lan_candidates: vec![LanCandidate {
+                addr: "192.168.3.29:7841".to_string(),
+            }],
+            public_candidates: vec![PublicCandidate {
+                addr: "203.0.113.219:7841".to_string(),
+            }],
+        };
+        let advert =
+            MdnsAdvertisement::from_candidates(&set, DeviceKeypair::generate().unwrap().public())
+                .unwrap();
+        assert_eq!(
+            advert.addresses,
+            vec!["192.168.3.29".parse::<IpAddr>().unwrap()],
+            "a public candidate must not resolve from a link-scoped record"
+        );
+    }
+
+    #[test]
     fn ipv6_link_local_is_excluded_even_when_lan_predicate_accepts_it() {
         let link_local: IpAddr = "fe80::1".parse().unwrap();
         assert!(is_lan_advertisable(link_local));
@@ -8096,8 +8139,11 @@ mod tests {
 
     #[test]
     fn temporary_ipv6_addresses_are_excluded_from_mdns_advertisements() {
-        let stable = "2606:4700::591";
-        let temporary = "2606:4700::140c";
+        // Unique-local addresses: the mDNS record is LAN-only, so a global
+        // (public-class) fixture would never reach it regardless of the
+        // temporary flag and the assertion would test the wrong exclusion.
+        let stable = "fd34:46ec:986e:6900::591";
+        let temporary = "fd34:46ec:986e:6900::140c";
         let mut table = fake_interface_table("en0", &[("en0", &[stable, temporary])]);
         table.interfaces[0]
             .temporary_addresses

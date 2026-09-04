@@ -1987,7 +1987,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "subc-core"
-version = "0.17.8"
+version = "0.17.10"
 dependencies = [
  "base64",
  "cortexkit-paths",
@@ -2036,11 +2036,14 @@ dependencies = [
 
 [[package]]
 name = "subc-jsonc"
-version = "0.0.0"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "subc-protocol"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2048,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
