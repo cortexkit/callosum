@@ -553,16 +553,19 @@ fn candidate_record_vectors_pin_provenance_and_public_dial_order() {
             .filter(|candidate| candidate.kind == CandidateKind::Public)
             .map(|candidate| (candidate.addr.clone().unwrap(), candidate.provenance))
             .collect::<Vec<_>>();
+        // Stored-row order is the worker's emission order (observed public
+        // first); the dial-order assertion below is the policy check, this one
+        // only pins that both provenances survive the round trip.
         assert_eq!(
             public_provenance,
             vec![
                 (
-                    "8.8.8.8:7841".to_string(),
-                    CandidateProvenance::SelfReported
-                ),
-                (
                     "[2606:4700:4700::1111]:7841".to_string(),
                     CandidateProvenance::Observed,
+                ),
+                (
+                    "8.8.8.8:7841".to_string(),
+                    CandidateProvenance::SelfReported
                 ),
             ],
             "fixture {} must preserve the mixed public provenances",
