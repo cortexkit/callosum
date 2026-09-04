@@ -584,6 +584,8 @@ pub struct Shared {
     /// re-export provider connections' HELLOs under the P2 reservation).
     pub own_module_id: String,
     pub health: Arc<HealthState>,
+    /// Latest public source IP that rendezvous observed for this device.
+    pub observed_public_ip: watch::Sender<Option<std::net::IpAddr>>,
     pub shutdown: CancellationToken,
     /// Process-wide assembled/queued/parsing catalog body budget.
     pub catalog_credit_pool: CatalogCreditPool,
@@ -1041,6 +1043,7 @@ pub struct HealthState {
     profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
+    wan_port_mapping: std::sync::Mutex<crate::wan_mapping::MappingState>,
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,
@@ -1055,6 +1058,7 @@ impl Default for HealthState {
             profile: std::sync::Mutex::new(None),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
+            wan_port_mapping: std::sync::Mutex::new(crate::wan_mapping::MappingState::Unsupported),
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
@@ -1396,6 +1400,13 @@ impl HealthState {
             .unwrap_or_else(|p| p.into_inner()) = status;
     }
 
+    pub fn set_wan_port_mapping(&self, state: crate::wan_mapping::MappingState) {
+        *self
+            .wan_port_mapping
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = state;
+    }
+
     fn set_last_successful_poll_ms(&self, timestamp_ms: u64) {
         self.last_successful_poll_ms
             .store(timestamp_ms, Ordering::Relaxed);
@@ -1415,6 +1426,11 @@ impl HealthState {
             .candidate_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let wan_port_mapping = self
+            .wan_port_mapping
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
         let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
         serde_json::json!({
@@ -1422,6 +1438,7 @@ impl HealthState {
             "profile": profile,
             "rendezvous": rendezvous,
             "candidate_publication": candidate_publication,
+            "wan_port_mapping": wan_port_mapping,
             "last_successful_poll_ms": last_successful_poll_ms,
             "unverified_offers_dropped": unverified_offers_dropped,
         })
@@ -1466,6 +1483,13 @@ impl HealthState {
             candidate_publication,
             CandidatePublicationHealth::CannotEnumerate
         );
+        let wan_port_mapping_down = matches!(
+            *self
+                .wan_port_mapping
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            crate::wan_mapping::MappingState::Lost { .. }
+        );
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
         let available = peers
@@ -1480,8 +1504,12 @@ impl HealthState {
             .count();
         let dormant = peers.values().any(|p| p.tunnel == "dormant");
         let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
-        let degraded =
-            down > 0 || dormant || rendezvous_down || candidate_publication_down || profile_down;
+        let degraded = down > 0
+            || dormant
+            || rendezvous_down
+            || candidate_publication_down
+            || wan_port_mapping_down
+            || profile_down;
         (all_down, degraded)
     }
 }
@@ -15408,6 +15436,7 @@ mod tests {
                 connection_file: root.join("unused-connection.json"),
                 own_module_id: "fed-catalog-hub-test".to_string(),
                 health,
+                observed_public_ip: tokio::sync::watch::channel(None).0,
                 shutdown: CancellationToken::new(),
                 catalog_credit_pool: new_catalog_credit_pool(),
                 catalog_parse_permits: new_catalog_parse_permits(),
@@ -16408,6 +16437,7 @@ mod tests {
                 connection_file: self.root.join("missing-connection.json"),
                 own_module_id: "fed-test".to_string(),
                 health: Arc::clone(&self.health),
+                observed_public_ip: tokio::sync::watch::channel(None).0,
                 shutdown: CancellationToken::new(),
                 catalog_credit_pool: self.catalog_credit_pool.clone(),
                 catalog_parse_permits: new_catalog_parse_permits(),
@@ -19412,6 +19442,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health,
+            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -21611,6 +21642,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
+            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -22459,6 +22491,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
+            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -22638,6 +22671,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
+            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -31576,6 +31610,7 @@ mod tests {
                 device_key_path: root.join("restart-device.key"),
                 listen_addr: None,
                 mdns_advertise: true,
+                wan_port_mapping: true,
                 rendezvous: None,
                 audit_retention_ms: DEFAULT_AUDIT_RETENTION_MS,
                 audit_max_rows: DEFAULT_AUDIT_MAX_ROWS,
@@ -31594,7 +31629,8 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "exposure-restart-test".to_string(),
             health: Arc::new(HealthState::default()),
-            shutdown: CancellationToken::new(),
+            observed_public_ip: tokio::sync::watch::channel(None).0,
+                shutdown: CancellationToken::new(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),

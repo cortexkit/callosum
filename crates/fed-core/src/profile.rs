@@ -44,9 +44,13 @@ pub const DEFAULT_RECONNECT_GRACE_MS: u64 = 90_000;
 pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 2_592_000_000;
 pub const DEFAULT_AUDIT_MAX_ROWS: u64 = 500_000;
 pub const DEFAULT_MDNS_ADVERTISE: bool = true;
+pub const DEFAULT_WAN_PORT_MAPPING: bool = true;
 
 fn default_mdns_advertise() -> bool {
     DEFAULT_MDNS_ADVERTISE
+}
+fn default_wan_port_mapping() -> bool {
+    DEFAULT_WAN_PORT_MAPPING
 }
 
 /// Identifier rules from fed-wire §7.1, applied to module ids and tool names:
@@ -145,6 +149,7 @@ pub struct Profile {
     /// truncated transport-key fingerprint, never the raw key; set this to false
     /// on a shared LAN when that participation disclosure is not acceptable.
     pub mdns_advertise: bool,
+    pub wan_port_mapping: bool,
     /// Cloud rendezvous configuration. If absent, only profile-pinned peers and
     /// static addresses are used; no cloud discovery or control WebSocket starts.
     pub rendezvous: Option<RendezvousConfig>,
@@ -687,6 +692,8 @@ struct RawProfile {
     listen_addr: Option<String>,
     #[serde(default = "default_mdns_advertise")]
     mdns_advertise: bool,
+    #[serde(default = "default_wan_port_mapping")]
+    wan_port_mapping: bool,
     #[serde(default)]
     rendezvous: Option<RawRendezvousConfig>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
@@ -1017,6 +1024,7 @@ impl Profile {
             device_key_path: PathBuf::from(raw.device_key_path),
             listen_addr: raw.listen_addr,
             mdns_advertise: raw.mdns_advertise,
+            wan_port_mapping: raw.wan_port_mapping,
             rendezvous,
             audit_retention_ms,
             audit_max_rows,

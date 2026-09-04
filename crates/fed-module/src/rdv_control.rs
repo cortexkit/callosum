@@ -16,7 +16,9 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use fed_core::rdv::message::{CandidateKind, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
+use fed_core::rdv::message::{
+    CandidateKind, CandidateProvenance, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES,
+};
 use fed_core::{
     identity::{sync_parent_directory, PublicKey},
     rdv::{
@@ -51,6 +53,7 @@ use tokio_tungstenite::{
 use crate::{
     rdv_relay::{RelayControlError, RelayControlReceiver, RelayGrantTicket, RelayOpenRequest},
     runtime::{CandidatePublicationHealth, RendezvousHealth, RendezvousRuntime, Shared},
+    wan_mapping::{NativeIgdPortMapper, PortMappingController},
 };
 
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1824,6 +1827,9 @@ where
             if kinds.is_empty() { "none" } else { &kinds }
         );
         state.local_candidates = row.candidates;
+        let _ = shared
+            .observed_public_ip
+            .send(observed_public_ip(&state.local_candidates));
         state.saw_self_row = true;
         return Ok(());
     }
@@ -1936,6 +1942,25 @@ where
 
 /// Sends a candidate set produced by the single local publication gate and
 /// returns how many candidates it carried for connection logging.
+/// Extract only the service-observed public source address from this device's
+/// mirror row. Its port belongs to the outbound control connection and must not
+/// be reused for the listener mapping.
+fn observed_public_ip(candidates: &[Candidate]) -> Option<IpAddr> {
+    candidates.iter().find_map(|candidate| {
+        (candidate.kind == CandidateKind::Public
+            && candidate.provenance == CandidateProvenance::Observed)
+            .then(|| {
+                candidate
+                    .addr
+                    .as_deref()?
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .map(|addr| addr.ip())
+            })
+            .flatten()
+    })
+}
+
 async fn send_candidate_update<W>(
     ws: &mut W,
     state: &mut SessionState,
@@ -2343,6 +2368,7 @@ where
 /// discovery remains available when the internet is not.
 pub async fn spawn_local_candidate_advertiser(
     shared: Arc<Shared>,
+    mut observed_ips: watch::Receiver<Option<IpAddr>>,
 ) -> watch::Receiver<CandidateSet> {
     let mdns_advertise = shared.profile.mdns_advertise && shared.profile.listen_addr.is_some();
     let transport_pubkey = shared.keypair.public();
@@ -2353,8 +2379,10 @@ pub async fn spawn_local_candidate_advertiser(
         let mut candidate_publication = CandidatePublicationState::default();
         let mut consecutive_failures = 0;
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
+        let mut mapping = mapping_controller(&shared);
         candidate_refresh.tick().await;
-        refresh_local_candidates(
+        let observed_ip = *observed_ips.borrow_and_update();
+        refresh_local_candidates_with_mapping(
             &shared,
             &mut candidate_publication,
             mdns_advertise,
@@ -2362,22 +2390,50 @@ pub async fn spawn_local_candidate_advertiser(
             &mut mdns,
             &updates,
             &mut consecutive_failures,
-        );
+            mapping.as_mut(),
+            observed_ip,
+        )
+        .await;
         let _ = ready.send(());
 
         loop {
             tokio::select! {
-                _ = candidate_refresh.tick() => refresh_local_candidates(
-                    &shared,
-                    &mut candidate_publication,
-                    mdns_advertise,
-                    transport_pubkey,
-                    &mut mdns,
-                    &updates,
-                    &mut consecutive_failures,
-                ),
+                _ = candidate_refresh.tick() => {
+                    let observed_ip = *observed_ips.borrow();
+                    refresh_local_candidates_with_mapping(
+                        &shared,
+                        &mut candidate_publication,
+                        mdns_advertise,
+                        transport_pubkey,
+                        &mut mdns,
+                        &updates,
+                        &mut consecutive_failures,
+                        mapping.as_mut(),
+                        observed_ip,
+                    ).await;
+                }
+                changed = observed_ips.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let observed_ip = *observed_ips.borrow_and_update();
+                    refresh_local_candidates_with_mapping(
+                        &shared,
+                        &mut candidate_publication,
+                        mdns_advertise,
+                        transport_pubkey,
+                        &mut mdns,
+                        &updates,
+                        &mut consecutive_failures,
+                        mapping.as_mut(),
+                        observed_ip,
+                    ).await;
+                }
                 () = shared.shutdown.cancelled() => break,
             }
+        }
+        if let Some(mapping) = mapping.as_mut() {
+            mapping.shutdown().await;
         }
         mdns.shutdown();
     });
@@ -2385,7 +2441,29 @@ pub async fn spawn_local_candidate_advertiser(
     receiver
 }
 
-fn refresh_local_candidates<M>(
+fn mapping_controller(shared: &Shared) -> Option<PortMappingController<NativeIgdPortMapper>> {
+    let listen_port = shared
+        .profile
+        .wan_port_mapping
+        .then(|| {
+            shared
+                .profile
+                .listen_addr
+                .as_deref()?
+                .parse::<SocketAddr>()
+                .ok()
+        })
+        .flatten()
+        .map(|address| address.port())
+        .filter(|port| *port != 0)?;
+    Some(PortMappingController::new(
+        NativeIgdPortMapper::new(),
+        listen_port,
+        Instant::now(),
+    ))
+}
+
+async fn refresh_local_candidates_with_mapping<M>(
     shared: &Shared,
     candidate_publication: &mut CandidatePublicationState,
     mdns_advertise: bool,
@@ -2393,25 +2471,61 @@ fn refresh_local_candidates<M>(
     mdns: &mut M,
     updates: &watch::Sender<CandidateSet>,
     consecutive_failures: &mut usize,
+    mapping: Option<&mut PortMappingController<NativeIgdPortMapper>>,
+    observed_ip: Option<IpAddr>,
 ) where
     M: MdnsPublisher,
 {
+    let base = local_candidate_advertisement(shared);
+    let mut mode = CandidatePublicationMode::Settle;
+    let candidates = match base {
+        Ok(mut candidates) => {
+            if let Some(mapping) = mapping {
+                let update = mapping
+                    .refresh(Instant::now(), mapping_internal_ip(&candidates))
+                    .await;
+                shared.health.set_wan_port_mapping(mapping.state().clone());
+                if let Some(candidate) = mapping.candidate(observed_ip) {
+                    candidates.public_candidates.push(candidate);
+                }
+                if update.withdraw_immediately {
+                    mode = CandidatePublicationMode::Immediate;
+                }
+            }
+            Ok(candidates)
+        }
+        Err(error) => Err(error),
+    };
     refresh_local_candidates_with(
         shared,
         candidate_publication,
+        mode,
         mdns_advertise,
         transport_pubkey,
         mdns,
         updates,
         consecutive_failures,
-        || local_candidate_advertisement(shared),
+        || candidates,
     );
 }
+
+fn mapping_internal_ip(candidates: &CandidateSet) -> Option<IpAddr> {
+    candidates.lan_candidates.iter().find_map(|candidate| {
+        candidate
+            .addr
+            .parse::<SocketAddr>()
+            .ok()
+            .map(|address| address.ip())
+            .filter(IpAddr::is_ipv4)
+    })
+}
+
 
 #[allow(clippy::too_many_arguments)]
 fn refresh_local_candidates_with<M, F>(
     shared: &Shared,
     candidate_publication: &mut CandidatePublicationState,
+    mode: CandidatePublicationMode,
     mdns_advertise: bool,
     transport_pubkey: PublicKey,
     mdns: &mut M,
@@ -2424,7 +2538,7 @@ fn refresh_local_candidates_with<M, F>(
 {
     match publish_changed_local_candidates(
         candidate_publication,
-        CandidatePublicationMode::Settle,
+        mode,
         mdns_advertise,
         transport_pubkey,
         mdns,
@@ -3511,6 +3625,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-rdv-control-test".to_string(),
             health: Arc::new(HealthState::default()),
+            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: CancellationToken::new(),
             catalog_credit_pool: crate::runtime::new_catalog_credit_pool(),
             catalog_parse_permits: crate::runtime::new_catalog_parse_permits(),
@@ -8468,6 +8583,7 @@ mod tests {
             refresh_local_candidates_with(
                 &shared,
                 &mut candidate_publication,
+                CandidatePublicationMode::Settle,
                 true,
                 keypair.public(),
                 &mut mdns,
@@ -8534,6 +8650,7 @@ mod tests {
         refresh_local_candidates_with(
             &shared,
             &mut last_published,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8546,6 +8663,7 @@ mod tests {
         refresh_local_candidates_with(
             &shared,
             &mut last_published,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8587,6 +8705,7 @@ mod tests {
             refresh_local_candidates_with(
                 &shared,
                 &mut last_published,
+                CandidatePublicationMode::Settle,
                 true,
                 keypair.public(),
                 &mut mdns,
@@ -8607,6 +8726,7 @@ mod tests {
         refresh_local_candidates_with(
             &shared,
             &mut last_published,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
@@ -8617,6 +8737,7 @@ mod tests {
         refresh_local_candidates_with(
             &shared,
             &mut last_published,
+            CandidatePublicationMode::Settle,
             true,
             keypair.public(),
             &mut mdns,
