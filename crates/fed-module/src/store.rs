@@ -59,6 +59,8 @@ const MAX_RELAY_ATTEMPT_TEXT_BYTES: usize = 256;
 /// Maximum total on-disk bytes allowed for the authority tables and their indexes.
 pub const MAX_AUTHORITY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_AUTHORITY_ROWS: i64 = 100_000;
+const WAN_REACHABILITY_VERDICT_COLUMNS: &str =
+    "fingerprint, verdict, observed_ip, port, verified_unix_ms, expires_unix_ms";
 const AUTHORITY_TABLES: &[&str] = &[
     "account_standing",
     "exposure_set",
@@ -782,6 +784,19 @@ const MIGRATIONS: &[Migration] = &[
                 WHERE outcome IS NOT NULL;
         ",
     },
+    Migration {
+        version: 31,
+        statements: "
+            CREATE TABLE wan_reachability_verdicts (
+                fingerprint BLOB PRIMARY KEY CHECK (length(fingerprint) = 32),
+                verdict TEXT NOT NULL CHECK (verdict IN ('reachable', 'unreachable_from_probe_vantage')),
+                observed_ip TEXT NOT NULL,
+                port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+                verified_unix_ms INTEGER NOT NULL CHECK (verified_unix_ms >= 0),
+                expires_unix_ms INTEGER NOT NULL CHECK (expires_unix_ms >= verified_unix_ms)
+            );
+        ",
+    },
 ];
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
@@ -1267,6 +1282,75 @@ pub struct DeviceJoinedNoticeRow {
 pub struct JoinAckOutboxRow {
     pub join_event_id: String,
     pub requested_at_ms: u64,
+}
+
+/// Daemon-authoritative outcome of an external WAN reachability probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WanReachabilityVerdict {
+    Reachable,
+    UnreachableFromProbeVantage,
+}
+
+impl WanReachabilityVerdict {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::UnreachableFromProbeVantage => "unreachable_from_probe_vantage",
+        }
+    }
+
+    fn from_sql(value: &str) -> rusqlite::Result<Self> {
+        match value {
+            "reachable" => Ok(Self::Reachable),
+            "unreachable_from_probe_vantage" => Ok(Self::UnreachableFromProbeVantage),
+            other => Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                format!("unknown WAN reachability verdict '{other}'").into(),
+            )),
+        }
+    }
+}
+
+/// Stores one reachability verdict per network, identified by its composite
+/// 32-byte fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WanReachabilityVerdictRow {
+    pub fingerprint: [u8; 32],
+    pub verdict: WanReachabilityVerdict,
+    pub observed_ip: String,
+    pub port: u16,
+    pub verified_unix_ms: u64,
+    pub expires_unix_ms: u64,
+}
+
+fn row_to_wan_reachability_verdict(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<WanReachabilityVerdictRow> {
+    let fingerprint: Vec<u8> = row.get(0)?;
+    let fingerprint: [u8; 32] = fingerprint.try_into().map_err(|value: Vec<u8>| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            format!(
+                "WAN reachability fingerprint is {} bytes, expected 32",
+                value.len()
+            )
+            .into(),
+        )
+    })?;
+    let verdict: String = row.get(1)?;
+    let port = nonnegative_i64(row.get(3)?, "wan_reachability_verdicts.port")?;
+    Ok(WanReachabilityVerdictRow {
+        fingerprint,
+        verdict: WanReachabilityVerdict::from_sql(&verdict)?,
+        observed_ip: row.get(2)?,
+        port: u16::try_from(port).map_err(|_| {
+            rusqlite::Error::IntegralValueOutOfRange(3, i64::try_from(port).unwrap_or(i64::MAX))
+        })?,
+        verified_unix_ms: nonnegative_i64(row.get(4)?, "verified_unix_ms")?,
+        expires_unix_ms: nonnegative_i64(row.get(5)?, "wan_reachability_verdicts.expires_unix_ms")?,
+    })
 }
 
 /// One locally observed relay grant redemption attempt.
@@ -4044,6 +4128,58 @@ impl FedStore {
     /// Each call appends rather than upserts by pipe or session: a new grant is
     /// evidence of a new redemption attempt, even when a retry happens to reuse
     /// a pipe id. A caller treats errors as diagnostic loss and continues dialing.
+    pub fn wan_reachability_verdict(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<WanReachabilityVerdictRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            let query = format!(
+                "SELECT {WAN_REACHABILITY_VERDICT_COLUMNS}\n                   FROM wan_reachability_verdicts WHERE fingerprint = ?1"
+            );
+            conn.query_row(&query, [fingerprint.as_slice()], row_to_wan_reachability_verdict)
+                .optional()
+        })
+    }
+
+    pub fn wan_upsert_reachability_verdict(
+        &self,
+        row: &WanReachabilityVerdictRow,
+    ) -> Result<(), StoreError> {
+        let WanReachabilityVerdictRow {
+            fingerprint,
+            verdict,
+            observed_ip,
+            port,
+            verified_unix_ms,
+            expires_unix_ms,
+        } = row;
+        let port = i64::from(*port);
+        let verified_unix_ms = decimal_sql_value(*verified_unix_ms, "verified_unix_ms")?;
+        let expires_unix_ms = decimal_sql_value(*expires_unix_ms, "expires_unix_ms")?;
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO wan_reachability_verdicts
+                    (fingerprint, verdict, observed_ip, port, verified_unix_ms, expires_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(fingerprint) DO UPDATE SET
+                    verdict = excluded.verdict,
+                    observed_ip = excluded.observed_ip,
+                    port = excluded.port,
+                    verified_unix_ms = ?5,
+                    expires_unix_ms = ?6",
+                rusqlite::params![
+                    fingerprint.as_slice(),
+                    verdict.as_sql(),
+                    observed_ip,
+                    port,
+                    verified_unix_ms,
+                    expires_unix_ms,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn rdv_begin_relay_attempt(
         &self,
         pipe_id: &str,
@@ -21002,6 +21138,47 @@ mod tests {
                 })
                 .unwrap();
         }
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn wan_reachability_verdict_round_trip_preserves_distinct_columns() {
+        let dir = temp_dir("wan-reachability-verdict-round-trip");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let expected = WanReachabilityVerdictRow {
+            fingerprint: [0x31; 32],
+            verdict: WanReachabilityVerdict::UnreachableFromProbeVantage,
+            observed_ip: "203.0.113.47".to_string(),
+            port: 41_237,
+            verified_unix_ms: 1_789_123_456_701,
+            expires_unix_ms: 1_789_209_856_799,
+        };
+
+        store.wan_upsert_reachability_verdict(&expected).unwrap();
+        assert_eq!(
+            store
+                .wan_reachability_verdict(&expected.fingerprint)
+                .unwrap(),
+            Some(expected.clone())
+        );
+
+        let replacement = WanReachabilityVerdictRow {
+            verdict: WanReachabilityVerdict::Reachable,
+            observed_ip: "198.51.100.29".to_string(),
+            port: 52_019,
+            verified_unix_ms: 1_789_123_499_003,
+            expires_unix_ms: 1_789_123_499_007,
+            ..expected
+        };
+        store.wan_upsert_reachability_verdict(&replacement).unwrap();
+        assert_eq!(
+            store
+                .wan_reachability_verdict(&replacement.fingerprint)
+                .unwrap(),
+            Some(replacement)
+        );
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();

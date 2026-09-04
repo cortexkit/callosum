@@ -11,9 +11,12 @@ use std::{
 
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::{identity::DeviceKeypair, transport::initiate};
-use fed_module::runtime::{run_listener, AcceptRouter};
+use fed_module::{
+    reachability::{ProbeWatch, PROBE_MAGIC, PROBE_NONCE_BYTES, PROBE_PREFACE_BYTES},
+    runtime::{run_listener, AcceptRouter},
+};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
 };
 use tokio_util::sync::CancellationToken;
@@ -120,10 +123,12 @@ impl AsyncWrite for CountingStream {
     }
 }
 
-async fn start_listener(
+async fn start_listener_with(
     name: &str,
     listener: TcpListener,
     local_key: Arc<DeviceKeypair>,
+    pinned: Vec<fed_core::identity::PublicKey>,
+    probe_watch: ProbeWatch,
 ) -> (SocketAddr, CancellationToken, tokio::task::JoinHandle<()>) {
     let (store, path) = test_store(name);
     let router = Arc::new(AcceptRouter::new(store));
@@ -132,13 +137,41 @@ async fn start_listener(
     let task = tokio::spawn(run_listener(
         listener,
         local_key,
-        Vec::new(),
+        pinned,
         router,
+        probe_watch,
         shutdown.clone(),
     ));
     // The store is held by the router until the listener task exits.
     let _ = path;
     (addr, shutdown, task)
+}
+
+async fn start_listener(
+    name: &str,
+    listener: TcpListener,
+    local_key: Arc<DeviceKeypair>,
+) -> (SocketAddr, CancellationToken, tokio::task::JoinHandle<()>) {
+    start_listener_with(name, listener, local_key, Vec::new(), ProbeWatch::default()).await
+}
+
+fn probe_preface(nonce: [u8; PROBE_NONCE_BYTES]) -> [u8; PROBE_PREFACE_BYTES] {
+    let mut preface = [0; PROBE_PREFACE_BYTES];
+    preface[..PROBE_MAGIC.len()].copy_from_slice(PROBE_MAGIC);
+    preface[PROBE_MAGIC.len()..].copy_from_slice(&nonce);
+    preface
+}
+
+async fn exchange_preface(addr: SocketAddr, preface: [u8; PROBE_PREFACE_BYTES]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(&preface).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("listener did not close the probe connection")
+        .unwrap();
+    response
 }
 
 async fn wait_for_records() -> Vec<(log::Level, String)> {
@@ -211,4 +244,138 @@ async fn garbage_handshake_failure_is_debug_only() {
 
     shutdown.cancel();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn armed_matching_probe_preface_fires_and_writes_zero_bytes() {
+    let _guard = TEST_LOCK.lock().await;
+    let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let watch = ProbeWatch::default();
+    let nonce = [7; PROBE_NONCE_BYTES];
+    let fired = watch.arm(nonce, tokio::time::Instant::now()).unwrap();
+    let (addr, shutdown, task) =
+        start_listener_with("probe-match", listener, local_key, Vec::new(), watch).await;
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let mut stream = CountingStream {
+        inner: stream,
+        read_bytes: 0,
+    };
+    stream.write_all(&probe_preface(nonce)).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("listener did not close the attributed probe")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), fired)
+        .await
+        .expect("matching probe was not attributed")
+        .expect("matching probe sender was dropped");
+    assert!(response.is_empty(), "probe attribution must write no bytes");
+    assert_eq!(stream.read_bytes, 0, "probe path wrote response bytes");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn wrong_probe_nonce_falls_through_to_noise_without_firing_watch() {
+    let _guard = TEST_LOCK.lock().await;
+    let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let watch = ProbeWatch::default();
+    let matching_nonce = [11; PROBE_NONCE_BYTES];
+    let mut fired = watch
+        .arm(matching_nonce, tokio::time::Instant::now())
+        .unwrap();
+    let (addr, shutdown, task) =
+        start_listener_with("probe-wrong-nonce", listener, local_key, Vec::new(), watch).await;
+
+    let response = exchange_preface(addr, probe_preface([12; PROBE_NONCE_BYTES])).await;
+    assert!(response.is_empty(), "Noise refusal must write no bytes");
+    assert!(matches!(
+        fired.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    let response = exchange_preface(addr, probe_preface(matching_nonce)).await;
+    fired.await.expect("matching positive control did not fire");
+    assert!(response.is_empty(), "positive control must write no bytes");
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn probe_magic_without_armed_watch_falls_through_to_noise() {
+    let _guard = TEST_LOCK.lock().await;
+    install_logger();
+    let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (addr, shutdown, task) = start_listener("probe-unarmed", listener, local_key).await;
+
+    let response = exchange_preface(addr, probe_preface([19; PROBE_NONCE_BYTES])).await;
+    assert!(
+        response.is_empty(),
+        "unarmed magic must receive no response"
+    );
+    let captured = wait_for_records().await;
+    assert!(captured.iter().any(|(level, message)| {
+        *level == log::Level::Debug && message.contains("inbound handshake failed")
+    }));
+    assert!(!captured
+        .iter()
+        .any(|(_, message)| message.contains("accepted attributed WAN reachability probe")));
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn pinned_noise_handshake_succeeds_through_prefixed_stream() {
+    let _guard = TEST_LOCK.lock().await;
+    let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let local_public = local_key.public();
+    let peer_key = DeviceKeypair::generate().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (addr, shutdown, task) = start_listener_with(
+        "prefixed-noise",
+        listener,
+        local_key,
+        vec![peer_key.public()],
+        ProbeWatch::default(),
+    )
+    .await;
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let session = initiate(&mut stream, &peer_key, local_public)
+        .await
+        .expect("pinned Noise msg1 must survive preface inspection byte-for-byte");
+    assert_eq!(session.peer_static(), local_public);
+
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[test]
+fn probe_preface_accept_path_contains_zero_write_calls() {
+    let source = include_str!("../src/runtime.rs");
+    let (_, helper_and_after) = source
+        .split_once("async fn inspect_listener_stream")
+        .expect("listener preface helper");
+    let (helper, _) = helper_and_after
+        .split_once("/// The WAN listener")
+        .expect("listener preface helper boundary");
+
+    assert_eq!(helper.matches("respond(").count(), 1);
+    assert!(helper.contains("return Ok(None);"));
+    for write_call in [".write", "try_write", "poll_write", "AsyncWriteExt::write"] {
+        assert_eq!(
+            helper.matches(write_call).count(),
+            0,
+            "probe preface path contains forbidden write call {write_call}"
+        );
+    }
 }

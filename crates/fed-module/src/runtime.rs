@@ -79,7 +79,7 @@ use futures_util::future::join_all;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use subc_client_rs::{serve_with_handle, ModuleHandle};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot, watch, Mutex, Notify, Semaphore},
     time::sleep,
@@ -106,6 +106,7 @@ use crate::{
     rdv_relay::{
         connect_relay_noise, RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole,
     },
+    reachability::{PrefixedStream, ProbeWatch, PROBE_PREFACE_BYTES},
     recovery::{
         pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
         RecoveryContext, RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
@@ -584,6 +585,7 @@ pub struct Shared {
     /// re-export provider connections' HELLOs under the P2 reservation).
     pub own_module_id: String,
     pub health: Arc<HealthState>,
+    pub probe_watch: ProbeWatch,
     pub shutdown: CancellationToken,
     /// Process-wide assembled/queued/parsing catalog body budget.
     pub catalog_credit_pool: CatalogCreditPool,
@@ -1486,7 +1488,7 @@ impl HealthState {
                 .wan_port_mapping
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
-            crate::wan_mapping::MappingState::Lost { .. }
+            crate::wan_mapping::MappingState::Lost { degraded: true, .. }
         );
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
@@ -4634,16 +4636,44 @@ fn default_synthetic_bind_identity() -> BindIdentityConfig {
     }
 }
 
-/// The WAN listener: accept → handshake (pinned keys) → route to peer.
+enum ListenerHandshakeError {
+    Preface(std::io::Error),
+    Transport(fed_core::transport::TransportError),
+}
+
+async fn inspect_listener_stream(
+    mut stream: TcpStream,
+    keypair: &DeviceKeypair,
+    pins: &[PublicKey],
+    probe_watch: &ProbeWatch,
+) -> Result<Option<(PrefixedStream<TcpStream>, NoiseSession)>, ListenerHandshakeError> {
+    let mut preface = [0u8; PROBE_PREFACE_BYTES];
+    stream
+        .read_exact(&mut preface)
+        .await
+        .map_err(ListenerHandshakeError::Preface)?;
+    if probe_watch.match_preface(&preface) {
+        return Ok(None);
+    }
+    let mut stream = PrefixedStream::new(preface, stream);
+    let session = respond(&mut stream, keypair, pins)
+        .await
+        .map_err(ListenerHandshakeError::Transport)?;
+    Ok(Some((stream, session)))
+}
+
+/// The WAN listener: accept → probe attribution → handshake (pinned keys) → route to peer.
 ///
-/// Handshake failures close without a wire response (I2). Each accept handshakes
-/// in its own task so a slow-loris handshake cannot block the accept loop; the
-/// global half-open cap bounds concurrent tasks.
+/// Handshake failures and attributed probes close without sending a wire
+/// response, as required by the transport protocol. Each accept runs in its own
+/// task so a slow-loris preface or handshake cannot block the accept loop; one
+/// timeout and the global half-open cap bound both.
 pub async fn run_listener(
     listener: TcpListener,
     keypair: Arc<DeviceKeypair>,
     pinned: Vec<PublicKey>,
     router: Arc<AcceptRouter>,
+    probe_watch: ProbeWatch,
     shutdown: CancellationToken,
 ) {
     let half_open = Arc::new(tokio::sync::Semaphore::new(32));
@@ -4664,37 +4694,45 @@ pub async fn run_listener(
         let keypair = Arc::clone(&keypair);
         let static_pins = pinned.clone();
         let router = Arc::clone(&router);
+        let probe_watch = probe_watch.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let mut stream = stream;
             let mut all_pins = static_pins;
             for key in router.pinned_keys() {
                 if !all_pins.contains(&key) {
                     all_pins.push(key);
                 }
             }
-            let result =
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, respond(&mut stream, &keypair, &all_pins))
-                    .await;
-            // I2 mandates wire silence for the PIN-layer refusal only; local
-            // logging is deliberately outside that scope. The authority layer
-            // above it (including "has no roster authority") already logs loudly,
-            // so this completes refusal observability without making scanners
-            // noisy at WARN.
+            let result = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                inspect_listener_stream(stream, &keypair, &all_pins, &probe_watch),
+            )
+            .await;
+            // PIN-layer refusals and attributed probes intentionally send no wire
+            // response, but may still be logged locally. Recognized authorization
+            // failures are conspicuous; malformed traffic remains debug-only.
             match result {
-                Ok(Ok(session)) => router.route(stream, session),
-                Ok(Err(fed_core::transport::TransportError::UnknownInitiator { key })) => {
+                Ok(Ok(Some((stream, session)))) => router.route(stream.into_inner(), session),
+                Ok(Ok(None)) => {
+                    log::debug!("accepted attributed WAN reachability probe from {addr}");
+                }
+                Ok(Err(ListenerHandshakeError::Transport(
+                    fed_core::transport::TransportError::UnknownInitiator { key },
+                ))) => {
                     log::warn!(
                         "refused inbound connection from unrostered device (fp {}, {}); if this device is yours, roster it: ck callosum pair",
                         key.fingerprint(),
                         addr
                     );
                 }
-                Ok(Err(error)) => {
-                    log::debug!("inbound handshake failed from {}: {}", addr, error);
+                Ok(Err(ListenerHandshakeError::Transport(error))) => {
+                    log::debug!("inbound handshake failed from {addr}: {error}");
+                }
+                Ok(Err(ListenerHandshakeError::Preface(error))) => {
+                    log::debug!("inbound handshake failed from {addr}: {error}");
                 }
                 Err(_) => {
-                    log::debug!("inbound handshake timed out from {}", addr);
+                    log::debug!("inbound handshake timed out from {addr}");
                 }
             }
         });
@@ -15434,6 +15472,7 @@ mod tests {
                 connection_file: root.join("unused-connection.json"),
                 own_module_id: "fed-catalog-hub-test".to_string(),
                 health,
+                probe_watch: ProbeWatch::default(),
                 shutdown: CancellationToken::new(),
                 catalog_credit_pool: new_catalog_credit_pool(),
                 catalog_parse_permits: new_catalog_parse_permits(),
@@ -16434,6 +16473,7 @@ mod tests {
                 connection_file: self.root.join("missing-connection.json"),
                 own_module_id: "fed-test".to_string(),
                 health: Arc::clone(&self.health),
+                probe_watch: ProbeWatch::default(),
                 shutdown: CancellationToken::new(),
                 catalog_credit_pool: self.catalog_credit_pool.clone(),
                 catalog_parse_permits: new_catalog_parse_permits(),
@@ -19438,6 +19478,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health,
+            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -21113,15 +21154,29 @@ mod tests {
     }
 
     #[test]
-    fn gated_mapping_is_not_degraded_but_lost_mapping_is() {
+    fn unreachable_and_never_worked_loss_are_informational_but_reachable_loss_is_degraded() {
         let health = HealthState::default();
         health.set_wan_port_mapping(crate::wan_mapping::MappingState::Gated {
             reason: "echo unavailable".to_string(),
         });
         assert_eq!(health.status(), (false, false));
 
+        health.set_wan_port_mapping(
+            crate::wan_mapping::MappingState::UnreachableFromProbeVantage {
+                cached_until: 1_789_086_400_000,
+            },
+        );
+        assert_eq!(health.status(), (false, false));
+
         health.set_wan_port_mapping(crate::wan_mapping::MappingState::Lost {
-            reason: "renewal failed".to_string(),
+            reason: "a mapping that never worked was lost".to_string(),
+            degraded: false,
+        });
+        assert_eq!(health.status(), (false, false));
+
+        health.set_wan_port_mapping(crate::wan_mapping::MappingState::Lost {
+            reason: "a verified mapping was lost".to_string(),
+            degraded: true,
         });
         assert_eq!(health.status(), (false, true));
     }
@@ -21651,6 +21706,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
+            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -22499,6 +22555,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
+            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -22678,6 +22735,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
+            probe_watch: ProbeWatch::default(),
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -31635,6 +31693,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "exposure-restart-test".to_string(),
             health: Arc::new(HealthState::default()),
+            probe_watch: ProbeWatch::default(),
             shutdown: CancellationToken::new(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),

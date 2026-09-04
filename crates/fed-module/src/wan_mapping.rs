@@ -1,33 +1,40 @@
-//! Tracks UPnP-IGD mappings and combines each assigned port with the public
-//! address observed through that mapping's network interface.
+//! Tracks UPnP-IGD mappings, verifies them from an external vantage, and
+//! combines verified assigned ports with interface-bound public-address echoes.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use fed_core::rdv::{is_global_unicast, PublicCandidate};
-use http_body_util::{BodyExt, Empty};
-use hyper::{header, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::{header, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use rand::Rng;
 use rustls::{ClientConfig, RootCertStore};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::time::{timeout, Instant};
 use tokio_rustls::TlsConnector;
 
-use crate::rdv_control::load_credential;
+use crate::{
+    rdv_control::load_credential,
+    reachability::{ProbeWatch, PROBE_NONCE_BYTES},
+    store::{FedStore, WanReachabilityVerdict, WanReachabilityVerdictRow},
+};
 
 pub(crate) const MAPPING_LEASE: Duration = Duration::from_secs(60 * 60);
 pub(crate) const MAPPING_RENEW_AFTER: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAPPING_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 const LOST_RETRY_INITIAL: Duration = Duration::from_secs(30);
 const ECHO_MIN_INTERVAL: Duration = Duration::from_secs(60);
+const NETWORK_VERDICT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const PROBE_WINDOW: Duration = Duration::from_secs(5);
 const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAPPING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const IGD_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -41,15 +48,19 @@ pub enum MappingState {
     Unsupported,
     Mapped { external_port: u16 },
     Renewing,
-    Lost { reason: String },
+    Lost { reason: String, degraded: bool },
     Gated { reason: String },
+    UnreachableFromProbeVantage { cached_until: u64 },
 }
 
-/// An operating-system interface that owns the subnet containing the IGD gateway.
+/// An operating-system interface and subnet that reach the discovered gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundInterface {
     pub(crate) name: String,
     pub(crate) index: u32,
+    pub(crate) gateway_ip: Ipv4Addr,
+    pub(crate) subnet: Ipv4Addr,
+    pub(crate) prefix_len: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +89,23 @@ pub(crate) trait ObservedAddressEcho: Send {
     async fn observe(&self, bind: &BoundInterface) -> Result<IpAddr, String>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeDiagnostic {
+    connected: bool,
+    preface_written: Option<bool>,
+    reason: Option<String>,
+}
+
+#[async_trait]
+pub(crate) trait ReachabilityProbe: Send {
+    async fn probe(
+        &self,
+        bind: &BoundInterface,
+        port: u16,
+        nonce: [u8; PROBE_NONCE_BYTES],
+    ) -> Result<ProbeDiagnostic, String>;
+}
+
 pub(crate) trait SocketDeviceBinder: Send + Sync {
     fn bind(&self, socket: &Socket, interface: &BoundInterface) -> Result<(), String>;
 }
@@ -104,13 +132,17 @@ impl SocketDeviceBinder for NativeSocketDeviceBinder {
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
         {
             let _ = (socket, interface);
-            Err("interface-bound echo is unsupported on this operating system".to_string())
+            Err(
+                "interface-bound rendezvous requests are unsupported on this operating system"
+                    .to_string(),
+            )
         }
     }
 }
 
-/// Obtains the public address reported by rendezvous over a socket bound to the
-/// network interface that reaches the mapped gateway.
+/// Uses a fresh interface-bound HTTPS connection for both address echo and
+/// reachability-probe requests, keeping Cloudflare's observed caller address on
+/// the same path as the mapping under test.
 pub(crate) struct RendezvousAddressEcho<B = NativeSocketDeviceBinder> {
     url: reqwest::Url,
     credential_path: PathBuf,
@@ -138,9 +170,8 @@ where
             "wss" | "https" => url
                 .set_scheme("https")
                 .map_err(|_| "could not convert rendezvous URL to HTTPS".to_string())?,
-            scheme => return Err(format!("address echo requires HTTPS, not '{scheme}'")),
+            scheme => return Err(format!("rendezvous request requires HTTPS, not '{scheme}'")),
         }
-        url.set_path("/v1/net/observed-address");
         url.set_query(None);
         url.set_fragment(None);
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -156,83 +187,121 @@ where
         })
     }
 
-    async fn observe_inner(&self, bind: &BoundInterface) -> Result<IpAddr, String> {
+    async fn request_inner(
+        &self,
+        bind: &BoundInterface,
+        method: Method,
+        path: &str,
+        body: Bytes,
+    ) -> Result<Bytes, String> {
         let credential = load_credential(&self.credential_path)?;
         let host = self
             .url
             .host_str()
-            .ok_or_else(|| "address echo URL has no host".to_string())?;
+            .ok_or_else(|| "rendezvous URL has no host".to_string())?;
         let port = self.url.port_or_known_default().unwrap_or(443);
         let addresses = tokio::net::lookup_host((host, port))
             .await
-            .map_err(|error| format!("address echo DNS lookup failed: {error}"))?;
+            .map_err(|error| format!("rendezvous DNS lookup failed: {error}"))?;
         let address = addresses
             .into_iter()
             .find(SocketAddr::is_ipv4)
-            .ok_or_else(|| "address echo host has no IPv4 address".to_string())?;
+            .ok_or_else(|| "rendezvous host has no IPv4 address".to_string())?;
 
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
-            .map_err(|error| format!("could not create address echo socket: {error}"))?;
+            .map_err(|error| format!("could not create rendezvous socket: {error}"))?;
         socket
             .set_nonblocking(true)
-            .map_err(|error| format!("could not configure address echo socket: {error}"))?;
+            .map_err(|error| format!("could not configure rendezvous socket: {error}"))?;
         self.binder.bind(&socket, bind)?;
         let std_stream: std::net::TcpStream = socket.into();
         let tcp_socket = tokio::net::TcpSocket::from_std_stream(std_stream);
         let stream = tcp_socket
             .connect(address)
             .await
-            .map_err(|error| format!("address echo connect failed: {error}"))?;
+            .map_err(|error| format!("rendezvous connect failed: {error}"))?;
 
         let server_name = host
             .to_string()
             .try_into()
-            .map_err(|error| format!("invalid address echo TLS server name: {error}"))?;
+            .map_err(|error| format!("invalid rendezvous TLS server name: {error}"))?;
         let tls = TlsConnector::from(Arc::clone(&self.tls_config))
             .connect(server_name, stream)
             .await
-            .map_err(|error| format!("address echo TLS handshake failed: {error}"))?;
+            .map_err(|error| format!("rendezvous TLS handshake failed: {error}"))?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
-            .map_err(|error| format!("address echo HTTP handshake failed: {error}"))?;
+            .map_err(|error| format!("rendezvous HTTP handshake failed: {error}"))?;
         tokio::spawn(async move {
             if let Err(error) = connection.await {
-                log::debug!("address echo HTTP connection ended: {error}");
+                log::debug!("rendezvous HTTP connection ended: {error}");
             }
         });
 
         let authority = self.url.authority();
-        let mut path = self.url.path().to_string();
-        if let Some(query) = self.url.query() {
-            path.push('?');
-            path.push_str(query);
-        }
         let request = Request::builder()
-            .method("GET")
-            .uri(&path)
+            .method(method)
+            .uri(path)
             .header(header::HOST, authority)
             .header(
                 header::AUTHORIZATION,
                 format!("Bearer {}", credential.device_token),
             )
-            .body(Empty::<Bytes>::new())
-            .map_err(|error| format!("could not build address echo request: {error}"))?;
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(body))
+            .map_err(|error| format!("could not build rendezvous request: {error}"))?;
         let response = sender
             .send_request(request)
             .await
-            .map_err(|error| format!("address echo request failed: {error}"))?;
+            .map_err(|error| format!("rendezvous request failed: {error}"))?;
         if response.status() != StatusCode::OK {
             return Err(format!(
-                "address echo returned HTTP {}",
+                "rendezvous request returned HTTP {}",
                 response.status().as_u16()
             ));
         }
-        let body = response
+        response
             .into_body()
             .collect()
             .await
-            .map_err(|error| format!("could not read address echo response: {error}"))?
-            .to_bytes();
+            .map(|body| body.to_bytes())
+            .map_err(|error| format!("could not read rendezvous response: {error}"))
+    }
+}
+
+#[derive(Deserialize)]
+struct EchoReply {
+    ip: String,
+    family: String,
+}
+
+#[derive(Serialize)]
+struct ProbeRequest {
+    port: String,
+    nonce_hex: String,
+}
+
+#[derive(Deserialize)]
+struct ProbeReply {
+    connected: bool,
+    #[serde(default)]
+    preface_written: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[async_trait]
+impl<B> ObservedAddressEcho for RendezvousAddressEcho<B>
+where
+    B: SocketDeviceBinder,
+{
+    async fn observe(&self, bind: &BoundInterface) -> Result<IpAddr, String> {
+        let body = timeout(
+            ECHO_TIMEOUT,
+            self.request_inner(bind, Method::GET, "/v1/net/observed-address", Bytes::new()),
+        )
+        .await
+        .map_err(|_| "address echo timed out after 5 seconds".to_string())??;
         let reply: EchoReply = serde_json::from_slice(&body)
             .map_err(|error| format!("invalid address echo response: {error}"))?;
         if reply.family != "v4" {
@@ -246,21 +315,183 @@ where
     }
 }
 
-#[derive(Deserialize)]
-struct EchoReply {
-    ip: String,
-    family: String,
-}
-
 #[async_trait]
-impl<B> ObservedAddressEcho for RendezvousAddressEcho<B>
+impl<B> ReachabilityProbe for RendezvousAddressEcho<B>
 where
     B: SocketDeviceBinder,
 {
-    async fn observe(&self, bind: &BoundInterface) -> Result<IpAddr, String> {
-        timeout(ECHO_TIMEOUT, self.observe_inner(bind))
+    async fn probe(
+        &self,
+        bind: &BoundInterface,
+        port: u16,
+        nonce: [u8; PROBE_NONCE_BYTES],
+    ) -> Result<ProbeDiagnostic, String> {
+        let body = serde_json::to_vec(&ProbeRequest {
+            port: port.to_string(),
+            nonce_hex: hex::encode(nonce),
+        })
+        .map_err(|error| format!("could not encode reachability probe request: {error}"))?;
+        let body = timeout(
+            PROBE_WINDOW,
+            self.request_inner(
+                bind,
+                Method::POST,
+                "/v1/net/reachability-probe",
+                Bytes::from(body),
+            ),
+        )
+        .await
+        .map_err(|_| "reachability probe request timed out after 5 seconds".to_string())??;
+        let reply: ProbeReply = serde_json::from_slice(&body)
+            .map_err(|error| format!("invalid reachability probe response: {error}"))?;
+        Ok(ProbeDiagnostic {
+            connected: reply.connected,
+            preface_written: reply.preface_written,
+            reason: reply.reason,
+        })
+    }
+}
+
+#[async_trait]
+pub(crate) trait GatewayMacResolver: Send + Sync {
+    async fn gateway_mac(&self, gateway: Ipv4Addr) -> Result<[u8; 6], String>;
+}
+
+#[derive(Default)]
+pub(crate) struct NativeGatewayMacResolver;
+
+#[async_trait]
+impl GatewayMacResolver for NativeGatewayMacResolver {
+    async fn gateway_mac(&self, gateway: Ipv4Addr) -> Result<[u8; 6], String> {
+        tokio::task::spawn_blocking(move || native_gateway_mac(gateway))
             .await
-            .map_err(|_| "address echo timed out after 5 seconds".to_string())?
+            .map_err(|error| format!("gateway MAC lookup task failed: {error}"))?
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_gateway_mac(gateway: Ipv4Addr) -> Result<[u8; 6], String> {
+    let output = std::process::Command::new("arp")
+        .args(["-n", &gateway.to_string()])
+        .output()
+        .map_err(|error| format!("could not run arp: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("arp did not contain gateway {gateway}"));
+    }
+    parse_mac_from_text(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| format!("arp did not report a MAC for gateway {gateway}"))
+}
+
+#[cfg(target_os = "linux")]
+fn native_gateway_mac(gateway: Ipv4Addr) -> Result<[u8; 6], String> {
+    let table = std::fs::read_to_string("/proc/net/arp")
+        .map_err(|error| format!("could not read /proc/net/arp: {error}"))?;
+    let gateway = gateway.to_string();
+    table
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let columns: Vec<_> = line.split_whitespace().collect();
+            (columns.first().copied() == Some(gateway.as_str()))
+                .then(|| columns.get(3).and_then(|value| parse_mac(value)))
+                .flatten()
+        })
+        .ok_or_else(|| format!("ARP table did not report a MAC for gateway {gateway}"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn native_gateway_mac(gateway: Ipv4Addr) -> Result<[u8; 6], String> {
+    Err(format!(
+        "gateway MAC lookup is unsupported for gateway {gateway} on this operating system"
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_mac_from_text(text: &str) -> Option<[u8; 6]> {
+    text.split_whitespace().find_map(parse_mac)
+}
+
+fn parse_mac(value: &str) -> Option<[u8; 6]> {
+    let mut bytes = [0u8; 6];
+    let mut parts = value.split(':');
+    for byte in &mut bytes {
+        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(bytes)
+}
+
+fn network_fingerprint(
+    gateway_mac: [u8; 6],
+    interface: &BoundInterface,
+    echoed_ip: Ipv4Addr,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cortexkit-wan-reachability-v1\0");
+    hasher.update(&gateway_mac);
+    hasher.update(&(interface.name.len() as u64).to_be_bytes());
+    hasher.update(interface.name.as_bytes());
+    hasher.update(&interface.subnet.octets());
+    hasher.update(&[interface.prefix_len]);
+    hasher.update(&echoed_ip.octets());
+    *hasher.finalize().as_bytes()
+}
+
+#[async_trait]
+pub(crate) trait ReachabilityMemory: Send + Sync {
+    async fn fingerprint(
+        &self,
+        interface: &BoundInterface,
+        echoed_ip: Ipv4Addr,
+    ) -> Option<[u8; 32]>;
+    fn verdict(&self, fingerprint: &[u8; 32]) -> Result<Option<WanReachabilityVerdictRow>, String>;
+    fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String>;
+}
+
+pub(crate) struct StoredReachabilityMemory<R = NativeGatewayMacResolver> {
+    resolver: R,
+    store: Arc<FedStore>,
+}
+
+impl StoredReachabilityMemory {
+    pub(crate) fn new(store: Arc<FedStore>) -> Self {
+        Self {
+            resolver: NativeGatewayMacResolver,
+            store,
+        }
+    }
+}
+
+#[async_trait]
+impl<R> ReachabilityMemory for StoredReachabilityMemory<R>
+where
+    R: GatewayMacResolver,
+{
+    async fn fingerprint(
+        &self,
+        interface: &BoundInterface,
+        echoed_ip: Ipv4Addr,
+    ) -> Option<[u8; 32]> {
+        match self.resolver.gateway_mac(interface.gateway_ip).await {
+            Ok(mac) => Some(network_fingerprint(mac, interface, echoed_ip)),
+            Err(error) => {
+                log::debug!(
+                    "gateway MAC unavailable; WAN reachability verdict will not be cached: {error}"
+                );
+                None
+            }
+        }
+    }
+
+    fn verdict(&self, fingerprint: &[u8; 32]) -> Result<Option<WanReachabilityVerdictRow>, String> {
+        self.store
+            .wan_reachability_verdict(fingerprint)
+            .map_err(|error| error.to_string())
+    }
+
+    fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String> {
+        self.store
+            .wan_upsert_reachability_verdict(row)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -389,9 +620,11 @@ impl IgdPortMapper for NativeIgdPortMapper {
     }
 }
 
-pub(crate) struct PortMappingController<C, E> {
+pub(crate) struct PortMappingController<C, E, M> {
     client: C,
     echo: E,
+    memory: M,
+    probe_watch: ProbeWatch,
     listen_port: u16,
     held: Option<HeldMapping>,
     echoed_ip: Option<IpAddr>,
@@ -401,17 +634,56 @@ pub(crate) struct PortMappingController<C, E> {
     last_echo_at: Option<Instant>,
     lost_retry_delay: Duration,
     ever_held: bool,
+    last_verdict: Option<WanReachabilityVerdict>,
+    monotonic_origin: Instant,
+    unix_origin_ms: u64,
 }
 
-impl<C, E> PortMappingController<C, E>
+impl<C, E, M> PortMappingController<C, E, M>
 where
     C: IgdPortMapper,
-    E: ObservedAddressEcho + Sync,
+    E: ObservedAddressEcho + ReachabilityProbe + Sync,
+    M: ReachabilityMemory,
 {
-    pub(crate) fn new(client: C, echo: E, listen_port: u16, now: Instant) -> Self {
+    pub(crate) fn new(
+        client: C,
+        echo: E,
+        memory: M,
+        probe_watch: ProbeWatch,
+        listen_port: u16,
+        now: Instant,
+    ) -> Self {
+        let unix_origin_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        Self::new_with_unix_ms(
+            client,
+            echo,
+            memory,
+            probe_watch,
+            listen_port,
+            now,
+            unix_origin_ms,
+        )
+    }
+
+    fn new_with_unix_ms(
+        client: C,
+        echo: E,
+        memory: M,
+        probe_watch: ProbeWatch,
+        listen_port: u16,
+        now: Instant,
+        unix_origin_ms: u64,
+    ) -> Self {
         Self {
             client,
             echo,
+            memory,
+            probe_watch,
             listen_port,
             held: None,
             echoed_ip: None,
@@ -421,7 +693,19 @@ where
             last_echo_at: None,
             lost_retry_delay: LOST_RETRY_INITIAL,
             ever_held: false,
+            last_verdict: None,
+            monotonic_origin: now,
+            unix_origin_ms,
         }
+    }
+
+    fn unix_ms(&self, now: Instant) -> u64 {
+        self.unix_origin_ms.saturating_add(
+            now.saturating_duration_since(self.monotonic_origin)
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        )
     }
 
     pub(crate) fn state(&self) -> &MappingState {
@@ -429,6 +713,9 @@ where
     }
 
     pub(crate) fn candidate(&self) -> Option<PublicCandidate> {
+        if !matches!(self.state, MappingState::Mapped { .. }) {
+            return None;
+        }
         let held = self.held.as_ref()?;
         let echoed_ip = self.echoed_ip?;
         if !echoed_ip.is_ipv4() || !is_global_unicast(echoed_ip) {
@@ -554,25 +841,18 @@ where
         }
         self.last_echo_at = Some(now);
         let previous = self.echoed_ip;
-        let observed = match self.client.bound_interface() {
-            Ok(interface) => self
-                .echo
-                .observe(&interface)
-                .await
-                .map_err(|error| format!("echo unavailable: {error}")),
-            Err(error) => Err(error),
+        let interface = match self.client.bound_interface() {
+            Ok(interface) => interface,
+            Err(reason) => return self.gate_echo(now, previous, reason),
         };
+        let observed = self
+            .echo
+            .observe(&interface)
+            .await
+            .map_err(|error| format!("echo unavailable: {error}"));
         match observed {
-            Ok(ip) if ip.is_ipv4() && is_global_unicast(ip) => {
-                self.echoed_ip = Some(ip);
-                self.lost_retry_delay = LOST_RETRY_INITIAL;
-                self.state = MappingState::Mapped {
-                    external_port: self.held.as_ref().expect("mapping is held").external_port,
-                };
-                MappingUpdate {
-                    candidate_changed: previous != Some(ip),
-                    withdraw_immediately: false,
-                }
+            Ok(IpAddr::V4(ip)) if is_global_unicast(IpAddr::V4(ip)) => {
+                self.verify_reachability(now, previous, interface, ip).await
             }
             Ok(ip) => self.gate_echo(
                 now,
@@ -580,6 +860,118 @@ where
                 format!("echo returned unusable address {ip}"),
             ),
             Err(reason) => self.gate_echo(now, previous, reason),
+        }
+    }
+
+    async fn verify_reachability(
+        &mut self,
+        now: Instant,
+        previous: Option<IpAddr>,
+        interface: BoundInterface,
+        observed_ip: Ipv4Addr,
+    ) -> MappingUpdate {
+        let unix_ms = self.unix_ms(now);
+        let fingerprint = self.memory.fingerprint(&interface, observed_ip).await;
+        if let Some(fingerprint) = fingerprint {
+            match self.memory.verdict(&fingerprint) {
+                Ok(Some(row))
+                    if row.verdict == WanReachabilityVerdict::UnreachableFromProbeVantage
+                        && row.expires_unix_ms > unix_ms =>
+                {
+                    self.last_verdict = Some(row.verdict);
+                    return self
+                        .mark_unreachable(now, previous, row.expires_unix_ms, false)
+                        .await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::debug!("WAN reachability verdict lookup failed; probing instead: {error}")
+                }
+            }
+        }
+
+        let mut nonce = [0u8; PROBE_NONCE_BYTES];
+        rand::rng().fill(&mut nonce);
+        let receiver = match self.probe_watch.arm(nonce, now) {
+            Ok(receiver) => receiver,
+            Err(reason) => return self.gate_echo(now, previous, reason),
+        };
+        let external_port = self.held.as_ref().expect("mapping is held").external_port;
+        let (diagnostic, knock) = tokio::join!(
+            self.echo.probe(&interface, external_port, nonce),
+            timeout(PROBE_WINDOW, receiver),
+        );
+        self.probe_watch.disarm(&nonce);
+        match diagnostic {
+            Ok(diagnostic) => log::debug!(
+                "WAN reachability worker diagnostic: connected={}, preface_written={:?}, reason={:?}",
+                diagnostic.connected,
+                diagnostic.preface_written,
+                diagnostic.reason
+            ),
+            Err(error) => log::debug!("WAN reachability probe request failed: {error}"),
+        }
+        let knocked = matches!(knock, Ok(Ok(())));
+        let expires_unix_ms = unix_ms.saturating_add(
+            NETWORK_VERDICT_TTL
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        );
+        let verdict = if knocked {
+            WanReachabilityVerdict::Reachable
+        } else {
+            WanReachabilityVerdict::UnreachableFromProbeVantage
+        };
+        self.last_verdict = Some(verdict);
+        if let Some(fingerprint) = fingerprint {
+            let row = WanReachabilityVerdictRow {
+                fingerprint,
+                verdict,
+                observed_ip: observed_ip.to_string(),
+                port: external_port,
+                verified_unix_ms: unix_ms,
+                expires_unix_ms,
+            };
+            if let Err(error) = self.memory.record(&row) {
+                log::debug!("could not store WAN reachability verdict: {error}");
+            }
+        }
+
+        if knocked {
+            self.echoed_ip = Some(IpAddr::V4(observed_ip));
+            self.lost_retry_delay = LOST_RETRY_INITIAL;
+            self.state = MappingState::Mapped { external_port };
+            MappingUpdate {
+                candidate_changed: previous != self.echoed_ip,
+                withdraw_immediately: false,
+            }
+        } else {
+            self.mark_unreachable(now, previous, expires_unix_ms, true)
+                .await
+        }
+    }
+
+    async fn mark_unreachable(
+        &mut self,
+        now: Instant,
+        previous: Option<IpAddr>,
+        cached_until: u64,
+        freshly_probed: bool,
+    ) -> MappingUpdate {
+        if let Some(held) = self.held.take() {
+            if let Err(error) = self.client.delete_tcp(held.external_port).await {
+                log::debug!("could not release unreachable WAN mapping: {error}");
+            }
+        }
+        self.echoed_ip = None;
+        self.last_verdict = Some(WanReachabilityVerdict::UnreachableFromProbeVantage);
+        let remaining_ms = cached_until.saturating_sub(self.unix_ms(now));
+        self.retry_at = now + Duration::from_millis(remaining_ms);
+        self.state = MappingState::UnreachableFromProbeVantage { cached_until };
+        MappingUpdate {
+            candidate_changed: previous.is_some(),
+            withdraw_immediately: previous.is_some() || freshly_probed,
         }
     }
 
@@ -614,7 +1006,10 @@ where
         let retry_delay = self.lost_retry_delay;
         self.retry_at = now + retry_delay;
         self.lost_retry_delay = (retry_delay * 2).min(MAPPING_RETRY_AFTER);
-        self.state = MappingState::Lost { reason };
+        self.state = MappingState::Lost {
+            reason,
+            degraded: self.last_verdict == Some(WanReachabilityVerdict::Reachable),
+        };
         MappingUpdate {
             candidate_changed: true,
             withdraw_immediately: true,
@@ -632,12 +1027,25 @@ where
         .await;
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, sync::Mutex};
+    use std::{
+        collections::{HashMap, VecDeque},
+        sync::Mutex,
+    };
 
     use super::*;
+    use crate::reachability::{PROBE_MAGIC, PROBE_PREFACE_BYTES};
+
+    fn interface() -> BoundInterface {
+        BoundInterface {
+            name: "en0".to_string(),
+            index: 7,
+            gateway_ip: Ipv4Addr::new(192, 168, 3, 1),
+            subnet: Ipv4Addr::new(192, 168, 3, 0),
+            prefix_len: 24,
+        }
+    }
 
     struct FakeIgd {
         discoveries: VecDeque<Result<(), String>>,
@@ -654,10 +1062,7 @@ mod tests {
                 discoveries: VecDeque::new(),
                 mappings: VecDeque::new(),
                 external_ips: VecDeque::new(),
-                bound_interface: Ok(BoundInterface {
-                    name: "en0".to_string(),
-                    index: 7,
-                }),
+                bound_interface: Ok(interface()),
                 requested: Vec::new(),
                 deleted: Vec::new(),
             }
@@ -702,14 +1107,27 @@ mod tests {
     struct FakeEcho {
         replies: Mutex<VecDeque<Result<IpAddr, String>>>,
         binds: Mutex<Vec<BoundInterface>>,
+        knocks: Mutex<VecDeque<bool>>,
+        probes: Mutex<Vec<(BoundInterface, u16, [u8; PROBE_NONCE_BYTES])>>,
+        watch: ProbeWatch,
     }
 
     impl FakeEcho {
-        fn new(replies: impl IntoIterator<Item = Result<IpAddr, String>>) -> Self {
+        fn new(
+            replies: impl IntoIterator<Item = Result<IpAddr, String>>,
+            watch: ProbeWatch,
+        ) -> Self {
             Self {
                 replies: Mutex::new(replies.into_iter().collect()),
                 binds: Mutex::new(Vec::new()),
+                knocks: Mutex::new(VecDeque::new()),
+                probes: Mutex::new(Vec::new()),
+                watch,
             }
+        }
+
+        fn set_knocks(&self, knocks: impl IntoIterator<Item = bool>) {
+            *self.knocks.lock().unwrap() = knocks.into_iter().collect();
         }
     }
 
@@ -725,6 +1143,90 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl ReachabilityProbe for FakeEcho {
+        async fn probe(
+            &self,
+            bind: &BoundInterface,
+            port: u16,
+            nonce: [u8; PROBE_NONCE_BYTES],
+        ) -> Result<ProbeDiagnostic, String> {
+            self.probes
+                .lock()
+                .unwrap()
+                .push((bind.clone(), port, nonce));
+            let request = serde_json::to_value(ProbeRequest {
+                port: port.to_string(),
+                nonce_hex: hex::encode(nonce),
+            })
+            .unwrap();
+            assert_eq!(request["port"], port.to_string());
+            assert_eq!(request["nonce_hex"], hex::encode(nonce));
+            assert_eq!(request["nonce_hex"].as_str().unwrap().len(), 48);
+            let knock = self.knocks.lock().unwrap().pop_front().unwrap_or(true);
+            if knock {
+                let mut preface = [0; PROBE_PREFACE_BYTES];
+                preface[..PROBE_MAGIC.len()].copy_from_slice(PROBE_MAGIC);
+                preface[PROBE_MAGIC.len()..].copy_from_slice(&nonce);
+                assert!(
+                    self.watch.match_preface(&preface),
+                    "probe POST ran before its nonce was armed"
+                );
+            }
+            Ok(ProbeDiagnostic {
+                connected: true,
+                preface_written: Some(knock),
+                reason: None,
+            })
+        }
+    }
+
+    struct FakeMemory {
+        mac: Mutex<Option<[u8; 6]>>,
+        rows: Mutex<HashMap<[u8; 32], WanReachabilityVerdictRow>>,
+        lookups: Mutex<Vec<[u8; 32]>>,
+    }
+
+    impl Default for FakeMemory {
+        fn default() -> Self {
+            Self {
+                mac: Mutex::new(Some([0x10, 0x20, 0x30, 0x40, 0x50, 0x60])),
+                rows: Mutex::new(HashMap::new()),
+                lookups: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ReachabilityMemory for FakeMemory {
+        async fn fingerprint(
+            &self,
+            interface: &BoundInterface,
+            echoed_ip: Ipv4Addr,
+        ) -> Option<[u8; 32]> {
+            self.mac
+                .lock()
+                .unwrap()
+                .map(|mac| network_fingerprint(mac, interface, echoed_ip))
+        }
+
+        fn verdict(
+            &self,
+            fingerprint: &[u8; 32],
+        ) -> Result<Option<WanReachabilityVerdictRow>, String> {
+            self.lookups.lock().unwrap().push(*fingerprint);
+            Ok(self.rows.lock().unwrap().get(fingerprint).cloned())
+        }
+
+        fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String> {
+            self.rows
+                .lock()
+                .unwrap()
+                .insert(row.fingerprint, row.clone());
+            Ok(())
+        }
+    }
+
     fn ip(value: [u8; 4]) -> IpAddr {
         IpAddr::V4(Ipv4Addr::from(value))
     }
@@ -733,8 +1235,17 @@ mod tests {
         fake: FakeIgd,
         replies: impl IntoIterator<Item = Result<IpAddr, String>>,
         now: Instant,
-    ) -> PortMappingController<FakeIgd, FakeEcho> {
-        PortMappingController::new(fake, FakeEcho::new(replies), 7841, now)
+    ) -> PortMappingController<FakeIgd, FakeEcho, FakeMemory> {
+        let watch = ProbeWatch::default();
+        PortMappingController::new_with_unix_ms(
+            fake,
+            FakeEcho::new(replies, watch.clone()),
+            FakeMemory::default(),
+            watch,
+            7841,
+            now,
+            1_789_000_000_000,
+        )
     }
 
     #[tokio::test]
@@ -930,6 +1441,263 @@ mod tests {
         assert_eq!(mapping.candidate().unwrap().addr, "9.9.9.9:7841");
     }
 
+    fn verdict_row(
+        fingerprint: [u8; 32],
+        verdict: WanReachabilityVerdict,
+        expires_unix_ms: u64,
+    ) -> WanReachabilityVerdictRow {
+        WanReachabilityVerdictRow {
+            fingerprint,
+            verdict,
+            observed_ip: "8.8.8.8".to_string(),
+            port: 7841,
+            verified_unix_ms: 1_789_000_000_000,
+            expires_unix_ms,
+        }
+    }
+
+    fn default_fingerprint() -> [u8; 32] {
+        network_fingerprint(
+            [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+            &interface(),
+            Ipv4Addr::new(8, 8, 8, 8),
+        )
+    }
+
+    #[tokio::test]
+    async fn probe_watch_is_armed_before_post_dispatch() {
+        let now = Instant::now();
+        let mut mapping = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+
+        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
+        assert!(matches!(mapping.state(), MappingState::Mapped { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_verdict_controls_publication_deletion_and_negative_ttl() {
+        let now = Instant::now();
+        let mut reachable = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+        reachable.echo.set_knocks([true]);
+        reachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        assert_eq!(reachable.candidate().unwrap().addr, "8.8.8.8:7841");
+        assert_eq!(
+            reachable
+                .memory
+                .rows
+                .lock()
+                .unwrap()
+                .get(&default_fingerprint())
+                .unwrap()
+                .verdict,
+            WanReachabilityVerdict::Reachable
+        );
+
+        let mut unreachable = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+        unreachable.echo.set_knocks([false]);
+        let update = unreachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        assert!(update.withdraw_immediately);
+        assert_eq!(unreachable.candidate(), None);
+        assert_eq!(unreachable.client.deleted, vec![7841]);
+        let row = unreachable
+            .memory
+            .rows
+            .lock()
+            .unwrap()
+            .get(&default_fingerprint())
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            row.verdict,
+            WanReachabilityVerdict::UnreachableFromProbeVantage
+        );
+        assert_eq!(
+            row.expires_unix_ms,
+            1_789_000_000_000 + NETWORK_VERDICT_TTL.as_millis() as u64
+        );
+        assert_eq!(
+            unreachable.state(),
+            &MappingState::UnreachableFromProbeVantage {
+                cached_until: row.expires_unix_ms
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_unreachable_skips_probe_while_expired_and_each_fingerprint_change_reprobes() {
+        let now = Instant::now();
+        let current_unix_ms = 1_789_000_000_000;
+
+        let mut cached = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+        cached.memory.rows.lock().unwrap().insert(
+            default_fingerprint(),
+            verdict_row(
+                default_fingerprint(),
+                WanReachabilityVerdict::UnreachableFromProbeVantage,
+                current_unix_ms + 60_000,
+            ),
+        );
+        cached.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        assert!(cached.echo.probes.lock().unwrap().is_empty());
+        assert_eq!(cached.client.deleted, vec![7841]);
+
+        let mut expired = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+        expired.memory.rows.lock().unwrap().insert(
+            default_fingerprint(),
+            verdict_row(
+                default_fingerprint(),
+                WanReachabilityVerdict::UnreachableFromProbeVantage,
+                current_unix_ms,
+            ),
+        );
+        expired.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        assert_eq!(expired.echo.probes.lock().unwrap().len(), 1);
+
+        for component in ["mac", "iface", "subnet", "echoed_ip"] {
+            let reply = if component == "echoed_ip" {
+                ip([9, 9, 9, 9])
+            } else {
+                ip([8, 8, 8, 8])
+            };
+            let mut mapping = controller(FakeIgd::default(), [Ok(reply)], now);
+            mapping.memory.rows.lock().unwrap().insert(
+                default_fingerprint(),
+                verdict_row(
+                    default_fingerprint(),
+                    WanReachabilityVerdict::UnreachableFromProbeVantage,
+                    current_unix_ms + 60_000,
+                ),
+            );
+            match component {
+                "mac" => {
+                    *mapping.memory.mac.lock().unwrap() = Some([1, 2, 3, 4, 5, 6]);
+                }
+                "iface" => {
+                    mapping.client.bound_interface.as_mut().unwrap().name = "en7".to_string();
+                }
+                "subnet" => {
+                    mapping.client.bound_interface.as_mut().unwrap().subnet =
+                        Ipv4Addr::new(192, 168, 4, 0);
+                }
+                "echoed_ip" => {}
+                _ => unreachable!(),
+            }
+
+            mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+            assert_eq!(
+                mapping.echo.probes.lock().unwrap().len(),
+                1,
+                "changing {component} must invalidate the cached fingerprint"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_gateway_mac_is_never_cached_and_each_startup_probes() {
+        let now = Instant::now();
+        for _startup in 0..2 {
+            let mut mapping = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+            *mapping.memory.mac.lock().unwrap() = None;
+            mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+            assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
+            assert!(mapping.memory.rows.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reachable_mapping_is_reverified_at_renewal_and_can_flip_unreachable() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            mappings: VecDeque::from([Ok(7841), Ok(7841)]),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8])), Ok(ip([8, 8, 8, 8]))], now);
+        mapping.echo.set_knocks([true, false]);
+        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping
+            .refresh(now + MAPPING_RENEW_AFTER, Some(ip([192, 168, 3, 4])))
+            .await;
+
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
+        assert_eq!(mapping.client.deleted, vec![7841]);
+        assert!(matches!(
+            mapping.state(),
+            MappingState::UnreachableFromProbeVantage { .. }
+        ));
+        assert_eq!(
+            mapping
+                .memory
+                .rows
+                .lock()
+                .unwrap()
+                .get(&default_fingerprint())
+                .unwrap()
+                .verdict,
+            WanReachabilityVerdict::UnreachableFromProbeVantage
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_degradation_tracks_the_last_verdict_on_the_fingerprint() {
+        let now = Instant::now();
+        let reachable_fake = FakeIgd {
+            mappings: VecDeque::from([Ok(7841), Err("renewal failed".to_string())]),
+            ..Default::default()
+        };
+        let mut reachable = controller(reachable_fake, [Ok(ip([8, 8, 8, 8]))], now);
+        reachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        reachable
+            .refresh(now + MAPPING_RENEW_AFTER, Some(ip([192, 168, 3, 4])))
+            .await;
+        assert!(matches!(
+            reachable.state(),
+            MappingState::Lost { degraded: true, .. }
+        ));
+
+        let unreachable_fake = FakeIgd {
+            mappings: VecDeque::from([Ok(7841), Err("still unavailable".to_string())]),
+            ..Default::default()
+        };
+        let mut unreachable = controller(unreachable_fake, [Ok(ip([8, 8, 8, 8]))], now);
+        unreachable.echo.set_knocks([false]);
+        unreachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        unreachable
+            .refresh(now + NETWORK_VERDICT_TTL, Some(ip([192, 168, 3, 4])))
+            .await;
+        assert!(matches!(
+            unreachable.state(),
+            MappingState::Lost {
+                degraded: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn every_fingerprint_component_changes_the_key() {
+        let base_interface = interface();
+        let mac = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let base = network_fingerprint(mac, &base_interface, Ipv4Addr::new(8, 8, 8, 8));
+
+        let mut changed_interface = base_interface.clone();
+        changed_interface.name = "en7".to_string();
+        let mut changed_subnet = base_interface.clone();
+        changed_subnet.subnet = Ipv4Addr::new(192, 168, 4, 0);
+        for changed in [
+            network_fingerprint(
+                [1, 2, 3, 4, 5, 6],
+                &base_interface,
+                Ipv4Addr::new(8, 8, 8, 8),
+            ),
+            network_fingerprint(mac, &changed_interface, Ipv4Addr::new(8, 8, 8, 8)),
+            network_fingerprint(mac, &changed_subnet, Ipv4Addr::new(8, 8, 8, 8)),
+            network_fingerprint(mac, &base_interface, Ipv4Addr::new(9, 9, 9, 9)),
+        ] {
+            assert_ne!(changed, base);
+        }
+    }
+
     #[derive(Default)]
     struct RecordingBinder {
         interfaces: Mutex<Vec<BoundInterface>>,
@@ -968,10 +1736,21 @@ mod tests {
         let interface = BoundInterface {
             name: "en0".into(),
             index: 17,
+            gateway_ip: Ipv4Addr::new(192, 168, 1, 1),
+            subnet: Ipv4Addr::new(192, 168, 1, 0),
+            prefix_len: 24,
         };
         let error = echo.observe(&interface).await.unwrap_err();
         assert!(error.contains("structural pin"), "{error}");
-        assert_eq!(binder.interfaces.lock().unwrap().as_slice(), &[interface]);
+        let error = echo
+            .probe(&interface, 7841, [7; PROBE_NONCE_BYTES])
+            .await
+            .unwrap_err();
+        assert!(error.contains("structural pin"), "{error}");
+        assert_eq!(
+            binder.interfaces.lock().unwrap().as_slice(),
+            &[interface.clone(), interface]
+        );
         std::fs::remove_dir_all(root).ok();
     }
 }

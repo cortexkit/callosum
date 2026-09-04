@@ -338,6 +338,7 @@ async fn run_module() -> Result<(), String> {
         None
     };
     let authority_domains = AuthorityDomains::reconstruct(&store);
+    let probe_watch = fed_module::reachability::ProbeWatch::default();
     let shared = Arc::new(Shared {
         keypair: Arc::clone(&keypair),
         catalog: CatalogClient::new(&connection_file),
@@ -356,6 +357,7 @@ async fn run_module() -> Result<(), String> {
         profile,
         relay_control,
         health: Arc::clone(&health),
+        probe_watch: probe_watch.clone(),
         shutdown: shutdown.clone(),
         catalog_credit_pool: fed_module::runtime::new_catalog_credit_pool(),
         catalog_parse_permits: fed_module::runtime::new_catalog_parse_permits(),
@@ -385,8 +387,6 @@ async fn run_module() -> Result<(), String> {
         log::warn!("profile override in force: {setting}");
     }
 
-    let candidate_updates = spawn_local_candidate_advertiser(Arc::clone(&shared)).await;
-
     let router = Arc::new(router);
     if let Some(listener) = listener {
         log::info!(
@@ -401,9 +401,11 @@ async fn run_module() -> Result<(), String> {
             Arc::clone(&keypair),
             shared.profile.peers.iter().map(|p| p.public_key).collect(),
             Arc::clone(&router),
+            probe_watch,
             shutdown.clone(),
         ));
     }
+    let candidate_updates = spawn_local_candidate_advertiser(Arc::clone(&shared)).await;
     for runtime in runtimes {
         tokio::spawn(runtime.run());
     }

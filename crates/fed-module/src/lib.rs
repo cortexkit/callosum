@@ -17,6 +17,7 @@ pub mod ledger;
 mod profile_health;
 pub mod rdv_control;
 pub mod rdv_relay;
+pub mod reachability;
 pub mod recovery;
 pub mod reexport;
 pub mod roster;
