@@ -107,7 +107,16 @@ impl<S> PrefixedStream<S> {
         }
     }
 
+    /// Hands back the raw stream once the replayed prefix is exhausted. The
+    /// only caller runs after a completed Noise handshake, whose first message
+    /// is at least 96 bytes, so the 32-byte prefix is always consumed by then;
+    /// the assertion states that invariant rather than trusting it silently.
     pub(crate) fn into_inner(self) -> S {
+        debug_assert_eq!(
+            self.consumed,
+            self.prefix.len(),
+            "prefix must be fully replayed before the stream is handed off"
+        );
         self.inner
     }
 }
