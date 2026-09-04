@@ -584,8 +584,6 @@ pub struct Shared {
     /// re-export provider connections' HELLOs under the P2 reservation).
     pub own_module_id: String,
     pub health: Arc<HealthState>,
-    /// Latest public source IP that rendezvous observed for this device.
-    pub observed_public_ip: watch::Sender<Option<std::net::IpAddr>>,
     pub shutdown: CancellationToken,
     /// Process-wide assembled/queued/parsing catalog body budget.
     pub catalog_credit_pool: CatalogCreditPool,
@@ -15436,7 +15434,6 @@ mod tests {
                 connection_file: root.join("unused-connection.json"),
                 own_module_id: "fed-catalog-hub-test".to_string(),
                 health,
-                observed_public_ip: tokio::sync::watch::channel(None).0,
                 shutdown: CancellationToken::new(),
                 catalog_credit_pool: new_catalog_credit_pool(),
                 catalog_parse_permits: new_catalog_parse_permits(),
@@ -16437,7 +16434,6 @@ mod tests {
                 connection_file: self.root.join("missing-connection.json"),
                 own_module_id: "fed-test".to_string(),
                 health: Arc::clone(&self.health),
-                observed_public_ip: tokio::sync::watch::channel(None).0,
                 shutdown: CancellationToken::new(),
                 catalog_credit_pool: self.catalog_credit_pool.clone(),
                 catalog_parse_permits: new_catalog_parse_permits(),
@@ -19442,7 +19438,6 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health,
-            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -21118,6 +21113,20 @@ mod tests {
     }
 
     #[test]
+    fn gated_mapping_is_not_degraded_but_lost_mapping_is() {
+        let health = HealthState::default();
+        health.set_wan_port_mapping(crate::wan_mapping::MappingState::Gated {
+            reason: "echo unavailable".to_string(),
+        });
+        assert_eq!(health.status(), (false, false));
+
+        health.set_wan_port_mapping(crate::wan_mapping::MappingState::Lost {
+            reason: "renewal failed".to_string(),
+        });
+        assert_eq!(health.status(), (false, true));
+    }
+
+    #[test]
     fn candidate_publication_recovery_restores_prior_status() {
         let health = HealthState::default();
         health.set_rendezvous(RendezvousHealth::Connected);
@@ -21642,7 +21651,6 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
-            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -22491,7 +22499,6 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
-            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -22671,7 +22678,6 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-test".to_string(),
             health: Arc::clone(&health),
-            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: shutdown.clone(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
@@ -31629,8 +31635,7 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "exposure-restart-test".to_string(),
             health: Arc::new(HealthState::default()),
-            observed_public_ip: tokio::sync::watch::channel(None).0,
-                shutdown: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),

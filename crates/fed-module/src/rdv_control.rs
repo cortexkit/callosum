@@ -9,16 +9,14 @@ use std::process::Command;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, fs,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::Arc,
     time::Duration,
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use fed_core::rdv::message::{
-    CandidateKind, CandidateProvenance, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES,
-};
+use fed_core::rdv::message::{CandidateKind, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
 use fed_core::{
     identity::{sync_parent_directory, PublicKey},
     rdv::{
@@ -53,7 +51,9 @@ use tokio_tungstenite::{
 use crate::{
     rdv_relay::{RelayControlError, RelayControlReceiver, RelayGrantTicket, RelayOpenRequest},
     runtime::{CandidatePublicationHealth, RendezvousHealth, RendezvousRuntime, Shared},
-    wan_mapping::{NativeIgdPortMapper, PortMappingController},
+    wan_mapping::{
+        BoundInterface, NativeIgdPortMapper, PortMappingController, RendezvousAddressEcho,
+    },
 };
 
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1827,9 +1827,6 @@ where
             if kinds.is_empty() { "none" } else { &kinds }
         );
         state.local_candidates = row.candidates;
-        let _ = shared
-            .observed_public_ip
-            .send(observed_public_ip(&state.local_candidates));
         state.saw_self_row = true;
         return Ok(());
     }
@@ -1942,25 +1939,6 @@ where
 
 /// Sends a candidate set produced by the single local publication gate and
 /// returns how many candidates it carried for connection logging.
-/// Extract only the service-observed public source address from this device's
-/// mirror row. Its port belongs to the outbound control connection and must not
-/// be reused for the listener mapping.
-fn observed_public_ip(candidates: &[Candidate]) -> Option<IpAddr> {
-    candidates.iter().find_map(|candidate| {
-        (candidate.kind == CandidateKind::Public
-            && candidate.provenance == CandidateProvenance::Observed)
-            .then(|| {
-                candidate
-                    .addr
-                    .as_deref()?
-                    .parse::<SocketAddr>()
-                    .ok()
-                    .map(|addr| addr.ip())
-            })
-            .flatten()
-    })
-}
-
 async fn send_candidate_update<W>(
     ws: &mut W,
     state: &mut SessionState,
@@ -2063,9 +2041,24 @@ struct InterfaceTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InterfaceRecord {
     name: String,
+    index: u32,
     addresses: Vec<IpAddr>,
+    ipv4_subnets: Vec<Ipv4Subnet>,
     deprecated_addresses: HashSet<IpAddr>,
     temporary_addresses: HashSet<IpAddr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv4Subnet {
+    address: Ipv4Addr,
+    netmask: Ipv4Addr,
+}
+
+impl Ipv4Subnet {
+    fn contains(self, address: Ipv4Addr) -> bool {
+        let mask = u32::from(self.netmask);
+        u32::from(self.address) & mask == u32::from(address) & mask
+    }
 }
 
 /// The candidate advertisement this node would publish: the listen port plus the
@@ -2368,7 +2361,6 @@ where
 /// discovery remains available when the internet is not.
 pub async fn spawn_local_candidate_advertiser(
     shared: Arc<Shared>,
-    mut observed_ips: watch::Receiver<Option<IpAddr>>,
 ) -> watch::Receiver<CandidateSet> {
     let mdns_advertise = shared.profile.mdns_advertise && shared.profile.listen_addr.is_some();
     let transport_pubkey = shared.keypair.public();
@@ -2381,7 +2373,6 @@ pub async fn spawn_local_candidate_advertiser(
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
         let mut mapping = mapping_controller(&shared);
         candidate_refresh.tick().await;
-        let observed_ip = *observed_ips.borrow_and_update();
         refresh_local_candidates_with_mapping(
             &shared,
             &mut candidate_publication,
@@ -2391,7 +2382,6 @@ pub async fn spawn_local_candidate_advertiser(
             &updates,
             &mut consecutive_failures,
             mapping.as_mut(),
-            observed_ip,
         )
         .await;
         let _ = ready.send(());
@@ -2399,7 +2389,6 @@ pub async fn spawn_local_candidate_advertiser(
         loop {
             tokio::select! {
                 _ = candidate_refresh.tick() => {
-                    let observed_ip = *observed_ips.borrow();
                     refresh_local_candidates_with_mapping(
                         &shared,
                         &mut candidate_publication,
@@ -2409,24 +2398,6 @@ pub async fn spawn_local_candidate_advertiser(
                         &updates,
                         &mut consecutive_failures,
                         mapping.as_mut(),
-                        observed_ip,
-                    ).await;
-                }
-                changed = observed_ips.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let observed_ip = *observed_ips.borrow_and_update();
-                    refresh_local_candidates_with_mapping(
-                        &shared,
-                        &mut candidate_publication,
-                        mdns_advertise,
-                        transport_pubkey,
-                        &mut mdns,
-                        &updates,
-                        &mut consecutive_failures,
-                        mapping.as_mut(),
-                        observed_ip,
                     ).await;
                 }
                 () = shared.shutdown.cancelled() => break,
@@ -2441,7 +2412,9 @@ pub async fn spawn_local_candidate_advertiser(
     receiver
 }
 
-fn mapping_controller(shared: &Shared) -> Option<PortMappingController<NativeIgdPortMapper>> {
+fn mapping_controller(
+    shared: &Shared,
+) -> Option<PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho>> {
     let listen_port = shared
         .profile
         .wan_port_mapping
@@ -2456,13 +2429,22 @@ fn mapping_controller(shared: &Shared) -> Option<PortMappingController<NativeIgd
         .flatten()
         .map(|address| address.port())
         .filter(|port| *port != 0)?;
+    let rendezvous = shared.profile.rendezvous.as_ref()?;
+    let echo = RendezvousAddressEcho::from_control_url(
+        &rendezvous.control_url,
+        &rendezvous.device_token_path,
+    )
+    .map_err(|error| log::debug!("WAN mapping echo unavailable: {error}"))
+    .ok()?;
     Some(PortMappingController::new(
         NativeIgdPortMapper::new(),
+        echo,
         listen_port,
         Instant::now(),
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn refresh_local_candidates_with_mapping<M>(
     shared: &Shared,
     candidate_publication: &mut CandidatePublicationState,
@@ -2471,8 +2453,7 @@ async fn refresh_local_candidates_with_mapping<M>(
     mdns: &mut M,
     updates: &watch::Sender<CandidateSet>,
     consecutive_failures: &mut usize,
-    mapping: Option<&mut PortMappingController<NativeIgdPortMapper>>,
-    observed_ip: Option<IpAddr>,
+    mapping: Option<&mut PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho>>,
 ) where
     M: MdnsPublisher,
 {
@@ -2485,7 +2466,7 @@ async fn refresh_local_candidates_with_mapping<M>(
                     .refresh(Instant::now(), mapping_internal_ip(&candidates))
                     .await;
                 shared.health.set_wan_port_mapping(mapping.state().clone());
-                if let Some(candidate) = mapping.candidate(observed_ip) {
+                if let Some(candidate) = mapping.candidate() {
                     candidates.public_candidates.push(candidate);
                 }
                 if update.withdraw_immediately {
@@ -2519,7 +2500,6 @@ fn mapping_internal_ip(candidates: &CandidateSet) -> Option<IpAddr> {
             .filter(IpAddr::is_ipv4)
     })
 }
-
 
 #[allow(clippy::too_many_arguments)]
 fn refresh_local_candidates_with<M, F>(
@@ -2680,6 +2660,15 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
             .into_iter()
             .map(|interface| {
                 let name = interface.name;
+                let index = interface.index;
+                let ipv4_subnets = interface
+                    .ipv4
+                    .iter()
+                    .map(|network| Ipv4Subnet {
+                        address: network.addr,
+                        netmask: network.netmask,
+                    })
+                    .collect();
                 let addresses = interface
                     .ipv4
                     .into_iter()
@@ -2703,7 +2692,9 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
                         .cloned()
                         .unwrap_or_default(),
                     name,
+                    index,
                     addresses,
+                    ipv4_subnets,
                 }
             })
             .collect(),
@@ -2784,6 +2775,24 @@ fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInte
 #[cfg(not(target_os = "macos"))]
 fn ipv6_address_flags_by_interface() -> Result<Ipv6AddressFlagsByInterface, String> {
     Ok(Ipv6AddressFlagsByInterface::default())
+}
+
+pub(crate) fn bound_interface_for_gateway(gateway: Ipv4Addr) -> Result<BoundInterface, String> {
+    let table = enumerate_interface_table().map_err(|error| error.to_string())?;
+    table
+        .interfaces
+        .iter()
+        .find(|interface| {
+            interface
+                .ipv4_subnets
+                .iter()
+                .any(|subnet| subnet.contains(gateway))
+        })
+        .map(|interface| BoundInterface {
+            name: interface.name.clone(),
+            index: interface.index,
+        })
+        .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
 }
 
 fn candidates_from_interface_table(
@@ -3625,7 +3634,6 @@ mod tests {
             connection_file: root.join("missing-connection.json"),
             own_module_id: "fed-rdv-control-test".to_string(),
             health: Arc::new(HealthState::default()),
-            observed_public_ip: tokio::sync::watch::channel(None).0,
             shutdown: CancellationToken::new(),
             catalog_credit_pool: crate::runtime::new_catalog_credit_pool(),
             catalog_parse_permits: crate::runtime::new_catalog_parse_permits(),
@@ -7777,12 +7785,15 @@ mod tests {
             default_interface: default_interface.to_string(),
             interfaces: entries
                 .iter()
-                .map(|(name, addresses)| InterfaceRecord {
+                .enumerate()
+                .map(|(position, (name, addresses))| InterfaceRecord {
                     name: (*name).to_string(),
+                    index: position as u32 + 1,
                     addresses: addresses
                         .iter()
                         .map(|address| address.parse().unwrap())
                         .collect(),
+                    ipv4_subnets: Vec::new(),
                     deprecated_addresses: HashSet::new(),
                     temporary_addresses: HashSet::new(),
                 })

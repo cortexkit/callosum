@@ -599,6 +599,7 @@ dependencies = [
  "async-trait",
  "base64",
  "blake3",
+ "bytes",
  "cortexkit-store",
  "cortexkit-store-types",
  "default-net",
@@ -607,24 +608,31 @@ dependencies = [
  "fed-core",
  "futures-util",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "igd-next",
  "log",
  "mdns-sd",
  "rand 0.9.4",
  "reqwest",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "subc-client-rs",
  "subc-control",
  "subc-core",
  "subc-protocol",
  "subc-transport",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "uuid",
+ "webpki-roots 1.0.8",
 ]
 
 [[package]]
@@ -1738,6 +1746,7 @@ version = "0.23.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b92b125634d9b795e7beca796cc790df15a7fb38323bf3196fda83292d06b1f"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
