@@ -2454,7 +2454,21 @@ impl FedStore {
     /// mint the incarnation, and load counter high-waters.
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let store = open_sqlite(descriptor)?;
-        store.migrate("fed", MIGRATIONS)?;
+        let outcome = store.migrate("fed", MIGRATIONS)?;
+        // The migrator skips versions it does not carry and reports rather than
+        // refuses, so a rollback binary can still open a newer store. This chain
+        // is not additive-only (v10 rebuilt a table with a changed primary key,
+        // and later versions add columns readers assume present), so a binary
+        // behind the store could serve a schema it cannot query. Refuse here,
+        // naming both versions: the repair is a newer binary, never a store edit.
+        if outcome.store_ahead() {
+            return Err(StoreError::Migration(format!(
+                "store schema v{} is ahead of this binary's chain (max v{}); \
+                 refusing to serve a schema this build cannot query -- install \
+                 a binary at or above v{} rather than editing the store",
+                outcome.recorded, outcome.chain_max, outcome.recorded
+            )));
+        }
         // F12-CLASS-BUDGET requires boot to fail closed when durable authority
         // cannot be measured within its bounds.
         probe_authority_byte_budget(&store)?;
@@ -11595,6 +11609,56 @@ mod tests {
             AuditChainState::BrokenAt { row_id: 1 }
         );
         drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A binary rolled back behind the store's schema must refuse to open it.
+    /// The migrator itself skips unknown versions and returns Ok, so without
+    /// this check a rollback would serve a schema it cannot query; the refusal
+    /// names both versions so the repair (a newer binary) is unambiguous.
+    #[test]
+    fn open_refuses_a_store_whose_schema_is_ahead_of_the_binary() {
+        let dir = temp_dir("store-ahead-refusal");
+        let desc = descriptor(&dir);
+        let ahead_version = MIGRATIONS.last().unwrap().version + 1;
+        {
+            // Simulate a newer binary: this chain plus one version it carries
+            // and ours does not. The statement is harmless so the only
+            // difference an older binary can see is the recorded version.
+            let mut longer = MIGRATIONS.to_vec();
+            longer.push(Migration {
+                version: ahead_version,
+                statements: "CREATE TABLE IF NOT EXISTS from_a_newer_build (x INTEGER);",
+            });
+            let newer = open_sqlite(&desc).unwrap();
+            let outcome = newer.migrate("fed", &longer).unwrap();
+            assert_eq!(outcome.recorded, ahead_version);
+            assert!(
+                !outcome.store_ahead(),
+                "the writing binary is never ahead of itself"
+            );
+        }
+
+        let message = match FedStore::open(&desc) {
+            Ok(_) => panic!("an older binary must refuse a store ahead of its chain"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            message.contains(&format!("v{ahead_version}"))
+                && message.contains(&format!("max v{}", MIGRATIONS.last().unwrap().version)),
+            "refusal must name both versions: {message}"
+        );
+
+        // Positive control: the same store opened by a binary carrying the
+        // longer chain is fine, so the refusal keys on being BEHIND, not on
+        // the store having been touched by another build.
+        let mut longer = MIGRATIONS.to_vec();
+        longer.push(Migration {
+            version: ahead_version,
+            statements: "CREATE TABLE IF NOT EXISTS from_a_newer_build (x INTEGER);",
+        });
+        let reopened = open_sqlite(&desc).unwrap();
+        assert!(!reopened.migrate("fed", &longer).unwrap().store_ahead());
         std::fs::remove_dir_all(dir).ok();
     }
 
