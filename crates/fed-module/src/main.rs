@@ -36,8 +36,8 @@ use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
-    Bindings, Concurrency, IdentityBinding, ManagementOperation, ManagementOperationKind,
-    ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
+    Concurrency, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
+    TrustTier,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -199,11 +199,19 @@ fn main() -> ExitCode {
 /// The supervised module: HELLO under the daemon-supplied id, then run
 /// federation.
 /// The manifest this daemon registers under. Trust tier and bindings are
-/// optional on the wire and the daemon reads neither today; they are declared
-/// here because they are TRUE of this module (first-party; owns a project-scoped
-/// SQLite schema whose migrations it applies itself), and a manifest describes
-/// the module, not what the supervisor currently reads. A test pins both so a
-/// tidy-up of "unread" setters cannot silently drop a true declaration.
+/// optional on the wire and the daemon reads neither today, so each is present
+/// or absent by whether it is TRUE of this module, and a test pins each
+/// direction because the compiler no longer does.
+///
+/// `trust_tier` is declared: this module is first-party.
+///
+/// `bindings` is NOT declared. The store lives at
+/// `$XDG_DATA_HOME/cortexkit/callosum/store.db` -- one per MACHINE, holding
+/// the peer roster, the exactly-once ledger, and the audit chain for every
+/// project on the box -- and `StorageScope` has a single variant, `Project`,
+/// which is false here. This manifest carried that false scope for two months
+/// (nothing read it, so nothing failed); a declaration that can only be false
+/// is left absent rather than fenced.
 fn local_manifest(module_id: &str) -> ModuleManifest {
     // Capabilities, self_signals, and provenance stay at the builder's None
     // defaults. Self-signals: this module declares none, and an empty block
@@ -212,21 +220,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     // injection should populate when it lands -- unlike the re-export
     // manifest, which describes a module on another machine and must stay
     // None permanently.
-    let manifest_bindings = Bindings {
-        storage: StorageBinding {
-            kind: StorageKind::Sqlite,
-            scope: StorageScope::Project,
-            owns_schema: true,
-        },
-        vault_grants: vec![],
-        identity: IdentityBinding {
-            requires: vec![],
-            optional: vec![],
-        },
-    };
     ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .trust_tier(Some(TrustTier::FirstParty))
-        .bindings(Some(manifest_bindings))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
     .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
@@ -885,27 +880,25 @@ mod tests {
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 
     /// Trust tier and bindings became optional in the protocol and the
-    /// daemon reads neither, so nothing but this test keeps the local
-    /// module's TRUE declarations present: first-party, owning a
-    /// project-scoped SQLite schema. Deleting either setter reddens here
-    /// and nowhere else in the suite.
+    /// daemon reads neither, so nothing but this test holds each in its
+    /// true direction: first-party is declared; bindings are absent because
+    /// the only storage scope the enum can express (`Project`) is false of a
+    /// per-machine store. Deleting the tier setter reddens; reinstating a
+    /// bindings block reddens. Nowhere else in the suite does either.
     #[test]
-    fn local_manifest_declares_first_party_and_its_owned_schema() {
+    fn local_manifest_declares_first_party_and_no_false_storage_scope() {
         let manifest = local_manifest("callosum");
         assert_eq!(manifest.trust_tier, Some(TrustTier::FirstParty));
-        let bindings = manifest
-            .bindings
-            .as_ref()
-            .expect("the local module declares its bindings");
-        assert_eq!(bindings.storage.kind, StorageKind::Sqlite);
-        assert_eq!(bindings.storage.scope, StorageScope::Project);
         assert!(
-            bindings.storage.owns_schema,
-            "this module applies its own migrations"
+            manifest.bindings.is_none(),
+            "a per-machine store cannot be declared with a project-only scope enum"
         );
         let wire = serde_json::to_value(&manifest).unwrap();
         assert_eq!(wire["trust_tier"], "first_party");
-        assert_eq!(wire["bindings"]["storage"]["owns_schema"], true);
+        assert!(
+            wire.get("bindings").is_none_or(|v| v.is_null()),
+            "bindings must be absent on the wire: {wire}"
+        );
     }
     use serde_json::json;
 
