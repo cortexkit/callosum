@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use fed_core::rdv::{
 use fed_module::rdv_control::load_credential;
 use fed_module::roster::{LocalTrust, Provenance, RosterEntry};
 use fed_module::store::FedStore;
+use serde_json::Value;
 
 // The operator CLI is now the same binary subc supervises: `ck-callosum <cmd>` with
 // no `--subc` runs in CLI mode. The Cargo bin name stays `fed-module`, so the
@@ -48,6 +50,774 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+#[derive(Clone)]
+struct TrustFixture {
+    source_incarnation: String,
+    source_ledger_epoch: String,
+    generational_peer: String,
+    compromise_peer: String,
+}
+
+fn trust_store_descriptor(path: &Path) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: "callosum".to_string(),
+        storage_namespace: "default".to_string(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    }
+}
+
+fn initialize_trust_store(path: &Path) {
+    drop(FedStore::open(&trust_store_descriptor(path)).unwrap());
+}
+
+fn seed_full_trust_store(path: &Path) -> TrustFixture {
+    let store = FedStore::open(&trust_store_descriptor(path)).unwrap();
+    let fixture = TrustFixture {
+        source_incarnation: store.incarnation().to_string(),
+        source_ledger_epoch: store.ledger_epoch().to_string(),
+        generational_peer: hex::encode([0x11_u8; 32]),
+        compromise_peer: hex::encode([0x22_u8; 32]),
+    };
+    drop(store);
+
+    let third_peer = hex::encode([0x33_u8; 32]);
+    let generational = LocalTombstoneRecord {
+        x25519_pubkey_hex: fixture.generational_peer.clone(),
+        enrollment_id: "enrollment-generational".to_string(),
+        generation: DecimalString::from(23),
+        supersession_generation: Some(DecimalString::from(5)),
+        issued_at_ms: DecimalString::from(1_003),
+    };
+    let compromise = LocalTombstoneRecord {
+        x25519_pubkey_hex: fixture.compromise_peer.clone(),
+        enrollment_id: "enrollment-compromise".to_string(),
+        generation: DecimalString::from(29),
+        supersession_generation: None,
+        issued_at_ms: DecimalString::from(2_009),
+    };
+    let mut connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .unwrap();
+    let transaction = connection.transaction().unwrap();
+    for (peer, version, epoch) in [
+        (&fixture.generational_peer, 3_i64, 13_i64),
+        (&fixture.compromise_peer, 7_i64, 17_i64),
+        (&third_peer, 11_i64, 19_i64),
+    ] {
+        transaction
+            .execute(
+                "INSERT INTO roster
+                 (peer_pubkey_hex, provenance, roster_version, device_epoch, org, account,
+                  membership_epoch, grant_ref, session_assertion_anchor_ms, resync_required,
+                  reenrollment_enrollment_id)
+                 VALUES (?1, 'local_verified', ?2, ?3, NULL, NULL, NULL, NULL, NULL, 0, NULL)",
+                rusqlite::params![peer, version, epoch],
+            )
+            .unwrap();
+    }
+    for (peer, watermark, enrollment, server_seq) in [
+        (
+            &fixture.generational_peer,
+            "9",
+            "reenrollment-generational",
+            "101",
+        ),
+        (
+            &fixture.compromise_peer,
+            "12",
+            "reenrollment-compromise",
+            "103",
+        ),
+    ] {
+        transaction
+            .execute(
+                "INSERT INTO rdv_supersession
+                 (peer_pubkey_hex, superseded_through_generation,
+                  reenrollment_enrollment_id, authoritative_server_seq)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![peer, watermark, enrollment, server_seq],
+            )
+            .unwrap();
+    }
+    for (record, created_ms) in [(&generational, 3_007_i64), (&compromise, 4_009_i64)] {
+        transaction
+            .execute(
+                "INSERT INTO rdv_tombstones
+                 (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+                  record_json, created_ms, supersession_generation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    record.x25519_pubkey_hex,
+                    record.enrollment_id,
+                    record.generation.as_str(),
+                    record.issued_at_ms.as_str(),
+                    serde_json::to_string(record).unwrap(),
+                    created_ms,
+                    record
+                        .supersession_generation
+                        .as_ref()
+                        .map(DecimalString::as_str),
+                ],
+            )
+            .unwrap();
+    }
+    transaction
+        .execute(
+            "INSERT INTO legacy_unattributed_fence (id, latched_at_ms) VALUES (1, 5_011)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "UPDATE fed_migration_markers SET applied_ms = 6_013
+              WHERE name = 'rdv_tombstone_summary_v21'",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO fed_migration_markers (name, applied_ms)
+             VALUES ('profile_verified_to_roster_v1', 7_021)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO exposure_set (id, content_hash, entry_count, payload)
+             VALUES (41, ?1, 1, ?2)",
+            rusqlite::params![vec![0x41_u8; 32], b"exposure-payload".as_slice()],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO account_standing
+             (org, account, membership_epoch, authority_version, authority_version_floor,
+              conflict_at_version, severity, generation, provenance, role, ceiling_tier,
+              ceiling_credential, ceiling_financial, exposure_id, payload_hash,
+              last_verified_ms, fenced_at_ms, retain_until_ms)
+             VALUES ('org-account', 'account-primary', 43, 47, 53, NULL, 'member', 59,
+                     'service-assertion', 'operator', 3, 'ask', 'allowed', 41, ?1,
+                     8_023, NULL, 9_027)",
+            rusqlite::params![vec![0x42_u8; 32]],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO device_binding
+             (peer_static, account, device_epoch, generation, last_seen_ms, retain_until_ms)
+             VALUES ('peer-static-device', 'account-primary', 61, 67, 10_031, 11_033)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO local_org_authority
+             (org, membership_epoch, authority_version, authority_version_floor,
+              severity, generation, fenced_at_ms)
+             VALUES ('org-local', 71, 73, 79, 'member', 83, NULL)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO org_authority_floor (org, max_floor) VALUES ('org-floor', 89)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO org_authority_regression
+             (org, observed_version, required_floor, latched_at_ms)
+             VALUES ('org-regression', 97, 101, 12_037)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO fed_exposure
+             (peer_pubkey_hex, org_grant_exposure, exposure_provenance,
+              exposure_generation, authority_generation)
+             VALUES (?1, '[{\"module\":\"alpha\",\"tool\":\"beta\"}]',
+                     'org_grant', 103, 107)",
+            [&third_peer],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO peer_epoch_poison
+             (peer_fp, peer_ledger_epoch, poisoned_ms, reason)
+             VALUES ('peer-poison', 'epoch-poison', 13_039, 'regressed-ledger-epoch')",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO ledger_incarnation_generation
+             (peer_fp, incarnation, attested_generation)
+             VALUES ('peer-memory', 'incarnation-memory', '109')",
+            [],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+    fixture
+}
+
+fn export_trust(store_path: &Path, output_path: &Path) -> Value {
+    let output = run_with_store(
+        &["trust", "export", output_path.to_str().unwrap()],
+        store_path,
+    );
+    assert!(
+        output.status.success(),
+        "trust export failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&std::fs::read(output_path).unwrap()).unwrap()
+}
+
+fn import_trust(document_path: &Path, target_directory: &Path) -> std::process::Output {
+    run(&[
+        "trust",
+        "import",
+        document_path.to_str().unwrap(),
+        "--into",
+        target_directory.to_str().unwrap(),
+    ])
+}
+
+fn refresh_document_digest(document: &mut Value) {
+    let object = document.as_object_mut().unwrap();
+    object.remove("digest");
+    let digest = blake3::hash(&serde_json::to_vec(&*object).unwrap())
+        .to_hex()
+        .to_string();
+    object.insert("digest".to_string(), Value::String(digest));
+}
+
+fn write_document(path: &Path, document: &Value) {
+    std::fs::write(path, serde_json::to_vec_pretty(document).unwrap()).unwrap();
+}
+
+fn identity(path: &Path) -> (String, String) {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .query_row(
+            "SELECT incarnation, ledger_epoch FROM fed_identity WHERE id = 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn table_count(path: &Path, table: &str) -> i64 {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+fn file_digest(path: &Path) -> blake3::Hash {
+    blake3::hash(&std::fs::read(path).unwrap())
+}
+
+fn normalized_trust_tables(document: &Value) -> Value {
+    let mut tables = document["tables"].clone();
+    let markers = tables["fed_migration_markers"].as_array_mut().unwrap();
+    markers.retain(|row| row["name"]["value"].as_str() != Some("trust_import_v1"));
+    tables
+}
+
+fn seed_never_restore_rows(path: &Path) {
+    let mut connection = rusqlite::Connection::open(path).unwrap();
+    let transaction = connection.transaction().unwrap();
+    for sequence in 1..=5_i64 {
+        transaction
+            .execute(
+                "INSERT INTO dedup_ledger
+                 (peer_fp, incarnation, seq, state, outcome_kind, outcome_body,
+                  admitted_ms, recorded_ms, admitted_reachable_ms,
+                  recorded_reachable_ms, reservation_bytes)
+                 VALUES ('source-peer', 'source-incarnation', ?1, 'recorded',
+                         'success', x'01', 101, 103, 107, 109, 0)",
+                [sequence],
+            )
+            .unwrap();
+    }
+    for sequence in 1..=3_i64 {
+        transaction
+            .execute(
+                "INSERT INTO send_log
+                 (incarnation, seq, peer_fp, state, module, name, mutating,
+                  outcome_kind, outcome_body, created_ms, settled_ms,
+                  peer_incarnation, peer_ledger_epoch, body_compacted, body_digest)
+                 VALUES ('source-incarnation', ?1, 'source-peer', 'recorded',
+                         'source-module', 'source-tool', 1, 'success', x'02',
+                         113, 127, 'peer-incarnation', 'peer-epoch', 0, NULL)",
+                [sequence],
+            )
+            .unwrap();
+    }
+    transaction
+        .execute(
+            "INSERT INTO fed_counters (name, reserved) VALUES ('source-counter', 131)",
+            [],
+        )
+        .unwrap();
+    for sequence in 1..=10_i64 {
+        transaction
+            .execute(
+                "INSERT INTO fed_audit
+                 (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+                  decision, outcome, duration_ms, prev_hash, row_hash, hash_version, detail)
+                 VALUES (137, 'audit-peer', 'audit-incarnation', ?1, 'audit-module',
+                         'audit-tool', 'allow', 'success', 139, 'previous', 'row', 3, NULL)",
+                [sequence],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+}
+
+fn seed_one_never_restore_row(path: &Path, table: &str) {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let sql = match table {
+        "dedup_ledger" => {
+            "INSERT INTO dedup_ledger
+            (peer_fp, incarnation, seq, state, admitted_ms)
+            VALUES ('target-peer', 'target-incarnation', 1, 'admitted', 1)"
+        }
+        "send_log" => {
+            "INSERT INTO send_log
+            (incarnation, seq, peer_fp, state, module, name, mutating, created_ms)
+            VALUES ('target-incarnation', 1, 'target-peer', 'intent', 'module', 'tool', 1, 1)"
+        }
+        "ledger_meta" => {
+            "INSERT INTO ledger_meta
+            (peer_fp, incarnation, high_water_seq, expired_floor_seq,
+             confirmed_watermark_seq, reachable_time_ms)
+            VALUES ('target-peer', 'target-incarnation', 1, 0, 0, 1)"
+        }
+        "ledger_peer_usage" => {
+            "INSERT INTO ledger_peer_usage
+            (peer_fp, row_count, reserved_bytes, settled_bytes,
+             superseded_through_generation)
+            VALUES ('target-peer', 1, 2, 3, '5')"
+        }
+        "fed_counters" => "INSERT INTO fed_counters (name, reserved) VALUES ('target-counter', 1)",
+        "fed_audit" => {
+            "INSERT INTO fed_audit
+            (ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+             decision, prev_hash, row_hash)
+            VALUES (1, 'target-peer', 'target-incarnation', 1, 'module', 'tool',
+                    'allow', 'previous', 'row')"
+        }
+        "fed_audit_checkpoint" => {
+            "INSERT INTO fed_audit_checkpoint
+            (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+            VALUES (1, 1, x'01', 1, 1)"
+        }
+        other => panic!("unknown never-restore table {other}"),
+    };
+    connection.execute(sql, []).unwrap();
+}
+
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn callosum_lease_filename() -> String {
+    format!("{}.lease", fnv1a_hex("callosum\u{1f}sqlite\u{1f}default"))
+}
+
+#[test]
+fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
+    let temp = TempDir::new("trust-round-trip");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    let fixture = seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    let source_document = export_trust(&source_path, &document_path);
+
+    assert_eq!(source_document["tables"].as_object().unwrap().len(), 14);
+    for table in [
+        "account_standing",
+        "device_binding",
+        "local_org_authority",
+        "org_authority_floor",
+        "org_authority_regression",
+        "exposure_set",
+        "legacy_unattributed_fence",
+        "fed_exposure",
+        "peer_epoch_poison",
+        "ledger_incarnation_generation",
+    ] {
+        assert!(
+            !source_document["tables"][table]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "fixture table {table} must be populated"
+        );
+    }
+    assert_eq!(table_count(&source_path, "roster"), 3);
+    assert_eq!(table_count(&source_path, "rdv_supersession"), 2);
+    let unpaired_supersession_count: i64 = rusqlite::Connection::open(&source_path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM roster
+              WHERE peer_pubkey_hex NOT IN (SELECT peer_pubkey_hex FROM rdv_supersession)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unpaired_supersession_count, 1);
+
+    let imported = import_trust(&document_path, &target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let target_path = target_directory.join("store.db");
+    let target_document_path = temp.path.join("target-trust.json");
+    let target_document = export_trust(&target_path, &target_document_path);
+    assert_eq!(
+        normalized_trust_tables(&source_document),
+        normalized_trust_tables(&target_document)
+    );
+    assert_eq!(
+        target_document["tables"]["exposure_set"][0]["id"]["value"],
+        41
+    );
+
+    let (target_incarnation, target_ledger_epoch) = identity(&target_path);
+    assert_ne!(target_incarnation, fixture.source_incarnation);
+    assert_ne!(target_ledger_epoch, fixture.source_ledger_epoch);
+    for table in [
+        "dedup_ledger",
+        "send_log",
+        "ledger_meta",
+        "ledger_peer_usage",
+        "fed_counters",
+        "fed_audit",
+        "fed_audit_checkpoint",
+    ] {
+        assert_eq!(table_count(&target_path, table), 0, "table {table}");
+    }
+    let sidecar: Value =
+        serde_json::from_slice(&std::fs::read(target_directory.join("trust-import.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["source_incarnation"], fixture.source_incarnation);
+    assert_eq!(sidecar["digest"], source_document["digest"]);
+    let stdout = String::from_utf8_lossy(&imported.stdout);
+    assert!(stdout.contains(&fixture.source_incarnation));
+    assert!(stdout.contains(source_document["digest"].as_str().unwrap()));
+}
+
+#[test]
+fn trust_import_never_restores_exactly_once_ledger_or_audit_rows() {
+    let temp = TempDir::new("trust-never-crosses");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    seed_never_restore_rows(&source_path);
+    assert_eq!(table_count(&source_path, "dedup_ledger"), 5);
+    assert_eq!(table_count(&source_path, "send_log"), 3);
+    assert_eq!(table_count(&source_path, "fed_counters"), 1);
+    assert_eq!(table_count(&source_path, "fed_audit"), 10);
+
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+    let imported = import_trust(&document_path, &target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let target_path = target_directory.join("store.db");
+    for table in ["dedup_ledger", "send_log", "fed_counters", "fed_audit"] {
+        assert_eq!(table_count(&target_path, table), 0, "table {table}");
+    }
+}
+
+#[test]
+fn trust_import_rebuilds_tombstones_and_preserves_interpretation() {
+    let temp = TempDir::new("trust-tombstones");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    let fixture = seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+    let imported = import_trust(&document_path, &target_directory);
+    if !imported.status.success() {
+        assert!(
+            String::from_utf8_lossy(&imported.stderr)
+                .contains("post-import tombstone verification"),
+            "trust import failed before post-import verification: {}",
+            String::from_utf8_lossy(&imported.stderr)
+        );
+    }
+
+    let target =
+        FedStore::open(&trust_store_descriptor(&target_directory.join("store.db"))).unwrap();
+    let generational = PublicKey::from_hex(&fixture.generational_peer).unwrap();
+    let compromise = PublicKey::from_hex(&fixture.compromise_peer).unwrap();
+    assert!(target.rdv_is_tombstoned(compromise).unwrap());
+    assert!(!target.rdv_is_tombstoned(generational).unwrap());
+}
+
+#[test]
+fn trust_import_refuses_each_never_restore_table_without_changes() {
+    let temp = TempDir::new("trust-refuse-never");
+    let source_directory = temp.path.join("source");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    for table in [
+        "dedup_ledger",
+        "send_log",
+        "ledger_meta",
+        "ledger_peer_usage",
+        "fed_counters",
+        "fed_audit",
+        "fed_audit_checkpoint",
+    ] {
+        let target_directory = temp.path.join(format!("target-{table}"));
+        std::fs::create_dir_all(&target_directory).unwrap();
+        let target_path = target_directory.join("store.db");
+        initialize_trust_store(&target_path);
+        seed_one_never_restore_row(&target_path, table);
+        let before = file_digest(&target_path);
+        let refused = import_trust(&document_path, &target_directory);
+        assert_eq!(refused.status.code(), Some(1), "table {table}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(table),
+            "refusal did not name {table}: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert_eq!(file_digest(&target_path), before, "table {table}");
+    }
+}
+
+#[test]
+fn trust_import_refuses_digest_mismatch_without_changes() {
+    let temp = TempDir::new("trust-digest");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    std::fs::create_dir_all(&target_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    let mut document = export_trust(&source_path, &document_path);
+    document["tables"]["roster"][0]["roster_version"]["value"] = Value::from(999);
+    write_document(&document_path, &document);
+
+    let target_path = target_directory.join("store.db");
+    initialize_trust_store(&target_path);
+    let before = file_digest(&target_path);
+    let refused = import_trust(&document_path, &target_directory);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("digest mismatch"));
+    assert_eq!(file_digest(&target_path), before);
+}
+
+#[test]
+fn trust_import_mints_identity_unconditionally() {
+    let temp = TempDir::new("trust-identity");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    std::fs::create_dir_all(&target_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    let fixture = seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    let target_path = target_directory.join("store.db");
+    initialize_trust_store(&target_path);
+    let (initial_incarnation, initial_ledger_epoch) = identity(&target_path);
+    let imported = import_trust(&document_path, &target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let (imported_incarnation, imported_ledger_epoch) = identity(&target_path);
+    assert_ne!(imported_incarnation, initial_incarnation);
+    assert_ne!(imported_incarnation, fixture.source_incarnation);
+    assert_ne!(imported_ledger_epoch, initial_ledger_epoch);
+    assert_ne!(imported_ledger_epoch, fixture.source_ledger_epoch);
+}
+
+#[test]
+fn trust_import_refuses_schema_ahead_by_name() {
+    let temp = TempDir::new("trust-schema-ahead");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    let mut document = export_trust(&source_path, &document_path);
+    let current = document["schema_version"].as_u64().unwrap();
+    document["schema_version"] = Value::from(current + 1);
+    refresh_document_digest(&mut document);
+    write_document(&document_path, &document);
+
+    let refused = import_trust(&document_path, &target_directory);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("schema_version"));
+}
+
+#[test]
+fn trust_import_requires_every_table_but_not_per_peer_supersession() {
+    let temp = TempDir::new("trust-unit-consistency");
+    let source_directory = temp.path.join("source");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    let original_path = temp.path.join("trust.json");
+    let original = export_trust(&source_path, &original_path);
+
+    let missing_target = temp.path.join("missing-target");
+    std::fs::create_dir_all(&missing_target).unwrap();
+    let missing_target_path = missing_target.join("store.db");
+    initialize_trust_store(&missing_target_path);
+    let before = file_digest(&missing_target_path);
+    let mut missing = original.clone();
+    missing["tables"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rdv_supersession");
+    refresh_document_digest(&mut missing);
+    let missing_path = temp.path.join("missing.json");
+    write_document(&missing_path, &missing);
+    let refused = import_trust(&missing_path, &missing_target);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("rdv_supersession"));
+    assert_eq!(file_digest(&missing_target_path), before);
+
+    let mut empty = original;
+    empty["tables"]["rdv_supersession"] = Value::Array(Vec::new());
+    refresh_document_digest(&mut empty);
+    let empty_path = temp.path.join("empty.json");
+    write_document(&empty_path, &empty);
+    let empty_target = temp.path.join("empty-target");
+    let imported = import_trust(&empty_path, &empty_target);
+    assert!(
+        imported.status.success(),
+        "empty supersession table should import: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_eq!(table_count(&empty_target.join("store.db"), "roster"), 3);
+    assert_eq!(
+        table_count(&empty_target.join("store.db"), "rdv_supersession"),
+        0
+    );
+}
+
+#[test]
+fn trust_import_refuses_derived_and_enumerated_lease_holders() {
+    let temp = TempDir::new("trust-leases");
+    let source_directory = temp.path.join("source");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    let own_target = temp.path.join("own-target");
+    std::fs::create_dir_all(&own_target).unwrap();
+    let own_target_path = own_target.join("store.db");
+    initialize_trust_store(&own_target_path);
+    let holder = FedStore::open(&trust_store_descriptor(&own_target_path)).unwrap();
+    let refused = import_trust(&document_path, &own_target);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(&callosum_lease_filename()));
+    drop(holder);
+    let imported = import_trust(&document_path, &own_target);
+    assert!(
+        imported.status.success(),
+        "import after lease release failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    let foreign_target = temp.path.join("foreign-target");
+    std::fs::create_dir_all(&foreign_target).unwrap();
+    initialize_trust_store(&foreign_target.join("store.db"));
+    let foreign_path = foreign_target.join("different-daemon.lease");
+    let foreign_holder = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&foreign_path)
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&foreign_holder).unwrap();
+    let refused = import_trust(&document_path, &foreign_target);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("different-daemon.lease"));
+    drop(foreign_holder);
+    let imported = import_trust(&document_path, &foreign_target);
+    assert!(
+        imported.status.success(),
+        "import after foreign lease release failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+}
+
+#[test]
+fn trust_import_post_commit_verification_detects_summary_corruption() {
+    let temp = TempDir::new("trust-post-verify");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    let fixture = seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    let output = Command::new(fed_cli())
+        .env(
+            "CK_CALLOSUM_TEST_CORRUPT_TRUST_SUMMARY",
+            &fixture.generational_peer,
+        )
+        .args([
+            "trust",
+            "import",
+            document_path.to_str().unwrap(),
+            "--into",
+            target_directory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("post-import tombstone verification"));
+    assert!(stderr.contains(&fixture.generational_peer));
 }
 
 #[test]

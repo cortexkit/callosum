@@ -24,10 +24,11 @@ use serde_json::{Map, Value};
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
-    rdv_cli_begin_pairing_ceremony, rdv_cli_confirm_pairing_ceremony,
-    rdv_cli_delete_pairing_window, rdv_cli_join_notices, rdv_cli_request_join_acks,
-    rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_effective_verified,
-    roster_cli_reenrolled_pending, RdvPairingConfirmationOutcome, RosterRetirementOutcome,
+    export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony,
+    rdv_cli_confirm_pairing_ceremony, rdv_cli_delete_pairing_window, rdv_cli_join_notices,
+    rdv_cli_request_join_acks, rdv_cli_retire_roster_entry, rdv_cli_roster_list,
+    roster_cli_effective_verified, roster_cli_reenrolled_pending, RdvPairingConfirmationOutcome,
+    RosterRetirementOutcome,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -51,7 +52,7 @@ pub fn run_from_env() -> ExitCode {
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     let Some(command) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|enroll|login|devices|pair|roster> ...",
+            "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|enroll|login|devices|pair|roster|trust> ...",
         ));
     };
     match string_arg(command, "command")?.as_str() {
@@ -66,8 +67,9 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "devices" => cmd_devices(&args[1..]),
         "pair" => cmd_pair(&args[1..]),
         "roster" => cmd_roster(&args[1..]),
+        "trust" => cmd_trust(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, verify-code, enroll, login, devices, pair, or roster)"
+            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, verify-code, enroll, login, devices, pair, roster, or trust)"
         ))),
     }
 }
@@ -701,6 +703,89 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
             .unwrap_or(peer_pubkey_hex);
         println!("previously removed device re-enrolling — re-pair required: {fingerprint}");
     }
+    Ok(())
+}
+
+fn cmd_trust(args: &[OsString]) -> Result<(), CliError> {
+    let Some(subcommand) = args.first() else {
+        return Err(CliError::usage(
+            "usage: ck callosum trust export <out.json> | ck callosum trust import <in.json> --into <store-dir>",
+        ));
+    };
+    match string_arg(subcommand, "trust subcommand")?.as_str() {
+        "export" => cmd_trust_export(&args[1..]),
+        "import" => cmd_trust_import(&args[1..]),
+        other => Err(CliError::usage(format!(
+            "unknown trust subcommand '{other}' (expected export or import)"
+        ))),
+    }
+}
+
+fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum trust export <out.json>";
+    if args.len() != 1 {
+        return Err(CliError::usage(usage));
+    }
+    let output_path = PathBuf::from(&args[0]);
+    let store_path = resolve_store_path(None).ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("trust export requires {FED_STORE_PATH_ENV}"),
+        )
+    })?;
+    let artifact = export_trust_document(&store_path)
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust export failed: {error}")))?;
+    fs::write(&output_path, artifact.bytes).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("write trust export '{}': {error}", output_path.display()),
+        )
+    })?;
+    println!(
+        "trust export source_incarnation={} digest={} output={}",
+        artifact.source_incarnation,
+        artifact.digest,
+        output_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum trust import <in.json> --into <store-dir>";
+    let Some(input) = args.first() else {
+        return Err(CliError::usage(usage));
+    };
+    if string_arg(input, "trust import document")?.starts_with('-') {
+        return Err(CliError::usage(usage));
+    }
+    let input_path = PathBuf::from(input);
+    let mut store_directory = None;
+    let mut index = 1;
+    while index < args.len() {
+        match string_arg(&args[index], "trust import flag")?.as_str() {
+            "--into" => {
+                store_directory = Some(parse_path_flag(args, &mut index, "--into")?);
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' ({usage})"
+                )))
+            }
+        }
+    }
+    let store_directory = require_flag(store_directory, "--into")?;
+    let document = fs::read(&input_path).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("read trust import '{}': {error}", input_path.display()),
+        )
+    })?;
+    let receipt = import_trust_document(&document, &store_directory)
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust import failed: {error}")))?;
+    println!(
+        "trust import source_incarnation={} digest={}",
+        receipt.source_incarnation, receipt.digest
+    );
     Ok(())
 }
 

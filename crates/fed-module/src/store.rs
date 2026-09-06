@@ -19,7 +19,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fmt,
+    fs::{self, File, OpenOptions},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -61,6 +63,221 @@ pub const MAX_AUTHORITY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_AUTHORITY_ROWS: i64 = 100_000;
 const WAN_REACHABILITY_VERDICT_COLUMNS: &str =
     "fingerprint, verdict, observed_ip, port, verified_unix_ms, expires_unix_ms";
+const TRUST_IMPORT_MARKER: &str = "trust_import_v1";
+const TRUST_STORE_MODULE_ID: &str = "callosum";
+const TRUST_STORE_NAMESPACE: &str = "default";
+const TRUST_IMPORT_SIDECAR: &str = "trust-import.json";
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+enum TrustSqlValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(String),
+}
+
+type TrustRow = BTreeMap<String, TrustSqlValue>;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TrustDocument {
+    schema_version: u32,
+    source_incarnation: String,
+    tables: BTreeMap<String, Vec<TrustRow>>,
+    digest: String,
+}
+
+#[derive(serde::Serialize)]
+struct TrustDigestInput<'a> {
+    schema_version: u32,
+    source_incarnation: &'a str,
+    tables: &'a BTreeMap<String, Vec<TrustRow>>,
+}
+
+#[derive(Debug)]
+pub struct TrustExportArtifact {
+    pub bytes: Vec<u8>,
+    pub source_incarnation: String,
+    pub digest: String,
+}
+
+#[derive(Debug)]
+pub struct TrustImportReceipt {
+    pub source_incarnation: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Copy)]
+struct TrustTableSpec {
+    name: &'static str,
+    columns: &'static [&'static str],
+    order_by: &'static str,
+}
+
+const TRUST_TABLES: &[TrustTableSpec] = &[
+    TrustTableSpec {
+        name: "roster",
+        columns: &[
+            "peer_pubkey_hex",
+            "provenance",
+            "roster_version",
+            "device_epoch",
+            "org",
+            "account",
+            "membership_epoch",
+            "grant_ref",
+            "session_assertion_anchor_ms",
+            "resync_required",
+            "reenrollment_enrollment_id",
+        ],
+        order_by: "peer_pubkey_hex",
+    },
+    TrustTableSpec {
+        name: "rdv_supersession",
+        columns: &[
+            "peer_pubkey_hex",
+            "superseded_through_generation",
+            "reenrollment_enrollment_id",
+            "authoritative_server_seq",
+        ],
+        order_by: "peer_pubkey_hex",
+    },
+    TrustTableSpec {
+        name: "rdv_tombstones",
+        columns: &[
+            "x25519_pubkey_hex",
+            "enrollment_id",
+            "generation",
+            "issued_at_ms",
+            "record_json",
+            "created_ms",
+            "supersession_generation",
+        ],
+        order_by: "row_id",
+    },
+    TrustTableSpec {
+        name: "legacy_unattributed_fence",
+        columns: &["id", "latched_at_ms"],
+        order_by: "id",
+    },
+    TrustTableSpec {
+        name: "fed_migration_markers",
+        columns: &["name", "applied_ms"],
+        order_by: "name",
+    },
+    TrustTableSpec {
+        name: "exposure_set",
+        columns: &["id", "content_hash", "entry_count", "payload"],
+        order_by: "id",
+    },
+    TrustTableSpec {
+        name: "account_standing",
+        columns: &[
+            "org",
+            "account",
+            "membership_epoch",
+            "authority_version",
+            "authority_version_floor",
+            "conflict_at_version",
+            "severity",
+            "generation",
+            "provenance",
+            "role",
+            "ceiling_tier",
+            "ceiling_credential",
+            "ceiling_financial",
+            "exposure_id",
+            "payload_hash",
+            "last_verified_ms",
+            "fenced_at_ms",
+            "retain_until_ms",
+        ],
+        order_by: "org, account",
+    },
+    TrustTableSpec {
+        name: "device_binding",
+        columns: &[
+            "peer_static",
+            "account",
+            "device_epoch",
+            "generation",
+            "last_seen_ms",
+            "retain_until_ms",
+        ],
+        order_by: "peer_static, account",
+    },
+    TrustTableSpec {
+        name: "local_org_authority",
+        columns: &[
+            "org",
+            "membership_epoch",
+            "authority_version",
+            "authority_version_floor",
+            "severity",
+            "generation",
+            "fenced_at_ms",
+        ],
+        order_by: "org",
+    },
+    TrustTableSpec {
+        name: "org_authority_floor",
+        columns: &["org", "max_floor"],
+        order_by: "org",
+    },
+    TrustTableSpec {
+        name: "org_authority_regression",
+        columns: &["org", "observed_version", "required_floor", "latched_at_ms"],
+        order_by: "org",
+    },
+    TrustTableSpec {
+        name: "fed_exposure",
+        columns: &[
+            "peer_pubkey_hex",
+            "org_grant_exposure",
+            "exposure_provenance",
+            "exposure_generation",
+            "authority_generation",
+        ],
+        order_by: "peer_pubkey_hex",
+    },
+    TrustTableSpec {
+        name: "peer_epoch_poison",
+        columns: &["peer_fp", "peer_ledger_epoch", "poisoned_ms", "reason"],
+        order_by: "peer_fp, peer_ledger_epoch",
+    },
+    TrustTableSpec {
+        name: "ledger_incarnation_generation",
+        columns: &["peer_fp", "incarnation", "attested_generation"],
+        order_by: "peer_fp, incarnation",
+    },
+];
+
+const NEVER_RESTORE_TABLES: &[&str] = &[
+    "dedup_ledger",
+    "send_log",
+    "ledger_meta",
+    "ledger_peer_usage",
+    "fed_counters",
+    "fed_audit",
+    "fed_audit_checkpoint",
+];
+
+const DERIVED_TABLES: &[&str] = &[
+    "rdv_tombstone_summary",
+    "rdv_tombstone_revision",
+    "sqlite_sequence",
+];
+
+const EPHEMERAL_TABLES: &[&str] = &[
+    "rdv_candidates",
+    "rdv_join_notices",
+    "rdv_ack_outbox",
+    "rdv_pairing_windows",
+    "rdv_pairing_ceremonies",
+    "rdv_relay_attempts",
+    "wan_reachability_verdicts",
+];
 const AUTHORITY_TABLES: &[&str] = &[
     "account_standing",
     "exposure_set",
@@ -798,6 +1015,609 @@ const MIGRATIONS: &[Migration] = &[
         ",
     },
 ];
+
+fn trust_error(message: impl Into<String>) -> StoreError {
+    StoreError::Backend(message.into())
+}
+
+fn trust_store_descriptor(store_path: &Path) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: TRUST_STORE_MODULE_ID.to_string(),
+        storage_namespace: TRUST_STORE_NAMESPACE.to_string(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: store_path.to_string_lossy().into_owned(),
+        },
+    }
+}
+
+fn trust_digest(document: &TrustDocument) -> Result<String, StoreError> {
+    let canonical = serde_json::to_vec(&TrustDigestInput {
+        schema_version: document.schema_version,
+        source_incarnation: &document.source_incarnation,
+        tables: &document.tables,
+    })
+    .map_err(|error| trust_error(format!("serialize trust digest input: {error}")))?;
+    Ok(blake3::hash(&canonical).to_hex().to_string())
+}
+
+fn current_schema_version(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
+    let version_table_exists = table_exists(conn, "cortexkit_schema_version")?;
+    if !version_table_exists {
+        return Ok(0);
+    }
+    conn.query_row(
+        "SELECT COALESCE(MAX(version), 0)
+           FROM cortexkit_schema_version
+          WHERE namespace = 'fed'",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1
+         )",
+        [table],
+        |row| row.get(0),
+    )
+}
+
+fn open_read_only_store(path: &Path) -> Result<rusqlite::Connection, StoreError> {
+    rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| {
+        trust_error(format!(
+            "open store '{}' read-only: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn shared_lease_files(
+    directory: &Path,
+    skip_filename: Option<&OsStr>,
+) -> Result<Vec<File>, StoreError> {
+    let entries = fs::read_dir(directory).map_err(|error| {
+        trust_error(format!(
+            "enumerate co-located leases in '{}': {error}",
+            directory.display()
+        ))
+    })?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| {
+                trust_error(format!(
+                    "read co-located lease entry in '{}': {error}",
+                    directory.display()
+                ))
+            })?
+            .path();
+        if path.extension() != Some(OsStr::new("lease")) {
+            continue;
+        }
+        if skip_filename
+            .zip(path.file_name())
+            .is_some_and(|(skip, name)| skip == name)
+        {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.sort();
+
+    let mut handles = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| {
+                trust_error(format!(
+                    "open co-located lease '{}': {error}",
+                    path.display()
+                ))
+            })?;
+        match fs2::FileExt::try_lock_shared(&file) {
+            Ok(()) => handles.push(file),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                let name = path
+                    .file_name()
+                    .unwrap_or_else(|| path.as_os_str())
+                    .to_string_lossy();
+                return Err(trust_error(format!(
+                    "lease '{name}' is held by a daemon; stop it before trust export/import"
+                )));
+            }
+            Err(error) => {
+                return Err(trust_error(format!(
+                    "acquire shared lease '{}': {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(handles)
+}
+
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn trust_store_lease_filename() -> String {
+    let identity = format!("{TRUST_STORE_MODULE_ID}\u{1f}sqlite\u{1f}{TRUST_STORE_NAMESPACE}");
+    format!("{}.lease", fnv1a_hex(&identity))
+}
+
+fn export_table_rows(
+    conn: &rusqlite::Connection,
+    spec: TrustTableSpec,
+) -> Result<Vec<TrustRow>, StoreError> {
+    if !table_exists(conn, spec.name)
+        .map_err(|error| trust_error(format!("inspect source table '{}': {error}", spec.name)))?
+    {
+        return Err(trust_error(format!(
+            "source store is missing trust table '{}'",
+            spec.name
+        )));
+    }
+    let sql = format!(
+        "SELECT {} FROM {} ORDER BY {}",
+        spec.columns.join(", "),
+        spec.name,
+        spec.order_by
+    );
+    let mut statement = conn
+        .prepare(&sql)
+        .map_err(|error| trust_error(format!("prepare source table '{}': {error}", spec.name)))?;
+    let rows = statement
+        .query_map([], |row| {
+            let mut exported = TrustRow::new();
+            for (index, column) in spec.columns.iter().enumerate() {
+                let value: rusqlite::types::Value = row.get(index)?;
+                let value = match value {
+                    rusqlite::types::Value::Null => TrustSqlValue::Null,
+                    rusqlite::types::Value::Integer(value) => TrustSqlValue::Integer(value),
+                    rusqlite::types::Value::Real(value) => TrustSqlValue::Real(value),
+                    rusqlite::types::Value::Text(value) => TrustSqlValue::Text(value),
+                    rusqlite::types::Value::Blob(value) => TrustSqlValue::Blob(hex::encode(value)),
+                };
+                exported.insert((*column).to_string(), value);
+            }
+            Ok(exported)
+        })
+        .map_err(|error| trust_error(format!("read source table '{}': {error}", spec.name)))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| trust_error(format!("decode source table '{}': {error}", spec.name)))?;
+    Ok(rows)
+}
+
+/// Export the complete Trust and Peer-memory axes from one read transaction.
+pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, StoreError> {
+    let directory = store_path.parent().unwrap_or_else(|| Path::new("."));
+    let _shared_leases = shared_lease_files(directory, None)?;
+    let mut connection = open_read_only_store(store_path)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|error| trust_error(format!("begin trust export snapshot: {error}")))?;
+    let schema_version = current_schema_version(&transaction)
+        .map_err(|error| trust_error(format!("read source schema_version: {error}")))?;
+    let source_incarnation = transaction
+        .query_row(
+            "SELECT incarnation FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|error| trust_error(format!("read source incarnation: {error}")))?;
+    let mut tables = BTreeMap::new();
+    for spec in TRUST_TABLES {
+        tables.insert(
+            spec.name.to_string(),
+            export_table_rows(&transaction, *spec)?,
+        );
+    }
+    transaction
+        .commit()
+        .map_err(|error| trust_error(format!("commit trust export snapshot: {error}")))?;
+
+    let mut document = TrustDocument {
+        schema_version,
+        source_incarnation: source_incarnation.clone(),
+        tables,
+        digest: String::new(),
+    };
+    document.digest = trust_digest(&document)?;
+    let digest = document.digest.clone();
+    let mut bytes = serde_json::to_vec_pretty(&document)
+        .map_err(|error| trust_error(format!("serialize trust export: {error}")))?;
+    bytes.push(b'\n');
+    Ok(TrustExportArtifact {
+        bytes,
+        source_incarnation,
+        digest,
+    })
+}
+
+fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
+    let calculated = trust_digest(document)?;
+    if calculated != document.digest {
+        return Err(trust_error(format!(
+            "document digest mismatch: expected {}, calculated {calculated}",
+            document.digest
+        )));
+    }
+    let binary_schema = MIGRATIONS.last().map_or(0, |migration| migration.version);
+    if document.schema_version > binary_schema {
+        return Err(trust_error(format!(
+            "document schema_version {} is ahead of binary schema {binary_schema}",
+            document.schema_version
+        )));
+    }
+    for forbidden in NEVER_RESTORE_TABLES.iter().chain(DERIVED_TABLES) {
+        if document.tables.contains_key(*forbidden) {
+            return Err(trust_error(format!(
+                "document contains forbidden table '{forbidden}'"
+            )));
+        }
+    }
+    for spec in TRUST_TABLES {
+        let Some(rows) = document.tables.get(spec.name) else {
+            return Err(trust_error(format!(
+                "document is missing trust table '{}'",
+                spec.name
+            )));
+        };
+        for (row_index, row) in rows.iter().enumerate() {
+            if row.len() != spec.columns.len()
+                || spec.columns.iter().any(|column| !row.contains_key(*column))
+            {
+                return Err(trust_error(format!(
+                    "document table '{}' row {row_index} has inconsistent columns",
+                    spec.name
+                )));
+            }
+            for value in row.values() {
+                if let TrustSqlValue::Blob(value) = value {
+                    hex::decode(value).map_err(|error| {
+                        trust_error(format!(
+                            "document table '{}' row {row_index} has invalid blob: {error}",
+                            spec.name
+                        ))
+                    })?;
+                }
+            }
+        }
+    }
+    if let Some(unknown) = document
+        .tables
+        .keys()
+        .find(|name| !TRUST_TABLES.iter().any(|spec| spec.name == name.as_str()))
+    {
+        return Err(trust_error(format!(
+            "document contains unsupported table '{unknown}'"
+        )));
+    }
+    Ok(())
+}
+
+fn nonempty_never_restore_table(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Option<&'static str>> {
+    for table in NEVER_RESTORE_TABLES {
+        if table_exists(conn, table)? {
+            let count: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+            if count != 0 {
+                return Ok(Some(table));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn check_never_restore_empty(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    match nonempty_never_restore_table(conn)
+        .map_err(|error| trust_error(format!("inspect never-restore tables: {error}")))?
+    {
+        Some(table) => Err(trust_error(format!(
+            "target never-restore table '{table}' is not empty"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn preflight_target(store_path: &Path) -> Result<(), StoreError> {
+    if !store_path.exists() {
+        return Ok(());
+    }
+    let connection = open_read_only_store(store_path)?;
+    check_never_restore_empty(&connection)
+}
+
+fn prepared_trust_rows(
+    document: &TrustDocument,
+) -> Result<BTreeMap<String, Vec<Vec<rusqlite::types::Value>>>, StoreError> {
+    let mut prepared = BTreeMap::new();
+    for spec in TRUST_TABLES {
+        let rows = document
+            .tables
+            .get(spec.name)
+            .expect("validated trust table is present")
+            .iter()
+            .map(|row| {
+                spec.columns
+                    .iter()
+                    .map(|column| match &row[*column] {
+                        TrustSqlValue::Null => Ok(rusqlite::types::Value::Null),
+                        TrustSqlValue::Integer(value) => {
+                            Ok(rusqlite::types::Value::Integer(*value))
+                        }
+                        TrustSqlValue::Real(value) => Ok(rusqlite::types::Value::Real(*value)),
+                        TrustSqlValue::Text(value) => {
+                            Ok(rusqlite::types::Value::Text(value.clone()))
+                        }
+                        TrustSqlValue::Blob(value) => hex::decode(value)
+                            .map(rusqlite::types::Value::Blob)
+                            .map_err(|error| {
+                                trust_error(format!(
+                                    "decode document table '{}' column '{column}': {error}",
+                                    spec.name
+                                ))
+                            }),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        prepared.insert(spec.name.to_string(), rows);
+    }
+    Ok(prepared)
+}
+
+fn insert_trust_tables(
+    transaction: &rusqlite::Transaction<'_>,
+    prepared: &BTreeMap<String, Vec<Vec<rusqlite::types::Value>>>,
+) -> rusqlite::Result<()> {
+    for spec in TRUST_TABLES {
+        let placeholders = (1..=spec.columns.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let conflict = if spec.name == "fed_migration_markers" {
+            " ON CONFLICT(name) DO UPDATE SET applied_ms = excluded.applied_ms"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES ({}){}",
+            spec.name,
+            spec.columns.join(", "),
+            placeholders,
+            conflict
+        );
+        let mut statement = transaction.prepare_cached(&sql)?;
+        for row in &prepared[spec.name] {
+            statement.execute(rusqlite::params_from_iter(row.iter()))?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_ephemeral_tables(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    for table in EPHEMERAL_TABLES {
+        if table_exists(transaction, table)? {
+            transaction.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+fn write_trust_import_sidecar(
+    store_directory: &Path,
+    source_incarnation: &str,
+    digest: &str,
+) -> Result<(), StoreError> {
+    #[derive(serde::Serialize)]
+    struct Sidecar<'a> {
+        source_incarnation: &'a str,
+        digest: &'a str,
+    }
+
+    let mut bytes = serde_json::to_vec_pretty(&Sidecar {
+        source_incarnation,
+        digest,
+    })
+    .map_err(|error| trust_error(format!("serialize trust import sidecar: {error}")))?;
+    bytes.push(b'\n');
+    let path = store_directory.join(TRUST_IMPORT_SIDECAR);
+    fs::write(&path, bytes).map_err(|error| {
+        trust_error(format!(
+            "write trust import sidecar '{}': {error}",
+            path.display()
+        ))
+    })
+}
+
+fn imported_marker_count(document: &TrustDocument) -> usize {
+    document.tables["fed_migration_markers"]
+        .iter()
+        .filter(|row| {
+            row.get("name") != Some(&TrustSqlValue::Text(TRUST_IMPORT_MARKER.to_string()))
+        })
+        .count()
+}
+
+fn verify_trust_import(store_path: &Path, document: &TrustDocument) -> Result<(), StoreError> {
+    let connection = open_read_only_store(store_path)?;
+    for spec in TRUST_TABLES {
+        let actual: i64 = if spec.name == "fed_migration_markers" {
+            connection.query_row(
+                "SELECT COUNT(*) FROM fed_migration_markers WHERE name != ?1",
+                [TRUST_IMPORT_MARKER],
+                |row| row.get(0),
+            )
+        } else {
+            connection.query_row(&format!("SELECT COUNT(*) FROM {}", spec.name), [], |row| {
+                row.get(0)
+            })
+        }
+        .map_err(|error| {
+            trust_error(format!("count post-import table '{}': {error}", spec.name))
+        })?;
+        let expected = if spec.name == "fed_migration_markers" {
+            imported_marker_count(document)
+        } else {
+            document.tables[spec.name].len()
+        };
+        if actual != expected as i64 {
+            return Err(trust_error(format!(
+                "post-import verification failed for table '{}': expected {expected} rows, found {actual}",
+                spec.name
+            )));
+        }
+    }
+
+    let inconsistent_peer = connection
+        .query_row(
+            "SELECT history.x25519_pubkey_hex
+               FROM (SELECT DISTINCT x25519_pubkey_hex FROM rdv_tombstones) AS history
+               LEFT JOIN rdv_tombstone_summary AS summary
+                 ON summary.peer_pubkey_hex = history.x25519_pubkey_hex
+               LEFT JOIN rdv_tombstone_revision AS revision
+                 ON revision.peer_pubkey_hex = history.x25519_pubkey_hex
+              WHERE summary.peer_pubkey_hex IS NULL
+                 OR revision.peer_pubkey_hex IS NULL
+                 OR summary.history_revision != revision.history_revision
+              ORDER BY history.x25519_pubkey_hex
+              LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| trust_error(format!("verify tombstone summaries: {error}")))?;
+    if let Some(peer) = inconsistent_peer {
+        return Err(trust_error(format!(
+            "post-import tombstone verification failed for peer '{peer}'"
+        )));
+    }
+    check_never_restore_empty(&connection)?;
+    let incarnation: String = connection
+        .query_row(
+            "SELECT incarnation FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| trust_error(format!("verify imported identity: {error}")))?;
+    if incarnation == document.source_incarnation {
+        return Err(trust_error(
+            "post-import identity verification found the source incarnation",
+        ));
+    }
+    Ok(())
+}
+
+/// Import a validated trust document into a never-served canonical store directory.
+pub fn import_trust_document(
+    raw_document: &[u8],
+    store_directory: &Path,
+) -> Result<TrustImportReceipt, StoreError> {
+    let document: TrustDocument = serde_json::from_slice(raw_document)
+        .map_err(|error| trust_error(format!("parse trust document: {error}")))?;
+    validate_trust_document(&document)?;
+    let prepared = prepared_trust_rows(&document)?;
+    fs::create_dir_all(store_directory).map_err(|error| {
+        trust_error(format!(
+            "create target store directory '{}': {error}",
+            store_directory.display()
+        ))
+    })?;
+    let store_path = store_directory.join("store.db");
+    preflight_target(&store_path)?;
+
+    let own_lease_filename = trust_store_lease_filename();
+    let shared_leases = shared_lease_files(
+        store_directory,
+        Some(OsStr::new(own_lease_filename.as_str())),
+    )?;
+    let descriptor = trust_store_descriptor(&store_path);
+    let store = FedStore::open(&descriptor).map_err(|error| match error {
+        StoreError::Lease(_) => trust_error(format!(
+            "lease '{own_lease_filename}' is held by a daemon; stop it before trust import"
+        )),
+        other => other,
+    })?;
+    check_never_restore_empty_conn(&store)?;
+
+    store.store.with_conn(|connection| {
+        let transaction =
+            rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+        delete_ephemeral_tables(&transaction)?;
+        insert_trust_tables(&transaction, &prepared)?;
+        rebuild_rdv_tombstone_summaries_conn(&transaction)?;
+        let incarnation = uuid::Uuid::new_v4().to_string();
+        let ledger_epoch = uuid::Uuid::new_v4().to_string();
+        transaction.execute(
+            "INSERT INTO fed_identity (id, incarnation, ledger_epoch) VALUES (0, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+                 incarnation = excluded.incarnation,
+                 ledger_epoch = excluded.ledger_epoch",
+            rusqlite::params![incarnation, ledger_epoch],
+        )?;
+        transaction.execute(
+            "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET applied_ms = excluded.applied_ms",
+            rusqlite::params![TRUST_IMPORT_MARKER, now_unix_ms() as i64],
+        )?;
+        transaction.commit()
+    })?;
+
+    #[cfg(debug_assertions)]
+    if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_CORRUPT_TRUST_SUMMARY") {
+        let peer = peer.to_string_lossy();
+        store.store.with_conn(|connection| {
+            connection.execute(
+                "UPDATE rdv_tombstone_summary
+                    SET history_revision = history_revision + 1
+                  WHERE peer_pubkey_hex = ?1",
+                [peer.as_ref()],
+            )?;
+            Ok(())
+        })?;
+    }
+
+    write_trust_import_sidecar(
+        store_directory,
+        &document.source_incarnation,
+        &document.digest,
+    )?;
+    drop(store);
+    drop(shared_leases);
+    verify_trust_import(&store_path, &document)?;
+    Ok(TrustImportReceipt {
+        source_incarnation: document.source_incarnation,
+        digest: document.digest,
+    })
+}
+
+fn check_never_restore_empty_conn(store: &FedStore) -> Result<(), StoreError> {
+    match store.store.with_conn(nonempty_never_restore_table)? {
+        Some(table) => Err(trust_error(format!(
+            "target never-restore table '{table}' is not empty"
+        ))),
+        None => Ok(()),
+    }
+}
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
 /// static profile, while `Local` represents the static fallback.
@@ -9790,28 +10610,7 @@ fn backfill_rdv_tombstone_summaries(store: &SqliteStore) -> Result<(), StoreErro
             return Ok(());
         }
 
-        let peer_keys = {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT x25519_pubkey_hex
-                   FROM rdv_tombstones
-                  ORDER BY x25519_pubkey_hex",
-            )?;
-            let keys = stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            keys
-        };
-        tx.execute("DELETE FROM rdv_tombstone_summary", [])?;
-        tx.execute("DELETE FROM rdv_tombstone_revision", [])?;
-        for peer_key in peer_keys {
-            let history = validate_tombstone_history_conn(&tx, &peer_key)?;
-            tx.execute(
-                "INSERT INTO rdv_tombstone_revision (peer_pubkey_hex, history_revision)
-                 VALUES (?1, 0)",
-                rusqlite::params![peer_key],
-            )?;
-            write_tombstone_summary_conn(&tx, &peer_key, 0, &history)?;
-        }
+        rebuild_rdv_tombstone_summaries_conn(&tx)?;
         tx.execute(
             "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
             rusqlite::params![RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER, now_unix_ms() as i64],
@@ -9819,6 +10618,32 @@ fn backfill_rdv_tombstone_summaries(store: &SqliteStore) -> Result<(), StoreErro
         tx.commit()?;
         Ok(())
     })
+}
+
+fn rebuild_rdv_tombstone_summaries_conn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let peer_keys = {
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT x25519_pubkey_hex
+               FROM rdv_tombstones
+              ORDER BY x25519_pubkey_hex",
+        )?;
+        let keys = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        keys
+    };
+    conn.execute("DELETE FROM rdv_tombstone_summary", [])?;
+    conn.execute("DELETE FROM rdv_tombstone_revision", [])?;
+    for peer_key in peer_keys {
+        let history = validate_tombstone_history_conn(conn, &peer_key)?;
+        conn.execute(
+            "INSERT INTO rdv_tombstone_revision (peer_pubkey_hex, history_revision)
+             VALUES (?1, 0)",
+            rusqlite::params![peer_key],
+        )?;
+        write_tombstone_summary_conn(conn, &peer_key, 0, &history)?;
+    }
+    Ok(())
 }
 
 fn update_tombstone_summary_tx(
