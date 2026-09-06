@@ -584,6 +584,18 @@ edits to seq N, snapshot the box store (see below), run more edits to seq N+k
 > in and removes the sidecars, which is why a correctly-stopped store has only
 > `store.db` and `.lease`.
 >
+> To snapshot WITHOUT stopping the daemon, do not copy files at all: take the
+> snapshot through SQLite so it is transactionally consistent and complete,
+> `sqlite3 "file:<dir>/store.db?mode=ro" ".backup <copy>"`. Read the copy
+> with a PLAIN open (it lands in WAL mode without sidecars, so `?mode=ro`
+> refuses it with error 14; a read-write open on your private copy just
+> creates them). A `cp` of the
+> four files while the daemon writes is not atomic across them, and a `cp` of
+> `store.db` alone reads a STALE snapshot that `integrity_check` passes -- it
+> fails as a wrong answer about the store, never as an error (a fleet seat read
+> a v5 store back as v4 this way and for a minute believed the daemon had not
+> migrated).
+>
 > That also makes `?mode=ro` AMBIGUOUS on a snapshot: read-only cannot create
 > the `-shm` it needs, so it refuses BOTH for a cleanly-stopped complete store
 > and for an incomplete copy. The discriminator is whether the daemon was
