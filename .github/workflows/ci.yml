@@ -10,6 +10,15 @@ on:
   pull_request:
   workflow_call:
   workflow_dispatch:
+  # The push gate asks "is this change good"; this run asks "is what already
+  # landed still good against the siblings as they are NOW". The sibling
+  # checkouts below carry no ref, so they float on subconscious/commons tips,
+  # and a sha that was green when it landed can be red by morning with nothing
+  # in this repo responsible. Only a run that fires without a push can re-ask
+  # that question; without it, the break surfaces attached to the next
+  # unrelated commit and reads as that commit breaking something.
+  schedule:
+    - cron: "0 6 * * *"
 
 concurrency:
   group: ci-${{ github.ref }}
