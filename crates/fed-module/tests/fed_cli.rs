@@ -821,6 +821,347 @@ fn trust_import_post_commit_verification_detects_summary_corruption() {
 }
 
 #[test]
+fn trust_retirement_survives_restore() {
+    let temp = TempDir::new("trust-retire-restore");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    std::fs::create_dir_all(&target_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    let fixture = seed_full_trust_store(&source_path);
+
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+    assert_eq!(table_count(&source_path, "roster"), 3);
+
+    let local_key = temp.path.join("local.key");
+    let other_key = temp.path.join("other.key");
+    let profile_path = temp.path.join("profile.json");
+    keygen(&local_key);
+    let (other_pub, _) = keygen(&other_key);
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "other",
+        "--pubkey",
+        &other_pub,
+    ]);
+
+    let retired_output = run_with_store_and_profile(
+        &[
+            "roster",
+            "retire",
+            "--pubkey",
+            &fixture.compromise_peer,
+            "--expect-version",
+            "7",
+        ],
+        &source_path,
+        &profile_path,
+    );
+    assert!(
+        retired_output.status.success(),
+        "roster retire failed: {}",
+        String::from_utf8_lossy(&retired_output.stderr)
+    );
+
+    let journal_src = source_directory.join("roster-retirements.jsonl");
+    assert!(
+        journal_src.exists(),
+        "journal file must be created by roster retire"
+    );
+    let journal_dst = target_directory.join("roster-retirements.jsonl");
+    std::fs::copy(&journal_src, &journal_dst).unwrap();
+
+    let imported = import_trust(&document_path, &target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    let target_path = target_directory.join("store.db");
+    let target = FedStore::open(&trust_store_descriptor(&target_path)).unwrap();
+    let compromise_key = PublicKey::from_hex(&fixture.compromise_peer).unwrap();
+    let generational_key = PublicKey::from_hex(&fixture.generational_peer).unwrap();
+    let third_peer_key = PublicKey::from_hex(&hex::encode([0x33_u8; 32])).unwrap();
+
+    assert!(
+        target.roster_entry(compromise_key).unwrap().is_none(),
+        "retired peer must be absent"
+    );
+    assert!(
+        target.roster_entry(generational_key).unwrap().is_some(),
+        "generational peer must be present"
+    );
+    assert!(
+        target.roster_entry(third_peer_key).unwrap().is_some(),
+        "third peer must be present"
+    );
+    drop(target);
+
+    let sidecar: Value =
+        serde_json::from_slice(&std::fs::read(target_directory.join("trust-import.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["retirements_reapplied"], 1);
+    let stdout = String::from_utf8_lossy(&imported.stdout);
+    assert!(stdout.contains("retirements_reapplied=1"));
+}
+
+#[test]
+fn trust_roster_retirement_journal_precedes_commit() {
+    let temp = TempDir::new("trust-journal-precedes-commit");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    std::fs::create_dir_all(&target_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    let fixture = seed_full_trust_store(&source_path);
+
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    let local_key = temp.path.join("local.key");
+    let other_key = temp.path.join("other.key");
+    let profile_path = temp.path.join("profile.json");
+    keygen(&local_key);
+    let (other_pub, _) = keygen(&other_key);
+    run_ok(&[
+        "add-peer",
+        profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "other",
+        "--pubkey",
+        &other_pub,
+    ]);
+
+    let faulted = Command::new(fed_cli())
+        .env("CK_CALLOSUM_TEST_FAULT_RETIRE_BEFORE_COMMIT", "1")
+        .env("FED_STORE_PATH", &source_path)
+        .env("FED_PROFILE", &profile_path)
+        .args([
+            "roster",
+            "retire",
+            "--pubkey",
+            &fixture.compromise_peer,
+            "--expect-version",
+            "7",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(faulted.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&faulted.stderr);
+    assert!(stderr.contains("injected fault after journal append and before commit"));
+
+    let journal_src = source_directory.join("roster-retirements.jsonl");
+    assert!(
+        journal_src.exists(),
+        "journal must exist despite transaction rollback"
+    );
+    let journal_content = std::fs::read_to_string(&journal_src).unwrap();
+    assert!(journal_content.contains(&fixture.compromise_peer));
+
+    let source_store = FedStore::open(&trust_store_descriptor(&source_path)).unwrap();
+    let compromise_key = PublicKey::from_hex(&fixture.compromise_peer).unwrap();
+    assert!(
+        source_store.roster_entry(compromise_key).unwrap().is_some(),
+        "roster row still exists due to rollback"
+    );
+    drop(source_store);
+
+    let journal_dst = target_directory.join("roster-retirements.jsonl");
+    std::fs::copy(&journal_src, &journal_dst).unwrap();
+    let imported = import_trust(&document_path, &target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    let target_path = target_directory.join("store.db");
+    let target = FedStore::open(&trust_store_descriptor(&target_path)).unwrap();
+    assert!(
+        target.roster_entry(compromise_key).unwrap().is_none(),
+        "subsequent import removed the retired row"
+    );
+    drop(target);
+
+    let sidecar: Value =
+        serde_json::from_slice(&std::fs::read(target_directory.join("trust-import.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["retirements_reapplied"], 1);
+}
+
+#[test]
+fn trust_re_pair_clears_retirement() {
+    let temp = TempDir::new("trust-repair-clears");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    std::fs::create_dir_all(&target_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    let fixture = seed_full_trust_store(&source_path);
+
+    let local_key = temp.path.join("local.key");
+    let other_key = temp.path.join("other.key");
+    let retire_profile_path = temp.path.join("retire-profile.json");
+    keygen(&local_key);
+    let (other_pub, _) = keygen(&other_key);
+    run_ok(&[
+        "add-peer",
+        retire_profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "other",
+        "--pubkey",
+        &other_pub,
+    ]);
+
+    let retired_output = run_with_store_and_profile(
+        &[
+            "roster",
+            "retire",
+            "--pubkey",
+            &fixture.compromise_peer,
+            "--expect-version",
+            "7",
+        ],
+        &source_path,
+        &retire_profile_path,
+    );
+    assert!(retired_output.status.success());
+    let journal_src = source_directory.join("roster-retirements.jsonl");
+    assert!(journal_src.exists());
+    let lines_after_retire: Vec<String> = std::fs::read_to_string(&journal_src)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(lines_after_retire.len(), 1);
+
+    let pair_profile_path = temp.path.join("pair-profile.json");
+    run_ok(&[
+        "add-peer",
+        pair_profile_path.to_str().unwrap(),
+        "--device-key",
+        local_key.to_str().unwrap(),
+        "--name",
+        "peer",
+        "--pubkey",
+        &fixture.compromise_peer,
+    ]);
+
+    let opened = stdout(&[
+        "pair",
+        pair_profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--store",
+        source_path.to_str().unwrap(),
+    ]);
+    let code = opened.lines().next().unwrap().to_string();
+    let confirmed = run(&[
+        "pair",
+        pair_profile_path.to_str().unwrap(),
+        "--peer",
+        "peer",
+        "--window",
+        "600",
+        "--confirm-code",
+        &code,
+        "--store",
+        source_path.to_str().unwrap(),
+    ]);
+    assert!(
+        confirmed.status.success(),
+        "pairing confirmation failed: {}",
+        String::from_utf8_lossy(&confirmed.stderr)
+    );
+
+    let lines_after_repair: Vec<String> = std::fs::read_to_string(&journal_src)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(lines_after_repair.len(), 2);
+    let repair_line: Value = serde_json::from_str(&lines_after_repair[1]).unwrap();
+    assert_eq!(repair_line["peer_pubkey_hex"], fixture.compromise_peer);
+    assert_eq!(repair_line["repaired"], true);
+
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    let journal_dst = target_directory.join("roster-retirements.jsonl");
+    std::fs::copy(&journal_src, &journal_dst).unwrap();
+    let imported = import_trust(&document_path, &target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    let target_path = target_directory.join("store.db");
+    let target = FedStore::open(&trust_store_descriptor(&target_path)).unwrap();
+    let compromise_key = PublicKey::from_hex(&fixture.compromise_peer).unwrap();
+    assert!(
+        target.roster_entry(compromise_key).unwrap().is_some(),
+        "re-paired peer must be present in target"
+    );
+    drop(target);
+
+    let sidecar: Value =
+        serde_json::from_slice(&std::fs::read(target_directory.join("trust-import.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["retirements_reapplied"], 0);
+    let stdout = String::from_utf8_lossy(&imported.stdout);
+    assert!(stdout.contains("retirements_reapplied=0"));
+}
+
+#[test]
+fn trust_import_refuses_malformed_roster_retirement_journal_line_by_number() {
+    let temp = TempDir::new("trust-malformed-journal");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    std::fs::create_dir_all(&target_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    let target_path = target_directory.join("store.db");
+    initialize_trust_store(&target_path);
+    let before = file_digest(&target_path);
+
+    // Write a journal with line 1 valid and line 2 malformed
+    let valid_peer = hex::encode([0x55_u8; 32]);
+    let journal_dst = target_directory.join("roster-retirements.jsonl");
+    let journal_content = format!(
+        "{{\"peer_pubkey_hex\":\"{valid_peer}\",\"roster_version_retired\":1,\"retired_at_ms\":100}}\n{{\"invalid\":\"json\"\n"
+    );
+    std::fs::write(&journal_dst, journal_content).unwrap();
+
+    let refused = import_trust(&document_path, &target_directory);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("roster retirement journal line 2 is malformed"));
+    assert_eq!(
+        file_digest(&target_path),
+        before,
+        "target store must not be modified on refusal"
+    );
+}
+
+#[test]
 fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     let temp = TempDir::new("pair");
     let a_key = temp.path.join("a.key");

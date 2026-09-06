@@ -783,8 +783,8 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
     let receipt = import_trust_document(&document, &store_directory)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust import failed: {error}")))?;
     println!(
-        "trust import source_incarnation={} digest={}",
-        receipt.source_incarnation, receipt.digest
+        "trust import source_incarnation={} digest={} retirements_reapplied={}",
+        receipt.source_incarnation, receipt.digest, receipt.retirements_reapplied
     );
     Ok(())
 }

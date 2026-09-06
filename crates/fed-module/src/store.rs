@@ -22,6 +22,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::{self, File, OpenOptions},
+    io::Write,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -67,6 +68,7 @@ const TRUST_IMPORT_MARKER: &str = "trust_import_v1";
 const TRUST_STORE_MODULE_ID: &str = "callosum";
 const TRUST_STORE_NAMESPACE: &str = "default";
 const TRUST_IMPORT_SIDECAR: &str = "trust-import.json";
+const ROSTER_RETIREMENTS_JOURNAL: &str = "roster-retirements.jsonl";
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -106,6 +108,7 @@ pub struct TrustExportArtifact {
 pub struct TrustImportReceipt {
     pub source_incarnation: String,
     pub digest: String,
+    pub retirements_reapplied: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1429,20 +1432,231 @@ fn delete_ephemeral_tables(transaction: &rusqlite::Transaction<'_>) -> rusqlite:
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RosterJournalEntry {
+    Retire {
+        peer_pubkey_hex: String,
+        roster_version_retired: u64,
+        retired_at_ms: u64,
+    },
+    Repair {
+        peer_pubkey_hex: String,
+        at_ms: u64,
+    },
+}
+
+impl RosterJournalEntry {
+    fn peer_pubkey_hex(&self) -> &str {
+        match self {
+            Self::Retire {
+                peer_pubkey_hex, ..
+            } => peer_pubkey_hex,
+            Self::Repair {
+                peer_pubkey_hex, ..
+            } => peer_pubkey_hex,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct JournalRetireRecord<'a> {
+    peer_pubkey_hex: &'a str,
+    roster_version_retired: u64,
+    retired_at_ms: u64,
+}
+
+#[derive(serde::Serialize)]
+struct JournalRepairRecord<'a> {
+    peer_pubkey_hex: &'a str,
+    repaired: bool,
+    at_ms: u64,
+}
+
+fn parse_journal_line(line_num: usize, line: &str) -> Result<RosterJournalEntry, StoreError> {
+    if line.trim().is_empty() {
+        return Err(trust_error(format!(
+            "roster retirement journal line {line_num} is malformed: empty line"
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+        trust_error(format!(
+            "roster retirement journal line {line_num} is malformed: invalid JSON: {error}"
+        ))
+    })?;
+    let obj = value.as_object().ok_or_else(|| {
+        trust_error(format!(
+            "roster retirement journal line {line_num} is malformed: expected JSON object"
+        ))
+    })?;
+    let peer_pubkey_hex = obj
+        .get("peer_pubkey_hex")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            trust_error(format!(
+                "roster retirement journal line {line_num} is malformed: missing or invalid 'peer_pubkey_hex'"
+            ))
+        })?;
+    let peer = fed_core::identity::PublicKey::from_hex(peer_pubkey_hex).map_err(|_| {
+        trust_error(format!(
+            "roster retirement journal line {line_num} is malformed: 'peer_pubkey_hex' must be a 64-hex X25519 public key"
+        ))
+    })?;
+    let canonical_hex = peer.to_hex();
+
+    if let Some(repaired_value) = obj.get("repaired") {
+        let is_repaired = repaired_value.as_bool().ok_or_else(|| {
+            trust_error(format!(
+                "roster retirement journal line {line_num} is malformed: 'repaired' must be a boolean"
+            ))
+        })?;
+        if !is_repaired {
+            return Err(trust_error(format!(
+                "roster retirement journal line {line_num} is malformed: 'repaired' must be true"
+            )));
+        }
+        let allowed_keys: &[&str] = &["peer_pubkey_hex", "repaired", "at_ms"];
+        for key in obj.keys() {
+            if !allowed_keys.contains(&key.as_str()) {
+                return Err(trust_error(format!(
+                    "roster retirement journal line {line_num} is malformed: unexpected field '{key}'"
+                )));
+            }
+        }
+        let at_ms = obj
+            .get("at_ms")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                trust_error(format!(
+                    "roster retirement journal line {line_num} is malformed: missing or invalid 'at_ms'"
+                ))
+            })?;
+        Ok(RosterJournalEntry::Repair {
+            peer_pubkey_hex: canonical_hex,
+            at_ms,
+        })
+    } else {
+        let allowed_keys: &[&str] = &["peer_pubkey_hex", "roster_version_retired", "retired_at_ms"];
+        for key in obj.keys() {
+            if !allowed_keys.contains(&key.as_str()) {
+                return Err(trust_error(format!(
+                    "roster retirement journal line {line_num} is malformed: unexpected field '{key}'"
+                )));
+            }
+        }
+        let roster_version_retired = obj
+            .get("roster_version_retired")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                trust_error(format!(
+                    "roster retirement journal line {line_num} is malformed: missing or invalid 'roster_version_retired'"
+                ))
+            })?;
+        let retired_at_ms = obj
+            .get("retired_at_ms")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                trust_error(format!(
+                    "roster retirement journal line {line_num} is malformed: missing or invalid 'retired_at_ms'"
+                ))
+            })?;
+        Ok(RosterJournalEntry::Retire {
+            peer_pubkey_hex: canonical_hex,
+            roster_version_retired,
+            retired_at_ms,
+        })
+    }
+}
+
+fn read_roster_retirement_journal(store_dir: &Path) -> Result<Vec<RosterJournalEntry>, StoreError> {
+    let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
+    let raw = match fs::read_to_string(&journal_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(trust_error(format!(
+                "read roster retirement journal '{}': {error}",
+                journal_path.display()
+            )));
+        }
+    };
+    let mut entries = Vec::new();
+    for (index, line) in raw.lines().enumerate() {
+        entries.push(parse_journal_line(index + 1, line)?);
+    }
+    Ok(entries)
+}
+
+fn append_roster_retirement_journal(
+    store_dir: &Path,
+    entry: &RosterJournalEntry,
+) -> Result<(), StoreError> {
+    fs::create_dir_all(store_dir).map_err(|error| {
+        StoreError::Backend(format!(
+            "create store directory '{}' for journal: {error}",
+            store_dir.display()
+        ))
+    })?;
+    let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&journal_path)
+        .map_err(|error| {
+            StoreError::Backend(format!(
+                "open roster retirement journal '{}': {error}",
+                journal_path.display()
+            ))
+        })?;
+    let line = match entry {
+        RosterJournalEntry::Retire {
+            peer_pubkey_hex,
+            roster_version_retired,
+            retired_at_ms,
+        } => serde_json::to_string(&JournalRetireRecord {
+            peer_pubkey_hex,
+            roster_version_retired: *roster_version_retired,
+            retired_at_ms: *retired_at_ms,
+        }),
+        RosterJournalEntry::Repair {
+            peer_pubkey_hex,
+            at_ms,
+        } => serde_json::to_string(&JournalRepairRecord {
+            peer_pubkey_hex,
+            repaired: true,
+            at_ms: *at_ms,
+        }),
+    }
+    .map_err(|error| StoreError::Backend(format!("serialize journal entry: {error}")))?;
+
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_all())
+        .map_err(|error| {
+            StoreError::Backend(format!(
+                "append and fsync roster retirement journal '{}': {error}",
+                journal_path.display()
+            ))
+        })?;
+    Ok(())
+}
+
 fn write_trust_import_sidecar(
     store_directory: &Path,
     source_incarnation: &str,
     digest: &str,
+    retirements_reapplied: u64,
 ) -> Result<(), StoreError> {
     #[derive(serde::Serialize)]
     struct Sidecar<'a> {
         source_incarnation: &'a str,
         digest: &'a str,
+        retirements_reapplied: u64,
     }
 
     let mut bytes = serde_json::to_vec_pretty(&Sidecar {
         source_incarnation,
         digest,
+        retirements_reapplied,
     })
     .map_err(|error| trust_error(format!("serialize trust import sidecar: {error}")))?;
     bytes.push(b'\n');
@@ -1464,7 +1678,11 @@ fn imported_marker_count(document: &TrustDocument) -> usize {
         .count()
 }
 
-fn verify_trust_import(store_path: &Path, document: &TrustDocument) -> Result<(), StoreError> {
+fn verify_trust_import(
+    store_path: &Path,
+    document: &TrustDocument,
+    retired_keys: &BTreeSet<String>,
+) -> Result<(), StoreError> {
     let connection = open_read_only_store(store_path)?;
     for spec in TRUST_TABLES {
         let actual: i64 = if spec.name == "fed_migration_markers" {
@@ -1483,6 +1701,14 @@ fn verify_trust_import(store_path: &Path, document: &TrustDocument) -> Result<()
         })?;
         let expected = if spec.name == "fed_migration_markers" {
             imported_marker_count(document)
+        } else if spec.name == "roster" || spec.name == "rdv_supersession" {
+            document.tables[spec.name]
+                .iter()
+                .filter(|row| match row.get("peer_pubkey_hex") {
+                    Some(TrustSqlValue::Text(peer)) => !retired_keys.contains(peer),
+                    _ => true,
+                })
+                .count()
         } else {
             document.tables[spec.name].len()
         };
@@ -1551,6 +1777,9 @@ pub fn import_trust_document(
     let store_path = store_directory.join("store.db");
     preflight_target(&store_path)?;
 
+    // Read and validate the roster retirement journal if present before any write.
+    let journal_entries = read_roster_retirement_journal(store_directory)?;
+
     let own_lease_filename = trust_store_lease_filename();
     let shared_leases = shared_lease_files(
         store_directory,
@@ -1565,11 +1794,48 @@ pub fn import_trust_document(
     })?;
     check_never_restore_empty_conn(&store)?;
 
-    store.store.with_conn(|connection| {
+    let (retirements_reapplied, retired_keys) = store.store.with_conn(|connection| {
         let transaction =
             rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
         delete_ephemeral_tables(&transaction)?;
         insert_trust_tables(&transaction, &prepared)?;
+
+        // Fold journal entries in order to the per-key last decision.
+        let mut last_decisions = BTreeMap::new();
+        for entry in &journal_entries {
+            match entry {
+                RosterJournalEntry::Retire {
+                    peer_pubkey_hex, ..
+                } => {
+                    last_decisions.insert(peer_pubkey_hex.clone(), true);
+                }
+                RosterJournalEntry::Repair {
+                    peer_pubkey_hex, ..
+                } => {
+                    last_decisions.insert(peer_pubkey_hex.clone(), false);
+                }
+            }
+        }
+
+        let mut reapplied = 0_u64;
+        let mut retired_keys = BTreeSet::new();
+        for (peer_pubkey_hex, is_retired) in last_decisions {
+            if is_retired {
+                let deleted_roster = transaction.execute(
+                    "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
+                    [&peer_pubkey_hex],
+                )?;
+                let deleted_supersession = transaction.execute(
+                    "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+                    [&peer_pubkey_hex],
+                )?;
+                if deleted_roster > 0 || deleted_supersession > 0 {
+                    reapplied += 1;
+                }
+                retired_keys.insert(peer_pubkey_hex);
+            }
+        }
+
         rebuild_rdv_tombstone_summaries_conn(&transaction)?;
         let incarnation = uuid::Uuid::new_v4().to_string();
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
@@ -1585,7 +1851,8 @@ pub fn import_trust_document(
              ON CONFLICT(name) DO UPDATE SET applied_ms = excluded.applied_ms",
             rusqlite::params![TRUST_IMPORT_MARKER, now_unix_ms() as i64],
         )?;
-        transaction.commit()
+        transaction.commit()?;
+        Ok((reapplied, retired_keys))
     })?;
 
     // Test-only fault injection, compiled out of release builds: the only way
@@ -1611,13 +1878,15 @@ pub fn import_trust_document(
         store_directory,
         &document.source_incarnation,
         &document.digest,
+        retirements_reapplied,
     )?;
     drop(store);
     drop(shared_leases);
-    verify_trust_import(&store_path, &document)?;
+    verify_trust_import(&store_path, &document, &retired_keys)?;
     Ok(TrustImportReceipt {
         source_incarnation: document.source_incarnation,
         digest: document.digest,
+        retirements_reapplied,
     })
 }
 
@@ -2724,6 +2993,20 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
                         ceremony.expected_enrollment_id.as_deref(),
                         ceremony.expected_roster_version,
                     )? {
+                        let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                        let journal_entries = read_roster_retirement_journal(store_dir)?;
+                        if journal_entries
+                            .iter()
+                            .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
+                        {
+                            append_roster_retirement_journal(
+                                store_dir,
+                                &RosterJournalEntry::Repair {
+                                    peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                                    at_ms: now_ms as u64,
+                                },
+                            )?;
+                        }
                         RdvPairingConfirmationOutcome::Granted
                     } else {
                         RdvPairingConfirmationOutcome::Stale
@@ -2798,6 +3081,27 @@ pub fn rdv_cli_retire_roster_entry(
                     .map_err(|error| {
                         StoreError::Backend(format!("delete retired supersession row: {error}"))
                     })?;
+
+                let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                append_roster_retirement_journal(
+                    store_dir,
+                    &RosterJournalEntry::Retire {
+                        peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                        roster_version_retired: expected,
+                        retired_at_ms: now_unix_ms(),
+                    },
+                )?;
+
+                // Test-only fault injection, compiled out of release builds: prove the journal
+                // append and fsync must occur before SQLite transaction commit so a crash
+                // between them leaves an extra journal entry rather than a lost retirement.
+                #[cfg(debug_assertions)]
+                if std::env::var_os("CK_CALLOSUM_TEST_FAULT_RETIRE_BEFORE_COMMIT").is_some() {
+                    return Err(StoreError::Backend(
+                        "injected fault after journal append and before commit".into(),
+                    ));
+                }
+
                 RosterRetirementOutcome::Retired
             }
         }
