@@ -606,6 +606,7 @@ dependencies = [
  "ed25519-dalek",
  "env_logger",
  "fed-core",
+ "fs2",
  "futures-util",
  "hex",
  "hostname",
