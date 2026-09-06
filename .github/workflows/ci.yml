@@ -96,8 +96,18 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      # The sibling checkouts above float on their tips, so without --locked
+      # cargo silently rewrites Cargo.lock to match whatever they resolve to,
+      # and a green run says nothing about the lock the commit carries -- a
+      # stale committed lock would refuse `cargo check --locked` on every
+      # developer machine while CI stays green. This step is the lock check
+      # the train gate classifies on: a red here means the committed lock is
+      # behind a sibling bump (absorb it as its own commit), not a code fault.
+      - name: Lock check
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # --all-targets above runs the dev profile with tests compiled, so a
       # warning that only appears in a release build (debug_assertions off,
@@ -105,7 +115,7 @@ jobs:
       # or cfg(test)) never fails that gate. Lint the release profile explicitly
       # to close that gap.
       - name: Clippy (release profile)
-        run: cargo clippy --workspace --release -- -D warnings
+        run: cargo clippy --locked --workspace --release -- -D warnings
 
       # Vendored corpora carry module ids inside base64url-encoded signed
       # tokens, where a text search cannot reach them, so a rename can leave a
@@ -118,10 +128,10 @@ jobs:
       # The WAN acceptance driver needs the real cloud test server and stays
       # ignored; the two-daemon e2e is loopback-only and runs here.
       - name: Test
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets
 
       - name: Two-daemon e2e (loopback)
-        run: cargo test -p fed-module --test two_daemon_e2e -- --ignored --nocapture
+        run: cargo test --locked -p fed-module --test two_daemon_e2e -- --ignored --nocapture
 
   workers:
     name: Workers (ubuntu)
