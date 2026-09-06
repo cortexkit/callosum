@@ -1586,6 +1586,42 @@ fn read_roster_retirement_journal(store_dir: &Path) -> Result<Vec<RosterJournalE
     Ok(entries)
 }
 
+/// Creates the retirement journal empty if it is absent, so it exists from
+/// the first boot rather than from the first retirement. The backup planner
+/// declares it as a portable file, and a portable path that is absent at
+/// capture time fails the whole fleet generation; an empty journal is a true
+/// statement ("no retirements") where a missing one is a refusal. fsync on
+/// the file and the directory entry, so a power cut after boot does not
+/// return the store to the failing state.
+fn ensure_roster_retirement_journal(store_dir: &Path) -> Result<(), StoreError> {
+    let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
+    if journal_path.exists() {
+        return Ok(());
+    }
+    let file = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&journal_path)
+        .map_err(|error| {
+            StoreError::Backend(format!(
+                "create roster retirement journal '{}': {error}",
+                journal_path.display()
+            ))
+        })?;
+    file.sync_all().map_err(|error| {
+        StoreError::Backend(format!(
+            "fsync roster retirement journal '{}': {error}",
+            journal_path.display()
+        ))
+    })?;
+    if let Ok(dir) = File::open(store_dir) {
+        // Directory fsync is best-effort: some filesystems refuse it and the
+        // file itself is already durable.
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 fn append_roster_retirement_journal(
     store_dir: &Path,
     entry: &RosterJournalEntry,
@@ -3609,6 +3645,10 @@ impl FedStore {
         probe_authority_byte_budget(&store)?;
         probe_authority_row_budget(&store)?;
         backfill_rdv_tombstone_summaries(&store)?;
+        if let cortexkit_store::StorageBackend::Sqlite { path } = &descriptor.backend {
+            let store_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
+            ensure_roster_retirement_journal(store_dir)?;
+        }
 
         let (incarnation, ledger_epoch) = store.with_conn(|conn| {
             let existing: Option<(String, Option<String>)> = conn
@@ -12077,6 +12117,19 @@ mod tests {
     /// co-located leases (the store open takes it exclusively). That skip
     /// keys on a copied filename derivation; this pins the copy to the file
     /// cortexkit-store actually creates.
+    /// The backup planner declares the journal as a portable file, and an
+    /// absent portable path fails the fleet capture; so a store open must
+    /// leave the journal present even when nothing has been retired.
+    #[test]
+    fn opening_a_store_creates_an_empty_retirement_journal() {
+        let dir = temp_dir("journal-ensure");
+        let store = FedStore::open(&trust_store_descriptor(&dir.join("store.db"))).unwrap();
+        let journal = dir.join(ROSTER_RETIREMENTS_JOURNAL);
+        assert!(journal.exists(), "journal must exist after open");
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+        drop(store);
+    }
+
     #[test]
     fn trust_store_lease_filename_matches_cortexkit_store() {
         let dir = temp_dir("lease-name");
