@@ -568,14 +568,14 @@ fn trust_import_rebuilds_tombstones_and_preserves_interpretation() {
     let document_path = temp.path.join("trust.json");
     export_trust(&source_path, &document_path);
     let imported = import_trust(&document_path, &target_directory);
-    if !imported.status.success() {
-        assert!(
-            String::from_utf8_lossy(&imported.stderr)
-                .contains("post-import tombstone verification"),
-            "trust import failed before post-import verification: {}",
-            String::from_utf8_lossy(&imported.stderr)
-        );
-    }
+    // A failed import must fail the test: the commit lands before verification,
+    // so the store-state assertions below would still pass on an import whose
+    // post-commit verification refused, hiding a broken verification arm.
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
 
     let target =
         FedStore::open(&trust_store_descriptor(&target_directory.join("store.db"))).unwrap();

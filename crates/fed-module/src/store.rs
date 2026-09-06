@@ -1154,6 +1154,12 @@ fn fnv1a_hex(input: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// The lease file cortexkit-store derives for this store. The derivation
+/// (FNV-1a over the key identity) is private to cortexkit-lease, so this is a
+/// COPY of it; `trust_store_lease_filename_matches_cortexkit_store` pins the
+/// copy against the file a real open creates, so drift in the lease crate
+/// reddens one test by name instead of turning every import into a refusal
+/// that names a lease file which does not exist.
 fn trust_store_lease_filename() -> String {
     let identity = format!("{TRUST_STORE_MODULE_ID}\u{1f}sqlite\u{1f}{TRUST_STORE_NAMESPACE}");
     format!("{}.lease", fnv1a_hex(&identity))
@@ -1582,6 +1588,11 @@ pub fn import_trust_document(
         transaction.commit()
     })?;
 
+    // Test-only fault injection, compiled out of release builds: the only way
+    // to prove the post-commit verification below is load-bearing is to hand
+    // it a store that is inconsistent AFTER commit, and there is no public
+    // seam between commit and verify. The integration test sets this to a
+    // peer key and expects the import to exit non-zero naming that peer.
     #[cfg(debug_assertions)]
     if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_CORRUPT_TRUST_SUMMARY") {
         let peer = peer.to_string_lossy();
@@ -11757,6 +11768,29 @@ impl FaultHooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The trust import skips its OWN lease when taking shared handles on
+    /// co-located leases (the store open takes it exclusively). That skip
+    /// keys on a copied filename derivation; this pins the copy to the file
+    /// cortexkit-store actually creates.
+    #[test]
+    fn trust_store_lease_filename_matches_cortexkit_store() {
+        let dir = temp_dir("lease-name");
+        let store_path = dir.join("store.db");
+        let store = FedStore::open(&trust_store_descriptor(&store_path)).unwrap();
+        let leases: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".lease"))
+            .collect();
+        assert_eq!(
+            leases,
+            vec![trust_store_lease_filename()],
+            "the copied derivation must name the lease cortexkit-store creates"
+        );
+        drop(store);
+    }
     use crate::ledger::{LedgerReachability, LedgerRetention};
     use cortexkit_store::{open_sqlite, StorageBackend};
     use fed_core::identity::DeviceKeypair;
