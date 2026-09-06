@@ -7,8 +7,7 @@
 use fed_core::catalog::RemoteModule;
 use fed_core::catalog::WireOpKind;
 use subc_protocol::manifest::{
-    Bindings, Concurrency, IdentityBinding, ManagementOperation, ModuleManifest, ProviderRole,
-    StorageBinding, StorageKind, StorageScope, Tool, TrustTier,
+    Concurrency, ManagementOperation, ModuleManifest, ProviderRole, Tool,
 };
 
 use crate::subc::{to_subc_concurrency, to_subc_execution_mode, to_subc_operation_kind};
@@ -109,34 +108,20 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
     let module_id = format!("fed:{fp}:{}", module.module_id);
     let provides = provider_roles(fp, module);
 
-    // Capabilities, provenance, and self_signals stay at the builder's None
-    // defaults, deliberately and permanently: this manifest describes a module
-    // on another machine. The remote's trust claims are never copied
-    // (trust_tier pins Untrusted), a provenance block would attest to a build
-    // this side cannot observe, and a self-signal declaration attests to
-    // runtime behavior it cannot observe either. The fed catalog snapshot does
-    // not carry the remote's declarations, and a forwarded fabrication reads
-    // identically to a verified one. Absent means zero signals.
-    ModuleManifest::builder(
-        module_id,
-        module.module_version.clone(),
-        TrustTier::Untrusted,
-        Bindings {
-            storage: StorageBinding {
-                kind: StorageKind::Sqlite,
-                scope: StorageScope::Project,
-                owns_schema: false,
-            },
-            vault_grants: vec![],
-            identity: IdentityBinding {
-                requires: vec![],
-                optional: vec![],
-            },
-        },
-    )
-    .protocol_ver(subc_protocol::PROTOCOL_VERSION)
-    .provides(provides)
-    .build()
+    // Trust tier, bindings, capabilities, provenance, and self_signals stay at
+    // the builder's None defaults, deliberately and permanently: this manifest
+    // describes a module on another machine. The daemon reads none of them on
+    // a production path, and each would be a fabrication about a remote this
+    // side cannot observe -- a bindings block would claim a storage layout the
+    // remote may not have, a provenance block a build, a self-signal runtime
+    // behavior. The fed catalog snapshot does not carry the remote's
+    // declarations, and a forwarded fabrication reads identically to a verified
+    // one. Federated binds are forced untrusted by consumers on the `fed:`
+    // module-id prefix (aft's harness_forces_untrusted), never on a tier claim.
+    ModuleManifest::builder(module_id, module.module_version.clone())
+        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+        .provides(provides)
+        .build()
 }
 
 fn provider_roles(fp: &str, module: &RemoteModule) -> Vec<ProviderRole> {

@@ -45,10 +45,7 @@ use common::{
 use serde_json::{json, Value};
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::{
-    manifest::{
-        Bindings, Concurrency, ExecutionMode, IdentityBinding, ModuleManifest, ProviderRole,
-        StorageBinding, StorageKind, StorageScope, Tool, TrustTier,
-    },
+    manifest::{Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool},
     BindIdentity, Flags, FrameType, Priority, RouteTarget,
 };
 use subc_transport::write_frame;
@@ -354,26 +351,10 @@ fn mode_flip_provides(execution_mode: ExecutionMode) -> Vec<ProviderRole> {
 }
 
 fn mode_flip_manifest(execution_mode: ExecutionMode) -> ModuleManifest {
-    ModuleManifest::builder(
-        "modeflip",
-        "1.0.0",
-        TrustTier::FirstParty,
-        Bindings {
-            storage: StorageBinding {
-                kind: StorageKind::Sqlite,
-                scope: StorageScope::Project,
-                owns_schema: false,
-            },
-            vault_grants: vec![],
-            identity: IdentityBinding {
-                requires: vec![],
-                optional: vec![],
-            },
-        },
-    )
-    .protocol_ver(subc_protocol::PROTOCOL_VERSION)
-    .provides(mode_flip_provides(execution_mode))
-    .build()
+    ModuleManifest::builder("modeflip", "1.0.0")
+        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+        .provides(mode_flip_provides(execution_mode))
+        .build()
 }
 
 async fn wait_for_tool_mode(

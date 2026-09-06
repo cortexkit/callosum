@@ -231,13 +231,10 @@ async fn run_module() -> Result<(), String> {
             optional: vec![],
         },
     };
-    let manifest = ModuleManifest::builder(
-        module_id.clone(),
-        env!("CARGO_PKG_VERSION").to_string(),
-        TrustTier::FirstParty,
-        manifest_bindings,
-    )
-    .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+    let manifest = ModuleManifest::builder(module_id.clone(), env!("CARGO_PKG_VERSION").to_string())
+        .trust_tier(Some(TrustTier::FirstParty))
+        .bindings(Some(manifest_bindings))
+        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
     .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {
