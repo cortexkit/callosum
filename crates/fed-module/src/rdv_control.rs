@@ -2663,59 +2663,86 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
             "default-route interface lookup failed: {error}"
         ))
     })?;
-    let address_flags = ipv6_address_flags_by_interface().unwrap_or_else(|error| {
-        log::warn!(
-            "could not read macOS IPv6 address flags; deprecated addresses will not be deprioritized and temporary addresses will not be excluded: {error}"
-        );
-        Ipv6AddressFlagsByInterface::default()
-    });
     let interfaces = default_net::get_interfaces();
-
     Ok(InterfaceTable {
         default_interface: default_interface.name,
-        interfaces: interfaces
-            .into_iter()
-            .map(|interface| {
-                let name = interface.name;
-                let index = interface.index;
-                let ipv4_subnets = interface
-                    .ipv4
-                    .iter()
-                    .map(|network| Ipv4Subnet {
-                        address: network.addr,
-                        netmask: network.netmask,
-                    })
-                    .collect();
-                let addresses = interface
-                    .ipv4
-                    .into_iter()
-                    .map(|network| IpAddr::V4(network.addr))
-                    .chain(
-                        interface
-                            .ipv6
-                            .into_iter()
-                            .map(|network| IpAddr::V6(network.addr)),
-                    )
-                    .collect();
-                InterfaceRecord {
-                    deprecated_addresses: address_flags
-                        .deprecated
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or_default(),
-                    temporary_addresses: address_flags
-                        .temporary
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or_default(),
-                    name,
-                    index,
-                    addresses,
-                    ipv4_subnets,
-                }
-            })
-            .collect(),
+        interfaces: interface_records(interfaces, ipv6_address_flags_by_interface()),
     })
+}
+
+/// Builds the per-interface records from the OS interface list and the
+/// per-address IPv6 flag read. A FAILED flag read is not the same as "no
+/// address is flagged": on a platform whose reader exists, a failure means
+/// the temporary/deprecated status of every IPv6 address is unknown, and the
+/// fail-closed answer is to withhold all of them from publication (they land
+/// in `temporary_addresses`). Publishing an address of unknown status would
+/// re-create the churn the flag read exists to prevent -- a rotating privacy
+/// address advertised as a dial target -- with only a warning to notice it
+/// by. IPv4 candidates are unaffected, so LAN direct dial and relay both
+/// survive the degraded read. `Ok(default)` from a platform with no reader
+/// (non-macOS) still means "no flags known" and publishes as before; that
+/// gap is the reader's absence, recorded at the platform arm, not a
+/// substitution at this site.
+fn interface_records(
+    interfaces: Vec<default_net::Interface>,
+    address_flags: Result<Ipv6AddressFlagsByInterface, String>,
+) -> Vec<InterfaceRecord> {
+    let (address_flags, flags_unreadable) = match address_flags {
+        Ok(flags) => (flags, false),
+        Err(error) => {
+            log::warn!(
+                "could not read IPv6 address flags; withholding every IPv6 address from candidate publication until the read succeeds: {error}"
+            );
+            (Ipv6AddressFlagsByInterface::default(), true)
+        }
+    };
+    interfaces
+        .into_iter()
+        .map(|interface| {
+            let name = interface.name;
+            let index = interface.index;
+            let ipv4_subnets = interface
+                .ipv4
+                .iter()
+                .map(|network| Ipv4Subnet {
+                    address: network.addr,
+                    netmask: network.netmask,
+                })
+                .collect();
+            let ipv6_addresses: Vec<IpAddr> = interface
+                .ipv6
+                .iter()
+                .map(|network| IpAddr::V6(network.addr))
+                .collect();
+            let addresses = interface
+                .ipv4
+                .into_iter()
+                .map(|network| IpAddr::V4(network.addr))
+                .chain(ipv6_addresses.iter().copied())
+                .collect();
+            let temporary_addresses = if flags_unreadable {
+                ipv6_addresses.into_iter().collect()
+            } else {
+                address_flags
+                    .temporary
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            InterfaceRecord {
+                deprecated_addresses: address_flags
+                    .deprecated
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default(),
+                temporary_addresses,
+                name,
+                index,
+                addresses,
+                ipv4_subnets,
+            }
+        })
+        .collect()
 }
 
 /// The operating system exposes deprecation and privacy per IPv6 address, not
@@ -8141,6 +8168,62 @@ mod tests {
             Ok::<_, CandidateEnumerationError>(table)
         })
         .unwrap()
+    }
+
+    /// A failed IPv6 flag read withholds every IPv6 address (unknown status
+    /// is not "not temporary") while IPv4 publishes unchanged; a successful
+    /// read with no flags withholds nothing. Both arms, so a builder that
+    /// withheld everything or nothing cannot pass.
+    #[test]
+    fn unreadable_ipv6_flags_withhold_every_ipv6_address_but_keep_ipv4() {
+        let interface = || default_net::Interface {
+            index: 4,
+            name: "en0".to_string(),
+            friendly_name: None,
+            description: None,
+            if_type: default_net::interface::InterfaceType::Ethernet,
+            mac_addr: None,
+            ipv4: vec![default_net::ip::Ipv4Net::new(
+                "192.168.1.44".parse().unwrap(),
+                24,
+            )],
+            ipv6: vec![
+                default_net::ip::Ipv6Net::new("2606:4700::591".parse().unwrap(), 64),
+                default_net::ip::Ipv6Net::new("2606:4700::140c".parse().unwrap(), 64),
+            ],
+            flags: 0,
+            transmit_speed: None,
+            receive_speed: None,
+            gateway: None,
+        };
+
+        let failed = interface_records(vec![interface()], Err("ifconfig exited 1".to_string()));
+        let withheld = &failed[0].temporary_addresses;
+        assert_eq!(
+            withheld.len(),
+            2,
+            "every IPv6 address is withheld: {withheld:?}"
+        );
+        assert!(withheld.contains(&"2606:4700::591".parse::<IpAddr>().unwrap()));
+        assert!(withheld.contains(&"2606:4700::140c".parse::<IpAddr>().unwrap()));
+        assert!(
+            !withheld.contains(&"192.168.1.44".parse::<IpAddr>().unwrap()),
+            "IPv4 is unaffected by an IPv6 flag read failure"
+        );
+        assert_eq!(
+            failed[0].addresses.len(),
+            3,
+            "the address list itself is intact"
+        );
+
+        let succeeded = interface_records(
+            vec![interface()],
+            Ok(Ipv6AddressFlagsByInterface::default()),
+        );
+        assert!(
+            succeeded[0].temporary_addresses.is_empty(),
+            "a successful read reporting no flags withholds nothing"
+        );
     }
 
     #[test]
