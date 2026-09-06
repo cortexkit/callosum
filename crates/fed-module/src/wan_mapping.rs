@@ -3,7 +3,6 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -117,6 +116,11 @@ impl SocketDeviceBinder for NativeSocketDeviceBinder {
     fn bind(&self, socket: &Socket, interface: &BoundInterface) -> Result<(), String> {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
+            // Imported here rather than at the top: this is the only use, and
+            // it is platform-gated, so a module-level import is unused on
+            // Linux and fails clippy there (it was, for two days, while
+            // macOS builds passed).
+            use std::num::NonZeroU32;
             let index = NonZeroU32::new(interface.index)
                 .ok_or_else(|| format!("interface '{}' has index zero", interface.name))?;
             socket
