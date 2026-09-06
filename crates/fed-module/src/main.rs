@@ -198,20 +198,13 @@ fn main() -> ExitCode {
 
 /// The supervised module: HELLO under the daemon-supplied id, then run
 /// federation.
-async fn run_module() -> Result<(), String> {
-    let connection_file = parse_subc_arg().ok_or("missing --subc <connection-file>")?;
-    let module_id = std::env::var("SUBC_MODULE_ID")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| MODULE_ID.to_string());
-
-    let profile_path = std::env::var(FED_PROFILE_ENV)
-        .map_err(|_| format!("{FED_PROFILE_ENV} must point at the profile JSON"))?;
-    let profile_raw = std::fs::read_to_string(&profile_path)
-        .map_err(|e| format!("could not read profile '{profile_path}': {e}"))?;
-
-    // Register the federation control surface on this module's own id. Remote
-    // tools still appear as separately registered fed:* providers.
+/// The manifest this daemon registers under. Trust tier and bindings are
+/// optional on the wire and the daemon reads neither today; they are declared
+/// here because they are TRUE of this module (first-party; owns a project-scoped
+/// SQLite schema whose migrations it applies itself), and a manifest describes
+/// the module, not what the supervisor currently reads. A test pins both so a
+/// tidy-up of "unread" setters cannot silently drop a true declaration.
+fn local_manifest(module_id: &str) -> ModuleManifest {
     // Capabilities, self_signals, and provenance stay at the builder's None
     // defaults. Self-signals: this module declares none, and an empty block
     // would carry the same meaning with more bytes. Provenance: this is the
@@ -231,7 +224,7 @@ async fn run_module() -> Result<(), String> {
             optional: vec![],
         },
     };
-    let manifest = ModuleManifest::builder(module_id.clone(), env!("CARGO_PKG_VERSION").to_string())
+    ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .trust_tier(Some(TrustTier::FirstParty))
         .bindings(Some(manifest_bindings))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
@@ -261,7 +254,24 @@ async fn run_module() -> Result<(), String> {
     .consumes(vec![subc_protocol::manifest::ConsumerRole::ToolClient {
         of: vec![],
     }])
-    .build();
+    .build()
+}
+
+async fn run_module() -> Result<(), String> {
+    let connection_file = parse_subc_arg().ok_or("missing --subc <connection-file>")?;
+    let module_id = std::env::var("SUBC_MODULE_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| MODULE_ID.to_string());
+
+    let profile_path = std::env::var(FED_PROFILE_ENV)
+        .map_err(|_| format!("{FED_PROFILE_ENV} must point at the profile JSON"))?;
+    let profile_raw = std::fs::read_to_string(&profile_path)
+        .map_err(|e| format!("could not read profile '{profile_path}': {e}"))?;
+
+    // Register the federation control surface on this module's own id. Remote
+    // tools still appear as separately registered fed:* providers.
+    let manifest = local_manifest(&module_id);
 
     // Register: the storage descriptor arrives on HELLO_ACK.
     let health = Arc::new(HealthState::default());
@@ -873,6 +883,30 @@ fn extract_device_key_path(profile_raw: &str) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+
+    /// Trust tier and bindings became optional in the protocol and the
+    /// daemon reads neither, so nothing but this test keeps the local
+    /// module's TRUE declarations present: first-party, owning a
+    /// project-scoped SQLite schema. Deleting either setter reddens here
+    /// and nowhere else in the suite.
+    #[test]
+    fn local_manifest_declares_first_party_and_its_owned_schema() {
+        let manifest = local_manifest("callosum");
+        assert_eq!(manifest.trust_tier, Some(TrustTier::FirstParty));
+        let bindings = manifest
+            .bindings
+            .as_ref()
+            .expect("the local module declares its bindings");
+        assert_eq!(bindings.storage.kind, StorageKind::Sqlite);
+        assert_eq!(bindings.storage.scope, StorageScope::Project);
+        assert!(
+            bindings.storage.owns_schema,
+            "this module applies its own migrations"
+        );
+        let wire = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(wire["trust_tier"], "first_party");
+        assert_eq!(wire["bindings"]["storage"]["owns_schema"], true);
+    }
     use serde_json::json;
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {

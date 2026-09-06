@@ -217,6 +217,26 @@ mod tests {
     use serde_json::json;
     use subc_protocol::manifest::ManagementOperationKind;
 
+    /// The re-export manifest describes a module on ANOTHER machine, so trust
+    /// tier and bindings must stay absent: any value here is a fabrication
+    /// about a remote this side cannot observe, and on the wire it reads
+    /// identically to a verified declaration. Reinstating either reddens.
+    #[test]
+    fn reexport_manifest_declares_no_trust_tier_and_no_bindings() {
+        let manifest = reexport_manifest("aabbccdd", &tool_module());
+        assert_eq!(manifest.trust_tier, None);
+        assert!(manifest.bindings.is_none());
+        let wire = serde_json::to_value(&manifest).unwrap();
+        assert!(
+            wire.get("trust_tier").is_none_or(|v| v.is_null()),
+            "trust_tier must be absent on the wire: {wire}"
+        );
+        assert!(
+            wire.get("bindings").is_none_or(|v| v.is_null()),
+            "bindings must be absent on the wire: {wire}"
+        );
+    }
+
     fn tool_module() -> RemoteModule {
         RemoteModule {
             module_id: "aft".to_string(),
