@@ -1303,10 +1303,15 @@ fn string_arg(arg: &OsString, label: &str) -> Result<String, CliError> {
         .map_err(|_| CliError::new(EXIT_FAILURE, format!("{label} must be valid UTF-8")))
 }
 
+/// Default enrollment device name, from the OS rather than `$HOSTNAME` /
+/// `%COMPUTERNAME%`: the env forms are shell conveniences that are absent
+/// under launchd, systemd, and most non-login shells, and this name is bound
+/// into the enrollment proof, so a silent "unknown-device" here is permanent
+/// until re-enrollment.
 fn default_enroll_device_name() -> String {
-    std::env::var("HOSTNAME")
+    hostname::get()
         .ok()
-        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "unknown-device".to_string())
 }

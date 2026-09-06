@@ -14904,9 +14904,16 @@ fn with_effect_suffix(message: &str, effect: &EffectRef) -> String {
     format!("{} [effect:{}:{}]", message, effect.incarnation, effect.seq)
 }
 
+/// The display name this daemon announces in its hello. Read from the OS, not
+/// from `$HOSTNAME`: that variable is a shell convenience that launchd and
+/// systemd never set for a supervised process, so an env read announced
+/// "unknown-device" on every session from a daemon whose host had a name.
+/// The value is display-only on the wire (fed-wire 5.1), which is exactly why
+/// the wrong value produced no failure anywhere to notice it by.
 fn hostname() -> String {
-    std::env::var("HOSTNAME")
+    hostname::get()
         .ok()
+        .map(|h| h.to_string_lossy().into_owned())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "unknown-device".to_string())
 }
@@ -15040,6 +15047,33 @@ mod tests {
             ceiling_financial: AuthorityCeiling::Ask,
             exposure: Vec::new(),
         }
+    }
+
+    /// The hello's display name must come from the OS, not from `$HOSTNAME`.
+    /// Under launchd and systemd that variable is unset, so an env-based read
+    /// announces the sentinel on every real session while every developer
+    /// shell -- where HOSTNAME is set -- shows a correct name. The test runs
+    /// with the variable removed, which is the supervised condition.
+    #[test]
+    fn hello_device_name_is_read_from_the_os_not_the_shell_environment() {
+        // Process-global env; this is the only test touching it, and the
+        // removal is restored before returning so a parallel test cannot
+        // observe a partially mutated environment.
+        let saved = std::env::var_os("HOSTNAME");
+        std::env::remove_var("HOSTNAME");
+        let announced = hostname();
+        if let Some(saved) = saved {
+            std::env::set_var("HOSTNAME", saved);
+        }
+        assert_ne!(
+            announced, "unknown-device",
+            "with HOSTNAME unset the daemon must still announce the host's real name"
+        );
+        assert_eq!(
+            announced,
+            hostname::get().unwrap().to_string_lossy(),
+            "the announced name is the OS hostname"
+        );
     }
 
     #[test]
