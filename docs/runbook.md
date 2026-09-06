@@ -969,6 +969,17 @@ row is still the retired key and is not configured. Retirement removes the roste
 row and its supersession watermark together, but intentionally leaves any
 rendezvous tombstone in place because a permanent ban is not a trust grant.
 
+Retirement also appends one line to `<store-dir>/roster-retirements.jsonl`,
+beside the store, before the deleting transaction commits. That file is what
+lets a later `trust import` (see "Restoring trust from a backup") re-apply the
+retirement when the restored snapshot predates it: the snapshot carries the
+old row and nothing saying it was removed, so without the journal a restore
+would hand the retired key its trust back. Do not delete or edit the journal;
+a re-pair of the same key appends its own line, and the last line per key
+wins. Limit: on total machine loss the journal is restored from the same
+generation as the store and carries the same gap; only a store replacement on
+a surviving machine is covered.
+
 ### Do not hand-write the roster row
 
 A re-key is structurally a first contact: no roster row for the new key, no
@@ -999,6 +1010,41 @@ know it skipped the window check.
   standing local trust grant should be removed.
 - The verify code is derived from both keys, so it changes when the peer re-keys.
   A cached code from the previous identity will not match.
+
+## Restoring trust from a backup (2026-09-06)
+
+The store is one file per machine that holds two kinds of state with opposite
+restore rules: the TRUST axis (roster, supersession watermarks, tombstone
+history, per-org authority, and the peer-memory tables) is human-confirmed and
+unrebuildable from the cloud, so it restores; the exactly-once ledger, the
+audit chain, the counters, and the store identity must NEVER restore, because
+a stale copy presents past mutations as unexecuted under an incarnation peers
+already hold ledger rows for, and a restored audit tip lets new rows chain
+from it with a silent gap. Whole-file placement of a backup is therefore a
+refusal, not a procedure. Design: `docs/design/b1-trust-only-restore.md`.
+
+Procedure (daemon STOPPED; the import refuses if any lease in the directory is
+held):
+
+```
+# 1. Place the backup somewhere that is NOT the canonical directory.
+mkdir -p /tmp/scratch && cp <backup>/store.db /tmp/scratch/store.db
+
+# 2. Export the trust document from the scratch placement.
+FED_STORE_PATH=/tmp/scratch/store.db ck callosum trust export /tmp/trust.json
+
+# 3. Import at the canonical path. The target must have no ledger, audit, or
+#    counter rows (a fresh directory, or a store that has never served).
+ck callosum trust import /tmp/trust.json --into ~/.local/share/cortexkit/callosum
+```
+
+The import mints a fresh incarnation, rebuilds the tombstone cache from
+history, re-applies every retirement in `roster-retirements.jsonl` beside the
+target (see "Retire the old key after re-keying"), verifies the result, and
+writes `trust-import.json` with the source incarnation and document digest.
+Every refusal names its cause and leaves the target untouched. A machine whose
+device key SURVIVED is a different case (origin store loss under a live key,
+design T4); re-enroll rather than import there.
 
 ## Vendored cross-repo vectors: drift check (2026-08-06)
 
