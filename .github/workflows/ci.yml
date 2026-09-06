@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    # train/** carries CI-gated train branches: CI runs on the train sha and
+    # master is fast-forwarded only on green. Widened BEFORE branch protection
+    # is enabled, because protection refuses any push whose sha has no check,
+    # and a train pushed under a master-only trigger would never receive one.
+    branches: [master, 'train/**']
   pull_request:
   workflow_call:
   workflow_dispatch:
