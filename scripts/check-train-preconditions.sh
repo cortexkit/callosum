@@ -22,6 +22,12 @@ import glob, sys, yaml
 
 DEFAULT_BRANCH = "master"
 failures = []
+# What was examined, printed on success: a parse that silently found zero
+# jobs or zero conditions would otherwise print the same reassuring line as a
+# healthy workflow, and a step that never ran (a matrix leg sourcing this
+# script under a different shell) prints nothing at all -- the count per leg
+# is what distinguishes the two.
+examined = []
 
 for path in sorted(glob.glob(".github/workflows/*.yml")):
     doc = yaml.safe_load(open(path))
@@ -45,15 +51,27 @@ for path in sorted(glob.glob(".github/workflows/*.yml")):
                 failures.append(f"{path}: job {job_name} {where} is path-dependent: {text.strip()!r}")
 
     conc = doc.get("concurrency")
+    group = ""
     if isinstance(conc, dict):
         group = str(conc.get("group", ""))
         if "github.ref" not in group:
             failures.append(f"{path}: concurrency group {group!r} does not key on github.ref -- a train push would cancel the in-flight {DEFAULT_BRANCH} run")
+    conditions_read = sum(
+        1 + len(job.get("steps") or []) for job in (doc.get("jobs") or {}).values()
+    )
+    examined.append(
+        f"{path}: branches={branches} jobs={list((doc.get('jobs') or {}).keys())} "
+        f"if-sites-read={conditions_read} concurrency.group={group!r}"
+    )
 
 if failures:
     print("train preconditions FAILED:", file=sys.stderr)
     for f in failures:
         print(f"  {f}", file=sys.stderr)
     sys.exit(1)
-print(f"train preconditions ok: {len(glob.glob('.github/workflows/*.yml'))} workflow(s) checked")
+if not examined:
+    print("train preconditions FAILED: no workflows found under .github/workflows", file=sys.stderr)
+    sys.exit(1)
+for line in examined:
+    print(f"train preconditions hold: {line}")
 EOF

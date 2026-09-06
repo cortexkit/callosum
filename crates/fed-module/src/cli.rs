@@ -441,7 +441,10 @@ fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
     let device_key_path = require_flag(device_key_path, "--key")?;
     let control_url = require_flag(control_url, "--control-url")?;
     let account = require_flag(account, "--account")?;
-    let device_name = device_name.unwrap_or_else(default_enroll_device_name);
+    let device_name = match device_name {
+        Some(name) => name,
+        None => default_enroll_device_name()?,
+    };
     let platform = platform.unwrap_or_else(default_enroll_platform);
     let dev_secret = parse_dev_operator_secret(dev_secret)?;
     let auth = enrollment_auth(&account, fake_verifier)?;
@@ -1305,15 +1308,27 @@ fn string_arg(arg: &OsString, label: &str) -> Result<String, CliError> {
 
 /// Default enrollment device name, from the OS rather than `$HOSTNAME` /
 /// `%COMPUTERNAME%`: the env forms are shell conveniences that are absent
-/// under launchd, systemd, and most non-login shells, and this name is bound
-/// into the enrollment proof, so a silent "unknown-device" here is permanent
-/// until re-enrollment.
-fn default_enroll_device_name() -> String {
-    hostname::get()
-        .ok()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "unknown-device".to_string())
+/// under launchd, systemd, and most non-login shells. The name is bound into
+/// the enrollment proof and shown as the sender on push notifications, so
+/// when the OS has no name there is no better source to fall back to and a
+/// plausible stand-in would be permanent until re-enrollment: refuse and ask
+/// for `--device-name` instead.
+fn default_enroll_device_name() -> Result<String, CliError> {
+    device_name_from_os_lookup(
+        hostname::get()
+            .ok()
+            .map(|name| name.to_string_lossy().into_owned()),
+    )
+}
+
+/// The OS lookup is injected so the refusal arm is testable: `gethostname`
+/// cannot be made to fail on demand from a test.
+fn device_name_from_os_lookup(os_name: Option<String>) -> Result<String, CliError> {
+    os_name.filter(|name| !name.is_empty()).ok_or_else(|| {
+        CliError::usage(
+            "the OS reports no hostname; pass --device-name <name> explicitly".to_string(),
+        )
+    })
 }
 
 fn default_enroll_platform() -> String {
@@ -1566,6 +1581,27 @@ impl ExposureAxis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When the OS has no hostname the enrollment default refuses and names
+    /// the flag, rather than binding a stand-in like "unknown-device" into
+    /// the enrollment proof. Both arms, so a refuse-everything version cannot
+    /// pass on the negative alone.
+    #[test]
+    fn enroll_device_name_refuses_when_the_os_has_no_name() {
+        let err = device_name_from_os_lookup(None).unwrap_err();
+        assert!(
+            err.message.contains("--device-name"),
+            "refusal must name the repair: {}",
+            err.message
+        );
+        let err = device_name_from_os_lookup(Some(String::new())).unwrap_err();
+        assert!(err.message.contains("--device-name"));
+        assert_eq!(
+            device_name_from_os_lookup(Some("studio.local".to_string())).unwrap(),
+            "studio.local",
+            "a real OS name passes through unchanged"
+        );
+    }
 
     #[test]
     fn atomic_replace_writes_expected_content() {
