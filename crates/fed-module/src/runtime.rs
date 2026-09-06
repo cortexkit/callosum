@@ -15056,9 +15056,10 @@ mod tests {
     /// with the variable removed, which is the supervised condition.
     #[test]
     fn hello_device_name_is_read_from_the_os_not_the_shell_environment() {
-        // Process-global env; this is the only test touching it, and the
-        // removal is restored before returning so a parallel test cannot
-        // observe a partially mutated environment.
+        // Process-global env under a parallel runner. Safe only while NO other
+        // test or production path in this binary reads HOSTNAME (production
+        // reads the OS, not the variable) -- a future reader inherits a race,
+        // not this comment's assurance. Restored before returning.
         let saved = std::env::var_os("HOSTNAME");
         std::env::remove_var("HOSTNAME");
         let announced = hostname();

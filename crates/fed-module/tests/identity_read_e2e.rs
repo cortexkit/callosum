@@ -175,6 +175,9 @@ fn assert_lower_hex(value: &str, field: &str, width: usize) {
 async fn identity_read_returns_producer_real_vector() {
     // A cargo test process can inherit a supervisor identity from an outer
     // managed module. Clear it because this test process is the local consumer.
+    // Process-global: safe only while this binary holds a single test and
+    // nothing else in it reads these variables; a second test here inherits
+    // the race.
     std::env::remove_var("SUBC_MODULE_ID");
     std::env::remove_var("SUBC_LAUNCH_NONCE");
 
