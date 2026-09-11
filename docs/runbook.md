@@ -584,6 +584,17 @@ edits to seq N, snapshot the box store (see below), run more edits to seq N+k
 > in and removes the sidecars, which is why a correctly-stopped store has only
 > `store.db` and `.lease`.
 >
+> If the directory holds MORE THAN ONE `<hex>.lease` file, the extras are
+> orphans from a module rename: the lease name is derived from the module id,
+> not from the database path, so the pre-rename id left its own file behind
+> (the Mac carries `fdf596b6493749bf.lease` from `subc-federation` beside the
+> live `7c73b5ee23670d04.lease` for `callosum`). Do not delete them, and do
+> not read "a lease file exists" as "the daemon is running": the live one is
+> whichever a running process holds open (`lsof`), and an offline tool must
+> use the CURRENT module id or it will acquire the orphan and believe it is
+> alone while the daemon writes the same file. `trust import` refuses when
+> ANY lease in the directory is held, for exactly this reason.
+>
 > To snapshot WITHOUT stopping the daemon, do not copy files at all: take the
 > snapshot through SQLite so it is transactionally consistent and complete,
 > `sqlite3 "file:<dir>/store.db?mode=ro" ".backup <copy>"`. Read the copy
