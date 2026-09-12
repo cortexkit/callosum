@@ -68,4 +68,7 @@ hostname = "0.4"
 fs2 = { workspace = true }
 
 [dev-dependencies]
-subc-core = { workspace = true }
+# The end-to-end rigs spawn `ck-subc` with tokio::process. The feature was
+# reaching this crate through the now-removed subc-core dev-dep's own tokio
+# features; a test target's requirements are declared here, not inherited.
+tokio = { workspace = true, features = ["process"] }

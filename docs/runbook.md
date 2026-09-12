@@ -30,8 +30,9 @@ The operator CLI is reached as `ck callosum <cmd>` (the umbrella `ck` transparen
 execs `ck-callosum <cmd>`) or as `ck-callosum <cmd>` directly. This runbook uses the
 `ck callosum` form; before the umbrella `ck` ships, run `ck-callosum <cmd>` directly.
 
-The workspaces path-dep each other as siblings (`../subconscious`,
-`../commons`); keep that layout when building on a fresh box.
+The subc wire crates come from crates.io; `cortexkit-store` is a path dep on
+the sibling `../commons`, and the end-to-end rigs build `ck-subc` from the
+sibling `../subconscious`. Keep that layout when building on a fresh box.
 
 ## 2. Device identities
 

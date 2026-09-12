@@ -7,19 +7,25 @@ members = ["crates/fed-core", "crates/fed-module"]
 # Wire contract: docs/fed-wire.md (r3, gated). Parent design:
 # subconscious/docs/subc-federation-design.md v4.1.
 #
-# The subc wire-contract crates are PATH dependencies on the sibling subconscious
-# monorepo (same arrangement AFT and ai-provider-quota use): subc-protocol /
-# subc-transport are the module-facing wire, subc-client-rs the module SDK
-# (this module is both a consumer and N loopback providers), subc-core a dev-only
-# dep for in-process daemons in end-to-end tests. cortexkit-store provides the
-# managed sqlite (incarnation uuid, seq/generation block reservation, audit log)
-# delivered via the HELLO_ACK storage descriptor.
+# The subc wire-contract crates come from crates.io at the versions the daemon
+# publishes on every master bump: subc-protocol / subc-transport are the
+# module-facing wire, subc-client-rs the module SDK (this module is both a
+# consumer and N loopback providers), subc-control the daemon control surface.
+# Registry rather than sibling path deps because this module builds against
+# published daemon behaviour only, and a path dep turns every sibling version
+# bump into a lock rewrite here (`cargo test` without --locked would silently
+# absorb it). Update is `cargo update -p subc-protocol` against the registry
+# when a bump notice lands, never a path re-resolve. Do not mix: one registry
+# and one path crate from the same family resolves two copies of subc-protocol.
+# The end-to-end rigs do not link the daemon; they build `ck-subc` from the
+# sibling checkout (../subconscious) and spawn it, so no subc-core dependency.
+# cortexkit-store provides the managed sqlite (incarnation uuid, seq/generation
+# block reservation, audit log) delivered via the HELLO_ACK storage descriptor.
 [workspace.dependencies]
-subc-protocol = { path = "../subconscious/crates/subc-protocol" }
-subc-transport = { path = "../subconscious/crates/subc-transport" }
-subc-control = { path = "../subconscious/crates/subc-control" }
-subc-client-rs = { path = "../subconscious/crates/subc-client-rs" }
-subc-core = { path = "../subconscious/crates/subc-core" }
+subc-protocol = "0.19"
+subc-transport = "0.6"
+subc-control = "0.11"
+subc-client-rs = "0.12"
 cortexkit-store = { path = "../commons/crates/cortexkit-store" }
 cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
 

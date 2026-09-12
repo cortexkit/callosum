@@ -51,9 +51,9 @@ jobs:
       - name: Train preconditions
         run: scripts/check-train-preconditions.sh
 
-      # fed-module path-deps the private cortexkit/subconscious sibling
-      # (subc-protocol/subc-transport/subc-client-rs, plus subc-core as a dev-dep)
-      # and cortexkit/commons (cortexkit-store for the managed sqlite). The default
+      # The subc wire crates come from crates.io, but the end-to-end rig builds
+      # `ck-subc` from the private cortexkit/subconscious sibling and spawns it,
+      # and fed-module path-deps cortexkit/commons (cortexkit-store). The default
       # GITHUB_TOKEN is scoped to this repo only, so mint a short-lived token from
       # the org-installed cortexkit-ci GitHub App (Contents: read) to check them out.
       - name: Mint cross-repo read token
@@ -73,8 +73,8 @@ jobs:
           owner: cortexkit
           repositories: subconscious,commons
 
-      # The path-dep layout is ../subconscious and ../commons relative to the
-      # workspace, so check the siblings out next to subc-federation.
+      # The rig locates ../subconscious and the path dep ../commons relative to
+      # the workspace, so check the siblings out next to subc-federation.
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
@@ -96,13 +96,14 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
-      # The sibling checkouts above float on their tips, so without --locked
-      # cargo silently rewrites Cargo.lock to match whatever they resolve to,
-      # and a green run says nothing about the lock the commit carries -- a
-      # stale committed lock would refuse `cargo check --locked` on every
-      # developer machine while CI stays green. This step is the lock check
-      # the train gate classifies on: a red here means the committed lock is
-      # behind a sibling bump (absorb it as its own commit), not a code fault.
+      # The commons checkout above floats on its tip (the subc wire crates are
+      # registry-pinned and do not), so without --locked cargo silently rewrites
+      # Cargo.lock to match whatever it resolves to, and a green run says nothing
+      # about the lock the commit carries -- a stale committed lock would refuse
+      # `cargo check --locked` on every developer machine while CI stays green.
+      # This step is the lock check the train gate classifies on: a red here
+      # means the committed lock is behind a commons bump (absorb it as its own
+      # commit), not a code fault.
       - name: Lock check
         run: cargo metadata --locked --format-version 1 > /dev/null
 
