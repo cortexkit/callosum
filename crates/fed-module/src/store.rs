@@ -47,6 +47,9 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 
+/// Schema version compiled into this binary, defined by the migration count.
+pub const STORE_SCHEMA_VERSION: usize = MIGRATIONS.len();
+
 /// Recorded origin bodies remain available for at least this long before compaction.
 pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
 
