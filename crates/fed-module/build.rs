@@ -39,21 +39,51 @@ fn main() {
         head.as_ref()
             .map_or("", |resolution| resolution.revision.as_str())
     );
-    println!(
-        "cargo:rustc-env=CK_CALLOSUM_BUILD_TREE_STATE={}",
-        if dot_git.is_some() {
-            // Git's index and ignore rules are required to distinguish a clean
-            // checkout from every possible dirty checkout. Repository files do
-            // not provide a cheaper honest answer, so do not guess `clean`.
-            "unknown"
-        } else {
-            "no_git_dir"
+    // Cleanliness needs git's index and ignore rules, which repository files
+    // alone cannot reproduce; ask the git binary when one is present and
+    // otherwise say so. A stamp that guessed `clean` would let a build from a
+    // dirty tree claim a commit it does not match. Edits to tracked sources
+    // rebuild this crate but do not by themselves rerun a build script, so the
+    // paths that can flip the answer are declared as inputs below.
+    let tree_state = match dot_git.as_deref() {
+        None => "no_git_dir",
+        Some(_) => {
+            let root = workspace_root(&lock_path);
+            println!("cargo:rerun-if-changed={}", root.join("crates").display());
+            if let Some(git_dir) = dot_git.as_deref().and_then(resolve_git_dir) {
+                println!("cargo:rerun-if-changed={}", git_dir.join("index").display());
+            }
+            match git_tree_state(&root) {
+                Some(true) => "clean",
+                Some(false) => "dirty",
+                None => "unknown",
+            }
         }
-    );
+    };
+    println!("cargo:rustc-env=CK_CALLOSUM_BUILD_TREE_STATE={tree_state}");
     println!(
         "cargo:rustc-env=CK_CALLOSUM_BUILD_LOCK_DIGEST={}",
         lock_digest(&lock_path).expect("workspace Cargo.lock must be readable")
     );
+}
+
+fn workspace_root(lock_path: &Path) -> PathBuf {
+    lock_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `Some(true)` for a clean tree, `Some(false)` for a dirty one, `None` when
+/// no git binary answered. Untracked files are ignored: they cannot be in the
+/// build, so they do not make the stamped commit a false claim.
+fn git_tree_state(root: &Path) -> Option<bool> {
+    let output = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout.is_empty())
 }
 
 fn workspace_lock_path(start: &Path) -> Option<PathBuf> {

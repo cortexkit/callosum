@@ -36,8 +36,9 @@ use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
-    build_provenance_from_source, BuildGitShaSource, Concurrency, GitTreeState,
-    ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole, TrustTier,
+    build_provenance_from_source, BuildGitShaAbsenceReason, BuildGitShaSource, Concurrency,
+    GitTreeState, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
+    TrustTier,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -226,17 +227,26 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             revision,
             tree_state: GitTreeState::Dirty,
         },
+        // The commit was read but no git binary could say whether the tree
+        // matched it, so the sha is withheld. `NeverDerived` would be false
+        // (it was derived); the open reason enum exists for exactly this, and
+        // consumers preserve a reason they do not know rather than refusing.
         "unknown" => BuildGitShaSource::NeverDerived,
         "no_git_dir" => BuildGitShaSource::NoGitDir,
         state => panic!("crates/fed-module/build.rs emitted unknown tree state {state:?}"),
     };
     let store_schema_version = STORE_SCHEMA_VERSION.to_string();
-    let provenance = build_provenance_from_source(
+    let mut provenance = build_provenance_from_source(
         build_git_sha_source,
         Some(env!("CK_CALLOSUM_BUILD_LOCK_DIGEST")),
         Some(&store_schema_version),
     )
     .expect("crates/fed-module/build.rs emitted invalid manifest provenance");
+    if env!("CK_CALLOSUM_BUILD_TREE_STATE") == "unknown" {
+        provenance.build_git_sha_absence_reason = Some(
+            BuildGitShaAbsenceReason::ForwardCompatibleUnknown("tree_state_unknown".to_string()),
+        );
+    }
 
     ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .trust_tier(Some(TrustTier::FirstParty))
