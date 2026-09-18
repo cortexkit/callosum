@@ -29,15 +29,15 @@ use fed_module::runtime::{
     spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, RendezvousHealth,
     RendezvousRuntime, Shared,
 };
-use fed_module::store::{FedStore, SendLogRow};
+use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{cli, IDENTITY_READ_OPERATION, PUSH_DEVICE_READ_OPERATION};
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
-    Concurrency, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
-    TrustTier,
+    build_provenance_from_source, BuildGitShaSource, Concurrency, GitTreeState,
+    ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole, TrustTier,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -213,15 +213,34 @@ fn main() -> ExitCode {
 /// (nothing read it, so nothing failed); a declaration that can only be false
 /// is left absent rather than fenced.
 fn local_manifest(module_id: &str) -> ModuleManifest {
-    // Capabilities, self_signals, and provenance stay at the builder's None
-    // defaults. Self-signals: this module declares none, and an empty block
-    // would carry the same meaning with more bytes. Provenance: this is the
-    // daemon's own manifest, so this is the site build-time provenance
-    // injection should populate when it lands -- unlike the re-export
-    // manifest, which describes a module on another machine and must stay
-    // None permanently.
+    // Capabilities and self_signals stay at the builder's None defaults. This
+    // module declares no self-signals, and an empty block would carry the same
+    // meaning with more bytes.
+    let revision = env!("CK_CALLOSUM_BUILD_GIT_SHA");
+    let build_git_sha_source = match env!("CK_CALLOSUM_BUILD_TREE_STATE") {
+        "clean" => BuildGitShaSource::Git {
+            revision,
+            tree_state: GitTreeState::Clean,
+        },
+        "dirty" => BuildGitShaSource::Git {
+            revision,
+            tree_state: GitTreeState::Dirty,
+        },
+        "unknown" => BuildGitShaSource::NeverDerived,
+        "no_git_dir" => BuildGitShaSource::NoGitDir,
+        state => panic!("crates/fed-module/build.rs emitted unknown tree state {state:?}"),
+    };
+    let store_schema_version = STORE_SCHEMA_VERSION.to_string();
+    let provenance = build_provenance_from_source(
+        build_git_sha_source,
+        Some(env!("CK_CALLOSUM_BUILD_LOCK_DIGEST")),
+        Some(&store_schema_version),
+    )
+    .expect("crates/fed-module/build.rs emitted invalid manifest provenance");
+
     ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .trust_tier(Some(TrustTier::FirstParty))
+        .provenance(Some(provenance))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
     .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
@@ -900,6 +919,33 @@ mod tests {
             "bindings must be absent on the wire: {wire}"
         );
     }
+
+    #[test]
+    fn local_manifest_carries_build_provenance() {
+        let manifest = local_manifest("callosum");
+        let provenance = manifest
+            .provenance
+            .as_ref()
+            .expect("the local manifest must declare its build provenance");
+        let lock_digest = provenance
+            .build_lock_digest
+            .as_deref()
+            .expect("build.rs must stamp the workspace lock digest");
+        assert_eq!(lock_digest.len(), 64);
+        assert!(
+            lock_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "lock digest must be lowercase hexadecimal: {lock_digest}"
+        );
+        let expected_schema = STORE_SCHEMA_VERSION.to_string();
+        assert_eq!(
+            provenance.store_schema_version.as_deref(),
+            Some(expected_schema.as_str())
+        );
+        println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
+    }
+
     use serde_json::json;
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {

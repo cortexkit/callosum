@@ -237,6 +237,19 @@ mod tests {
         );
     }
 
+    /// A re-export describes a remote binary, so attaching this local binary's
+    /// build provenance would turn a forwarding declaration into a false claim.
+    #[test]
+    fn reexport_manifest_declares_no_provenance() {
+        let manifest = reexport_manifest("aabbccdd", &tool_module());
+        assert!(manifest.provenance.is_none());
+        let wire = serde_json::to_value(&manifest).unwrap();
+        assert!(
+            wire.get("provenance").is_none_or(|value| value.is_null()),
+            "provenance must be absent on the wire: {wire}"
+        );
+    }
+
     fn tool_module() -> RemoteModule {
         RemoteModule {
             module_id: "aft".to_string(),
