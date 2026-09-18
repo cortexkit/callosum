@@ -84,11 +84,7 @@ async fn route_open(stream: &mut TcpStream, module_id: &str) -> (u16, u32) {
         json!({
             "op": "route.open",
             "target": RouteTarget::ToolProvider { module_id: module_id.to_string() },
-            "identity": BindIdentity {
-                project_root,
-                harness: "fed-wan-acceptance".to_string(),
-                session: "wan-1".to_string(),
-            },
+            "identity": BindIdentity::new(project_root, "fed-wan-acceptance".to_string(), "wan-1".to_string()),
         }),
     )
     .await;

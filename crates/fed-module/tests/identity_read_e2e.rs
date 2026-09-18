@@ -205,11 +205,11 @@ async fn identity_read_returns_producer_real_vector() {
                 RouteTarget::ManagementSurface {
                     module_id: "callosum".to_string(),
                 },
-                BindIdentity {
-                    project_root: project_root.clone(),
-                    harness: "identity-read-e2e".to_string(),
-                    session: "session-1".to_string(),
-                },
+                BindIdentity::new(
+                    project_root.clone(),
+                    "identity-read-e2e".to_string(),
+                    "session-1".to_string(),
+                ),
                 request.clone(),
                 CallOptions {
                     timeout: READ_TIMEOUT,

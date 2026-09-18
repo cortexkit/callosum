@@ -141,11 +141,7 @@ async fn route_open(
         json!({
             "op": "route.open",
             "target": target,
-            "identity": BindIdentity {
-                project_root,
-                harness: "fed-wan-mutating".to_string(),
-                session: session.to_string(),
-            },
+            "identity": BindIdentity::new(project_root, "fed-wan-mutating".to_string(), session.to_string()),
         }),
     )
     .await;

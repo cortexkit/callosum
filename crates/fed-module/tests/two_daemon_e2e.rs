@@ -128,11 +128,7 @@ async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u64) -> (u16,
     };
     let project_root = std::env::temp_dir().join("fed-e2e-consumer");
     std::fs::create_dir_all(&project_root).unwrap();
-    let identity = BindIdentity {
-        project_root,
-        harness: "fed-e2e".to_string(),
-        session: "session-1".to_string(),
-    };
+    let identity = BindIdentity::new(project_root, "fed-e2e".to_string(), "session-1".to_string());
     let frame = control_rpc(
         stream,
         corr,

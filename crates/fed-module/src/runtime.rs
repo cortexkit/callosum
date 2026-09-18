@@ -11834,11 +11834,11 @@ impl PeerSession {
         let (fwd_out_tx, mut fwd_out_rx) = forwarder_output_channel();
         let dispatch = Arc::new(PeerDispatch::new(
             Arc::clone(&self.shared.dispatch),
-            subc_protocol::BindIdentity {
-                project_root: peer.bind_identity.project_root.clone(),
-                harness: peer.bind_identity.harness.clone(),
-                session: peer.bind_identity.session.clone(),
-            },
+            subc_protocol::BindIdentity::new(
+                peer.bind_identity.project_root.clone(),
+                peer.bind_identity.harness.clone(),
+                peer.bind_identity.session.clone(),
+            ),
         ));
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&self.shared.store),
@@ -17188,11 +17188,11 @@ mod tests {
         let (session, _events, dispatch, _link) = harness.peer_session(None, None);
         let peer = session.peer();
         let fingerprint = peer.public_key.fingerprint();
-        let bind_identity = subc_protocol::BindIdentity {
-            project_root: peer.bind_identity.project_root.clone(),
-            harness: peer.bind_identity.harness.clone(),
-            session: peer.bind_identity.session.clone(),
-        };
+        let bind_identity = subc_protocol::BindIdentity::new(
+            peer.bind_identity.project_root.clone(),
+            peer.bind_identity.harness.clone(),
+            peer.bind_identity.session.clone(),
+        );
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&session.shared.store),
             fingerprint.clone(),

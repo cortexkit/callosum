@@ -93,8 +93,17 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      # `cargo fmt --all` follows path dependencies OUT of the workspace, so it
+      # would check (and by hand, rewrite) the commons checkout beside us and
+      # fail this job on a file this repo does not own. Format only workspace
+      # members, and refuse an empty member list rather than passing vacuously.
       - name: Format check
-        run: cargo fmt --all -- --check
+        run: |
+          members=$(cargo metadata --locked --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(" ".join("-p "+p["name"] for p in json.load(sys.stdin)["packages"]))')
+          test -n "$members" || { echo "no workspace members resolved"; exit 1; }
+          echo "fmt members: $members"
+          cargo fmt $members -- --check
 
       # The commons checkout above floats on its tip (the subc wire crates are
       # registry-pinned and do not), so without --locked cargo silently rewrites
