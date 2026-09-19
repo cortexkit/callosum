@@ -508,6 +508,34 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
     let (target_incarnation, target_ledger_epoch) = identity(&target_path);
     assert_ne!(target_incarnation, fixture.source_incarnation);
     assert_ne!(target_ledger_epoch, fixture.source_ledger_epoch);
+    // seed_full_trust_store writes no ledger or audit rows, so asserting the
+    // TARGET holds none proves nothing on its own -- zero in, zero out. The
+    // source is seeded here so each assertion below has something it could
+    // have copied. trust_import_never_restores_exactly_once_ledger_or_audit_rows
+    // covers the same ground from a source that starts populated; this loop
+    // exists so the round-trip test cannot silently become the weaker one.
+    //
+    // MUTATION, and note which assertion answers: moving a never-restore table
+    // onto the restore path (drop it from NEVER_RESTORE_TABLES, add a spec to
+    // TRUST_TABLES) reddens "crossed from a populated source". Deleting it
+    // from NEVER_RESTORE_TABLES ALONE changes nothing, because what keeps the
+    // ledger out is that no spec exports it -- the list only decides what a
+    // non-empty target is refused for. The table-count assertion above fires
+    // first on that mutation, so this arm is the one that speaks only once
+    // the count is widened.
+    seed_never_restore_rows(&source_path);
+    assert!(table_count(&source_path, "dedup_ledger") > 0);
+    assert!(table_count(&source_path, "fed_audit") > 0);
+    let reseeded_document_path = temp.path.join("trust-reseeded.json");
+    export_trust(&source_path, &reseeded_document_path);
+    let reseeded_target = temp.path.join("target-reseeded");
+    let reseeded = import_trust(&reseeded_document_path, &reseeded_target);
+    assert!(
+        reseeded.status.success(),
+        "import from a ledger-bearing source failed: {}",
+        String::from_utf8_lossy(&reseeded.stderr)
+    );
+    let reseeded_path = reseeded_target.join("store.db");
     for table in [
         "dedup_ledger",
         "send_log",
@@ -518,6 +546,11 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "fed_audit_checkpoint",
     ] {
         assert_eq!(table_count(&target_path, table), 0, "table {table}");
+        assert_eq!(
+            table_count(&reseeded_path, table),
+            0,
+            "table {table} crossed from a populated source"
+        );
     }
     let sidecar: Value =
         serde_json::from_slice(&std::fs::read(target_directory.join("trust-import.json")).unwrap())
@@ -557,6 +590,18 @@ fn trust_import_never_restores_exactly_once_ledger_or_audit_rows() {
     }
 }
 
+/// The design names "skip the rebuild" as this test's mutation, and that is
+/// not what these assertions catch. Skipping it leaves the summary and the
+/// revision counter disagreeing, which `verify_trust_import` refuses before
+/// the import returns -- so the SUCCESS assertion fires and the two
+/// interpretation assertions below are never reached.
+///
+/// What they do carry is the class verification cannot see: a rebuild that
+/// leaves summary and revision mutually CONSISTENT but semantically wrong,
+/// such as a wrong generation-versus-watermark comparison inside
+/// `write_tombstone_summary_conn`. That is worth having and is the only guard
+/// on it, but it means this test is a backstop to verification rather than
+/// the front line the design describes.
 #[test]
 fn trust_import_rebuilds_tombstones_and_preserves_interpretation() {
     let temp = TempDir::new("trust-tombstones");
@@ -1120,6 +1165,36 @@ fn trust_retirement_survives_restore() {
     assert_eq!(sidecar["retirements_reapplied"], 1);
     let stdout = String::from_utf8_lossy(&imported.stdout);
     assert!(stdout.contains("retirements_reapplied=1"));
+
+    // Retiring deletes from rdv_supersession as well as roster, and the
+    // assertions above see only the roster half. The fixture gives the
+    // compromise peer a supersession row, so without this the supersession
+    // delete is exercised on every run and observed on none: it would be
+    // caught, if at all, by verify_trust_import's row-count arm reporting a
+    // number rather than by this test naming the table.
+    //
+    // The two surviving peers are the positive control -- a delete that
+    // removed every row would satisfy the first assertion alone.
+    let supersession: Vec<String> = {
+        let connection = rusqlite::Connection::open(&target_path).unwrap();
+        let mut statement = connection
+            .prepare("SELECT peer_pubkey_hex FROM rdv_supersession ORDER BY peer_pubkey_hex")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows
+    };
+    assert!(
+        !supersession.contains(&fixture.compromise_peer),
+        "the retired peer must lose its supersession row too: {supersession:?}"
+    );
+    assert!(
+        supersession.contains(&fixture.generational_peer),
+        "a surviving peer must keep its supersession row: {supersession:?}"
+    );
 }
 
 #[test]
@@ -1334,6 +1409,45 @@ fn trust_re_pair_clears_retirement() {
     assert_eq!(sidecar["retirements_reapplied"], 0);
     let stdout = String::from_utf8_lossy(&imported.stdout);
     assert!(stdout.contains("retirements_reapplied=0"));
+
+    // Every assertion above also holds if the journal is never read at all:
+    // the document was exported AFTER the re-pair, so it carries the roster
+    // row on its own, and an ignored journal re-applies nothing. The
+    // discriminator is a second import of the SAME document whose journal
+    // stops at the retire line. If the fold reads the journal, that import
+    // deletes the row the document grants; if it does not, both imports agree
+    // and neither proves anything.
+    //
+    // MUTATION: make the fold treat every entry as a retirement (drop the
+    // Repair arm) and the FIRST import reports 1 and loses the peer.
+    let retire_only_target = temp.path.join("target-retire-only");
+    std::fs::create_dir_all(&retire_only_target).unwrap();
+    std::fs::write(
+        retire_only_target.join("roster-retirements.jsonl"),
+        format!("{}\n", lines_after_repair[0]),
+    )
+    .unwrap();
+    let retire_only = import_trust(&document_path, &retire_only_target);
+    assert!(
+        retire_only.status.success(),
+        "retire-only import failed: {}",
+        String::from_utf8_lossy(&retire_only.stderr)
+    );
+    let retire_only_path = retire_only_target.join("store.db");
+    let retire_only_store = FedStore::open(&trust_store_descriptor(&retire_only_path)).unwrap();
+    assert!(
+        retire_only_store
+            .roster_entry(compromise_key)
+            .unwrap()
+            .is_none(),
+        "a journal ending at the retire must remove the peer the document grants"
+    );
+    drop(retire_only_store);
+    let retire_only_sidecar: Value = serde_json::from_slice(
+        &std::fs::read(retire_only_target.join("trust-import.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(retire_only_sidecar["retirements_reapplied"], 1);
 }
 
 #[test]

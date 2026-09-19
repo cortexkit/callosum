@@ -2011,6 +2011,13 @@ pub fn import_trust_document(
     // like a successful import's, and the next reader cannot tell a verified
     // store from one the verification rejected. Ordered this way, the sidecar's
     // presence means verified and its absence means look at the exit code.
+    //
+    // A crash anywhere in this tail is recoverable without reading the sidecar
+    // at all: the commit already wrote trust, so the target now fails the
+    // preflight trust gate and the next import refuses it by name with the
+    // remedy. That is why there is no resume path here -- the recovery is to
+    // import into a fresh directory, and the store's own state is what
+    // enforces it.
     verify_trust_import(&store_path, &document, &retired_keys)?;
     write_trust_import_sidecar(
         store_directory,
