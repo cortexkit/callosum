@@ -1339,6 +1339,51 @@ fn nonempty_never_restore_table(
     Ok(None)
 }
 
+/// The first trust table already carrying rows, if any.
+///
+/// The never-restore check answers "has this store SERVED"; this one answers
+/// "does it already hold TRUST", and they are different questions with the
+/// same shape. An import plain-INSERTs the document's trust rows, so without
+/// this a second import over a disjoint roster succeeds and leaves the UNION:
+/// the node trusts peers from two machines, neither document says so, and
+/// nothing in the store records that it happened. An overlapping roster is no
+/// better — it dies on a primary-key violation and shows the operator a raw
+/// SQLite message where a named refusal belongs. The gate is the broader
+/// "already holds trust" rather than "already imported", because a store that
+/// was PAIRED and never served would union just as silently, and the import's
+/// contract is a store that has neither served nor trusted.
+fn nonempty_trust_table(conn: &rusqlite::Connection) -> rusqlite::Result<Option<&'static str>> {
+    for spec in TRUST_TABLES {
+        // fed_migration_markers is a trust table only because the schema
+        // version travels in it; a fresh store has rows there from its own
+        // migrations, so its contents cannot mean "this store holds trust".
+        if spec.name == "fed_migration_markers" {
+            continue;
+        }
+        if table_exists(conn, spec.name)? {
+            let count: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {}", spec.name), [], |row| {
+                    row.get(0)
+                })?;
+            if count != 0 {
+                return Ok(Some(spec.name));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn check_trust_tables_empty(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    match nonempty_trust_table(conn)
+        .map_err(|error| trust_error(format!("inspect trust tables: {error}")))?
+    {
+        Some(table) => Err(trust_error(format!(
+            "target trust table '{table}' is not empty; import restores into a store that has neither served nor paired, so move the directory aside and import into a fresh one"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn check_never_restore_empty(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     match nonempty_never_restore_table(conn)
         .map_err(|error| trust_error(format!("inspect never-restore tables: {error}")))?
@@ -1355,7 +1400,8 @@ fn preflight_target(store_path: &Path) -> Result<(), StoreError> {
         return Ok(());
     }
     let connection = open_read_only_store(store_path)?;
-    check_never_restore_empty(&connection)
+    check_never_restore_empty(&connection)?;
+    check_trust_tables_empty(&connection)
 }
 
 fn prepared_trust_rows(

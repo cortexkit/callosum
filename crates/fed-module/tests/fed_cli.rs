@@ -621,6 +621,131 @@ fn trust_import_refuses_each_never_restore_table_without_changes() {
     }
 }
 
+/// A store that already holds trust is refused, whether the trust arrived by
+/// an earlier import or by pairing. Both arms matter and they fail
+/// differently without the gate: a DISJOINT second document succeeds and
+/// leaves the union of two machines' rosters, while an OVERLAPPING one dies on
+/// a primary-key violation and shows a raw SQLite message. The positive
+/// control is the first import, so a refuse-everything gate cannot pass this.
+///
+/// MUTATION: drop the `check_trust_tables_empty` call from `preflight_target`
+/// in store.rs and the disjoint arm goes green with roster rows from both
+/// documents.
+#[test]
+fn trust_import_refuses_a_target_that_already_holds_trust() {
+    let temp = TempDir::new("trust-already-trusted");
+    let source_directory = temp.path.join("source");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    // Positive control: the first import into a fresh target must succeed, or
+    // the refusals below prove nothing about the gate.
+    let target_directory = temp.path.join("target");
+    let first = import_trust(&document_path, &target_directory);
+    assert!(
+        first.status.success(),
+        "first import must succeed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let target_path = target_directory.join("store.db");
+    let roster_after_first = table_count(&target_path, "roster");
+    assert!(roster_after_first > 0, "first import seeded no roster rows");
+
+    // Same document again: without the gate this is a primary-key violation.
+    let repeat = import_trust(&document_path, &target_directory);
+    assert_eq!(repeat.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&repeat.stderr).contains("roster"),
+        "refusal must name the table it found: {}",
+        String::from_utf8_lossy(&repeat.stderr)
+    );
+
+    // A DISJOINT document is the silent arm: nothing can collide, so without
+    // the gate the import succeeds and the union is what lands.
+    //
+    // Two ways to get this wrong, both of which pass for the wrong reason.
+    // Editing the exported document trips the DIGEST check, and leaving rows
+    // in the other trust tables trips THEIR primary keys -- the first version
+    // of this test did the second and went green against its own mutation.
+    // So the divergence is made in a SECOND SOURCE STORE and exported from
+    // there, which yields a legitimately digested document whose only row
+    // cannot collide with anything the first import left.
+    let disjoint_source = temp.path.join("source-disjoint");
+    std::fs::create_dir_all(&disjoint_source).unwrap();
+    let disjoint_source_path = disjoint_source.join("store.db");
+    seed_full_trust_store(&disjoint_source_path);
+    {
+        let connection = rusqlite::Connection::open(&disjoint_source_path).unwrap();
+        // These deletes run parent-first, so foreign keys are off for this
+        // fixture connection only; the production import never opens this way.
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .unwrap();
+        // Every trust table except the roster and the schema markers. A table
+        // left populated here collides on ITS primary key and refuses the
+        // import for a reason that is not the gate under test -- which is how
+        // two earlier versions of this test went green against the mutation,
+        // the second time on `device_binding` alone.
+        for table in [
+            "rdv_supersession",
+            "rdv_tombstones",
+            "legacy_unattributed_fence",
+            "exposure_set",
+            "account_standing",
+            "device_binding",
+            "local_org_authority",
+            "org_authority_floor",
+            "org_authority_regression",
+            "fed_exposure",
+            "peer_epoch_poison",
+            "ledger_incarnation_generation",
+        ] {
+            connection
+                .execute(&format!("DELETE FROM {table}"), [])
+                .unwrap();
+        }
+        let key: String = connection
+            .query_row("SELECT peer_pubkey_hex FROM roster LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        connection
+            .execute("DELETE FROM roster WHERE peer_pubkey_hex != ?1", [&key])
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE roster SET peer_pubkey_hex = ?1 WHERE peer_pubkey_hex = ?2",
+                [&rotate_key_hex(&key), &key],
+            )
+            .unwrap();
+    }
+    let disjoint_path = temp.path.join("trust-disjoint.json");
+    export_trust(&disjoint_source_path, &disjoint_path);
+    let second = import_trust(&disjoint_path, &target_directory);
+    assert_eq!(
+        second.status.code(),
+        Some(1),
+        "a disjoint second document must be refused, not unioned: {}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    assert_eq!(
+        table_count(&target_path, "roster"),
+        roster_after_first,
+        "refused import must leave the roster exactly as the first import left it"
+    );
+}
+
+/// Flips the low nibble of the first byte of a 32-byte hex key, so the result
+/// is a well-formed key that cannot collide with the original.
+fn rotate_key_hex(key: &str) -> String {
+    let mut bytes = hex::decode(key).expect("fixture keys are hex");
+    bytes[0] ^= 0x0f;
+    hex::encode(bytes)
+}
+
 #[test]
 fn trust_import_refuses_digest_mismatch_without_changes() {
     let temp = TempDir::new("trust-digest");
