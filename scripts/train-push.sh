@@ -26,6 +26,15 @@
 # never a force. gated-push.sh stays for the work whose failures only reproduce
 # locally (watcher/fseventsd, macOS exec assessment).
 #
+# EDIT THIS FILE BY WRITE-TEMP-THEN-RENAME, NEVER IN PLACE. A running bash holds
+# an open fd and reads on by byte offset, so an in-place write (same inode) makes
+# a live train resume at the wrong offset and die on a syntax error in code it
+# never reached - "line 789: syntax error near unexpected token `('" in a file
+# that passes `bash -n` before and after. A rename into place (new inode) leaves
+# the live run on the old bytes. Measured both ways by BROCA; AFT restored bytes
+# under a live train once. Nothing lands from such a death: it happens before
+# the landing push, and the ref left behind is the recoverable repush state.
+#
 # A MERGE IS ITSELF A TRAIN PUSH. Under required status checks, a merge commit
 # made locally has no check of its own - main's protection sees an unchecked
 # sha and refuses the push, however green both sides were separately. So do the
@@ -76,7 +85,21 @@
 #      conflicted
 set -euo pipefail
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Run from a private copy of this file. bash reads a script incrementally, so an
+# edit to scripts/train-push.sh while a train is watching CI (a pick of a
+# peer's fix, a rebase that moves the file) shifts the running instance's read
+# offset and it dies at its next statement with a syntax error, after CI went
+# green and before the fast-forward (train 121, 2026-09-19). The copy is
+# immune; the instance remembers the real path for its own diagnostics.
+if [ -z "${TRAIN_PUSH_EXEC_COPY:-}" ]; then
+  train_push_copy="$(mktemp "${TMPDIR:-/tmp}/train-push.XXXXXX")"
+  cp "${BASH_SOURCE[0]}" "$train_push_copy"
+  TRAIN_PUSH_EXEC_COPY="$train_push_copy" TRAIN_PUSH_SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")" \
+    exec bash "$train_push_copy" "$@"
+fi
+trap 'rm -f "$TRAIN_PUSH_EXEC_COPY"' EXIT
+
+script_dir="$(dirname "${TRAIN_PUSH_SOURCE:-${BASH_SOURCE[0]}}")"
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -161,6 +184,95 @@ if ! git check-ref-format "refs/heads/$train_ref"; then
   refuse "'$train_name' is not a usable branch name component"
 fi
 
+# REFUSE A CONCURRENT TRAIN. Two trains overlap the moment one is backgrounded and
+# another started - which is exactly what an operator wants to do, because a train
+# takes minutes and waiting is dull. They are not concurrent-safe: each resolves
+# HEAD and moves refs on one remote, so the second can land the first's commits,
+# or find main already where it meant to put it and report a failure over a
+# landing that succeeded. That false failure is the mild outcome; the dangerous
+# one is a train landing a sha its CI never tested.
+#
+# A remote train/* ref is NOT the signal: a ref outlives its process (a red CI
+# leaves the ref as the repush target, and the same train name is re-run round
+# after round), and a ref arrives late (a train between resolve-HEAD and push
+# holds no ref yet, so a second train in that window would be permitted - the
+# exact concurrency to refuse). A pid is the direct observable. The lock below
+# is a record, not a mutex: it means nothing unless its process is alive, so a
+# SIGKILLed train (no trap runs) leaves a file the next scan clears. No EXIT
+# trap on purpose - bash traps are global and a function further down sets one.
+#
+# Limit: the lock is local, refs are remote, so this sees trains on this box
+# only. One operator, one box here; a second machine driving the same remote is
+# invisible to it, which is why leftover refs are still listed below.
+# (Lifted from BROCA's train-push, d588cb6c.)
+train_lock_dir="$(git rev-parse --git-dir 2>/dev/null)/train-push-locks"
+mkdir -p "$train_lock_dir" 2>/dev/null || true
+train_lock_held="$train_lock_dir/held"
+
+# ACQUIRE BEFORE ANY NETWORK WORK, AND ACQUIRE ATOMICALLY. A scan-then-write
+# guard with a `git ls-remote` between the scan and the write admitted two
+# trains started together: the window is a network round trip, and "background
+# one train, start another" lands inside it by construction (BROCA's audit
+# found it in the guard written to fix an ordering bug; 98b68a85 -> d588cb6c).
+# `mkdir` is the POSIX atomic primitive: EEXIST if it exists, so of N racers
+# exactly one wins and there is no check-then-act to lose.
+#
+# The owner file is written after the directory exists, leaving a two-syscall
+# window where the lock is held by someone who has not said who they are. An
+# unreadable owner is treated as live and refused, never recovered: dispossessing
+# a process mid-acquisition gives two live trains, the thing this guard exists
+# to prevent; refusing costs one `rm -rf` the message names. Fail closed.
+train_lock_attempts=0
+while true; do
+  if mkdir "$train_lock_held" 2>/dev/null; then
+    printf '%s %s\n' "$$" "$train_name" > "$train_lock_held/owner"
+    break
+  fi
+
+  owner_pid="$(awk 'NR==1{print $1}' "$train_lock_held/owner" 2>/dev/null || true)"
+  owner_name="$(awk 'NR==1{print $2}' "$train_lock_held/owner" 2>/dev/null || true)"
+
+  if [ -z "$owner_pid" ]; then
+    printf 'train-push: the train lock is held with no readable owner.\n' >&2
+    printf '  a train was killed between taking the lock and recording its pid.\n' >&2
+    printf '  if you are sure no train is running:  rm -rf %s\n' "$train_lock_held" >&2
+    refuse "train lock held by an unidentified owner; refusing rather than dispossessing it"
+  fi
+
+  if kill -0 "$owner_pid" 2>/dev/null; then
+    printf 'train-push: train %s is RUNNING as pid %s\n' "${owner_name:-?}" "$owner_pid" >&2
+    printf '  wait for it, or kill it if you know it is wedged.\n' >&2
+    refuse "a train is already running on this machine; wait for it"
+  fi
+
+  # Stale owner. Claim the removal with a rename, not an rm: two processes
+  # finding the same stale owner would both delete and both acquire, and the
+  # second delete would take the first one's fresh lock. rename(2) of the
+  # directory to an unused name fails ENOENT for whoever arrives second, so
+  # exactly one recovers; the loser loops and meets the winner's live lock.
+  if mv "$train_lock_held" "$train_lock_held.stale.$$" 2>/dev/null; then
+    rm -rf "$train_lock_held.stale.$$" 2>/dev/null || true
+  fi
+
+  train_lock_attempts=$((train_lock_attempts + 1))
+  if [ "$train_lock_attempts" -ge 3 ]; then
+    refuse "could not acquire the train lock after clearing a stale owner; try again"
+  fi
+done
+
+# Leftover refs do not refuse - no process drives them, so they cannot race this
+# train. They are listed with the delete composed, because the operator reaching
+# this line is usually mid-CI-failure and composing `--delete train/<name>` by
+# hand next to several refs is where the wrong one gets deleted.
+stale_refs=$(git ls-remote --heads "$remote" 'train/*' 2>/dev/null | wc -l | tr -d ' ')
+if [ "${stale_refs:-0}" -gt 0 ]; then
+  printf 'train-push: %s train ref(s) on %s with no live train here:\n' \
+    "$stale_refs" "$remote" >&2
+  git ls-remote --heads "$remote" 'train/*' 2>/dev/null |
+    sed "s|.*refs/heads/|    git push $remote --delete |" >&2
+  printf '  (proceeding: a ref without a process cannot race this train)\n' >&2
+fi
+
 # Operator tooling runs on the upstream gh; the shim is only for agent commands.
 # Sourced up front because the trigger probe, the default-branch fallback, and
 # watch-ci.sh all need it - failing here beats failing after a CI run.
@@ -218,7 +330,12 @@ if [ "$scanner_rc" -ne 0 ]; then
   refuse "could not read the workflow files (workflow-gates.py exit $scanner_rc)"
 fi
 
-if ! printf '%s\n' "$gate_report" | grep -qx 'trigger|ok'; then
+# A here-string rather than `printf | grep -q`: under pipefail, grep -q closes
+# the pipe on its first match and a producer still writing takes SIGPIPE, so
+# the pipeline returns 141 and the guard reads FALSE exactly when the row is
+# present. The report is small enough today that the writer usually finishes
+# first, which is the kind of reasoning that hides the defect until it does not.
+if ! grep -qx 'trigger|ok' <<<"$gate_report"; then
   refuse "tests.yml does not run on $train_ref — add \`train/**\` to on.push.branches in .github/workflows/tests.yml"
 fi
 
@@ -305,14 +422,99 @@ warn_repo_local_pre_push
 # Refuse a tree that is mid-merge/cherry-pick/rebase for the same reason
 # gated-push.sh does: a conflicted tree can carry stale HEAD state, and here it
 # would also push a sha that is not the change under test.
-for marker in CHERRY_PICK_HEAD MERGE_HEAD REBASE_HEAD; do
+#
+# A rebase in progress is the DIRECTORY (rebase-merge/ or rebase-apply/), which
+# git creates on start and removes on finish or abort. REBASE_HEAD is a
+# convenience ref that git does not always remove when a rebase completes, so
+# on its own it is a fossil, not an operation: a checkout that finished a
+# rebase weeks ago would otherwise refuse every train until someone deleted
+# the file by hand. MERGE_HEAD and CHERRY_PICK_HEAD are cleaned up by git and
+# stay authoritative.
+for marker in CHERRY_PICK_HEAD MERGE_HEAD; do
   if [ -e "$git_dir/$marker" ]; then
     refuse "$marker present (unresolved git operation)"
   fi
 done
+for rebase_dir in rebase-merge rebase-apply; do
+  if [ -d "$git_dir/$rebase_dir" ]; then
+    refuse "$rebase_dir/ present (rebase in progress)"
+  fi
+done
+if [ -e "$git_dir/REBASE_HEAD" ]; then
+  say "note: REBASE_HEAD present with no rebase in progress (a finished rebase's leftover ref; ignored)"
+fi
+
+# Editors run cargo without --locked on save (rust-analyzer's check-on-save
+# is the measured case), and in a repository that path-depends on sibling
+# checkouts that rewrites Cargo.lock to whatever those checkouts happen to be
+# at: the `version =` line of each source-less package moves and nothing
+# else. That diff cannot be an intentional edit here, because pins advance
+# through refresh-siblings-lock.sh, which moves siblings.lock in the same
+# change. So a lone Cargo.lock drift of exactly that shape is restored and
+# named rather than refused. Anything wider (a `source =` or `checksum =`
+# line, a dependency list, any other dirty file) is still the operator's
+# uncommitted work and stays a refusal. The gate's guarantee holds either
+# way: CI tests the pushed commit, and the restored lock IS that commit's.
+#
+# Prints the drifted package names, one per line, when the working tree is
+# dirty in exactly that way; prints nothing and returns 1 otherwise.
+sibling_lock_drift_packages() {
+  [ "$(git status --porcelain)" = " M Cargo.lock" ] || return 1
+  # Every changed line must be a version line. -U1 keeps the `name =` line
+  # that precedes `version =` in a [[package]] block as context.
+  local diff non_version
+  diff="$(git diff -U1 -- Cargo.lock)"
+  # One awk pass rather than a grep pipeline ending in -q: under pipefail a
+  # `grep -qv` that meets a non-version line first exits, the writers behind
+  # it take SIGPIPE, the pipeline returns 141, and the `if` reads FALSE — so a
+  # real working-tree change early in a large diff was classified as pure
+  # drift and Cargo.lock was RESTORED over the operator's uncommitted work.
+  # Reading to EOF and counting cannot be inverted that way.
+  non_version="$(printf '%s\n' "$diff" | awk '
+    /^(\+\+\+|---)/ { next }
+    /^[-+]/ && !/^[-+]version = "/ { n++ }
+    END { print n + 0 }')"
+  if [ "$non_version" -ne 0 ]; then
+    return 1
+  fi
+  # For each removed version line, find the [[package]] block in HEAD's lock
+  # with that name and that version and require it to have no `source =`.
+  # A name can appear twice (a path copy beside a registry or git copy of
+  # the same crate), which is why the block is matched on both fields.
+  local head_lock names name old
+  head_lock="$(git show HEAD:Cargo.lock)"
+  names=""
+  while IFS= read -r line; do
+    case "$line" in
+      'name = "'*) name="${line#name = \"}"; name="${name%\"}" ;;
+      '-version = "'*)
+        old="${line#-version = \"}"; old="${old%\"}"
+        [ -n "$name" ] || return 1
+        printf '%s\n' "$head_lock" | awk -v n="$name" -v v="$old" '
+          /^\[\[package\]\]/ { inblk=1; hit=0; src=0; next }
+          inblk && $0 == "name = \"" n "\"" { hit=1; next }
+          inblk && hit && $0 == "version = \"" v "\"" { ver=1; next }
+          inblk && hit && ver && /^source = / { src=1 }
+          inblk && /^$/ { if (hit && ver) { found=1; if (src) bad=1 } inblk=0; hit=0; ver=0; src=0 }
+          END { if (hit && ver) { found=1; if (src) bad=1 } exit !(found && !bad) }
+        ' || return 1
+        names="${names}${name}\n"
+        name=""
+        ;;
+    esac
+  done <<EOF_DIFF
+$(printf '%s\n' "$diff" | grep -E '^( name = "|-version = ")' | sed 's/^ //')
+EOF_DIFF
+  [ -n "$names" ] || return 1
+  printf '%b' "$names"
+}
 
 # CI tests the pushed commit, not the working tree. Uncommitted work would be
 # invisible to the gate and then silently absent from what lands on main.
+if drifted="$(sibling_lock_drift_packages)"; then
+  git checkout -- Cargo.lock
+  say "restored Cargo.lock: sibling path-dependency drift in $(printf '%s' "$drifted" | paste -sd, -) (an editor's cargo run without --locked; the committed lock is what CI tests)"
+fi
 if [ -n "$(git status --porcelain)" ]; then
   refuse "working tree is not clean (commit or stash before pushing a train)"
 fi
@@ -499,7 +701,9 @@ verified_sha=""
 
 watch_log="$(mktemp "${TMPDIR:-/tmp}/train-push-watch.XXXXXX")"
 push_log="$(mktemp "${TMPDIR:-/tmp}/train-push-push.XXXXXX")"
-trap 'rm -f "$watch_log" "$push_log"' EXIT
+# Replaces the EXIT trap set at the top (bash traps are global), so the
+# private script copy is named here too.
+trap 'rm -f "$watch_log" "$push_log" "$TRAIN_PUSH_EXEC_COPY"' EXIT
 
 # What we believe $remote/$train_ref points at. Tracked explicitly so every
 # re-push leases against the sha WE pushed instead of trusting a remote-tracking
@@ -533,6 +737,29 @@ rebase_onto_main() {
   local before="$1"
   local conflicted
   local now
+  local merges
+
+  # A plain rebase linearizes: it replays the non-merge commits and drops the
+  # merge commit itself, so anything recorded only in that merge (a conflict
+  # resolution, an integration fix) vanishes with exit 0 and the reduced tree
+  # is what gets re-tested and landed. --rebase-merges does not help: it
+  # re-performs the merges and loses the same adjustment unless rerere holds
+  # it. A merge is a permitted train shape (see the header), so refuse the
+  # automatic requeue and leave the remote train ref intact for the operator,
+  # who knows what the merge resolved. (BROCA's find, 2026-09-11.)
+  merges="$(git rev-list --merges "$remote_default..$before" 2>/dev/null || true)"
+  if [ -n "$merges" ]; then
+    {
+      printf 'train-push: %s/%s moved and the train carries merge commit(s) — not rebasing.\n' \
+        "$remote" "$default_branch"
+      printf '  A rebase would drop the merge and anything recorded only in it.\n'
+      printf '%s\n' "$merges" | sed 's/^/    merge /'
+      printf '  %s/%s still holds %s. Integrate %s/%s yourself (merge or re-pick),\n' \
+        "$remote" "$train_ref" "$before" "$remote" "$default_branch"
+      printf '  then re-run: scripts/train-push.sh %s\n' "$train_name"
+    } >&2
+    return 1
+  fi
 
   if git rebase "$remote_default"; then
     return 0
