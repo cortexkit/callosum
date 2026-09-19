@@ -12158,7 +12158,7 @@ mod tests {
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {
-            module_id: "subc-federation".to_string(),
+            module_id: "callosum".to_string(),
             storage_namespace: "default".to_string(),
             isolation: cortexkit_store::Isolation::Module,
             backend: StorageBackend::Sqlite {

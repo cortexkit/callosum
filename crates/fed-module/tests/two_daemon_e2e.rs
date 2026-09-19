@@ -9,9 +9,9 @@
 //! cutover is profile config — fed-wire I6):
 //!
 //!   SERVING daemon: supervises `stub` (fake-aft-stub, tools stub_echo +
-//!   stub_hidden) and `subc-federation` (listens on a loopback network port,
+//!   stub_hidden) and `callosum` (listens on a loopback network port,
 //!   exposes ONLY stub:stub_echo to the origin peer).
-//!   ORIGIN daemon: supervises `subc-federation` (dials the serving fed
+//!   ORIGIN daemon: supervises `callosum` (dials the serving fed
 //!   port; no listener).
 //!
 //! Proofs (the charter's acceptance list):

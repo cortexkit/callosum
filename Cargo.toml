@@ -2,10 +2,11 @@
 resolver = "2"
 members = ["crates/fed-core", "crates/fed-module"]
 
-# subc-federation — the InterSUBC federation module (cross-machine subc-to-subc:
+# callosum — the InterSUBC federation module (cross-machine subc-to-subc:
 # Noise IK data plane, catalog re-export, exposure-gated cross-machine tool calls).
-# Wire contract: docs/fed-wire.md (r3, gated). Parent design:
-# subconscious/docs/subc-federation-design.md v4.1.
+# Wire contract: docs/fed-wire.md (r6.3, gated). Parent design:
+# subconscious/docs/subc-federation-design.md v4.1 — that filename keeps the
+# module's pre-rename name and is correct as written; the module is callosum.
 #
 # The subc wire-contract crates come from crates.io at the versions the daemon
 # publishes on every master bump: subc-protocol / subc-transport are the
