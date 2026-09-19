@@ -657,10 +657,20 @@ fn trust_import_refuses_a_target_that_already_holds_trust() {
     // Same document again: without the gate this is a primary-key violation.
     let repeat = import_trust(&document_path, &target_directory);
     assert_eq!(repeat.status.code(), Some(1));
+    let repeat_stderr = String::from_utf8_lossy(&repeat.stderr).into_owned();
     assert!(
-        String::from_utf8_lossy(&repeat.stderr).contains("roster"),
-        "refusal must name the table it found: {}",
-        String::from_utf8_lossy(&repeat.stderr)
+        repeat_stderr.contains("roster"),
+        "refusal must name the table it found: {repeat_stderr}"
+    );
+    // Without the gate this arm still exits 1 and still mentions "roster",
+    // because re-inserting the same keys raises a primary-key violation whose
+    // message carries the table name. Asserting the error does NOT mention a
+    // constraint is what distinguishes the two: only the preflight gate
+    // refuses before any write.
+    assert!(
+        !repeat_stderr.contains("constraint"),
+        "repeat import must be refused before any write, not by a rolled-back \
+         INSERT: {repeat_stderr}"
     );
 
     // A DISJOINT document is the silent arm: nothing can collide, so without
@@ -943,6 +953,82 @@ fn trust_import_post_commit_verification_detects_summary_corruption() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("post-import tombstone verification"));
     assert!(stderr.contains(&fixture.generational_peer));
+
+    // The commit is durable before verification runs, so the store is written
+    // either way and the sidecar is the only artefact that says what happened.
+    // It must therefore be absent after a refused verification: written first,
+    // a refused import leaves a file shaped exactly like a successful one, and
+    // the next reader cannot tell them apart.
+    //
+    // MUTATION: move the write_trust_import_sidecar call back above
+    // verify_trust_import in store.rs and this assertion fails.
+    assert!(
+        !target_directory.join("trust-import.json").exists(),
+        "a refused verification must leave no success-shaped sidecar"
+    );
+}
+
+/// Trust that lands BETWEEN the preflight read and the lease acquisition must
+/// still be refused. The window is real because the writer need not be a
+/// daemon: the pairing ceremony takes the lease, commits a roster row and
+/// exits, so a liveness check sees nothing and the preflight read is already
+/// stale. Only a re-read under the write handle is final.
+///
+/// The racing write is injected inside the import because both sides of the
+/// window are internal to that call; the seam compiles out of release builds.
+///
+/// MUTATION: drop the `check_trust_tables_empty_conn` call after
+/// `FedStore::open` in store.rs and this import succeeds, leaving the raced
+/// roster row beside the document's three.
+#[test]
+fn trust_import_refuses_trust_written_between_preflight_and_lease() {
+    let temp = TempDir::new("trust-lease-window");
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    let document_path = temp.path.join("trust.json");
+    export_trust(&source_path, &document_path);
+
+    // A key no document row carries, so nothing can collide and the refusal
+    // can only come from the gate.
+    let raced_peer = hex::encode([0x5a_u8; 32]);
+    let output = Command::new(fed_cli())
+        .env("CK_CALLOSUM_TEST_PAIR_BEFORE_LEASE", &raced_peer)
+        .args([
+            "trust",
+            "import",
+            document_path.to_str().unwrap(),
+            "--into",
+            target_directory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "import must refuse trust that landed in the lease window: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("roster"),
+        "refusal must name the table it found: {stderr}"
+    );
+    // The seam's own INSERT must not be what fails: a constraint error would
+    // exit 1 and say "roster" while proving nothing about the gate.
+    assert!(
+        !stderr.contains("constraint"),
+        "the injected write must succeed so the gate is what refuses: {stderr}"
+    );
+    let target_path = target_directory.join("store.db");
+    assert_eq!(
+        table_count(&target_path, "roster"),
+        1,
+        "a refused import must leave only the raced row"
+    );
 }
 
 #[test]

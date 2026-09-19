@@ -1385,13 +1385,17 @@ fn nonempty_trust_table(conn: &rusqlite::Connection) -> rusqlite::Result<Option<
     Ok(None)
 }
 
+fn already_holds_trust_error(table: &str) -> StoreError {
+    trust_error(format!(
+        "target trust table '{table}' is not empty; import restores into a store that has neither served nor paired, so move the directory aside and import into a fresh one"
+    ))
+}
+
 fn check_trust_tables_empty(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     match nonempty_trust_table(conn)
         .map_err(|error| trust_error(format!("inspect trust tables: {error}")))?
     {
-        Some(table) => Err(trust_error(format!(
-            "target trust table '{table}' is not empty; import restores into a store that has neither served nor paired, so move the directory aside and import into a fresh one"
-        ))),
+        Some(table) => Err(already_holds_trust_error(table)),
         None => Ok(()),
     }
 }
@@ -1882,6 +1886,33 @@ pub fn import_trust_document(
         store_directory,
         Some(OsStr::new(own_lease_filename.as_str())),
     )?;
+    // Test-only fault injection, compiled out of release builds. The window
+    // this fences is between preflight_target's read and FedStore::open taking
+    // the lease, and a test cannot hit it from outside because both happen
+    // inside this call. The integration test sets this to a peer key and
+    // expects the import to refuse under the write handle rather than commit.
+    #[cfg(debug_assertions)]
+    if let Some(peer) = std::env::var_os("CK_CALLOSUM_TEST_PAIR_BEFORE_LEASE") {
+        let peer = peer.to_string_lossy().into_owned();
+        let racer = FedStore::open(&trust_store_descriptor(&store_path))?;
+        racer.store.with_conn(|connection| {
+            // A pending row, not a verified one: the gate keys on the table
+            // being non-empty rather than on the row granting trust, so this
+            // proves the same thing without the seam minting trust.
+            // `every_verified_trust_mint_is_enumerated` scans the file's
+            // production half, which a `#[cfg(debug_assertions)]` block is part
+            // of, and would refuse a verified mint here.
+            connection.execute(
+                "INSERT INTO roster
+                     (peer_pubkey_hex, provenance, roster_version, device_epoch)
+                 VALUES (?1, 'local_pending', 1, '0')",
+                [peer.as_str()],
+            )?;
+            Ok(())
+        })?;
+        drop(racer);
+    }
+
     let descriptor = trust_store_descriptor(&store_path);
     let store = FedStore::open(&descriptor).map_err(|error| match error {
         StoreError::Lease(_) => trust_error(format!(
@@ -1890,6 +1921,7 @@ pub fn import_trust_document(
         other => other,
     })?;
     check_never_restore_empty_conn(&store)?;
+    check_trust_tables_empty_conn(&store)?;
 
     let (retirements_reapplied, retired_keys) = store.store.with_conn(|connection| {
         let transaction =
@@ -1971,15 +2003,21 @@ pub fn import_trust_document(
         })?;
     }
 
+    drop(store);
+    drop(shared_leases);
+    // Verify BEFORE writing the sidecar. The commit above is durable either
+    // way, so the sidecar is the only thing on disk that says what happened;
+    // writing it first made a refused verification leave a file shaped exactly
+    // like a successful import's, and the next reader cannot tell a verified
+    // store from one the verification rejected. Ordered this way, the sidecar's
+    // presence means verified and its absence means look at the exit code.
+    verify_trust_import(&store_path, &document, &retired_keys)?;
     write_trust_import_sidecar(
         store_directory,
         &document.source_incarnation,
         &document.digest,
         retirements_reapplied,
     )?;
-    drop(store);
-    drop(shared_leases);
-    verify_trust_import(&store_path, &document, &retired_keys)?;
     Ok(TrustImportReceipt {
         source_incarnation: document.source_incarnation,
         digest: document.digest,
@@ -1992,6 +2030,22 @@ fn check_never_restore_empty_conn(store: &FedStore) -> Result<(), StoreError> {
         Some(table) => Err(trust_error(format!(
             "target never-restore table '{table}' is not empty"
         ))),
+        None => Ok(()),
+    }
+}
+
+/// Re-checks the trust gate under the write handle.
+///
+/// `preflight_target` reads the target before the lease exists, so between
+/// that read and `FedStore::open` acquiring the lease, a SHORT-LIVED writer
+/// can commit trust: the pairing ceremony takes the lease, writes a roster
+/// row and exits, which is a window a daemon-liveness check cannot see
+/// because no daemon is running. A roster row landing there re-opens the
+/// union hazard the preflight gate exists to close, for a key that cannot
+/// collide. Holding the lease is what makes this read final.
+fn check_trust_tables_empty_conn(store: &FedStore) -> Result<(), StoreError> {
+    match store.store.with_conn(nonempty_trust_table)? {
+        Some(table) => Err(already_holds_trust_error(table)),
         None => Ok(()),
     }
 }
@@ -17281,6 +17335,14 @@ mod tests {
             // The schema's CHECK constraint lists every legal provenance value;
             // enumerating them grants nothing.
             if line.contains("'local_pending', 'local_verified'") {
+                continue;
+            }
+            // A comment naming the literal mints nothing. Without this, writing
+            // prose about trust provenance anywhere in the production half adds
+            // a phantom entry, and the repair that first suggests itself is to
+            // extend the expected list -- which is precisely what this test's
+            // doc comment forbids. A real mint is always code.
+            if line.trim_start().starts_with("//") {
                 continue;
             }
             let fn_offset = production[..offset]
