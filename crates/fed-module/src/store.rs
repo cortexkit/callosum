@@ -992,6 +992,18 @@ const MIGRATIONS: &[Migration] = &[
                     CHECK (local_dial_started_at_ms IS NULL OR local_dial_started_at_ms >= 0),
                 receipt_to_dial_monotonic_ms INTEGER NULL
                     CHECK (receipt_to_dial_monotonic_ms IS NULL OR receipt_to_dial_monotonic_ms >= 0),
+                -- A NULL outcome means ABANDONED rather than still running:
+                -- the dial is awaited inside select! arms that a winning
+                -- inbound session, the dormant grace deadline or shutdown can
+                -- drop, and a dropped future settles nothing. A success rate
+                -- computed as success over TOTAL therefore understates the
+                -- truth, because some abandoned attempts were abandoned
+                -- precisely because the node connected by a better path:
+                -- divide by the settled rows instead. This column also cannot
+                -- separate an abandoned attempt from one whose process died
+                -- mid-dial; a cancellation stamp would, and is deliberately
+                -- not built, because it needs a drop guard on the dial future
+                -- and the diagnostic does not yet earn one.
                 outcome TEXT NULL CHECK (outcome IS NULL OR outcome IN ('success', 'failure')),
                 failure_class TEXT NULL,
                 relay_close_code INTEGER NULL
