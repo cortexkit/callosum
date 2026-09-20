@@ -529,6 +529,27 @@ impl DroppedFrameCounts {
     }
 }
 
+/// Whether a daemon route-lifecycle push reports work that did not finish.
+///
+/// A `route.closed` body carries the daemon's own account of the drain:
+/// `abandoned` counts in-flight requests dropped, and `drained` is false when
+/// the close did not wait for them. Either means a federated caller received
+/// an error for work it had already sent, so the line deserves to stand out
+/// from the ordinary clean restart that produces `abandoned: 0, drained: true`.
+///
+/// Absent fields read as "not reported", never as a problem: `route.closing`
+/// carries neither field, and refusing to interpret a shape this code does not
+/// recognise is what keeps a future op from being logged as a failure because
+/// it omitted a key.
+fn control_push_lost_work(body: &serde_json::Value) -> bool {
+    let abandoned_work = body
+        .get("abandoned")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|abandoned| abandoned > 0);
+    let closed_without_draining = body.get("drained") == Some(&serde_json::Value::Bool(false));
+    abandoned_work || closed_without_draining
+}
+
 impl ConsumerDispatchShared {
     /// Register a receiver for daemon-originated channel-0 control pushes and
     /// log each one.
@@ -560,7 +581,11 @@ impl ConsumerDispatchShared {
         let mut pushes = consumer.control_pushes(16);
         tokio::spawn(async move {
             while let Some(push) = pushes.recv().await {
-                log::info!("daemon control push: op={} body={}", push.op, push.body);
+                if control_push_lost_work(&push.body) {
+                    log::warn!("daemon control push: op={} body={}", push.op, push.body);
+                } else {
+                    log::info!("daemon control push: op={} body={}", push.op, push.body);
+                }
             }
         });
     }
@@ -805,6 +830,67 @@ impl LocalDispatch for PeerDispatch {
 
 #[cfg(test)]
 mod tests {
+
+    /// The two bodies below are verbatim from a live daemon restart, so the
+    /// field names and types are observed rather than assumed.
+    ///
+    /// A clean restart must stay quiet. Escalating it would put a WARN in the
+    /// log every time any module reloads, and a warning that fires on the
+    /// ordinary case is one nobody reads on the day it means something.
+    ///
+    /// MUTATION: test `.is_some()` instead of `> 0` on `abandoned`.
+    #[test]
+    fn a_clean_route_close_is_not_lost_work() {
+        let closing = serde_json::json!({
+            "module_id": "prefrontal-core",
+            "op": "route.closing",
+            "reason": "restart"
+        });
+        let closed_clean = serde_json::json!({
+            "abandoned": 0,
+            "drained": true,
+            "excluded_subscriptions": 0,
+            "module_id": "prefrontal-core",
+            "op": "route.closed",
+            "reason": "restart",
+            "terminal": false
+        });
+        assert!(!control_push_lost_work(&closing));
+        assert!(!control_push_lost_work(&closed_clean));
+    }
+
+    /// Either signal alone means a federated caller got an error for work it
+    /// had already sent: `abandoned` counts dropped in-flight requests, and
+    /// `drained: false` means the close did not wait for them.
+    ///
+    /// MUTATION: drop either arm of the disjunction; one case stops escalating.
+    #[test]
+    fn abandoned_work_or_an_undrained_close_escalates() {
+        let abandoned = serde_json::json!({
+            "abandoned": 3, "drained": true, "op": "route.closed"
+        });
+        let undrained = serde_json::json!({
+            "abandoned": 0, "drained": false, "op": "route.closed"
+        });
+        assert!(control_push_lost_work(&abandoned));
+        assert!(control_push_lost_work(&undrained));
+    }
+
+    /// An op this code does not recognise must not be reported as a failure
+    /// merely for omitting keys. The daemon may add ops before this reader is
+    /// updated, and "shape I cannot interpret" is not evidence of lost work --
+    /// treating absence as `drained: false` would escalate every one of them.
+    ///
+    /// MUTATION: read absent `drained` as false (`!= Some(&Value::Bool(true))`).
+    #[test]
+    fn an_unrecognised_body_is_not_reported_as_lost_work() {
+        assert!(!control_push_lost_work(&serde_json::json!({
+            "op": "route.something_new",
+            "module_id": "prefrontal-core"
+        })));
+        assert!(!control_push_lost_work(&serde_json::json!({})));
+        assert!(!control_push_lost_work(&serde_json::Value::Null));
+    }
 
     /// The delta must be per-counter and must not report a cumulative value as
     /// a fresh drop. A reader that logs `current` instead of `current.since(previous)`
