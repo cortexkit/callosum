@@ -478,7 +478,78 @@ pub struct ConsumerDispatchShared {
     dispatch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
+/// Frames the SDK received for a route and could not deliver.
+///
+/// A federated call is a unary request: this layer opens no subscription and
+/// registers no push receiver, so a module that emits `Push` or `StreamData`
+/// toward a federated caller has those frames counted here and dropped. The
+/// terminal still arrives, so the call SUCCEEDS with part of the module's
+/// output missing and nothing in the reply saying so.
+///
+/// These are the SDK's own lifetime counters, cumulative and monotonic. They
+/// are sampled rather than reset, so a reader must compare against its
+/// previous sample; the value alone says nothing about when the loss happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DroppedFrameCounts {
+    /// Route frames the SDK could not match to a live route.
+    pub route_frames: u64,
+    /// `Push` frames whose route had no registered receiver -- the case this
+    /// layer produces, because it never registers one.
+    pub pushes_no_receiver: u64,
+    /// `Push` frames dropped because a registered receiver's buffer was full.
+    pub pushes_receiver_full: u64,
+    /// Control-channel pushes dropped.
+    pub control_pushes: u64,
+}
+
+impl DroppedFrameCounts {
+    /// The per-counter increase since `earlier`.
+    ///
+    /// Saturating rather than wrapping: the counters are monotonic in the SDK,
+    /// so a decrease means the consumer was replaced (a reconnect builds a new
+    /// one starting at zero). Reporting a huge wrapped delta for that case
+    /// would be a false alarm, and reporting zero is honest -- the new
+    /// consumer's own first sample carries whatever it drops.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            route_frames: self.route_frames.saturating_sub(earlier.route_frames),
+            pushes_no_receiver: self
+                .pushes_no_receiver
+                .saturating_sub(earlier.pushes_no_receiver),
+            pushes_receiver_full: self
+                .pushes_receiver_full
+                .saturating_sub(earlier.pushes_receiver_full),
+            control_pushes: self.control_pushes.saturating_sub(earlier.control_pushes),
+        }
+    }
+
+    /// Whether anything was dropped.
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+}
+
 impl ConsumerDispatchShared {
+    /// Sample the SDK's dropped-frame counters.
+    ///
+    /// Returns zeros when there is no consumer, which is the test build only:
+    /// a disconnected dispatch has received no frames, so zero is the true
+    /// count rather than a stand-in for "unknown".
+    pub fn dropped_frame_counts(&self) -> DroppedFrameCounts {
+        #[cfg(test)]
+        let Some(consumer) = self.consumer.as_ref() else {
+            return DroppedFrameCounts::default();
+        };
+        #[cfg(not(test))]
+        let consumer = &self.consumer;
+        DroppedFrameCounts {
+            route_frames: consumer.dropped_route_frames(),
+            pushes_no_receiver: consumer.pushes_dropped_no_receiver(),
+            pushes_receiver_full: consumer.pushes_dropped_receiver_full(),
+            control_pushes: consumer.control_pushes_dropped(),
+        }
+    }
+
     /// Open an admitted org route through the SDK's unmanaged one-shot API.
     ///
     /// This deliberately has no cache or retry wrapper: if the route drops,
@@ -699,6 +770,67 @@ impl LocalDispatch for PeerDispatch {
 
 #[cfg(test)]
 mod tests {
+
+    /// The delta must be per-counter and must not report a cumulative value as
+    /// a fresh drop. A reader that logs `current` instead of `current.since(previous)`
+    /// re-reports every historical drop on every tick, which reads as a storm
+    /// that never stops and hides the one tick where something actually moved.
+    ///
+    /// MUTATION: return `self` from `since` and the second assertion fails.
+    #[test]
+    fn dropped_frame_delta_reports_only_the_increase() {
+        let first = DroppedFrameCounts {
+            route_frames: 3,
+            pushes_no_receiver: 7,
+            pushes_receiver_full: 1,
+            control_pushes: 2,
+        };
+        assert!(!first.is_empty());
+        assert_eq!(first.since(DroppedFrameCounts::default()), first);
+
+        let second = DroppedFrameCounts {
+            route_frames: 5,
+            pushes_no_receiver: 7,
+            pushes_receiver_full: 4,
+            control_pushes: 2,
+        };
+        let delta = second.since(first);
+        assert_eq!(
+            delta,
+            DroppedFrameCounts {
+                route_frames: 2,
+                pushes_no_receiver: 0,
+                pushes_receiver_full: 3,
+                control_pushes: 0,
+            }
+        );
+
+        // An unchanged sample is silence, not a zero-valued report.
+        assert!(second.since(second).is_empty());
+    }
+
+    /// A consumer replacement restarts the counters at zero. Wrapping
+    /// subtraction would turn that into a delta near u64::MAX and fire a
+    /// false alarm on every reconnect, which is exactly when an operator is
+    /// already reading the log.
+    ///
+    /// MUTATION: change `saturating_sub` to `wrapping_sub` in `since`.
+    #[test]
+    fn dropped_frame_delta_treats_a_counter_reset_as_silence() {
+        let before = DroppedFrameCounts {
+            route_frames: 900,
+            pushes_no_receiver: 12,
+            pushes_receiver_full: 0,
+            control_pushes: 5,
+        };
+        let after_reconnect = DroppedFrameCounts {
+            route_frames: 0,
+            pushes_no_receiver: 0,
+            pushes_receiver_full: 0,
+            control_pushes: 0,
+        };
+        assert!(after_reconnect.since(before).is_empty());
+    }
     use super::*;
     use serde_json::json;
 

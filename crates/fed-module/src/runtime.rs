@@ -649,6 +649,37 @@ fn record_successful_catalog_poll(shared: &Shared) {
     shared.health.set_last_successful_poll_ms(unix_now_ms());
 }
 
+/// Report frames the SDK dropped for a route since the previous sample.
+///
+/// A federated call is unary here: this layer opens no subscription and
+/// registers no push receiver, so a module emitting `Push` or `StreamData`
+/// toward a federated caller has those frames dropped while the terminal still
+/// arrives. The caller sees a SUCCESSFUL call missing part of its output, and
+/// nothing on the wire says so -- this log is the only place that loss becomes
+/// visible, which is why it is WARN rather than a metric.
+///
+/// Whether it fires is a live question, not a theoretical one: `prefrontal-core`
+/// declares `emits_push: true` on a role and is the only module exposed to the
+/// phone peers. Silence here across a busy day is the evidence that no exposed
+/// operation pushes today; a non-zero count is the evidence that one does.
+fn report_dropped_frames(shared: &Shared, previous: &mut crate::subc::DroppedFrameCounts) {
+    let current = shared.dispatch.dropped_frame_counts();
+    let delta = current.since(*previous);
+    *previous = current;
+    if delta.is_empty() {
+        return;
+    }
+    log::warn!(
+        "subc dropped frames since the last catalog poll: {} route frame(s), {} push(es) with no \
+         receiver, {} push(es) with a full receiver, {} control push(es). A federated call whose \
+         module pushed has returned an incomplete result to its caller.",
+        delta.route_frames,
+        delta.pushes_no_receiver,
+        delta.pushes_receiver_full,
+        delta.control_pushes
+    );
+}
+
 /// Obtain a real initial catalog before any peer runtime can become established.
 pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
     for attempt in 1..=CATALOG_SEED_ATTEMPTS {
@@ -695,6 +726,10 @@ async fn run_catalog_hub_loop(
     let cadence = shared.catalog_poll_interval();
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Seeded from the live counters rather than from zero: the consumer has
+    // already served the startup catalog reads by this point, so a zero seed
+    // would report their drops as though they had just happened.
+    let mut dropped_frames = shared.dispatch.dropped_frame_counts();
 
     loop {
         tokio::select! {
@@ -705,6 +740,7 @@ async fn run_catalog_hub_loop(
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             }
             _ = tick.tick() => {
+                report_dropped_frames(&shared, &mut dropped_frames);
                 match shared.catalog.list().await {
                     Ok(local) => {
                         record_successful_catalog_poll(&shared);
