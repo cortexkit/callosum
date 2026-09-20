@@ -17,8 +17,16 @@ on:
   # in this repo responsible. Only a run that fires without a push can re-ask
   # that question; without it, the break surfaces attached to the next
   # unrelated commit and reads as that commit breaking something.
+  # Off the top of the hour deliberately. At "0 6" this fired at 10:22-11:09Z
+  # on five consecutive days -- a 4-5h queue delay, because every round-hour
+  # cron on the platform competes for the same window. The lag harmed nothing
+  # (a daily rot check does not care), but a declared time nowhere near the
+  # real one makes "the nightly has not run" unreadable: at 06:50Z you cannot
+  # tell a queued run from a broken schedule. Whether 06:23 lands closer is
+  # unverified until the next few runs; if the lag persists, the honest repair
+  # is to write the observed time here rather than to keep moving it.
   schedule:
-    - cron: "0 6 * * *"
+    - cron: "23 6 * * *"
 
 concurrency:
   group: ci-${{ github.ref }}
