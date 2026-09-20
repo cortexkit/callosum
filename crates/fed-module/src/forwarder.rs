@@ -544,6 +544,23 @@ impl OutboundCallFrame {
 /// Tokio's semaphore owns the usable permits. The small synchronous state only
 /// tracks resize debt so a lower primary-session limit can grandfather permits
 /// that are already held without allowing new dispatches above the new limit.
+///
+/// THIS BUDGET SIZES CALLS THAT END. Every holder is a dispatch running against
+/// a deadline, so a permit is short-lived and the capacity bounds concurrency
+/// rather than lifetime. A HELD-OPEN CALL BREAKS THAT ASSUMPTION AND MUST NOT
+/// TAKE A PERMIT FROM HERE: it holds one for the life of a subscription, so N
+/// of them permanently remove N slots from a budget whose default is 64, and
+/// the surface answers `fed_busy` to every ordinary call after that. The
+/// failure is a whole-surface outage caused by clients doing exactly what the
+/// feature invited, and it is not observable in testing at low N -- it arrives
+/// when the Nth phone subscribes.
+///
+/// fed-wire.md:309 refuses subscription-class calls at the origin for this
+/// reason and anticipates the lift as "a features entry with its own flow
+/// control". So a stream lane needs a SEPARATE budget negotiated in `features`,
+/// not a larger number here: raising the capacity trades the outage for a
+/// slower outage and leaves unary traffic sharing a pool with holders that
+/// never return.
 pub(crate) struct ExecutionBudget {
     slots: Arc<Semaphore>,
     resize: StdMutex<ExecutionResize>,
