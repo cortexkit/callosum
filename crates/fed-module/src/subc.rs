@@ -530,6 +530,41 @@ impl DroppedFrameCounts {
 }
 
 impl ConsumerDispatchShared {
+    /// Register a receiver for daemon-originated channel-0 control pushes and
+    /// log each one.
+    ///
+    /// These are the daemon's advisory route-lifecycle notices (`route.closing`,
+    /// `route.closed`, and any op added later). Nothing here acts on them --
+    /// GOODBYE stays the load-bearing route-death signal by the SDK's own
+    /// contract. The reason to register anyway is diagnostic: with no receiver
+    /// the SDK discards the push and records only a count, so the log can say
+    /// that the daemon announced something about a route's lifetime but not
+    /// WHICH announcement, at the moment that distinction matters most --
+    /// during a shutdown or reload, when the surrounding log is about to end.
+    ///
+    /// Registering also moves the drop accounting: a delivered push no longer
+    /// increments the dropped-push counter, so a rise in that counter after
+    /// this point means this log task fell behind rather than that nobody was
+    /// listening.
+    ///
+    /// The capacity is small on purpose. These notices are rare, and a deep
+    /// buffer would let a burst sit unlogged; overflow is counted by the SDK
+    /// and surfaces through the existing dropped-frame report.
+    pub fn spawn_control_push_logger(self: &Arc<Self>) {
+        #[cfg(test)]
+        let Some(consumer) = self.consumer.as_ref() else {
+            return;
+        };
+        #[cfg(not(test))]
+        let consumer = &self.consumer;
+        let mut pushes = consumer.control_pushes(16);
+        tokio::spawn(async move {
+            while let Some(push) = pushes.recv().await {
+                log::info!("daemon control push: op={} body={}", push.op, push.body);
+            }
+        });
+    }
+
     /// Sample the SDK's dropped-frame counters.
     ///
     /// Returns zeros when there is no consumer, which is the test build only:

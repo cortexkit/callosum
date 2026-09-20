@@ -397,6 +397,12 @@ async fn run_module() -> Result<(), String> {
 
     seed_catalog_hub(&shared).await?;
     let catalog_hub_supervisor = spawn_catalog_hub(Arc::clone(&shared));
+    // Name the daemon's advisory route-lifecycle pushes in the log. With no
+    // receiver registered the SDK discards each one and records only a count,
+    // which leaves a shutdown or reload announced in the log without saying
+    // what was announced.
+    shared.dispatch.spawn_control_push_logger();
+
     let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
     // The roster replay is the authority barrier: every durable row is
