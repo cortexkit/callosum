@@ -384,7 +384,14 @@ async fn run_module() -> Result<(), String> {
         serde_json::from_value(storage_value)
             .map_err(|e| format!("undecodable storage descriptor: {e}"))?;
     let store = Arc::new(FedStore::open(&descriptor).map_err(|e| format!("store open: {e}"))?);
-    record_daemon_machine_id(&store, handle.machine_id())?;
+    // A failed write of the machine id is logged, not fatal: the id is a name,
+    // and failing to record it must not take federation down. The cost is
+    // weaker protection for this one store: it exports no `machine_id`, so a
+    // later import of it skips the machine comparison, exactly as for a store
+    // served by a daemon that predates the id.
+    if let Err(error) = record_daemon_machine_id(&store, handle.machine_id()) {
+        tracing::warn!(target: "callosum", "{error}; continuing without it");
+    }
     *handler_state
         .store
         .lock()

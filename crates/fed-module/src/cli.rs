@@ -1061,7 +1061,11 @@ fn data_home() -> Option<PathBuf> {
 fn read_local_machine_id() -> Option<MachineId> {
     let path = data_home()?.join("cortexkit").join("machine-id");
     let contents = fs::read_to_string(path).ok()?;
-    let value = contents.strip_suffix('\n').unwrap_or(&contents);
+    // The same line endings the daemon's own reader accepts: none, LF, CRLF.
+    let value = contents
+        .strip_suffix("\r\n")
+        .or_else(|| contents.strip_suffix('\n'))
+        .unwrap_or(&contents);
     MachineId::parse(value).ok()
 }
 

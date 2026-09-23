@@ -533,6 +533,87 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
     serve_task.abort();
 }
 
+/// The machine id the daemon sends on HELLO_ACK reaches the serving callosum's
+/// `fed_identity.machine_id`, so a backup of that store carries the id of the
+/// machine it served. The expected value is the daemon's own machine-id file
+/// in the rig's data home, which the daemon mints at start.
+///
+/// MUTATION: delete the `record_daemon_machine_id` call in `run_module`
+/// (main.rs) and the store never records the id.
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn serving_store_records_the_daemon_machine_id() {
+    let rig = start_fed_rig().await;
+    let mut consumer = connect_consumer(&rig.serving.connection_file).await;
+    wait_for_module(&mut consumer, "callosum", SETUP_TIMEOUT).await;
+
+    // `start_daemon` points the daemon's XDG_DATA_HOME at `<rig>/data`, and the
+    // daemon keeps its machine id at `<data home>/cortexkit/machine-id`.
+    let data_home = rig.serving.rig.join("data");
+    let machine_id_path = data_home.join("cortexkit").join("machine-id");
+    let contents = std::fs::read_to_string(&machine_id_path).unwrap_or_else(|error| {
+        panic!(
+            "daemon machine-id file {}: {error}",
+            machine_id_path.display()
+        )
+    });
+    let expected = contents.trim_end_matches(['\r', '\n']).to_string();
+    assert_eq!(expected.len(), 32, "daemon machine id: {contents:?}");
+
+    // The write lands just after registration, so poll the store briefly.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let recorded = stored_machine_ids(&data_home);
+        if recorded
+            .iter()
+            .any(|id| id.as_deref() == Some(expected.as_str()))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serving store never recorded the daemon's machine id {expected}; \
+             fed_identity.machine_id values found: {recorded:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `fed_identity.machine_id` of every callosum store under `root`, opened
+/// read-only. A file that is not such a store is skipped.
+fn stored_machine_ids(root: &Path) -> Vec<Option<String>> {
+    fn visit(path: &Path, found: &mut Vec<Option<String>>) {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return;
+        };
+        if metadata.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                visit(&entry.path(), found);
+            }
+            return;
+        }
+        let Ok(connection) =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return;
+        };
+        if let Ok(machine_id) = connection.query_row(
+            "SELECT machine_id FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        ) {
+            found.push(machine_id);
+        }
+    }
+
+    let mut found = Vec::new();
+    visit(root, &mut found);
+    found
+}
+
 /// Proof 3: partition teardown — killing the serving daemon withdraws the
 /// re-export at the origin (its consumers see GOODBYE via route teardown, and
 /// the catalog entry disappears).
