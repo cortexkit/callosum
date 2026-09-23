@@ -91,6 +91,48 @@ mod logger_name_tests {
             .collect()
     }
 
+    /// Every `tracing` event or `enabled!` check in `source` that does NOT
+    /// open with `target:`, as a short excerpt for the failure message.
+    fn untargeted_calls(source: &str) -> Vec<String> {
+        const MACROS: &[&str] = &[
+            "tracing::trace!(",
+            "tracing::debug!(",
+            "tracing::info!(",
+            "tracing::warn!(",
+            "tracing::error!(",
+            "tracing::enabled!(",
+        ];
+        MACROS
+            .iter()
+            .flat_map(|name| {
+                source.match_indices(name).filter_map(move |(start, _)| {
+                    let args = source[start + name.len()..].trim_start();
+                    (!args.starts_with("target:"))
+                        .then(|| source[start..(start + 80).min(source.len())].to_owned())
+                })
+            })
+            .collect()
+    }
+
+    /// The target literal check above can only inspect targets that EXIST. A
+    /// call written without `target:` defaults to the crate path
+    /// (`fed_module::runtime`), which the fleet logger collapses to the bare
+    /// root with no error -- the same silent loss of the component, reached
+    /// by omission instead of by a bad name. So every call must open with one.
+    ///
+    /// MUTATION: delete `target: "runtime", ` from any runtime.rs call.
+    #[test]
+    fn every_log_call_names_its_component_target() {
+        for (file, source, _) in LOGGING_FILES {
+            let missing = untargeted_calls(source);
+            assert!(
+                missing.is_empty(),
+                "{file}: tracing calls without `target:` collapse to the bare `callosum` \
+                 logger: {missing:#?}"
+            );
+        }
+    }
+
     #[test]
     fn every_log_target_is_a_valid_logger_segment_for_its_file() {
         for (file, source, component) in LOGGING_FILES {

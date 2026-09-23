@@ -214,7 +214,18 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
     if let Err(error) = tracing_log::LogTracer::init() {
         eprintln!("ck-callosum: dependency log records will be dropped: {error}");
     }
-    match cortexkit_log::init_from_env() {
+    // Without `SUBC_MODULE_ID` the module still runs, under its fallback id
+    // `MODULE_ID` (see `run_module`), so logging follows that same id and the
+    // segments land beside the same store rather than being switched off.
+    // No daemon is injecting `CK_LOG` or the retention knobs in that case, so
+    // the crate's defaults are the right ones.
+    let initialized = match cortexkit_log::init_from_env() {
+        Err(cortexkit_log::InitError::ModuleIdNotInEnvironment) => {
+            cortexkit_log::init(cortexkit_log::Config::for_module(MODULE_ID))
+        }
+        other => other,
+    };
+    match initialized {
         Ok(handle) => Some(handle),
         Err(error) => {
             eprintln!("ck-callosum: fleet logging unavailable, running without it: {error}");
@@ -223,8 +234,6 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
     }
 }
 
-/// The supervised module: HELLO under the daemon-supplied id, then run
-/// federation.
 /// The manifest this daemon registers under. Trust tier and bindings are
 /// optional on the wire and the daemon reads neither today, so each is present
 /// or absent by whether it is TRUE of this module, and a test pins each
@@ -307,6 +316,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     .build()
 }
 
+/// The supervised module: HELLO under the daemon-supplied id, then run
+/// federation.
 async fn run_module() -> Result<(), String> {
     let connection_file = parse_subc_arg().ok_or("missing --subc <connection-file>")?;
     let module_id = std::env::var("SUBC_MODULE_ID")
