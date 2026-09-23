@@ -131,15 +131,82 @@ pub enum DispatchOutcome {
     /// The module emitted an Error frame. Bodies relay verbatim unless the
     /// module squats on the reserved `fed_` error-code prefix (§8.5).
     ModuleError(Vec<u8>),
-    /// Pre-dispatch local failure, module down/unroutable class. The detail
-    /// stays in local logs; the wire gets sanitized `fed_target_unavailable`.
-    Unavailable(String),
+    /// Pre-dispatch local failure, module down/unroutable class. The string
+    /// detail stays in local logs; the wire gets sanitized
+    /// `fed_target_unavailable`, carrying the closed host-refusal hint as its
+    /// `detail` when one is present (§8.5).
+    Unavailable(String, Option<HostRefusalHint>),
     /// A local failure that is proven to have happened before execution.
     /// Sanitized to `fed_internal`.
     Internal(String),
     /// Dispatch may have reached the module, but no definitive outcome is known.
     /// This is a non-settling advisory for ledgered effects.
     Ambiguous(String),
+}
+
+/// Why the serving host refused the loopback `route.open`, reduced to the
+/// closed vocabulary fed-wire §8.5 lets cross the wire on
+/// `fed_target_unavailable`.
+///
+/// Every field is a closed enum rather than a string so that nothing outside
+/// the named sets (the host's message, an unprovided capability's name, a
+/// reason a newer daemon invents) can be carried by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct HostRefusalHint {
+    pub host_refusal: HostRefusalCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_reason: Option<HostRefusalReason>,
+}
+
+/// The retryable `route.open` refusal codes a peer may be told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRefusalCode {
+    ModuleWarming,
+    ModuleReloading,
+    TargetUnavailable,
+    ModuleTimeout,
+}
+
+impl HostRefusalCode {
+    pub fn as_str(self) -> &'static str {
+        use subc_protocol::error_codes;
+        match self {
+            Self::ModuleWarming => error_codes::MODULE_WARMING,
+            Self::ModuleReloading => error_codes::MODULE_RELOADING,
+            Self::TargetUnavailable => error_codes::TARGET_UNAVAILABLE,
+            Self::ModuleTimeout => error_codes::MODULE_TIMEOUT,
+        }
+    }
+}
+
+impl serde::Serialize for HostRefusalCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// The not-ready reasons a peer may be told about, only alongside
+/// [`HostRefusalCode::ModuleWarming`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRefusalReason {
+    DeclaredNotReady,
+    RequiredCapabilityUnprovided,
+}
+
+impl HostRefusalReason {
+    pub fn as_str(self) -> &'static str {
+        use subc_control::NotReadyReason;
+        match self {
+            Self::DeclaredNotReady => NotReadyReason::DECLARED_NOT_READY,
+            Self::RequiredCapabilityUnprovided => NotReadyReason::REQUIRED_CAPABILITY_UNPROVIDED,
+        }
+    }
+}
+
+impl serde::Serialize for HostRefusalReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 /// The loopback dispatch the forwarder drives. One call = one unary route
@@ -2398,6 +2465,29 @@ fn reserved_module_error_body(metadata: &ModuleErrorMetadata) -> Vec<u8> {
     .expect("reserved module error serialization cannot fail")
 }
 
+/// The unledgered `fed_target_unavailable` error body.
+///
+/// Without a hint this is byte-identical to the plain two-field error body
+/// every other fed-layer error uses. With one, the hint becomes a
+/// serving-authored `detail`, the same shape `reserved_module_error_body`
+/// uses; only the closed fields of [`HostRefusalHint`] can appear in it.
+pub(crate) fn target_unavailable_error_body(hint: Option<&HostRefusalHint>) -> Vec<u8> {
+    const CODE: &str = "fed_target_unavailable";
+    const MESSAGE: &str = "target module is unavailable";
+    let body = match hint {
+        Some(hint) => serde_json::json!({
+            "code": CODE,
+            "message": MESSAGE,
+            "detail": hint,
+        }),
+        None => serde_json::json!({
+            "code": CODE,
+            "message": MESSAGE,
+        }),
+    };
+    serde_json::to_vec(&body).expect("target unavailable error serialization cannot fail")
+}
+
 /// Human-readable text for the `fed_session_closed` terminal.
 ///
 /// The terminal means one peer SESSION ended with calls still in flight: the
@@ -2492,20 +2582,24 @@ fn dispatch_outcome_to_frame(
                 detail,
             )
         }
-        DispatchOutcome::Unavailable(detail) => {
+        DispatchOutcome::Unavailable(detail, hint) => {
             tracing::warn!(target: "forwarder", "dispatch unavailable for {module}: {detail}");
             if ledgered {
                 // The SDK can prove that it did not send, but the serving-ledger
                 // vocabulary cannot persist that proof without a fed-wire amendment.
                 // Preserve truth by leaving the row admitted and advising ambiguity.
+                // The host-refusal hint is dropped here: it changes no
+                // disposition, and a ledgered effect gets the advisory (§8.5).
                 return DispatchFrame::Ambiguous;
             }
             (
-                OutboundCallFrame::error(
-                    effect,
-                    "fed_target_unavailable",
-                    "target module is unavailable",
-                ),
+                OutboundCallFrame {
+                    effect: effect.clone(),
+                    kind: "error",
+                    body: target_unavailable_error_body(hint.as_ref()),
+                    body_omitted: false,
+                    wire_handoff: None,
+                },
                 "fed_target_unavailable",
                 None,
             )
@@ -5937,6 +6031,7 @@ mod tests {
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Unavailable(
             "route.bind rejected: config_divergence at /Users/x/subc.jsonc".to_string(),
+            None,
         )));
         let (store, dir) = temp_store("sanitize");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
@@ -5957,9 +6052,196 @@ mod tests {
     async fn ledgered_dispatch_unavailable_is_non_settling_ambiguous() {
         assert_ledgered_dispatch_failure_is_ambiguous(
             "ledger-unavailable",
-            DispatchOutcome::Unavailable("stale route before send".to_string()),
+            DispatchOutcome::Unavailable("stale route before send".to_string(), None),
         )
         .await;
+    }
+
+    fn warming_hint() -> HostRefusalHint {
+        HostRefusalHint {
+            host_refusal: HostRefusalCode::ModuleWarming,
+            host_reason: Some(HostRefusalReason::RequiredCapabilityUnprovided),
+        }
+    }
+
+    /// The hint is advice for what a user is told, never a disposition: a
+    /// ledgered effect whose dispatch was refused still gets the §8.8
+    /// advisory, and the hint is dropped with it.
+    #[tokio::test]
+    async fn ledgered_dispatch_unavailable_with_a_host_hint_is_still_ambiguous() {
+        assert_ledgered_dispatch_failure_is_ambiguous(
+            "ledger-unavailable-hint",
+            DispatchOutcome::Unavailable(
+                "route.open refused: module_warming".to_string(),
+                Some(warming_hint()),
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unledgered_unavailable_with_a_host_hint_carries_it_as_detail() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Unavailable(
+            "route.open refused: module_warming".to_string(),
+            Some(warming_hint()),
+        )));
+        let (store, dir) = temp_store("unavailable-hint");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(frame.kind, "error");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
+            json!({
+                "code": "fed_target_unavailable",
+                "message": "target module is unavailable",
+                "detail": {
+                    "host_refusal": "module_warming",
+                    "host_reason": "required_capability_unprovided",
+                },
+            })
+        );
+        let records = audit_records(&dir, &effect(1));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "allowed");
+        assert_eq!(records[0].1.as_deref(), Some("fed_target_unavailable"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Without a hint the body is exactly what it was before hints existed, so
+    /// a peer that predates them sees no change. Asserted against a literal
+    /// rather than a rebuilt body, which would drift along with the builder.
+    #[tokio::test]
+    async fn unledgered_unavailable_without_a_hint_is_byte_identical_to_the_plain_body() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Unavailable(
+            "connection to the daemon dropped".to_string(),
+            None,
+        )));
+        let (store, dir) = temp_store("unavailable-no-hint");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
+        let frame = rx.recv().await.unwrap();
+        assert_eq!(
+            String::from_utf8(frame.body).unwrap(),
+            r#"{"code":"fed_target_unavailable","message":"target module is unavailable"}"#
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Cases for the host-refusal vector: a name, the daemon's route.open
+    /// refusal (absent for a failure that is not a refusal), and strings from
+    /// that refusal that must not reach the wire.
+    fn host_refusal_vector_cases() -> Vec<(
+        &'static str,
+        Option<subc_protocol::ErrorBody>,
+        Vec<&'static str>,
+    )> {
+        vec![
+            (
+                "warming_required_capability_unprovided",
+                Some(subc_protocol::ErrorBody {
+                    code: "module_warming".to_string(),
+                    message: "module secret-vault is waiting on /Users/alice/.config/vault.sock"
+                        .to_string(),
+                    detail: Some(json!({
+                        "reason": "required_capability_unprovided",
+                        "capability": "acme.private_vault_v7",
+                    })),
+                }),
+                vec![
+                    "acme.private_vault_v7",
+                    "/Users/alice/.config/vault.sock",
+                    "secret-vault",
+                    "capability\"",
+                ],
+            ),
+            (
+                "warming_unknown_reason",
+                Some(subc_protocol::ErrorBody {
+                    code: "module_warming".to_string(),
+                    message: "warming".to_string(),
+                    detail: Some(json!({ "reason": "some_future_reason" })),
+                }),
+                vec!["some_future_reason"],
+            ),
+            ("not_a_route_open_refusal", None, Vec::new()),
+        ]
+    }
+
+    fn generated_host_refusal_vectors() -> Vec<serde_json::Value> {
+        host_refusal_vector_cases()
+            .into_iter()
+            .map(|(name, refusal, absent)| {
+                let hint = refusal.as_ref().and_then(crate::subc::host_refusal_hint);
+                let frame = match dispatch_outcome_to_frame(
+                    &effect(1),
+                    "stub",
+                    DispatchOutcome::Unavailable(name.to_string(), hint),
+                    false,
+                ) {
+                    DispatchFrame::Terminal { frame, .. } => frame,
+                    DispatchFrame::Ambiguous => panic!("unledgered unavailable must be terminal"),
+                };
+                json!({
+                    "name": name,
+                    "route_open_refusal": refusal,
+                    "absent": absent,
+                    "terminal": {
+                        "kind": frame.kind,
+                        "body": serde_json::from_slice::<serde_json::Value>(&frame.body)
+                            .expect("generated terminal must be JSON"),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn host_refusal_vector_matches_production_relay() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/fed-wire/host-refusal-hint.jsonl"),
+        )
+        .expect("fed-wire host-refusal hint vector must be present");
+        let vectors: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//") && !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("host-refusal vector must parse"))
+            .collect();
+        assert_eq!(
+            vectors.len(),
+            3,
+            "vector count is pinned so a truncated file fails loudly"
+        );
+        assert_eq!(vectors, generated_host_refusal_vectors());
+        for vector in &vectors {
+            let body = serde_json::to_string(&vector["terminal"]["body"]).unwrap();
+            for absent in vector["absent"].as_array().unwrap() {
+                let absent = absent.as_str().unwrap();
+                assert!(
+                    !body.contains(absent),
+                    "{}: {absent:?} crossed the wire: {body}",
+                    vector["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "fixture generator for committed fed-wire host-refusal hint vectors"]
+    fn print_generated_host_refusal_vectors() {
+        for vector in generated_host_refusal_vectors() {
+            println!(
+                "{}",
+                serde_json::to_string(&vector).expect("generated vector serialization cannot fail")
+            );
+        }
     }
 
     #[tokio::test]
@@ -6106,6 +6388,7 @@ mod tests {
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Unavailable(
             "management dispatch lands in slice C".to_string(),
+            None,
         )));
         let (store, dir) = temp_store("mgmt-allow");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
