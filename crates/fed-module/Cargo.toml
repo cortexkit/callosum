@@ -73,6 +73,12 @@ fs2 = { workspace = true }
 [build-dependencies]
 sha2 = { workspace = true }
 
+# Serve mode re-raises SIGTERM after its logged teardown so the supervisor
+# still sees a signal death; the crate forbids unsafe, so this goes through
+# signal-hook's safe `emulate_default_handler` rather than raw libc.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
 [dev-dependencies]
 # The end-to-end rigs spawn `ck-subc` with tokio::process. The feature was
 # reaching this crate through the now-removed subc-core dev-dep's own tokio

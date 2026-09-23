@@ -185,12 +185,46 @@ fn main() -> ExitCode {
         .build()
         .expect("tokio runtime build");
     match runtime.block_on(run_module()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Stop::Closed) => ExitCode::SUCCESS,
+        Ok(Stop::Signalled) => {
+            // The teardown has run and been logged. Drop the runtime and the
+            // logger so everything is flushed, then die of SIGTERM the way
+            // the process would have without a handler. The supervisor reads
+            // a clean exit as a deliberate stop and does not respawn; a
+            // signal death it treats as a crash and restarts. Exiting 0 here
+            // turned an operator's `kill -TERM` into a module left stopped.
+            drop(runtime);
+            drop(_log_handle);
+            die_of_sigterm()
+        }
         Err(e) => {
             eprintln!("ck-callosum: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// How serve mode ended without an error.
+enum Stop {
+    /// The daemon closed the registration connection: a supervised stop.
+    Closed,
+    /// SIGTERM arrived. The caller must end the process by that signal.
+    Signalled,
+}
+
+/// End the process as if SIGTERM had been delivered with no handler, so the
+/// parent observes a signal death rather than an exit status.
+#[cfg(unix)]
+fn die_of_sigterm() -> ExitCode {
+    // Restores the default disposition and re-raises; for SIGTERM that
+    // terminates the process, so this returns only if raising failed.
+    let _ = signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTERM);
+    ExitCode::FAILURE
+}
+
+#[cfg(not(unix))]
+fn die_of_sigterm() -> ExitCode {
+    ExitCode::FAILURE
 }
 
 /// Installs the fleet logger for serve mode and returns its handle, which the
@@ -339,7 +373,7 @@ fn record_daemon_machine_id(
         .map_err(|e| format!("record machine id {machine_id}: {e}"))
 }
 
-async fn run_module() -> Result<(), String> {
+async fn run_module() -> Result<Stop, String> {
     let connection_file = parse_subc_arg().ok_or("missing --subc <connection-file>")?;
     let module_id = std::env::var("SUBC_MODULE_ID")
         .ok()
@@ -535,7 +569,7 @@ async fn run_module() -> Result<(), String> {
     let mut sigterm = sigterm_stream();
     let (cause, result) = tokio::select! {
         served = serve_task => match served {
-            Ok(Ok(())) => ("registration connection closed".to_string(), Ok(())),
+            Ok(Ok(())) => ("registration connection closed".to_string(), Ok(Stop::Closed)),
             Ok(Err(e)) => {
                 let reason = format!("serve loop: {e}");
                 (reason.clone(), Err(reason))
@@ -549,7 +583,10 @@ async fn run_module() -> Result<(), String> {
             let reason = "catalog hub requested process shutdown".to_string();
             (reason.clone(), Err(reason))
         }
-        () = recv_sigterm(&mut sigterm) => ("received SIGTERM".to_string(), Ok(())),
+        () = recv_sigterm(&mut sigterm) => (
+            "received SIGTERM".to_string(),
+            Ok(Stop::Signalled),
+        ),
     };
     // Both ends of the teardown are logged so that, when the daemon reports a
     // shutdown drain that did not reach quiescence, this module's log can say
