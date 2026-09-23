@@ -227,7 +227,7 @@ pub struct HelloHeader {
 
 /// At most this many kinds in a `key_record` (fed-wire §6 r6.5).
 pub const KEY_RECORD_MAX_KINDS: usize = 4;
-/// A `key_record` kind name is at most this many bytes of `[a-z0-9_]`.
+/// A `key_record` kind name is 1 to this many bytes of `[a-z0-9_]`.
 pub const KEY_RECORD_MAX_KIND_BYTES: usize = 32;
 /// A `key_record` value is at most this many lowercase hex characters, and of
 /// even length.
@@ -252,9 +252,13 @@ pub struct KeyRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyRecordError {
     TooManyKinds(usize),
+    /// A record with no kinds: a peer with no keys omits `key_record`.
+    NoKinds,
     BadKind(String),
     DuplicateKind(String),
-    BadValue { kind: String },
+    BadValue {
+        kind: String,
+    },
     BadGeneration,
     NotAnObject,
 }
@@ -266,9 +270,12 @@ impl fmt::Display for KeyRecordError {
                 f,
                 "key_record has {count} kinds, more than {KEY_RECORD_MAX_KINDS}"
             ),
+            Self::NoKinds => f.write_str(
+                "key_record carries no kinds; a sender with no keys omits key_record instead",
+            ),
             Self::BadKind(kind) => write!(
                 f,
-                "key_record kind {kind:?} is not at most {KEY_RECORD_MAX_KIND_BYTES} bytes of [a-z0-9_]"
+                "key_record kind {kind:?} is not 1 to {KEY_RECORD_MAX_KIND_BYTES} bytes of [a-z0-9_]"
             ),
             Self::DuplicateKind(kind) => write!(f, "key_record names kind {kind:?} twice"),
             Self::BadValue { kind } => write!(
@@ -277,7 +284,8 @@ impl fmt::Display for KeyRecordError {
                  {KEY_RECORD_MAX_VALUE_HEX} characters"
             ),
             Self::BadGeneration => f.write_str(
-                "key_record generation is not a non-negative decimal string within a signed 64-bit integer",
+                "key_record generation is not a non-negative decimal string, without leading zeros, \
+                 within a signed 64-bit integer",
             ),
             Self::NotAnObject => {
                 f.write_str("key_record must be an object with string generation and object keys")
@@ -310,9 +318,15 @@ impl KeyRecord {
         if keys.len() > KEY_RECORD_MAX_KINDS {
             return Err(KeyRecordError::TooManyKinds(keys.len()));
         }
+        // An empty map would be a second spelling of "no record", which the
+        // sender says by omitting the field.
+        if keys.is_empty() {
+            return Err(KeyRecordError::NoKinds);
+        }
         let mut seen = std::collections::BTreeSet::new();
         for (kind, value) in &keys {
-            if kind.len() > KEY_RECORD_MAX_KIND_BYTES
+            if kind.is_empty()
+                || kind.len() > KEY_RECORD_MAX_KIND_BYTES
                 || !kind
                     .bytes()
                     .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
@@ -422,6 +436,11 @@ fn keys_from_value(value: &Value) -> Result<Vec<(String, String)>, KeyRecordErro
 pub fn parse_decimal_generation(value: &Value) -> Option<u64> {
     let text = value.as_str()?;
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // One number, one spelling: "0" is valid, "007" is not, so two peers can
+    // never hold the same generation under different strings.
+    if text.len() > 1 && text.starts_with('0') {
         return None;
     }
     let parsed: u64 = text.parse().ok()?;
@@ -567,7 +586,8 @@ impl fmt::Display for HelloRangeError {
             Self::BadKeyRecord(error) => write!(f, "hello {error}"),
             Self::BadKeyRecordSeen => write!(
                 f,
-                "hello key_record_seen is not a non-negative decimal string within a signed 64-bit integer"
+                "hello key_record_seen is not a non-negative decimal string, without leading zeros, \
+                 within a signed 64-bit integer"
             ),
         }
     }

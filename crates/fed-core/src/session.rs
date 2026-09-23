@@ -3278,6 +3278,50 @@ mod tests {
         assert_refused("key_record", record_with_kind("seal-x25519")).await;
     }
 
+    /// A kind is 1 to 32 bytes: a 1-byte kind passes, an empty kind names
+    /// nothing and is refused.
+    #[tokio::test]
+    async fn hello_key_record_kind_name_must_not_be_empty() {
+        let announced = accepted("key_record", record_with_kind("k")).await;
+        assert_eq!(announced.key_record.unwrap().keys()[0].0, "k");
+        assert_refused("key_record", record_with_kind("")).await;
+    }
+
+    /// A record carries at least one kind: one passes, an empty map is
+    /// refused, because a sender with no keys omits `key_record` instead.
+    #[tokio::test]
+    async fn hello_key_record_must_carry_at_least_one_kind() {
+        for kinds in [1, 2] {
+            let announced = accepted("key_record", record_with_kinds(kinds)).await;
+            assert_eq!(announced.key_record.unwrap().keys().len(), kinds);
+        }
+        assert_refused("key_record", record_with_kinds(0)).await;
+    }
+
+    /// One number, one spelling: `0` and `10` pass, `00`, `007` and `010` are
+    /// refused, in both the record's generation and `key_record_seen`.
+    #[tokio::test]
+    async fn hello_generations_refuse_leading_zeros() {
+        for (text, value) in [("0", 0), ("10", 10)] {
+            let seen = accepted("key_record_seen", serde_json::json!(text)).await;
+            assert_eq!(seen.key_record_seen, Some(value));
+            let announced = accepted(
+                "key_record",
+                serde_json::json!({"generation": text, "keys": {"seal_x25519": "00"}}),
+            )
+            .await;
+            assert_eq!(announced.key_record.unwrap().generation(), value);
+        }
+        for text in ["00", "007", "010"] {
+            assert_refused("key_record_seen", serde_json::json!(text)).await;
+            assert_refused(
+                "key_record",
+                serde_json::json!({"generation": text, "keys": {"seal_x25519": "00"}}),
+            )
+            .await;
+        }
+    }
+
     /// The generation and `key_record_seen` are non-negative decimal strings.
     #[tokio::test]
     async fn hello_generations_must_be_decimal_strings() {
@@ -3428,7 +3472,31 @@ mod tests {
                 "refuse_key_record_numeric_generation",
                 "the generation is a decimal string, never a JSON number",
                 "key_record",
-                serde_json::json!({"generation": 3, "keys": {}}),
+                serde_json::json!({"generation": 3, "keys": {"seal_x25519": "00"}}),
+            ),
+            (
+                "refuse_key_record_generation_leading_zero",
+                "a generation has one spelling: \"0\" is valid, \"03\" is not",
+                "key_record",
+                serde_json::json!({"generation": "03", "keys": {"seal_x25519": "00"}}),
+            ),
+            (
+                "refuse_key_record_empty_keys",
+                "a record carries at least one kind; a sender with no keys omits key_record",
+                "key_record",
+                serde_json::json!({"generation": "3", "keys": {}}),
+            ),
+            (
+                "refuse_key_record_empty_kind",
+                "a kind is 1 to 32 bytes of [a-z0-9_]",
+                "key_record",
+                serde_json::json!({"generation": "3", "keys": {"": "00"}}),
+            ),
+            (
+                "refuse_key_record_seen_leading_zero",
+                "key_record_seen has one spelling: \"0\" is valid, \"02\" is not",
+                "key_record_seen",
+                serde_json::json!("02"),
             ),
             (
                 "refuse_key_record_seen_numeric",
@@ -3500,7 +3568,7 @@ mod tests {
         let committed = committed_hello_identity_vectors();
         assert_eq!(
             committed.len(),
-            8,
+            12,
             "a truncated vector file must fail loudly"
         );
         assert_eq!(committed, generated_vector_rows());
