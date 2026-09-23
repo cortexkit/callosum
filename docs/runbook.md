@@ -104,6 +104,38 @@ ck callosum verify-code ~/.config/fed/origin-profile.json --peer box --confirm
 Alternatively, rerun each `ck callosum pair` command with the displayed code in
 `--confirm-code`; it consumes the same pinned ceremony.
 
+**Binding the peer's machine id (box-to-box pairings).** Each machine's id is in
+its daemon's `<data home>/cortexkit/machine-id` file (`$XDG_DATA_HOME`, else
+`~/.local/share`). To bind the peer's id to its roster row, give it when the
+window OPENS, on both machines:
+
+```sh
+ck callosum pair /etc/fed/serving-profile.json --peer laptop --window 600 \
+  --peer-machine-id <laptop's machine id> --store "$FED_STORE_PATH"
+ck callosum pair ~/.config/fed/origin-profile.json --peer box --window 600 \
+  --peer-machine-id <box's machine id> --store "$FED_STORE_PATH"
+```
+
+When both machines have an id, the printed code is v2: it covers both keys AND
+both ids, so matching codes mean the humans compared both. Confirm with
+`--confirm-code` (or `verify-code --confirm`); confirmation uses the id pinned
+at open, so it does not need to be repeated, and a different id there is
+refused. Notes:
+
+- Without `--peer-machine-id` (a phone never has one) the code is v1, exactly
+  as before, and nothing is bound. A re-pair without it CLEARS a previous
+  binding.
+- Giving `--peer-machine-id` on a machine with no machine-id file is refused;
+  start its daemon once so it writes its id.
+- The ceremony refuses an id another roster row already holds, naming both
+  fingerprints. A re-keyed machine whose old row was never retired: retire the
+  old row (see below). Two live machines with one id: one is a clone and needs
+  a new machine id.
+- On a store the daemon has not migrated since this release, the ceremony
+  refuses and says so: start the daemon once, then pair.
+- Plain `verify-code` without `--confirm` always prints the v1 code; use the
+  code `pair` printed when ids are bound.
+
 5. Add exposure only after both peers are verified. Before confirmation,
    `ck callosum expose add` exits 2 and refuses the mutation.
 
@@ -940,7 +972,11 @@ and the peer reads `fed_suspended`.
 ```
 # 1. Update public_key_hex for that peer in the profile (expose list unchanged).
 
-# 2. Open a pairing window; prints the verify code for the NEW key.
+# 2. Open a pairing window; prints the verify code for the NEW key. For a
+#    machine peer, add --peer-machine-id <its id> to bind its id as well; a
+#    re-pair without it clears any id bound before. If the OLD key's row holds
+#    that same id, the confirmation refuses until the old row is retired
+#    (below), so retire it first when binding the id.
 ck callosum pair <profile> --peer <name> --window 300 --store <store.db>
 
 # 3. Confirm by typing the code back. A bare yes/no is refused by design.

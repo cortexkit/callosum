@@ -10,7 +10,8 @@ use base64::{
     Engine as _,
 };
 use fed_core::identity::{
-    sync_parent_directory, verification_code, DeviceKeypair, PublicKey, PushSealKeypair,
+    sync_parent_directory, verification_code, verification_code_with_machine_ids, DeviceKeypair,
+    PublicKey, PushSealKeypair, MACHINE_ID_LEN,
 };
 use fed_core::profile::Profile;
 use fed_core::rdv::{
@@ -25,11 +26,11 @@ use subc_protocol::MachineId;
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
-    export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony,
-    rdv_cli_confirm_pairing_ceremony, rdv_cli_delete_pairing_window, rdv_cli_join_notices,
-    rdv_cli_request_join_acks, rdv_cli_retire_roster_entry, rdv_cli_roster_list,
-    roster_cli_effective_verified, roster_cli_reenrolled_pending, RdvPairingConfirmationOutcome,
-    RosterRetirementOutcome,
+    export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
+    rdv_cli_confirm_pairing_ceremony_for_machine, rdv_cli_delete_pairing_window,
+    rdv_cli_join_notices, rdv_cli_pairing_ceremony, rdv_cli_request_join_acks,
+    rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_effective_verified,
+    roster_cli_reenrolled_pending, RdvPairingConfirmationOutcome, RosterRetirementOutcome,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -384,7 +385,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let mut loaded = load_profile(profile_path)?;
     normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
-    let code = verification_code(loaded.own_public_key, peer.public_key);
+    let mut code = verification_code(loaded.own_public_key, peer.public_key);
 
     if confirm {
         let store_path = resolve_store_path(None).ok_or_else(|| {
@@ -393,7 +394,19 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
                 format!("confirmation requires --store <store-path> or {FED_STORE_PATH_ENV}"),
             )
         })?;
-        confirm_pairing_ceremony(&store_path, &peer.public_key.to_hex())?;
+        let peer_pubkey_hex = peer.public_key.to_hex();
+        // Confirm exactly what the open window pinned, and print the code
+        // that covers it: v2 when the window pinned a peer machine id.
+        let pinned_id = pinned_peer_id(&store_path, &peer_pubkey_hex)?;
+        let local_id = read_local_machine_id();
+        refuse_peer_id_without_local_id(pinned_id.as_ref(), local_id.as_ref())?;
+        code = pairing_code(
+            loaded.own_public_key,
+            local_id.as_ref(),
+            peer.public_key,
+            pinned_id.as_ref(),
+        );
+        confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, pinned_id.as_ref())?;
     }
 
     println!("{code}");
@@ -949,16 +962,16 @@ fn roster_provenance_name(provenance: Provenance) -> &'static str {
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum pair <profile> --peer <name> --window <secs> [--peer-machine-id <id>] [--confirm-code <verify-code>] [--store <store-path>]";
     let Some(profile_path) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>] [--store <store-path>]",
-        ));
+        return Err(CliError::usage(usage));
     };
     let profile_path = Path::new(profile_path);
     let mut peer_name = None;
     let mut window = None;
     let mut confirm_code = None;
     let mut store_path = None;
+    let mut supplied_peer_id = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
@@ -968,9 +981,17 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
                 confirm_code = Some(parse_string_flag(args, &mut i, "--confirm-code")?)
             }
             "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
+            "--peer-machine-id" => {
+                let value = parse_string_flag(args, &mut i, "--peer-machine-id")?;
+                supplied_peer_id = Some(MachineId::parse(&value).map_err(|error| {
+                    CliError::usage(format!(
+                        "--peer-machine-id {value:?} is not a machine id: {error}"
+                    ))
+                })?);
+            }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum pair <profile> --peer <name> --window <secs> [--confirm-code <verify-code>] [--store <store-path>])"
+                    "unexpected argument '{other}' ({usage})"
                 )));
             }
         }
@@ -987,9 +1008,39 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     let mut loaded = load_profile(profile_path)?;
     normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
-    let code = verification_code(loaded.own_public_key, peer.public_key);
     let peer_pubkey_hex = peer.public_key.to_hex();
     let peer_name = peer.name.clone();
+    let local_id = read_local_machine_id();
+    // Opening the window pins the peer id the operator supplied. Confirming
+    // uses the pinned id, never a fresh argument, so the id the code covers
+    // at confirmation is the one it covered when the window opened.
+    let peer_id = match &confirm_code {
+        None => supplied_peer_id,
+        Some(_) => {
+            let pinned_id = pinned_peer_id(&store_path, &peer_pubkey_hex)?;
+            if let Some(supplied) = &supplied_peer_id {
+                if pinned_id.as_ref() != Some(supplied) {
+                    return Err(CliError::new(
+                        EXIT_UNVERIFIED,
+                        format!(
+                            "--peer-machine-id {supplied} is not the peer machine id this pairing window was opened with ({}); open a new pairing window with the id to compare",
+                            pinned_id
+                                .as_ref()
+                                .map_or_else(|| "none".to_string(), ToString::to_string)
+                        ),
+                    ));
+                }
+            }
+            pinned_id
+        }
+    };
+    refuse_peer_id_without_local_id(peer_id.as_ref(), local_id.as_ref())?;
+    let code = pairing_code(
+        loaded.own_public_key,
+        local_id.as_ref(),
+        peer.public_key,
+        peer_id.as_ref(),
+    );
     let Some(confirm_code) = confirm_code else {
         let window_ms = window_secs
             .checked_mul(1000)
@@ -997,8 +1048,13 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
         let expires_at_ms = unix_now_ms()
             .checked_add(window_ms)
             .ok_or_else(|| CliError::usage("--window expiry is out of range"))?;
-        rdv_cli_begin_pairing_ceremony(&store_path, &peer_pubkey_hex, expires_at_ms)
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window open failed: {e}")))?;
+        rdv_cli_begin_pairing_ceremony_for_machine(
+            &store_path,
+            &peer_pubkey_hex,
+            expires_at_ms,
+            peer_id.as_ref(),
+        )
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pair window open failed: {e}")))?;
         println!("{code}");
         println!("rerun with --confirm-code <verify-code>; bare yes/no is refused");
         return Ok(());
@@ -1011,14 +1067,79 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             "verify-code mismatch; pairing window remains unaccepted".to_string(),
         ));
     }
-    confirm_pairing_ceremony(&store_path, &peer_pubkey_hex)?;
+    confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, peer_id.as_ref())?;
     println!("paired {peer_name} for {code}");
     Ok(())
 }
 
-fn confirm_pairing_ceremony(store_path: &Path, peer_pubkey_hex: &str) -> Result<(), CliError> {
-    let outcome = rdv_cli_confirm_pairing_ceremony(store_path, peer_pubkey_hex)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("pairing confirmation failed: {e}")))?;
+/// The verification code for this pairing: v2, covering both machine ids,
+/// when this machine and the peer both have one; exactly v1 otherwise.
+fn pairing_code(
+    own_key: PublicKey,
+    own_id: Option<&MachineId>,
+    peer_key: PublicKey,
+    peer_id: Option<&MachineId>,
+) -> String {
+    verification_code_with_machine_ids(
+        own_key,
+        own_id.map(machine_id_bytes),
+        peer_key,
+        peer_id.map(machine_id_bytes),
+    )
+}
+
+/// The 16 raw bytes a machine id's 32 lowercase hex characters encode.
+fn machine_id_bytes(id: &MachineId) -> [u8; MACHINE_ID_LEN] {
+    let bytes = hex::decode(id.as_str()).expect("a parsed MachineId is 32 hex characters");
+    bytes
+        .try_into()
+        .expect("a parsed MachineId decodes to 16 bytes")
+}
+
+/// Refuse a peer machine id when this machine has none. Computing v1 instead
+/// would silently drop the id the operator asked to bind.
+fn refuse_peer_id_without_local_id(
+    peer_id: Option<&MachineId>,
+    local_id: Option<&MachineId>,
+) -> Result<(), CliError> {
+    match (peer_id, local_id) {
+        (Some(peer_id), None) => Err(CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "peer machine id {peer_id} was given but this machine has no machine id (the daemon's <data home>/cortexkit/machine-id file is missing or malformed), so the code cannot cover it; start the daemon once so it writes its id, or pair without --peer-machine-id"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The peer machine id pinned by this peer's open pairing window, if any.
+fn pinned_peer_id(store_path: &Path, peer_pubkey_hex: &str) -> Result<Option<MachineId>, CliError> {
+    let ceremony = rdv_cli_pairing_ceremony(store_path, peer_pubkey_hex)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("read pairing ceremony failed: {e}")))?;
+    ceremony
+        .and_then(|ceremony| ceremony.expected_machine_id)
+        .map(|value| {
+            MachineId::parse(&value).map_err(|error| {
+                CliError::new(
+                    EXIT_FAILURE,
+                    format!("pinned peer machine id {value:?} is malformed: {error}"),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn confirm_pairing_ceremony(
+    store_path: &Path,
+    peer_pubkey_hex: &str,
+    peer_id: Option<&MachineId>,
+) -> Result<(), CliError> {
+    let outcome =
+        rdv_cli_confirm_pairing_ceremony_for_machine(store_path, peer_pubkey_hex, peer_id)
+            .map_err(|e| {
+                CliError::new(EXIT_FAILURE, format!("pairing confirmation failed: {e}"))
+            })?;
     match outcome {
         RdvPairingConfirmationOutcome::Granted => Ok(()),
         RdvPairingConfirmationOutcome::Expired => Err(CliError::new(

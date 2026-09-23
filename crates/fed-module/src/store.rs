@@ -151,6 +151,10 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "session_assertion_anchor_ms",
             "resync_required",
             "reenrollment_enrollment_id",
+            // Human-verified at the pairing ceremony, so it is trust state.
+            // `ceremony_counter` is deliberately absent: an imported store
+            // starts every row at 0, and no session survives an import.
+            "peer_machine_id",
         ],
         order_by: "peer_pubkey_hex",
     },
@@ -1060,6 +1064,41 @@ const MIGRATIONS: &[Migration] = &[
                        OR (length(machine_id) = 32 AND machine_id NOT GLOB '*[^0-9a-f]*'));
         ",
     },
+    Migration {
+        version: 33,
+        statements: "
+            -- A peer's machine id, bound only by the pairing ceremony (whose
+            -- verification code covered it) or by trust import. It is a name,
+            -- never an authority. The partial unique index backs the
+            -- ceremony's clone check: two rows can never hold the same id.
+            ALTER TABLE roster ADD COLUMN peer_machine_id TEXT NULL
+                CHECK (peer_machine_id IS NULL
+                       OR (length(peer_machine_id) = 32
+                           AND peer_machine_id NOT GLOB '*[^0-9a-f]*'));
+            CREATE UNIQUE INDEX roster_peer_machine_id_unique
+                ON roster (peer_machine_id) WHERE peer_machine_id IS NOT NULL;
+            -- Stamped by every pairing ceremony from ceremony_sequence, so a
+            -- session can tell whether a ceremony happened after it started.
+            -- 0 means never stamped; the sequence starts at 1 so no ceremony
+            -- value can equal it. Not exported.
+            ALTER TABLE roster ADD COLUMN ceremony_counter INTEGER NOT NULL DEFAULT 0;
+            -- Store-wide and never reused, even across a retire and re-pair of
+            -- the same key. Only the ceremony transaction advances it.
+            CREATE TABLE ceremony_sequence (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                next INTEGER NOT NULL
+            );
+            INSERT INTO ceremony_sequence (id, next) VALUES (1, 1);
+            -- Facts learned from a peer's sessions. Never exported.
+            CREATE TABLE peer_facts (
+                peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
+                key_record TEXT NOT NULL,
+                key_record_generation INTEGER NOT NULL,
+                name_withheld INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+        ",
+    },
 ];
 
 fn trust_error(message: impl Into<String>) -> StoreError {
@@ -1259,9 +1298,32 @@ fn export_table_rows(
             spec.name
         )));
     }
+    // A backup taken before roster rows carried a machine id has no such
+    // column; its rows are unbound, so export them as NULL rather than refuse.
+    let roster_unbound = spec.name == "roster"
+        && !conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM pragma_table_info('roster') WHERE name = 'peer_machine_id'
+                 )",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| trust_error(format!("inspect source roster columns: {error}")))?;
+    let selected = spec
+        .columns
+        .iter()
+        .map(|column| {
+            if roster_unbound && *column == "peer_machine_id" {
+                "NULL"
+            } else {
+                column
+            }
+        })
+        .collect::<Vec<_>>();
     let sql = format!(
         "SELECT {} FROM {} ORDER BY {}",
-        spec.columns.join(", "),
+        selected.join(", "),
         spec.name,
         spec.order_by
     );
@@ -1374,8 +1436,15 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
             )));
         };
         for (row_index, row) in rows.iter().enumerate() {
-            if row.len() != spec.columns.len()
-                || spec.columns.iter().any(|column| !row.contains_key(*column))
+            // A document exported before roster rows carried a machine id
+            // lacks exactly that one column; it imports as NULL (unbound).
+            // Every other column stays exact.
+            let legacy_unbound = spec.name == "roster" && !row.contains_key("peer_machine_id");
+            let expected_len = spec.columns.len() - usize::from(legacy_unbound);
+            if row.len() != expected_len
+                || spec.columns.iter().any(|column| {
+                    !row.contains_key(*column) && !(legacy_unbound && *column == "peer_machine_id")
+                })
             {
                 return Err(trust_error(format!(
                     "document table '{}' row {row_index} has inconsistent columns",
@@ -1403,7 +1472,47 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
             "document contains unsupported table '{unknown}'"
         )));
     }
+    // Import is the one writer of a peer's machine id besides the ceremony.
+    // The ceremony refuses a second row holding an id; refuse the same thing
+    // here, by name and before any insert, so the store's unique index is a
+    // backstop that never has to answer with a raw constraint error.
+    let mut bound_ids: BTreeMap<String, String> = BTreeMap::new();
+    for (row_index, row) in document.tables["roster"].iter().enumerate() {
+        let peer = match row.get("peer_pubkey_hex") {
+            Some(TrustSqlValue::Text(peer)) => peer.as_str(),
+            _ => "<malformed key>",
+        };
+        let machine_id = match row.get("peer_machine_id") {
+            None | Some(TrustSqlValue::Null) => continue,
+            Some(TrustSqlValue::Text(value)) => MachineId::parse(value).map_err(|error| {
+                trust_error(format!(
+                    "document table 'roster' row {row_index} has a malformed peer_machine_id: {error}"
+                ))
+            })?,
+            Some(_) => {
+                return Err(trust_error(format!(
+                    "document table 'roster' row {row_index} has a peer_machine_id that is not text"
+                )))
+            }
+        };
+        if let Some(first_peer) = bound_ids.insert(machine_id.to_string(), peer.to_string()) {
+            return Err(trust_error(format!(
+                "document binds peer_machine_id {machine_id} to two roster rows, fingerprints {} and {}; \
+                 one machine id names one machine, so edit the document or re-export it after retiring the stale row",
+                trust_row_fingerprint(&first_peer),
+                trust_row_fingerprint(peer),
+            )));
+        }
+    }
     Ok(())
+}
+
+/// A roster row's fingerprint for an operator message, or the raw text when
+/// the row's key does not parse (the message must still name the row).
+fn trust_row_fingerprint(peer_pubkey_hex: &str) -> String {
+    PublicKey::from_hex(peer_pubkey_hex)
+        .map(|key| key.fingerprint())
+        .unwrap_or_else(|_| peer_pubkey_hex.to_string())
 }
 
 fn nonempty_never_restore_table(
@@ -1503,26 +1612,30 @@ fn prepared_trust_rows(
             .expect("validated trust table is present")
             .iter()
             .map(|row| {
+                // Validation lets exactly one column be absent (a roster row
+                // from a document older than that column); absent reads as NULL.
                 spec.columns
                     .iter()
-                    .map(|column| match &row[*column] {
-                        TrustSqlValue::Null => Ok(rusqlite::types::Value::Null),
-                        TrustSqlValue::Integer(value) => {
-                            Ok(rusqlite::types::Value::Integer(*value))
-                        }
-                        TrustSqlValue::Real(value) => Ok(rusqlite::types::Value::Real(*value)),
-                        TrustSqlValue::Text(value) => {
-                            Ok(rusqlite::types::Value::Text(value.clone()))
-                        }
-                        TrustSqlValue::Blob(value) => hex::decode(value)
-                            .map(rusqlite::types::Value::Blob)
-                            .map_err(|error| {
-                                trust_error(format!(
-                                    "decode document table '{}' column '{column}': {error}",
-                                    spec.name
-                                ))
-                            }),
-                    })
+                    .map(
+                        |column| match row.get(*column).unwrap_or(&TrustSqlValue::Null) {
+                            TrustSqlValue::Null => Ok(rusqlite::types::Value::Null),
+                            TrustSqlValue::Integer(value) => {
+                                Ok(rusqlite::types::Value::Integer(*value))
+                            }
+                            TrustSqlValue::Real(value) => Ok(rusqlite::types::Value::Real(*value)),
+                            TrustSqlValue::Text(value) => {
+                                Ok(rusqlite::types::Value::Text(value.clone()))
+                            }
+                            TrustSqlValue::Blob(value) => hex::decode(value)
+                                .map(rusqlite::types::Value::Blob)
+                                .map_err(|error| {
+                                    trust_error(format!(
+                                        "decode document table '{}' column '{column}': {error}",
+                                        spec.name
+                                    ))
+                                }),
+                        },
+                    )
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -2994,14 +3107,10 @@ pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Resu
         "CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
             peer_pubkey_hex TEXT PRIMARY KEY,
             expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
-        );
-        CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            expected_enrollment_id TEXT NULL,
-            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0)
         )",
     )
     .map_err(|error| StoreError::Backend(format!("create pairing-window table: {error}")))?;
+    ensure_pairing_ceremonies_table(&conn)?;
     conn.execute(
         "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
         rusqlite::params![peer_pubkey_hex],
@@ -3019,6 +3128,9 @@ pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Resu
 pub struct RdvPairingCeremony {
     pub expected_enrollment_id: Option<String>,
     pub expected_roster_version: u64,
+    /// The peer machine id pinned when the window opened, which the
+    /// verification code covered; `None` for a v1 code.
+    pub expected_machine_id: Option<String>,
 }
 
 /// Result of atomically checking and consuming a local pairing ceremony.
@@ -3050,46 +3162,31 @@ pub enum RosterRetirementOutcome {
 
 /// Pin the authoritative enrollment and roster version when a pairing window
 /// opens. The confirmation command later consumes this exact ceremony snapshot.
+///
+/// Pins no peer machine id: the code is v1 and confirmation binds none.
 pub fn rdv_cli_begin_pairing_ceremony(
     path: &Path,
     peer_pubkey_hex: &str,
     expires_at_ms: u64,
 ) -> Result<(), StoreError> {
+    rdv_cli_begin_pairing_ceremony_for_machine(path, peer_pubkey_hex, expires_at_ms, None)
+}
+
+/// Open a pairing window and pin, alongside the enrollment and roster version,
+/// the peer machine id the verification code is computed over (`None` for a
+/// v1 code). Confirmation must present the same id, so it can never bind a
+/// different id from the one the operator compared.
+pub fn rdv_cli_begin_pairing_ceremony_for_machine(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    expires_at_ms: u64,
+    expected_machine_id: Option<&MachineId>,
+) -> Result<(), StoreError> {
     let expires_at_ms = i64::try_from(expires_at_ms)
         .map_err(|_| StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into()))?;
     let mut conn = rusqlite::Connection::open(path)
         .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS roster (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            provenance TEXT NOT NULL,
-            roster_version INTEGER NOT NULL,
-            device_epoch INTEGER NOT NULL,
-            org TEXT NULL,
-            account TEXT NULL,
-            membership_epoch INTEGER NULL,
-            grant_ref TEXT NULL,
-            session_assertion_anchor_ms INTEGER NULL,
-            reenrollment_enrollment_id TEXT NULL,
-            resync_required INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS rdv_supersession (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            superseded_through_generation TEXT NOT NULL,
-            reenrollment_enrollment_id TEXT NOT NULL,
-            authoritative_server_seq TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
-        );
-        CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            expected_enrollment_id TEXT NULL,
-            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0)
-        )",
-    )
-    .map_err(|error| StoreError::Backend(format!("create pairing ceremony tables: {error}")))?;
+    ensure_pairing_ceremony_schema(&conn)?;
     // Pin both ceremony coordinates from one SQLite snapshot. An immediate
     // transaction also prevents a concurrent re-enrollment writer from changing
     // the roster between this read and the durable ceremony insert.
@@ -3129,17 +3226,20 @@ pub fn rdv_cli_begin_pairing_ceremony(
     transaction
         .execute(
             "INSERT INTO rdv_pairing_ceremonies
-                 (peer_pubkey_hex, expected_enrollment_id, expected_roster_version)
-             VALUES (?1, ?2, ?3)
+                 (peer_pubkey_hex, expected_enrollment_id, expected_roster_version,
+                  expected_machine_id)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
                  expected_enrollment_id = excluded.expected_enrollment_id,
-                 expected_roster_version = excluded.expected_roster_version",
+                 expected_roster_version = excluded.expected_roster_version,
+                 expected_machine_id = excluded.expected_machine_id",
             rusqlite::params![
                 peer_pubkey_hex,
                 expected_enrollment_id,
                 i64::try_from(roster_version).map_err(|_| StoreError::Backend(
                     "roster_version exceeds SQLite INTEGER".to_string()
                 ))?,
+                expected_machine_id.map(MachineId::as_str),
             ],
         )
         .map_err(|error| StoreError::Backend(format!("write pairing ceremony: {error}")))?;
@@ -3148,52 +3248,43 @@ pub fn rdv_cli_begin_pairing_ceremony(
         .map_err(|error| StoreError::Backend(format!("commit pairing ceremony: {error}")))
 }
 
-pub fn rdv_cli_pairing_ceremony(
-    path: &Path,
-    peer_pubkey_hex: &str,
-) -> Result<Option<RdvPairingCeremony>, StoreError> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            expected_enrollment_id TEXT NULL,
-            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0)
-        )",
-    )
-    .map_err(|error| StoreError::Backend(format!("create pairing ceremony table: {error}")))?;
+/// Whether `table` has a column named `column`.
+fn table_has_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, StoreError> {
     conn.query_row(
-        "SELECT expected_enrollment_id, expected_roster_version
-         FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
-        rusqlite::params![peer_pubkey_hex],
-        |row| {
-            Ok(RdvPairingCeremony {
-                expected_enrollment_id: row.get(0)?,
-                expected_roster_version: nonnegative_i64(row.get(1)?, "roster_version")?,
-            })
-        },
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        rusqlite::params![table, column],
+        |row| row.get(0),
     )
-    .optional()
-    .map_err(|error| StoreError::Backend(format!("read pairing ceremony: {error}")))
+    .map_err(|error| StoreError::Backend(format!("inspect {table} columns: {error}")))
 }
 
-/// Confirm one ceremony only while its pairing window and pinned authority
-/// coordinates are current. Expiry, comparison, grant, and ceremony consumption
-/// share one immediate transaction so permanent trust cannot outlive the window.
-pub fn rdv_cli_confirm_pairing_ceremony(
-    path: &Path,
-    peer_pubkey_hex: &str,
-) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer_pubkey_hex, now_unix_ms)
-}
-
-fn rdv_cli_confirm_pairing_ceremony_with_clock(
-    path: &Path,
-    peer_pubkey_hex: &str,
-    now: impl FnOnce() -> u64,
-) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    let mut conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+/// Create the tables the pairing ceremony touches when they are absent, and
+/// refuse a store the daemon has not migrated far enough.
+///
+/// The ceremony runs in the CLI on a raw connection, so it cannot run the
+/// migration chain. A store whose `roster` exists without `peer_machine_id`
+/// predates schema v33: the ceremony could neither run its clone check nor
+/// write the binding, so it refuses and names the fix. The probe is the
+/// column itself, not a schema version number, because a store the CLI
+/// created has v33-shaped tables and no migration record at all.
+///
+/// The DDL below is kept in lockstep with `MIGRATIONS`, so a table the CLI
+/// creates first has the same columns, index and tables a migrated one has.
+fn ensure_pairing_ceremony_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    let roster_exists = table_exists(conn, "roster")
+        .map_err(|error| StoreError::Backend(format!("inspect roster table: {error}")))?;
+    if roster_exists && !table_has_column(conn, "roster", "peer_machine_id")? {
+        return Err(StoreError::Backend(
+            "this store's roster has no peer_machine_id column, so it predates schema v33 and \
+             the pairing ceremony cannot record a peer's machine id; start the daemon once so \
+             it migrates the store, then re-run the pairing"
+                .into(),
+        ));
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS roster (
             peer_pubkey_hex TEXT PRIMARY KEY,
@@ -3206,7 +3297,26 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
             grant_ref TEXT NULL,
             session_assertion_anchor_ms INTEGER NULL,
             reenrollment_enrollment_id TEXT NULL,
-            resync_required INTEGER NOT NULL DEFAULT 0
+            resync_required INTEGER NOT NULL DEFAULT 0,
+            peer_machine_id TEXT NULL
+                CHECK (peer_machine_id IS NULL
+                       OR (length(peer_machine_id) = 32
+                           AND peer_machine_id NOT GLOB '*[^0-9a-f]*')),
+            ceremony_counter INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS roster_peer_machine_id_unique
+            ON roster (peer_machine_id) WHERE peer_machine_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS ceremony_sequence (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            next INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO ceremony_sequence (id, next) VALUES (1, 1);
+        CREATE TABLE IF NOT EXISTS peer_facts (
+            peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
+            key_record TEXT NOT NULL,
+            key_record_generation INTEGER NOT NULL,
+            name_withheld INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS rdv_supersession (
             peer_pubkey_hex TEXT PRIMARY KEY,
@@ -3217,14 +3327,103 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
         CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
             peer_pubkey_hex TEXT PRIMARY KEY,
             expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
-        );
-        CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
+        );",
+    )
+    .map_err(|error| StoreError::Backend(format!("create pairing ceremony tables: {error}")))?;
+    ensure_pairing_ceremonies_table(conn)
+}
+
+/// Create the CLI-owned ceremony table, adding the pinned machine-id column
+/// to one created before that column existed. The daemon never migrates this
+/// table (it is ephemeral and only the CLI writes it), so the CLI upgrades it.
+/// A ceremony opened before the upgrade reads its pin as NULL: a v1 code.
+fn ensure_pairing_ceremonies_table(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
             peer_pubkey_hex TEXT PRIMARY KEY,
             expected_enrollment_id TEXT NULL,
-            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0)
+            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0),
+            expected_machine_id TEXT NULL
         )",
     )
-    .map_err(|error| StoreError::Backend(format!("create pairing confirmation tables: {error}")))?;
+    .map_err(|error| StoreError::Backend(format!("create pairing ceremony table: {error}")))?;
+    if !table_has_column(conn, "rdv_pairing_ceremonies", "expected_machine_id")? {
+        conn.execute_batch(
+            "ALTER TABLE rdv_pairing_ceremonies ADD COLUMN expected_machine_id TEXT NULL",
+        )
+        .map_err(|error| {
+            StoreError::Backend(format!(
+                "add pinned machine id to pairing ceremonies: {error}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+pub fn rdv_cli_pairing_ceremony(
+    path: &Path,
+    peer_pubkey_hex: &str,
+) -> Result<Option<RdvPairingCeremony>, StoreError> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    ensure_pairing_ceremonies_table(&conn)?;
+    read_pairing_ceremony(&conn, peer_pubkey_hex)
+}
+
+fn read_pairing_ceremony(
+    conn: &rusqlite::Connection,
+    peer_pubkey_hex: &str,
+) -> Result<Option<RdvPairingCeremony>, StoreError> {
+    conn.query_row(
+        "SELECT expected_enrollment_id, expected_roster_version, expected_machine_id
+         FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![peer_pubkey_hex],
+        |row| {
+            Ok(RdvPairingCeremony {
+                expected_enrollment_id: row.get(0)?,
+                expected_roster_version: nonnegative_i64(row.get(1)?, "roster_version")?,
+                expected_machine_id: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| StoreError::Backend(format!("read pairing ceremony: {error}")))
+}
+
+/// Confirm one ceremony only while its pairing window and pinned authority
+/// coordinates are current. Expiry, comparison, grant, and ceremony consumption
+/// share one immediate transaction so permanent trust cannot outlive the window.
+///
+/// Confirms a v1 code: binds no peer machine id, and a ceremony that pinned
+/// one is stale.
+pub fn rdv_cli_confirm_pairing_ceremony(
+    path: &Path,
+    peer_pubkey_hex: &str,
+) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer_pubkey_hex, None, now_unix_ms)
+}
+
+/// Confirm one ceremony whose verification code covered `machine_id`: the
+/// peer's id under a v2 code, `None` under v1. It must equal the id pinned
+/// when the window opened, or the ceremony is stale. On success the row's
+/// binding is set to exactly this value, NULL included.
+pub fn rdv_cli_confirm_pairing_ceremony_for_machine(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    machine_id: Option<&MachineId>,
+) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer_pubkey_hex, machine_id, now_unix_ms)
+}
+
+fn rdv_cli_confirm_pairing_ceremony_with_clock(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    machine_id: Option<&MachineId>,
+    now: impl FnOnce() -> u64,
+) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    let mut conn = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    ensure_pairing_ceremony_schema(&conn)?;
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin pairing confirmation: {error}")))?;
@@ -3245,54 +3444,47 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     let outcome = match expires_at_ms {
         None => RdvPairingConfirmationOutcome::Missing,
         Some(expires_at_ms) if expires_at_ms <= now_ms => RdvPairingConfirmationOutcome::Expired,
-        Some(_) => {
-            let ceremony = transaction
-                .query_row(
-                    "SELECT expected_enrollment_id, expected_roster_version
-                     FROM rdv_pairing_ceremonies WHERE peer_pubkey_hex = ?1",
-                    rusqlite::params![peer_pubkey_hex],
-                    |row| {
-                        Ok(RdvPairingCeremony {
-                            expected_enrollment_id: row.get(0)?,
-                            expected_roster_version: nonnegative_i64(
-                                row.get(1)?,
-                                "roster_version",
-                            )?,
-                        })
-                    },
-                )
-                .optional()
-                .map_err(|error| StoreError::Backend(format!("read pairing ceremony: {error}")))?;
-            match ceremony {
-                None => RdvPairingConfirmationOutcome::Missing,
-                Some(ceremony) => {
-                    if roster_cli_compare_and_grant_tx(
-                        &transaction,
-                        peer_pubkey_hex,
-                        ceremony.expected_enrollment_id.as_deref(),
-                        ceremony.expected_roster_version,
-                    )? {
-                        let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                        let journal_entries = read_roster_retirement_journal(store_dir)?;
-                        if journal_entries
-                            .iter()
-                            .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
-                        {
-                            append_roster_retirement_journal(
-                                store_dir,
-                                &RosterJournalEntry::Repair {
-                                    peer_pubkey_hex: peer_pubkey_hex.to_string(),
-                                    at_ms: now_ms as u64,
-                                },
-                            )?;
-                        }
-                        RdvPairingConfirmationOutcome::Granted
-                    } else {
-                        RdvPairingConfirmationOutcome::Stale
+        Some(_) => match read_pairing_ceremony(&transaction, peer_pubkey_hex)? {
+            None => RdvPairingConfirmationOutcome::Missing,
+            // The id the code covered is not the one pinned when the window
+            // opened (a re-open in between, or a different id presented), so
+            // this confirmation would bind an id nobody compared.
+            Some(ceremony)
+                if ceremony.expected_machine_id.as_deref() != machine_id.map(MachineId::as_str) =>
+            {
+                RdvPairingConfirmationOutcome::Stale
+            }
+            Some(ceremony) => {
+                if let Some(machine_id) = machine_id {
+                    refuse_machine_id_clone_tx(&transaction, peer_pubkey_hex, machine_id)?;
+                }
+                if roster_cli_compare_and_grant_tx(
+                    &transaction,
+                    peer_pubkey_hex,
+                    ceremony.expected_enrollment_id.as_deref(),
+                    ceremony.expected_roster_version,
+                    machine_id,
+                )? {
+                    let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                    let journal_entries = read_roster_retirement_journal(store_dir)?;
+                    if journal_entries
+                        .iter()
+                        .any(|entry| entry.peer_pubkey_hex() == peer_pubkey_hex)
+                    {
+                        append_roster_retirement_journal(
+                            store_dir,
+                            &RosterJournalEntry::Repair {
+                                peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                                at_ms: now_ms as u64,
+                            },
+                        )?;
                     }
+                    RdvPairingConfirmationOutcome::Granted
+                } else {
+                    RdvPairingConfirmationOutcome::Stale
                 }
             }
-        }
+        },
     };
 
     consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
@@ -3300,6 +3492,41 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit pairing confirmation: {error}")))?;
     Ok(outcome)
+}
+
+/// Refuse a ceremony that would bind a machine id another roster row holds.
+///
+/// Every row counts, whatever its provenance: a `Local(Pending)` or revoked
+/// row still holds its id, and the repair for a stale row is to retire it.
+/// Two live keys claiming one id is either a clone (one `adopt` run on two
+/// machines; the repair is a new machine id on one of them) or a re-key whose
+/// old row was never retired. The refusal is an error, so the transaction
+/// rolls back and the ceremony writes nothing. The unique index would also
+/// refuse, but only with a raw constraint message.
+fn refuse_machine_id_clone_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    peer_pubkey_hex: &str,
+    machine_id: &MachineId,
+) -> Result<(), StoreError> {
+    let holder: Option<String> = transaction
+        .query_row(
+            "SELECT peer_pubkey_hex FROM roster
+             WHERE peer_machine_id = ?1 AND peer_pubkey_hex != ?2",
+            rusqlite::params![machine_id.as_str(), peer_pubkey_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| StoreError::Backend(format!("read machine id holder: {error}")))?;
+    match holder {
+        None => Ok(()),
+        Some(holder) => Err(StoreError::Backend(format!(
+            "machine id {machine_id} is already bound to roster row {} while pairing {}; \
+             if the old row is a re-keyed machine, retire it with `ck callosum roster retire`; \
+             if both machines are live, one is a clone and needs a new machine id",
+            trust_row_fingerprint(&holder),
+            trust_row_fingerprint(peer_pubkey_hex),
+        ))),
+    }
 }
 
 /// Retire one local roster row only when the operator pins its listed version.
@@ -3360,6 +3587,25 @@ pub fn rdv_cli_retire_roster_entry(
                     .map_err(|error| {
                         StoreError::Backend(format!("delete retired supersession row: {error}"))
                     })?;
+                // Facts learned from the retired key's sessions go with its
+                // row, by explicit DELETE rather than the table's foreign-key
+                // cascade, which fires only on a connection that enforces
+                // foreign keys (a property of how SQLite was built or
+                // configured, not of this code). A store older than the table
+                // has no facts to leave behind, and retire must keep working
+                // on it.
+                if table_exists(&transaction, "peer_facts").map_err(|error| {
+                    StoreError::Backend(format!("inspect peer facts table: {error}"))
+                })? {
+                    transaction
+                        .execute(
+                            "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                            rusqlite::params![peer_pubkey_hex],
+                        )
+                        .map_err(|error| {
+                            StoreError::Backend(format!("delete retired peer facts: {error}"))
+                        })?;
+                }
 
                 let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
                 append_roster_retirement_journal(
@@ -3440,22 +3686,7 @@ pub fn roster_cli_compare_and_grant(
 ) -> Result<bool, StoreError> {
     let mut conn = rusqlite::Connection::open(path)
         .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS roster (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            provenance TEXT NOT NULL,
-            roster_version INTEGER NOT NULL,
-            device_epoch INTEGER NOT NULL,
-            org TEXT NULL,
-            account TEXT NULL,
-            membership_epoch INTEGER NULL,
-            grant_ref TEXT NULL,
-            session_assertion_anchor_ms INTEGER NULL,
-            reenrollment_enrollment_id TEXT NULL,
-            resync_required INTEGER NOT NULL DEFAULT 0
-        )",
-    )
-    .map_err(|error| StoreError::Backend(format!("create roster table: {error}")))?;
+    ensure_pairing_ceremony_schema(&conn)?;
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin conditional roster grant: {error}")))?;
@@ -3464,6 +3695,7 @@ pub fn roster_cli_compare_and_grant(
         peer_pubkey_hex,
         expected_enrollment_id,
         expected_roster_version,
+        None,
     )?;
     transaction.commit().map_err(|error| {
         StoreError::Backend(format!("commit conditional roster grant: {error}"))
@@ -3471,12 +3703,20 @@ pub fn roster_cli_compare_and_grant(
     Ok(changed)
 }
 
+/// The grant itself. Besides provenance and version, every grant writes the
+/// row's machine-id binding (the id under a v2 code, NULL under v1, since the
+/// upserts keep columns they do not list and a keys-only re-pair must not keep
+/// an old binding), deletes facts learned from the peer's earlier sessions,
+/// and stamps `ceremony_counter` with the next value of the store-wide
+/// ceremony sequence, so a session begun before this ceremony can tell.
 fn roster_cli_compare_and_grant_tx(
     transaction: &rusqlite::Transaction<'_>,
     peer_pubkey_hex: &str,
     expected_enrollment_id: Option<&str>,
     expected_roster_version: u64,
+    machine_id: Option<&MachineId>,
 ) -> Result<bool, StoreError> {
+    let machine_id = machine_id.map(MachineId::as_str);
     let expected_version = decimal_sql_value(expected_roster_version, "roster_version")?;
     let next_version = expected_roster_version
         .checked_add(1)
@@ -3503,9 +3743,22 @@ fn roster_cli_compare_and_grant_tx(
         .optional()
         .map_err(|error| StoreError::Backend(format!("read conditional roster grant: {error}")))?
         .is_some();
+    // Only a grant that can actually write draws from the sequence. A draw
+    // whose conditional update then matches nothing just leaves a gap, which
+    // is harmless: the fence needs values that never repeat, not dense ones.
+    let next_ceremony_counter = || -> Result<i64, StoreError> {
+        transaction
+            .query_row(
+                "UPDATE ceremony_sequence SET next = next + 1 WHERE id = 1 RETURNING next - 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| StoreError::Backend(format!("advance ceremony sequence: {error}")))
+    };
     let changed = if !lineage_matches {
         0
     } else if row_present {
+        let ceremony_counter = next_ceremony_counter()?;
         transaction
             .execute(
                 // The org-grant columns are cleared, matching the insert arm
@@ -3528,7 +3781,8 @@ fn roster_cli_compare_and_grant_tx(
                 // depth — a type-level fix cannot reach either arm, since both
                 // are raw SQL against columns and neither builds a RosterEntry.
                 "UPDATE roster SET provenance = 'local_verified', roster_version = ?1,
-                        org = NULL, account = NULL, membership_epoch = NULL, grant_ref = NULL
+                        org = NULL, account = NULL, membership_epoch = NULL, grant_ref = NULL,
+                        peer_machine_id = ?5, ceremony_counter = ?6
                  WHERE peer_pubkey_hex = ?2
                    AND reenrollment_enrollment_id IS ?3
                    AND roster_version = ?4",
@@ -3536,26 +3790,47 @@ fn roster_cli_compare_and_grant_tx(
                     next_version,
                     peer_pubkey_hex,
                     expected_enrollment_id,
-                    expected_version
+                    expected_version,
+                    machine_id,
+                    ceremony_counter,
                 ],
             )
             .map_err(|error| StoreError::Backend(format!("conditional roster grant: {error}")))?
     } else if expected_roster_version == 0 {
+        let ceremony_counter = next_ceremony_counter()?;
         transaction
             .execute(
                 "INSERT INTO roster
                     (peer_pubkey_hex, provenance, roster_version, device_epoch,
                      org, account, membership_epoch, grant_ref,
                      session_assertion_anchor_ms, reenrollment_enrollment_id,
-                     resync_required)
+                     resync_required, peer_machine_id, ceremony_counter)
                  VALUES (?1, 'local_verified', ?2, 0,
-                         NULL, NULL, NULL, NULL, NULL, ?3, 0)",
-                rusqlite::params![peer_pubkey_hex, next_version, expected_enrollment_id],
+                         NULL, NULL, NULL, NULL, NULL, ?3, 0, ?4, ?5)",
+                rusqlite::params![
+                    peer_pubkey_hex,
+                    next_version,
+                    expected_enrollment_id,
+                    machine_id,
+                    ceremony_counter,
+                ],
             )
             .map_err(|error| StoreError::Backend(format!("initial roster grant: {error}")))?
     } else {
         0
     };
+    if changed == 1 {
+        // A re-pair starts from a clean slate: facts learned from earlier
+        // sessions (a key record, a withheld name) are not carried into the
+        // new trust. The row is updated, not deleted, so no cascade applies;
+        // only this explicit DELETE clears them.
+        transaction
+            .execute(
+                "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_pubkey_hex],
+            )
+            .map_err(|error| StoreError::Backend(format!("clear re-paired peer facts: {error}")))?;
+    }
     Ok(changed == 1)
 }
 
@@ -4659,11 +4934,19 @@ impl FedStore {
 
     pub fn roster_delete(&self, peer: PublicKey) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
-            conn.execute(
+            // The row's learned facts go in the same transaction, by explicit
+            // DELETE rather than relying on the foreign-key cascade.
+            let transaction =
+                rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer.to_hex()],
+            )?;
+            transaction.execute(
                 "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
             )?;
-            Ok(())
+            transaction.commit()
         })
     }
 
@@ -15870,7 +16153,8 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &expired.to_hex(), 100).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &expired.to_hex(), || 101).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &expired.to_hex(), None, || 101)
+                .unwrap(),
             RdvPairingConfirmationOutcome::Expired
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -15883,7 +16167,8 @@ mod tests {
         let boundary = DeviceKeypair::generate().unwrap().public();
         rdv_cli_begin_pairing_ceremony(&path, &boundary.to_hex(), 200).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &boundary.to_hex(), || 200).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &boundary.to_hex(), None, || 200)
+                .unwrap(),
             RdvPairingConfirmationOutcome::Expired
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -15893,7 +16178,7 @@ mod tests {
         let unexpired = DeviceKeypair::generate().unwrap().public();
         rdv_cli_begin_pairing_ceremony(&path, &unexpired.to_hex(), 300).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &unexpired.to_hex(), || 299)
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &unexpired.to_hex(), None, || 299)
                 .unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
@@ -15918,7 +16203,8 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &modern.to_hex(), 400).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &modern.to_hex(), || 399).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &modern.to_hex(), None, || 399)
+                .unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -15955,7 +16241,8 @@ mod tests {
             .unwrap();
         drop(store);
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &stale.to_hex(), || 499).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &stale.to_hex(), None, || 499)
+                .unwrap(),
             RdvPairingConfirmationOutcome::Stale
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -15980,7 +16267,7 @@ mod tests {
         rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), replacement_expiry).unwrap();
 
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &peer.to_hex(), || transaction_time)
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &peer.to_hex(), None, || transaction_time)
                 .unwrap(),
             RdvPairingConfirmationOutcome::Expired,
             "a replacement window that expired before the confirmation transaction must not grant trust"
