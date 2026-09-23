@@ -214,6 +214,234 @@ pub struct HelloHeader {
     pub device_name: Option<String>,
     /// fed-wire r5 duplicate-session arbitration token: 16 bytes as lowercase hex.
     pub connection_attempt_id: Option<String>,
+    /// fed-wire r6.5 optional `machine_id`, exactly as received. It is kept
+    /// raw so that a malformed value is refused by [`Self::validate_ranges`]
+    /// with `fed_limits_unsupported`, as r6.5 requires, rather than by the
+    /// header parser with a generic protocol violation.
+    pub machine_id: Option<Value>,
+    /// fed-wire r6.5 optional `key_record`, exactly as received (see `machine_id`).
+    pub key_record: Option<Value>,
+    /// fed-wire r6.5 optional `key_record_seen`, exactly as received (see `machine_id`).
+    pub key_record_seen: Option<Value>,
+}
+
+/// At most this many kinds in a `key_record` (fed-wire §6 r6.5).
+pub const KEY_RECORD_MAX_KINDS: usize = 4;
+/// A `key_record` kind name is at most this many bytes of `[a-z0-9_]`.
+pub const KEY_RECORD_MAX_KIND_BYTES: usize = 32;
+/// A `key_record` value is at most this many lowercase hex characters, and of
+/// even length.
+pub const KEY_RECORD_MAX_VALUE_HEX: usize = 256;
+
+/// A peer's operational public keys as a hello carries them (fed-wire §6
+/// r6.5): a generation and a map from kind to lowercase hex. callosum treats
+/// the map as opaque; it enforces only the bounds and compares records by
+/// generation and by canonical content.
+///
+/// The kinds are kept in the order they were supplied, and
+/// [`Self::canonical_keys_json`] sorts them. Comparison, including `==`,
+/// therefore never depends on the order a peer, a parser or a caller happened
+/// to produce.
+#[derive(Debug, Clone)]
+pub struct KeyRecord {
+    generation: u64,
+    keys: Vec<(String, String)>,
+}
+
+/// Why a key record, a generation or a machine id is outside its r6.5 bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRecordError {
+    TooManyKinds(usize),
+    BadKind(String),
+    DuplicateKind(String),
+    BadValue { kind: String },
+    BadGeneration,
+    NotAnObject,
+}
+
+impl fmt::Display for KeyRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyKinds(count) => write!(
+                f,
+                "key_record has {count} kinds, more than {KEY_RECORD_MAX_KINDS}"
+            ),
+            Self::BadKind(kind) => write!(
+                f,
+                "key_record kind {kind:?} is not at most {KEY_RECORD_MAX_KIND_BYTES} bytes of [a-z0-9_]"
+            ),
+            Self::DuplicateKind(kind) => write!(f, "key_record names kind {kind:?} twice"),
+            Self::BadValue { kind } => write!(
+                f,
+                "key_record value for {kind:?} is not even-length lowercase hex of at most \
+                 {KEY_RECORD_MAX_VALUE_HEX} characters"
+            ),
+            Self::BadGeneration => f.write_str(
+                "key_record generation is not a non-negative decimal string within a signed 64-bit integer",
+            ),
+            Self::NotAnObject => {
+                f.write_str("key_record must be an object with string generation and object keys")
+            }
+        }
+    }
+}
+
+impl Error for KeyRecordError {}
+
+impl PartialEq for KeyRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.same_keys(other)
+    }
+}
+
+impl Eq for KeyRecord {}
+
+impl KeyRecord {
+    /// Build a record, refusing it whole if any bound is exceeded: a record is
+    /// never partially accepted.
+    pub fn new(
+        generation: u64,
+        keys: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, KeyRecordError> {
+        if i64::try_from(generation).is_err() {
+            return Err(KeyRecordError::BadGeneration);
+        }
+        let keys: Vec<(String, String)> = keys.into_iter().collect();
+        if keys.len() > KEY_RECORD_MAX_KINDS {
+            return Err(KeyRecordError::TooManyKinds(keys.len()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (kind, value) in &keys {
+            if kind.len() > KEY_RECORD_MAX_KIND_BYTES
+                || !kind
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+            {
+                return Err(KeyRecordError::BadKind(kind.clone()));
+            }
+            if !seen.insert(kind.as_str()) {
+                return Err(KeyRecordError::DuplicateKind(kind.clone()));
+            }
+            if value.len() > KEY_RECORD_MAX_VALUE_HEX
+                || value.len() % 2 != 0
+                || !value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(KeyRecordError::BadValue { kind: kind.clone() });
+            }
+        }
+        Ok(Self { generation, keys })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The kinds and values in the order they were supplied.
+    pub fn keys(&self) -> &[(String, String)] {
+        &self.keys
+    }
+
+    /// The key map as JSON with its kinds sorted. Two records hold the same
+    /// keys exactly when these strings are equal, whatever order either was
+    /// built or received in.
+    pub fn canonical_keys_json(&self) -> String {
+        let mut sorted: Vec<&(String, String)> = self.keys.iter().collect();
+        sorted.sort();
+        let mut out = String::from("{");
+        for (index, (kind, value)) in sorted.into_iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&serde_json::to_string(kind).expect("string serializes"));
+            out.push(':');
+            out.push_str(&serde_json::to_string(value).expect("string serializes"));
+        }
+        out.push('}');
+        out
+    }
+
+    /// Whether both records hold the same canonical key map.
+    pub fn same_keys(&self, other: &Self) -> bool {
+        self.canonical_keys_json() == other.canonical_keys_json()
+    }
+
+    /// Parse a canonical key map written by [`Self::canonical_keys_json`].
+    pub fn from_canonical_keys_json(generation: u64, json: &str) -> Result<Self, KeyRecordError> {
+        let value: Value = serde_json::from_str(json).map_err(|_| KeyRecordError::NotAnObject)?;
+        Self::new(generation, keys_from_value(&value)?)
+    }
+
+    /// The wire shape: `{"generation": "<decimal>", "keys": {...}}`.
+    pub fn to_wire(&self) -> Value {
+        let keys: serde_json::Map<String, Value> = self
+            .keys
+            .iter()
+            .map(|(kind, value)| (kind.clone(), Value::String(value.clone())))
+            .collect();
+        serde_json::json!({
+            "generation": self.generation.to_string(),
+            "keys": keys,
+        })
+    }
+
+    /// Parse and bound the wire shape. Fields of the record other than
+    /// `generation` and `keys` are ignored, as unknown hello fields are.
+    pub fn from_wire(value: &Value) -> Result<Self, KeyRecordError> {
+        let object = value.as_object().ok_or(KeyRecordError::NotAnObject)?;
+        let generation = object
+            .get("generation")
+            .ok_or(KeyRecordError::NotAnObject)?;
+        let generation =
+            parse_decimal_generation(generation).ok_or(KeyRecordError::BadGeneration)?;
+        let keys = object.get("keys").ok_or(KeyRecordError::NotAnObject)?;
+        Self::new(generation, keys_from_value(keys)?)
+    }
+}
+
+fn keys_from_value(value: &Value) -> Result<Vec<(String, String)>, KeyRecordError> {
+    let map = value.as_object().ok_or(KeyRecordError::NotAnObject)?;
+    if map.len() > KEY_RECORD_MAX_KINDS {
+        return Err(KeyRecordError::TooManyKinds(map.len()));
+    }
+    map.iter()
+        .map(|(kind, value)| {
+            value
+                .as_str()
+                .map(|value| (kind.clone(), value.to_string()))
+                .ok_or_else(|| KeyRecordError::BadValue { kind: kind.clone() })
+        })
+        .collect()
+}
+
+/// A generation on the wire: a non-negative integer written as a decimal
+/// string (fed-wire §6 r6.5), so receivers in any language compare it exactly.
+/// It must fit a signed 64-bit integer, because the store keeps it as an
+/// SQLite INTEGER.
+pub fn parse_decimal_generation(value: &Value) -> Option<u64> {
+    let text = value.as_str()?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u64 = text.parse().ok()?;
+    i64::try_from(parsed).ok()?;
+    Some(parsed)
+}
+
+/// A machine id on the wire: exactly 32 lowercase hex characters.
+pub fn valid_machine_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The r6.5 identity fields of a hello, validated. Absent means exactly what
+/// a peer that predates the field means.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HelloAnnouncement {
+    pub machine_id: Option<String>,
+    pub key_record: Option<KeyRecord>,
+    /// The generation the sender holds for the RECEIVER's key record.
+    pub key_record_seen: Option<u64>,
 }
 
 /// The inner protocol version this implementation speaks.
@@ -266,7 +494,38 @@ impl HelloHeader {
         if !valid_uuid(&self.incarnation) {
             return Err(HelloRangeError::BadIncarnation);
         }
+        self.announcement()?;
         Ok(())
+    }
+
+    /// The validated r6.5 identity fields. Any value outside its bounds fails
+    /// the whole hello with `fed_limits_unsupported`; nothing is partially
+    /// accepted.
+    pub fn announcement(&self) -> Result<HelloAnnouncement, HelloRangeError> {
+        let machine_id = match &self.machine_id {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some(text) if valid_machine_id(text) => Some(text.to_string()),
+                _ => return Err(HelloRangeError::BadMachineId),
+            },
+        };
+        let key_record = self
+            .key_record
+            .as_ref()
+            .map(KeyRecord::from_wire)
+            .transpose()
+            .map_err(HelloRangeError::BadKeyRecord)?;
+        let key_record_seen = match &self.key_record_seen {
+            None => None,
+            Some(value) => {
+                Some(parse_decimal_generation(value).ok_or(HelloRangeError::BadKeyRecordSeen)?)
+            }
+        };
+        Ok(HelloAnnouncement {
+            machine_id,
+            key_record,
+            key_record_seen,
+        })
     }
 
     /// Effective inner version: highest common entry (fed-wire §6), or None →
@@ -287,6 +546,9 @@ pub enum HelloRangeError {
     TooManyFeatures,
     DeviceNameTooLong,
     BadIncarnation,
+    BadMachineId,
+    BadKeyRecord(KeyRecordError),
+    BadKeyRecordSeen,
 }
 
 impl fmt::Display for HelloRangeError {
@@ -299,6 +561,14 @@ impl fmt::Display for HelloRangeError {
             Self::TooManyFeatures => write!(f, "hello features exceed 64 entries"),
             Self::DeviceNameTooLong => write!(f, "hello device_name exceeds 256 bytes"),
             Self::BadIncarnation => write!(f, "hello incarnation is not a UUID"),
+            Self::BadMachineId => {
+                write!(f, "hello machine_id is not 32 lowercase hex characters")
+            }
+            Self::BadKeyRecord(error) => write!(f, "hello {error}"),
+            Self::BadKeyRecordSeen => write!(
+                f,
+                "hello key_record_seen is not a non-negative decimal string within a signed 64-bit integer"
+            ),
         }
     }
 }
@@ -347,6 +617,9 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             ledger_epoch: require_nonempty_str(obj, "ledger_epoch")?.to_string(),
             device_name: optional_str(obj, "device_name")?.map(str::to_string),
             connection_attempt_id: optional_connection_attempt_id(obj)?,
+            machine_id: obj.get("machine_id").cloned(),
+            key_record: obj.get("key_record").cloned(),
+            key_record_seen: obj.get("key_record_seen").cloned(),
         }),
         "bye" => FedHeader::Bye {
             code: require_str(obj, "code")?.to_string(),
@@ -1625,6 +1898,9 @@ mod tests {
             ledger_epoch: "epoch-a".to_string(),
             device_name: None,
             connection_attempt_id: None,
+            machine_id: None,
+            key_record: None,
+            key_record_seen: None,
         };
         hello.validate_ranges().expect("baseline valid");
 
