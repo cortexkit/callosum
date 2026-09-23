@@ -493,21 +493,34 @@ async fn run_module() -> Result<(), String> {
     let assertion_grace_sweeper = rendezvous_runtime.spawn_assertion_grace_sweeper();
     let exposure_recovery = rendezvous_runtime.spawn_exposure_recovery();
 
-    // Two ways this process ends: the daemon closes the registration
-    // connection (normal supervision), or the catalog poller finds the daemon
-    // wire-incompatible and cancels the shutdown token. In the second case the
-    // poller publishes the incompatibility to every peer session first, so
-    // peers close their WAN sessions with the incompatible-daemon bye code
-    // rather than the generic shutdown code.
-    let result = tokio::select! {
+    // Three ways this process ends. The daemon closes the registration
+    // connection, which is how the module supervisor stops or restarts it. The
+    // catalog poller finds the daemon wire-incompatible and cancels the
+    // shutdown token; it first publishes the incompatibility to every peer
+    // session, so peers close their WAN sessions with the incompatible-daemon
+    // bye code rather than the generic shutdown code. Or the process receives
+    // SIGTERM: a daemon cut stops the daemon's launchd job, launchd signals the
+    // whole process group, and this module shares the daemon's group, so it is
+    // signalled directly and never sees the connection close. Without the
+    // SIGTERM arm that path ended with no teardown and no log line.
+    let mut sigterm = sigterm_stream();
+    let (cause, result) = tokio::select! {
         served = serve_task => match served {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(format!("serve loop: {e}")),
-            Err(e) => Err(format!("serve task: {e}")),
+            Ok(Ok(())) => ("registration connection closed".to_string(), Ok(())),
+            Ok(Err(e)) => {
+                let reason = format!("serve loop: {e}");
+                (reason.clone(), Err(reason))
+            }
+            Err(e) => {
+                let reason = format!("serve task: {e}");
+                (reason.clone(), Err(reason))
+            }
         },
         () = shutdown.cancelled() => {
-            Err("catalog hub requested process shutdown".to_string())
+            let reason = "catalog hub requested process shutdown".to_string();
+            (reason.clone(), Err(reason))
         }
+        () = recv_sigterm(&mut sigterm) => ("received SIGTERM".to_string(), Ok(())),
     };
     // Both ends of the teardown are logged so that, when the daemon reports a
     // shutdown drain that did not reach quiescence, this module's log can say
@@ -515,12 +528,7 @@ async fn run_module() -> Result<(), String> {
     // the log goes silent after the last request and cannot rule the module
     // in or out.
     let teardown_started = std::time::Instant::now();
-    match &result {
-        Ok(()) => {
-            tracing::info!(target: "callosum", "registration connection closed; tearing down")
-        }
-        Err(reason) => tracing::info!(target: "callosum", "tearing down: {reason}"),
-    }
+    tracing::info!(target: "callosum", "tearing down: {cause}");
     shutdown.cancel();
     let _ = roster_poller.await;
     assertion_grace_sweeper.abort();
@@ -534,6 +542,45 @@ async fn run_module() -> Result<(), String> {
         teardown_started.elapsed().as_millis()
     );
     result
+}
+
+/// A SIGTERM listener, or `None` where one cannot be installed. A failure to
+/// install is logged and tolerated: the module still stops on the other two
+/// paths, and refusing to start over a missing signal handler would turn a
+/// logging gap into an outage.
+#[cfg(unix)]
+fn sigterm_stream() -> Option<tokio::signal::unix::Signal> {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(signal) => Some(signal),
+        Err(error) => {
+            tracing::warn!(target: "callosum", "cannot listen for SIGTERM: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sigterm_stream() -> Option<()> {
+    None
+}
+
+/// Resolves when SIGTERM arrives. Without a listener it never resolves, so the
+/// `select!` arm it feeds simply never fires.
+#[cfg(unix)]
+async fn recv_sigterm(signal: &mut Option<tokio::signal::unix::Signal>) {
+    // `recv` yields `None` only if the signal driver has gone away, which is
+    // not a SIGTERM; treating it as one would stop the module for no reason.
+    if let Some(signal) = signal {
+        if signal.recv().await.is_some() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
+#[cfg(not(unix))]
+async fn recv_sigterm(_signal: &mut Option<()>) {
+    std::future::pending::<()>().await
 }
 
 /// Registration-connection handler: captures HELLO_ACK storage, serves the
