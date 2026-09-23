@@ -27,6 +27,22 @@ fn fed_cli() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"))
 }
 
+/// A CLI invocation whose data home is a directory that does not exist, so the
+/// child never reads the real `~/.local/share` (where the daemon's machine-id
+/// file lives on a developer machine). Tests that need a machine id override
+/// `XDG_DATA_HOME` with a temp directory holding one.
+fn cli_command() -> Command {
+    let mut command = Command::new(fed_cli());
+    command.env(
+        "XDG_DATA_HOME",
+        std::env::temp_dir().join(format!(
+            "fed-cli-test-absent-data-home-{}",
+            std::process::id()
+        )),
+    );
+    command
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -824,6 +840,349 @@ fn trust_import_refuses_digest_mismatch_without_changes() {
     assert_eq!(file_digest(&target_path), before);
 }
 
+const MACHINE_X: &str = "853ecdb6e1681c3dc8c1c578d14c23a2";
+const MACHINE_Y: &str = "0123456789abcdef0123456789abcdef";
+const MACHINE_Z: &str = "fedcba9876543210fedcba9876543210";
+
+/// Write `<data home>/cortexkit/machine-id` with `contents` verbatim, the way
+/// the daemon lays it out (the daemon itself writes the id and one newline).
+fn write_machine_id_file(data_home: &Path, contents: &str) {
+    let directory = data_home.join("cortexkit");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("machine-id"), contents).unwrap();
+}
+
+fn export_trust_with_data_home(data_home: &Path, store_path: &Path, output_path: &Path) -> Value {
+    let output = cli_command()
+        .env("XDG_DATA_HOME", data_home)
+        .env("FED_STORE_PATH", store_path)
+        .env_remove("FED_PROFILE")
+        .args(["trust", "export", output_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "trust export failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&std::fs::read(output_path).unwrap()).unwrap()
+}
+
+fn import_trust_with_data_home(
+    data_home: &Path,
+    document_path: &Path,
+    target_directory: &Path,
+) -> std::process::Output {
+    cli_command()
+        .env("XDG_DATA_HOME", data_home)
+        .args([
+            "trust",
+            "import",
+            document_path.to_str().unwrap(),
+            "--into",
+            target_directory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+}
+
+/// A seeded source store, an exported document, and an initialized empty
+/// target, with the export run under `export_machine_id` (the file contents,
+/// or no file at all).
+struct MachineIdCase {
+    temp: TempDir,
+    document_path: PathBuf,
+    target_directory: PathBuf,
+    target_path: PathBuf,
+    document: Value,
+}
+
+/// The `fed_identity.machine_id` of a store, read directly.
+fn stored_machine_id(path: &Path) -> Option<String> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT machine_id FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn set_stored_machine_id(path: &Path, machine_id: &str) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE fed_identity SET machine_id = ?1 WHERE id = 0",
+            [machine_id],
+        )
+        .unwrap();
+}
+
+/// Build a case whose source store records `store_machine_id` (or nothing).
+/// The export runs under a data home whose machine-id file holds a THIRD id,
+/// `MACHINE_Z`, and the target store already records `MACHINE_Z`: any id that
+/// shows up in the document or survives in the target was read from the wrong
+/// place.
+fn machine_id_case(tag: &str, store_machine_id: Option<&str>) -> MachineIdCase {
+    let temp = TempDir::new(tag);
+    let source_directory = temp.path.join("source");
+    let target_directory = temp.path.join("target");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    std::fs::create_dir_all(&target_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    if let Some(machine_id) = store_machine_id {
+        set_stored_machine_id(&source_path, machine_id);
+    }
+    let export_home = temp.path.join("export-home");
+    write_machine_id_file(&export_home, &format!("{MACHINE_Z}\n"));
+    let document_path = temp.path.join("trust.json");
+    let document = export_trust_with_data_home(&export_home, &source_path, &document_path);
+    let target_path = target_directory.join("store.db");
+    initialize_trust_store(&target_path);
+    set_stored_machine_id(&target_path, MACHINE_Z);
+    MachineIdCase {
+        temp,
+        document_path,
+        target_directory,
+        target_path,
+        document,
+    }
+}
+
+/// Assert a refusal came from the machine-id comparison and wrote nothing.
+/// The digest check, a primary-key collision or a foreign key can also refuse
+/// an import in this suite, so the stderr must not name any of them.
+fn assert_machine_id_refusal(case: &MachineIdCase, output: &std::process::Output, found: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "import must refuse: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("ck machine adopt {MACHINE_X}")),
+        "refusal must name the fix with the recorded id: {stderr}"
+    );
+    assert!(
+        stderr.contains(found),
+        "refusal must say what it found: {stderr}"
+    );
+    assert!(
+        !stderr.contains("digest"),
+        "refusal must come from the comparison: {stderr}"
+    );
+    assert!(
+        !stderr.contains("constraint"),
+        "refusal must come from the comparison: {stderr}"
+    );
+    assert_eq!(table_count(&case.target_path, "roster"), 0);
+}
+
+/// A document without a recorded id (an export from a machine with no
+/// id, or from a binary that predates the field) imports with no comparison.
+#[test]
+fn trust_import_without_recorded_machine_id_skips_comparison() {
+    let case = machine_id_case("trust-machine-unrecorded", None);
+    assert!(case.document.get("machine_id").is_none());
+    let import_home = case.temp.path.join("import-home");
+    write_machine_id_file(&import_home, &format!("{MACHINE_Y}\n"));
+    let imported =
+        import_trust_with_data_home(&import_home, &case.document_path, &case.target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_eq!(table_count(&case.target_path, "roster"), 3);
+    assert_eq!(stored_machine_id(&case.target_path), None);
+}
+
+/// The document records the id stored in the exported store, not the id of
+/// the machine running the export. A restore exports from a backup copy on the
+/// restoring machine, so reading the local file there would record the
+/// restoring machine's own id and the import comparison could never refuse.
+///
+/// MUTATION: make `export_trust_document` take the id from
+/// `read_local_machine_id` in cli.rs instead of `fed_identity`, and the
+/// document records `MACHINE_Z`.
+#[test]
+fn trust_export_records_the_store_machine_id_not_the_local_file() {
+    let case = machine_id_case("trust-machine-export-source", Some(MACHINE_X));
+    assert_eq!(
+        case.document["machine_id"],
+        Value::from(MACHINE_X),
+        "export must record the store's id, not the exporting machine's file"
+    );
+    let unrecorded = machine_id_case("trust-machine-export-unrecorded", None);
+    assert!(
+        unrecorded.document.get("machine_id").is_none(),
+        "a store with no recorded id must export none: {}",
+        unrecorded.document["machine_id"]
+    );
+}
+
+/// A recorded id and no machine-id file on the importing machine is
+/// refused, not waved through.
+///
+/// MUTATION: return early from `check_trust_document_machine` in store.rs when
+/// the local id is `None` and this import succeeds.
+#[test]
+fn trust_import_refuses_recorded_machine_id_when_local_file_absent() {
+    let case = machine_id_case("trust-machine-local-absent", Some(MACHINE_X));
+    assert_eq!(case.document["machine_id"], Value::from(MACHINE_X));
+    let import_home = case.temp.path.join("import-home");
+    let before = file_digest(&case.target_path);
+    let refused =
+        import_trust_with_data_home(&import_home, &case.document_path, &case.target_directory);
+    assert_machine_id_refusal(&case, &refused, "has no machine id");
+    assert_eq!(file_digest(&case.target_path), before);
+}
+
+/// A recorded id that differs from this machine's id is refused.
+#[test]
+fn trust_import_refuses_recorded_machine_id_that_differs() {
+    let case = machine_id_case("trust-machine-differs", Some(MACHINE_X));
+    let import_home = case.temp.path.join("import-home");
+    write_machine_id_file(&import_home, &format!("{MACHINE_Y}\n"));
+    let before = file_digest(&case.target_path);
+    let refused =
+        import_trust_with_data_home(&import_home, &case.document_path, &case.target_directory);
+    assert_machine_id_refusal(
+        &case,
+        &refused,
+        &format!("this machine's id is {MACHINE_Y}"),
+    );
+    assert_eq!(file_digest(&case.target_path), before);
+}
+
+/// A recorded id equal to this machine's id imports.
+#[test]
+fn trust_import_accepts_recorded_machine_id_that_matches() {
+    let case = machine_id_case("trust-machine-matches", Some(MACHINE_X));
+    let import_home = case.temp.path.join("import-home");
+    write_machine_id_file(&import_home, &format!("{MACHINE_X}\n"));
+    let imported =
+        import_trust_with_data_home(&import_home, &case.document_path, &case.target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_eq!(table_count(&case.target_path, "roster"), 3);
+}
+
+/// The import mints a fresh identity, machine id included: it neither copies
+/// the document's id nor keeps the one the target recorded before (`MACHINE_Z`
+/// here). The next daemon start writes this machine's own id.
+///
+/// MUTATION: drop `machine_id = NULL` from the fed_identity upsert in
+/// `import_trust_document` and the target keeps `MACHINE_Z`.
+#[test]
+fn trust_import_mints_identity_without_a_machine_id() {
+    let case = machine_id_case("trust-machine-fresh-identity", Some(MACHINE_X));
+    assert_eq!(
+        stored_machine_id(&case.target_path).as_deref(),
+        Some(MACHINE_Z)
+    );
+    let import_home = case.temp.path.join("import-home");
+    write_machine_id_file(&import_home, &format!("{MACHINE_X}\n"));
+    let imported =
+        import_trust_with_data_home(&import_home, &case.document_path, &case.target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_eq!(stored_machine_id(&case.target_path), None);
+}
+
+/// A document exported with no machine id hashes exactly as documents did
+/// before the field existed: the digest is recomputed here over the three
+/// original fields only, independent of the binary's digest input.
+///
+/// MUTATION: drop `skip_serializing_if` from `TrustDigestInput::machine_id` in
+/// store.rs, so the input carries `"machine_id":null`, and the digests differ.
+#[test]
+fn trust_digest_without_machine_id_is_unchanged() {
+    let case = machine_id_case("trust-machine-digest-compat", None);
+    assert!(case.document.get("machine_id").is_none());
+    let legacy_input = serde_json::json!({
+        "schema_version": case.document["schema_version"],
+        "source_incarnation": case.document["source_incarnation"],
+        "tables": case.document["tables"],
+    });
+    let legacy_digest = blake3::hash(&serde_json::to_vec(&legacy_input).unwrap())
+        .to_hex()
+        .to_string();
+    assert_eq!(case.document["digest"], Value::from(legacy_digest));
+
+    let imported = import_trust_with_data_home(
+        &case.temp.path.join("import-home"),
+        &case.document_path,
+        &case.target_directory,
+    );
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+}
+
+/// Editing only the recorded id breaks the digest. The importing machine
+/// carries the edited id, so the comparison alone would let the import
+/// through; only the digest can refuse it.
+///
+/// MUTATION: set `machine_id: None` in the `TrustDigestInput` built by
+/// `trust_digest` in store.rs and this import succeeds.
+#[test]
+fn trust_import_refuses_edited_machine_id_by_digest() {
+    let mut case = machine_id_case("trust-machine-tamper", Some(MACHINE_X));
+    assert_eq!(case.document["machine_id"], Value::from(MACHINE_X));
+    case.document["machine_id"] = Value::from(MACHINE_Y);
+    write_document(&case.document_path, &case.document);
+    let import_home = case.temp.path.join("import-home");
+    write_machine_id_file(&import_home, &format!("{MACHINE_Y}\n"));
+    let before = file_digest(&case.target_path);
+    let refused =
+        import_trust_with_data_home(&import_home, &case.document_path, &case.target_directory);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "import must refuse: {stderr}"
+    );
+    assert!(stderr.contains("digest mismatch"), "{stderr}");
+    assert_eq!(file_digest(&case.target_path), before);
+    assert_eq!(table_count(&case.target_path, "roster"), 0);
+}
+
+/// A machine-id file on the importing machine that is not exactly 32 lowercase
+/// hex characters (plus the daemon's trailing newline) reads as absent: import
+/// against a recorded id refuses as if the file were missing. (Export never
+/// reads the file; it records the id stored in the exported store.)
+///
+/// MUTATION: lowercase the file contents before parsing in
+/// `read_local_machine_id` in cli.rs; the uppercase file then matches the
+/// recorded id and the import succeeds.
+#[test]
+fn trust_malformed_machine_id_file_reads_as_absent() {
+    let short = format!("{}\n", &MACHINE_X[..31]);
+    let uppercase = format!("{}\n", MACHINE_X.to_ascii_uppercase());
+    for (tag, contents) in [("short", &short), ("uppercase", &uppercase)] {
+        let case = machine_id_case(
+            &format!("trust-machine-malformed-import-{tag}"),
+            Some(MACHINE_X),
+        );
+        let import_home = case.temp.path.join("import-home");
+        write_machine_id_file(&import_home, contents);
+        let refused =
+            import_trust_with_data_home(&import_home, &case.document_path, &case.target_directory);
+        assert_machine_id_refusal(&case, &refused, "has no machine id");
+    }
+}
+
 #[test]
 fn trust_import_mints_identity_unconditionally() {
     let temp = TempDir::new("trust-identity");
@@ -980,7 +1339,7 @@ fn trust_import_post_commit_verification_detects_summary_corruption() {
     let document_path = temp.path.join("trust.json");
     export_trust(&source_path, &document_path);
 
-    let output = Command::new(fed_cli())
+    let output = cli_command()
         .env(
             "CK_CALLOSUM_TEST_CORRUPT_TRUST_SUMMARY",
             &fixture.generational_peer,
@@ -1039,7 +1398,7 @@ fn trust_import_refuses_trust_written_between_preflight_and_lease() {
     // A key no document row carries, so nothing can collide and the refusal
     // can only come from the gate.
     let raced_peer = hex::encode([0x5a_u8; 32]);
-    let output = Command::new(fed_cli())
+    let output = cli_command()
         .env("CK_CALLOSUM_TEST_PAIR_BEFORE_LEASE", &raced_peer)
         .args([
             "trust",
@@ -1226,7 +1585,7 @@ fn trust_roster_retirement_journal_precedes_commit() {
         &other_pub,
     ]);
 
-    let faulted = Command::new(fed_cli())
+    let faulted = cli_command()
         .env("CK_CALLOSUM_TEST_FAULT_RETIRE_BEFORE_COMMIT", "1")
         .env("FED_STORE_PATH", &source_path)
         .env("FED_PROFILE", &profile_path)
@@ -2695,11 +3054,11 @@ fn run_ok(args: &[&str]) -> std::process::Output {
 }
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(fed_cli()).args(args).output().unwrap()
+    cli_command().args(args).output().unwrap()
 }
 
 fn run_with_store(args: &[&str], store_path: &Path) -> std::process::Output {
-    Command::new(fed_cli())
+    cli_command()
         .env("FED_STORE_PATH", store_path)
         .env_remove("FED_PROFILE")
         .args(args)
@@ -2712,7 +3071,7 @@ fn run_with_store_and_profile(
     store_path: &Path,
     profile_path: &Path,
 ) -> std::process::Output {
-    Command::new(fed_cli())
+    cli_command()
         .env("FED_STORE_PATH", store_path)
         .env("FED_PROFILE", profile_path)
         .args(args)

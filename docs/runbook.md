@@ -1058,6 +1058,31 @@ Every refusal names its cause and leaves the target untouched. A machine whose
 device key SURVIVED is a different case (origin store loss under a live key,
 design T4); re-enroll rather than import there.
 
+Step 2 records a machine id in the trust document: the one stored in the
+backed-up store (`fed_identity.machine_id`, written by the daemon that served
+it), never the id of the machine running the export. A store served only by a
+daemon that sent no machine id records none. Import compares a recorded id with
+the importing machine's machine-id file (`<data home>/cortexkit/machine-id`,
+32 lowercase hex characters) and refuses when the file is missing, malformed,
+or holds a different id; a document with no recorded id is not compared. The
+refusal names the recorded id. When this machine IS the restore of the machine
+the backup came from, give it that id back:
+
+```
+# 4. Only if step 3 refused on the machine id. <recorded-id> is the id the
+#    refusal names. adopt writes the machine-id file, which is what the
+#    import compares against, so the import can run straight after it.
+ck machine adopt <recorded-id>
+ck callosum trust import /tmp/trust.json --into ~/.local/share/cortexkit/callosum
+
+# 5. Start the daemon. It reads the adopted id from the file and records it
+#    in the store.
+```
+
+Do not adopt the id the refusal names when this machine is NOT the restore of
+the machine the backup came from: peers that paired with that machine would
+then see this one under its name.
+
 ## Vendored cross-repo vectors: drift check (2026-08-06)
 
 The scan is executable: `python3 test-vectors/scan-vendored-ids.py` (`--verbose`
