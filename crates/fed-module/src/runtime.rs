@@ -34027,6 +34027,7 @@ mod n1_identity_tests {
     const ID_X: &str = "11111111111111111111111111111111";
     const ID_Y: &str = "22222222222222222222222222222222";
     const ID_Z: &str = "33333333333333333333333333333333";
+    const ID_W: &str = "44444444444444444444444444444444";
     const REMOTE_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
     struct FixedRecord(Option<KeyRecord>);
@@ -34423,14 +34424,16 @@ mod n1_identity_tests {
             ],
         );
 
-        // An unbound row announcing X: nothing is stored, no name is served,
-        // and the row stays unbound.
+        // An unbound row announcing an id no row holds: nothing is stored, no
+        // name is served, and the row stays unbound. (An id another row holds
+        // would be refused by the unique index even if a session tried to
+        // bind it, which would hide the binding this checks for.)
         let manager = node.manager_for(unbound.public());
         let (prepared, _) = session(
             &manager,
             &node.keypair,
             &unbound,
-            RemoteHello::Announce(announce(Some(ID_X), None, None)),
+            RemoteHello::Announce(announce(Some(ID_W), None, None)),
         )
         .await;
         assert!(prepared, "the session goes on");
