@@ -566,6 +566,15 @@ async fn run_module() -> Result<Stop, String> {
     // whole process group, and this module shares the daemon's group, so it is
     // signalled directly and never sees the connection close. Without the
     // SIGTERM arm that path ended with no teardown and no log line.
+    //
+    // The listener is installed here, after registration and startup, and not
+    // at the top of this function. A SIGTERM during startup therefore takes the
+    // default action: the process dies by the signal with no teardown logged,
+    // and the supervisor still respawns it. That is deliberate. Installing the
+    // listener earlier would hold a SIGTERM until startup finished, so a
+    // startup stuck on an unresponsive daemon could then only be ended by the
+    // supervisor's SIGKILL escalation. Losing one log line for a sub-second
+    // window costs less than that.
     let mut sigterm = sigterm_stream();
     let (cause, result) = tokio::select! {
         served = serve_task => match served {
