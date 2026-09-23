@@ -509,6 +509,18 @@ async fn run_module() -> Result<(), String> {
             Err("catalog hub requested process shutdown".to_string())
         }
     };
+    // Both ends of the teardown are logged so that, when the daemon reports a
+    // shutdown drain that did not reach quiescence, this module's log can say
+    // whether it was still tearing down at that instant. Without these lines
+    // the log goes silent after the last request and cannot rule the module
+    // in or out.
+    let teardown_started = std::time::Instant::now();
+    match &result {
+        Ok(()) => {
+            tracing::info!(target: "callosum", "registration connection closed; tearing down")
+        }
+        Err(reason) => tracing::info!(target: "callosum", "tearing down: {reason}"),
+    }
     shutdown.cancel();
     let _ = roster_poller.await;
     assertion_grace_sweeper.abort();
@@ -516,6 +528,11 @@ async fn run_module() -> Result<(), String> {
     let _ = exposure_recovery.await;
     let _ = catalog_hub_supervisor.await;
     let _ = audit_retention_task.await;
+    tracing::info!(
+        target: "callosum",
+        "teardown complete after {} ms",
+        teardown_started.elapsed().as_millis()
+    );
     result
 }
 
