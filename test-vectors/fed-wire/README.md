@@ -9,6 +9,17 @@ attempted `fed_busy` error and the serving relay's `executor_error` terminal.
 `crates/fed-module/src/forwarder.rs` generates it through the production relay
 path, and the serving and origin classifiers each consume the same vector.
 
+`host-refusal-hint.jsonl` pins the closed host-refusal hint a serving relay
+may put in `detail` on an unledgered `fed_target_unavailable` (fed-wire §8.5,
+r6.4). Each row holds the daemon's `route.open` refusal (or `null` for a
+failure that was not a refusal), the terminal the serving relay emits, and an
+`absent` list of strings from the refusal (the unprovided capability's name,
+the host message, an unknown reason) that must not appear in the terminal
+body. `crates/fed-module/src/forwarder.rs`
+(`host_refusal_vector_matches_production_relay`) rebuilds every row through
+the production classifier and relay and checks the `absent` list; regenerate
+with the ignored `print_generated_host_refusal_vectors` test.
+
 `headers.jsonl` is consumed by `crates/fed-core/tests/rdv_wire.rs`
 (`fed_wire_header_vectors_pin_every_field_name`), which rebuilds each header
 through the production path and asserts byte-equality, so drift in either

@@ -16,7 +16,7 @@ use fed_core::catalog::{
     WireOpKind,
 };
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, RouteHandle, SubcConsumer};
-use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
+use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse, NotReadyReason};
 use subc_protocol::{
     manifest::{Concurrency, ExecutionMode, ManagementOperationKind, ProviderRole},
     BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget,
@@ -24,7 +24,10 @@ use subc_protocol::{
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{net::TcpStream, sync::Mutex, time::timeout};
 
-use crate::forwarder::{CallSurfaceKind, DispatchOutcome, LocalDispatch};
+use crate::forwarder::{
+    CallSurfaceKind, DispatchOutcome, HostRefusalCode, HostRefusalHint, HostRefusalReason,
+    LocalDispatch,
+};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ADMISSION_FACTS_RELAY_CAPABILITY: &str = "admission_facts_relay_v1";
@@ -728,6 +731,11 @@ impl PeerDispatch {
 /// not_sent and retry, while `Ambiguous` admits the module may have run and
 /// forces reconciliation.
 fn classify_call_error(error: CallError) -> DispatchOutcome {
+    // Read the daemon's route.open refusal while it is still typed: once the
+    // error is turned into a string below, its code and detail are gone.
+    // `route_open_refusal` is `None` for every other failure, including a
+    // `NotSent` that is not a refusal (a dropped connection, for example).
+    let hint = error.route_open_refusal().and_then(host_refusal_hint);
     match error {
         // The module's own typed error: relays verbatim (§8.5). The consumer
         // already decoded the ErrorBody, so re-serialize the same two fields;
@@ -737,7 +745,7 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
             serde_json::to_vec(&body).expect("ErrorBody serialization cannot fail"),
         ),
         // Proof of non-execution: module down/unroutable class.
-        CallError::NotSent(e) => DispatchOutcome::Unavailable(e.to_string()),
+        CallError::NotSent(e) => DispatchOutcome::Unavailable(e.to_string(), hint),
         CallError::OutcomeUnknown(e) => {
             DispatchOutcome::Ambiguous(format!("outcome unknown after send: {e}"))
         }
@@ -748,24 +756,67 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
         // binding BEFORE sending any frame, so this is proof of non-execution:
         // the module never saw the call.
         CallError::StaleRouteHandle(handle) => {
-            DispatchOutcome::Unavailable(format!("route handle went stale: {handle:?}"))
+            DispatchOutcome::Unavailable(format!("route handle went stale: {handle:?}"), None)
         }
         // Capability lookup found no registered provider before it selected a
         // route, so no target module could have received the call.
         CallError::CapabilityUnprovided { capability } => {
-            DispatchOutcome::Unavailable(format!("capability was not provided: {capability}"))
+            DispatchOutcome::Unavailable(format!("capability was not provided: {capability}"), None)
         }
         // Capability lookup found multiple providers before it selected a
         // route, so the SDK did not dispatch to any target module.
-        CallError::CapabilityAmbiguous { capability, .. } => DispatchOutcome::Unavailable(format!(
-            "capability matched multiple providers: {capability}"
-        )),
+        CallError::CapabilityAmbiguous { capability, .. } => DispatchOutcome::Unavailable(
+            format!("capability matched multiple providers: {capability}"),
+            None,
+        ),
         // The SDK rejects an invalid capability name while validating the
         // request, before resolving or dispatching it to a target module.
-        CallError::InvalidCapabilityIdentifier { capability } => {
-            DispatchOutcome::Unavailable(format!("invalid capability identifier: {capability}"))
-        }
+        CallError::InvalidCapabilityIdentifier { capability } => DispatchOutcome::Unavailable(
+            format!("invalid capability identifier: {capability}"),
+            None,
+        ),
     }
+}
+
+/// Reduce the daemon's `route.open` refusal to the closed hint fed-wire §8.5
+/// lets a peer see on `fed_target_unavailable`.
+///
+/// Only subc's retryable route-open codes produce a hint: those say the
+/// target may come up, which is what a peer's user should be told. The
+/// not-ready reason is kept only for `module_warming` and only when it is a
+/// reason this crate names; subc's reason vocabulary is open, and an unknown
+/// value is dropped rather than passed through. The refusal's message and
+/// `detail.capability` are never read: they describe what is installed on
+/// this machine.
+pub(crate) fn host_refusal_hint(body: &subc_protocol::ErrorBody) -> Option<HostRefusalHint> {
+    use subc_protocol::error_codes;
+    let host_refusal = match body.code.as_str() {
+        error_codes::MODULE_WARMING => HostRefusalCode::ModuleWarming,
+        error_codes::MODULE_RELOADING => HostRefusalCode::ModuleReloading,
+        error_codes::TARGET_UNAVAILABLE => HostRefusalCode::TargetUnavailable,
+        error_codes::MODULE_TIMEOUT => HostRefusalCode::ModuleTimeout,
+        _ => return None,
+    };
+    let host_reason = if host_refusal == HostRefusalCode::ModuleWarming {
+        match body
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get("reason"))
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(NotReadyReason::DECLARED_NOT_READY) => Some(HostRefusalReason::DeclaredNotReady),
+            Some(NotReadyReason::REQUIRED_CAPABILITY_UNPROVIDED) => {
+                Some(HostRefusalReason::RequiredCapabilityUnprovided)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Some(HostRefusalHint {
+        host_refusal,
+        host_reason,
+    })
 }
 
 #[async_trait::async_trait]
@@ -814,7 +865,7 @@ impl LocalDispatch for PeerDispatch {
         }
         #[cfg(test)]
         let Some(consumer) = self.inner.consumer.as_ref() else {
-            return DispatchOutcome::Unavailable("test dispatch is disconnected".to_string());
+            return DispatchOutcome::Unavailable("test dispatch is disconnected".to_string(), None);
         };
         #[cfg(not(test))]
         let consumer = &self.inner.consumer;
@@ -990,7 +1041,7 @@ mod tests {
         assert!(
             matches!(
                 classify_call_error(CallError::NotSent(io())),
-                DispatchOutcome::Unavailable(_)
+                DispatchOutcome::Unavailable(..)
             ),
             "NotSent is proof the module never saw the call; classifying it \
              Ambiguous would strand a mutation that provably did not run"
@@ -1054,7 +1105,7 @@ mod tests {
             classify_call_error(CallError::CapabilityUnprovided {
                 capability: "required-capability".to_string(),
             }),
-            DispatchOutcome::Unavailable(_)
+            DispatchOutcome::Unavailable(..)
         ));
     }
 
@@ -1065,7 +1116,7 @@ mod tests {
                 capability: "required-capability".to_string(),
                 claimants: vec!["first-provider".to_string(), "second-provider".to_string()],
             }),
-            DispatchOutcome::Unavailable(_)
+            DispatchOutcome::Unavailable(..)
         ));
     }
 
@@ -1075,8 +1126,152 @@ mod tests {
             classify_call_error(CallError::InvalidCapabilityIdentifier {
                 capability: "invalid capability".to_string(),
             }),
-            DispatchOutcome::Unavailable(_)
+            DispatchOutcome::Unavailable(..)
         ));
+    }
+
+    // The host-refusal hint tests below call `host_refusal_hint` on an
+    // `ErrorBody` directly. The SDK keeps the refusal wrapper
+    // (`RouteOpenRefused`) and its constructor private, so a `CallError`
+    // carrying a refusal cannot be built outside subc-client-rs; the body the
+    // SDK hands back through `route_open_refusal` is the nearest public seam.
+    fn refusal(
+        code: &str,
+        message: &str,
+        detail: Option<serde_json::Value>,
+    ) -> subc_protocol::ErrorBody {
+        subc_protocol::ErrorBody {
+            code: code.to_string(),
+            message: message.to_string(),
+            detail,
+        }
+    }
+
+    #[test]
+    fn warming_on_an_unprovided_capability_hints_the_reason_without_the_capability_or_message() {
+        let body = refusal(
+            subc_protocol::error_codes::MODULE_WARMING,
+            "module secret-vault is waiting on /Users/alice/.config/vault.sock",
+            Some(json!({
+                "reason": NotReadyReason::REQUIRED_CAPABILITY_UNPROVIDED,
+                "capability": "acme.private_vault_v7",
+            })),
+        );
+        let hint = host_refusal_hint(&body).expect("module_warming is a hinted refusal");
+        assert_eq!(
+            hint,
+            HostRefusalHint {
+                host_refusal: HostRefusalCode::ModuleWarming,
+                host_reason: Some(HostRefusalReason::RequiredCapabilityUnprovided),
+            }
+        );
+        let wire = String::from_utf8(crate::forwarder::target_unavailable_error_body(Some(&hint)))
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            parsed["detail"],
+            json!({
+                "host_refusal": "module_warming",
+                "host_reason": "required_capability_unprovided",
+            })
+        );
+        for leaked in [
+            "acme.private_vault_v7",
+            "/Users",
+            "secret-vault",
+            "capability\"",
+        ] {
+            assert!(
+                !wire.contains(leaked),
+                "host refusal detail leaked {leaked:?} over the wire: {wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_not_ready_is_a_named_reason() {
+        let body = refusal(
+            subc_protocol::error_codes::MODULE_WARMING,
+            "not ready",
+            Some(json!({ "reason": NotReadyReason::DECLARED_NOT_READY })),
+        );
+        assert_eq!(
+            host_refusal_hint(&body).and_then(|hint| hint.host_reason),
+            Some(HostRefusalReason::DeclaredNotReady)
+        );
+    }
+
+    #[test]
+    fn warming_with_an_unknown_reason_keeps_the_code_and_drops_the_reason() {
+        let body = refusal(
+            subc_protocol::error_codes::MODULE_WARMING,
+            "warming",
+            Some(json!({ "reason": "some_future_reason" })),
+        );
+        assert_eq!(
+            host_refusal_hint(&body),
+            Some(HostRefusalHint {
+                host_refusal: HostRefusalCode::ModuleWarming,
+                host_reason: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_reason_goes_only_with_module_warming() {
+        for (code, expected) in [
+            (
+                subc_protocol::error_codes::MODULE_RELOADING,
+                HostRefusalCode::ModuleReloading,
+            ),
+            (
+                subc_protocol::error_codes::TARGET_UNAVAILABLE,
+                HostRefusalCode::TargetUnavailable,
+            ),
+            (
+                subc_protocol::error_codes::MODULE_TIMEOUT,
+                HostRefusalCode::ModuleTimeout,
+            ),
+        ] {
+            let body = refusal(
+                code,
+                "reloading",
+                Some(json!({ "reason": NotReadyReason::DECLARED_NOT_READY })),
+            );
+            assert_eq!(
+                host_refusal_hint(&body),
+                Some(HostRefusalHint {
+                    host_refusal: expected,
+                    host_reason: None,
+                }),
+                "{code} must carry its code and no reason"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_retryable_refusal_produces_no_hint() {
+        let body = refusal(
+            subc_protocol::error_codes::UNKNOWN_MODULE,
+            "no module named secret-vault",
+            Some(json!({ "reason": NotReadyReason::DECLARED_NOT_READY })),
+        );
+        assert_eq!(host_refusal_hint(&body), None);
+    }
+
+    #[test]
+    fn a_not_sent_that_is_not_a_route_open_refusal_carries_no_hint() {
+        let outcome = classify_call_error(CallError::NotSent(Box::new(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "connection to the daemon dropped",
+        ))));
+        match outcome {
+            DispatchOutcome::Unavailable(detail, hint) => {
+                assert!(detail.contains("connection to the daemon dropped"));
+                assert_eq!(hint, None);
+            }
+            other => panic!("NotSent must classify as Unavailable, got {other:?}"),
+        }
     }
 
     use subc_protocol::manifest::{
