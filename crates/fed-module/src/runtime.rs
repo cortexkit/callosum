@@ -12067,7 +12067,12 @@ impl PeerSession {
         // session command channel. Hard fences retain the immediate shutdown path.
         let membership_drain = self.link.admission.soft_membership_refused();
         if membership_drain {
-            let deadline = Instant::now()
+            // Tokio's clock, the same one `sleep(remaining)` inside the drain
+            // waits on. Mixing a std deadline with a tokio sleep is equivalent
+            // in production but lets the two clocks disagree under a paused
+            // test clock, which made the drain's deadline test measure wall
+            // time and fail under load.
+            let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(peer.ledger_dispatch_max_ms)
                 + Duration::from_millis(fed_core::rdv::DRAIN_SETTLE_BUDGET_MS);
             let drain_close_reason = self
@@ -12191,7 +12196,7 @@ impl PeerSession {
         forwarder: &Forwarder<PeerDispatch>,
         outputs: &mut mpsc::Receiver<OutboundCallFrame>,
         events: &mut mpsc::Receiver<SessionEvent>,
-        deadline: Instant,
+        deadline: tokio::time::Instant,
     ) -> Option<CloseReason> {
         loop {
             let changed = self.link.admission.changed.notified();
@@ -12209,7 +12214,7 @@ impl PeerSession {
                 return None;
             }
 
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 while let Ok(output) = outputs.try_recv() {
                     self.send_forwarder_output(output).await;
@@ -25818,7 +25823,10 @@ mod tests {
             }
         });
         let drain_for = Duration::from_secs(1);
-        let started = Instant::now();
+        // This test pauses tokio's clock, so `advance(drain_for)` moves the
+        // deadline directly and the elapsed-time bound below is exact rather
+        // than dependent on how loaded the machine is.
+        let started = tokio::time::Instant::now();
         let drain_session = Arc::clone(&session);
         let drain_forwarder = Arc::clone(&forwarder);
         let drain_task = tokio::spawn(async move {
@@ -25875,7 +25883,7 @@ mod tests {
                     &drain_forwarder,
                     &mut outputs,
                     &mut events,
-                    Instant::now() + Duration::from_secs(60),
+                    tokio::time::Instant::now() + Duration::from_secs(60),
                 )
                 .await
         });
@@ -25958,7 +25966,7 @@ mod tests {
                 &forwarder,
                 &mut outputs,
                 &mut events,
-                Instant::now() + Duration::from_secs(60),
+                tokio::time::Instant::now() + Duration::from_secs(60),
             )
             .await;
         assert_eq!(surfaced, Some(expected));
