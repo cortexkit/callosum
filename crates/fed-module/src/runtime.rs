@@ -34694,22 +34694,23 @@ mod n1_identity_tests {
                 transition(node, peer, org_entry(OrgMembership::Member, Some(1)))
             }),
         ];
+        // Every transition is checked before failing, so a failure names each
+        // transition whose stale facts were served, not just the first.
+        let mut served = Vec::new();
         for (name, apply) in transitions {
             let tag = name.replace(' ', "-");
             let (node, peer) = node_with_served_facts(&tag);
             apply(&node, peer);
-            assert_eq!(
-                node.runtime.peer_keys(peer),
-                None,
-                "{name}: stale facts served"
-            );
-            assert!(node.runtime.peer_keys_read().is_empty(), "{name}");
+            if node.runtime.peer_keys(peer).is_some() || !node.runtime.peer_keys_read().is_empty() {
+                served.push(name);
+            }
             assert!(
                 node.has_facts_row(peer),
                 "{name}: the row must still exist, so the gate is what hid it"
             );
             node.stop();
         }
+        assert!(served.is_empty(), "stale facts served after: {served:?}");
     }
 
     // -----------------------------------------------------------------------
