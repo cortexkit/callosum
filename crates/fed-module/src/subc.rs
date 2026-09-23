@@ -1319,6 +1319,7 @@ mod tests {
             control_ops: vec![],
             self_signals: None,
             ready: false,
+            not_ready: None,
         });
         assert!(
             module.is_some(),
@@ -1336,6 +1337,7 @@ mod tests {
             control_ops: vec![],
             self_signals: None,
             ready: true,
+            not_ready: None,
         })
         .expect("management-only module should survive catalog mapping");
 
@@ -1363,6 +1365,7 @@ mod tests {
             control_ops: vec![],
             self_signals: None,
             ready: true,
+            not_ready: None,
         })
         .expect("mixed module should survive catalog mapping");
 
@@ -1382,6 +1385,7 @@ mod tests {
             control_ops: vec![],
             self_signals: None,
             ready: true,
+            not_ready: None,
         })
         .expect("tool module should survive catalog mapping");
 
@@ -1398,6 +1402,7 @@ mod tests {
             control_ops: vec![],
             self_signals: None,
             ready: true,
+            not_ready: None,
         })
         .expect("tool module should survive catalog mapping");
 
@@ -1424,6 +1429,7 @@ mod tests {
             control_ops: vec![],
             self_signals: None,
             ready: true,
+            not_ready: None,
         });
 
         assert!(module.is_none());
