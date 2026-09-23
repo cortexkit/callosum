@@ -84,7 +84,7 @@ impl LedgerReachability {
                 state.pending_ms = state.pending_ms.saturating_sub(accrued_ms);
             }
             Ok(LedgerRetentionResult::Noop) => {}
-            Err(error) => log::error!(
+            Err(error) => tracing::error!(target: "ledger",
                 "serving ledger retention pass failed for {}: {}",
                 self.peer_fp,
                 error
@@ -103,7 +103,7 @@ impl LedgerReachability {
                 state.pending_ms = state.pending_ms.saturating_sub(accrued_ms);
             }
             Ok(LedgerRetentionResult::Noop) => {}
-            Err(error) => log::error!(
+            Err(error) => tracing::error!(target: "ledger",
                 "serving ledger reachable-time close flush failed for {}: {}",
                 self.peer_fp,
                 error
@@ -177,7 +177,7 @@ impl LedgerRetention {
             }
             Ok(None) => {}
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "ledger",
                     "serving ledger watermark update failed for {}:{}: {}",
                     self.peer_fp,
                     watermark.seq,

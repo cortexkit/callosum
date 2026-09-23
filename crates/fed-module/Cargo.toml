@@ -35,6 +35,7 @@ subc-control = { workspace = true }
 rand = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
+cortexkit-log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -48,8 +49,10 @@ uuid = { workspace = true }
 hex = { workspace = true }
 async-trait = "0.1"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
-log = "0.4"
-env_logger = "0.11"
+# The module's own call sites log through `tracing` with an explicit component
+# target; `tracing-log` bridges dependencies that still use the `log` facade.
+tracing = "0.1"
+tracing-log = "0.2"
 # Same rusqlite (bundled) cortexkit-store uses, so the Connection types match.
 rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
@@ -75,3 +78,5 @@ sha2 = { workspace = true }
 # reaching this crate through the now-removed subc-core dev-dep's own tokio
 # features; a test target's requirements are declared here, not inherited.
 tokio = { workspace = true, features = ["process"] }
+# Test log captures are `tracing` layers installed as the global subscriber.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

@@ -582,9 +582,9 @@ impl ConsumerDispatchShared {
         tokio::spawn(async move {
             while let Some(push) = pushes.recv().await {
                 if control_push_lost_work(&push.body) {
-                    log::warn!("daemon control push: op={} body={}", push.op, push.body);
+                    tracing::warn!(target: "subc", "daemon control push: op={} body={}", push.op, push.body);
                 } else {
-                    log::info!("daemon control push: op={} body={}", push.op, push.body);
+                    tracing::info!(target: "subc", "daemon control push: op={} body={}", push.op, push.body);
                 }
             }
         });

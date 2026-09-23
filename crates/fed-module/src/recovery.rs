@@ -159,7 +159,7 @@ pub(crate) async fn reconcile_peer(
 ) -> ReconcileResult {
     if let Some(owner) = context.owner.as_ref() {
         if !owner.matches_peer(&peer_fp) {
-            log::error!("recovery owner peer does not match reconciliation target {peer_fp}");
+            tracing::error!(target: "recovery", "recovery owner peer does not match reconciliation target {peer_fp}");
             return ReconcileResult::Incomplete;
         }
         for effect in owner.effects() {
@@ -188,7 +188,7 @@ pub(crate) async fn reconcile_peer(
                 }
                 Ok(Some(_)) => {}
                 Err(error) => {
-                    log::error!("send-log recovery registry probe failed: {error}");
+                    tracing::error!(target: "recovery", "send-log recovery registry probe failed: {error}");
                     return ReconcileResult::Incomplete;
                 }
             }
@@ -203,7 +203,7 @@ pub(crate) async fn reconcile_peer(
     let sentinel = match store.send_log_recorded_sentinel_meta(&peer_fp, &peer_ledger_epoch) {
         Ok(sentinel) => sentinel,
         Err(error) => {
-            log::error!("send-log sentinel scan failed for peer {peer_fp}: {error}");
+            tracing::error!(target: "recovery", "send-log sentinel scan failed for peer {peer_fp}: {error}");
             return ReconcileResult::Incomplete;
         }
     };
@@ -235,11 +235,11 @@ pub(crate) async fn reconcile_peer(
                     effect.incarnation, effect.seq
                 );
                 if let Err(error) = store.poison_peer_epoch(&peer_fp, &peer_ledger_epoch, &reason) {
-                    log::error!("failed to persist epoch poison for peer {peer_fp}: {error}");
+                    tracing::error!(target: "recovery", "failed to persist epoch poison for peer {peer_fp}: {error}");
                 } else if let Some(owner) = context.owner.as_ref() {
                     owner.poison_epoch(&peer_ledger_epoch);
                 }
-                log::error!(
+                tracing::error!(target: "recovery",
                     "FED_LEDGER_EPOCH_POISON peer={peer_fp} epoch={peer_ledger_epoch}: {reason}"
                 );
                 return ReconcileResult::Incomplete;
@@ -250,7 +250,7 @@ pub(crate) async fn reconcile_peer(
     let rows = match store.send_log_unsettled_for_peer(&peer_fp) {
         Ok(rows) => rows,
         Err(error) => {
-            log::error!("send-log recovery scan failed for peer {peer_fp}: {error}");
+            tracing::error!(target: "recovery", "send-log recovery scan failed for peer {peer_fp}: {error}");
             return ReconcileResult::Incomplete;
         }
     };
@@ -451,7 +451,7 @@ async fn query_with_retries(
                 sleep(EFFECT_STATUS_BUSY_BACKOFF * attempt as u32).await;
             }
             Ok(StatusQueryAnswer::Busy { .. }) => {
-                log::warn!(
+                tracing::warn!(target: "recovery",
                     "effect_status stayed busy for {}:{} after {EFFECT_STATUS_BUSY_RETRIES} tries",
                     effect.incarnation,
                     effect.seq
@@ -516,7 +516,7 @@ fn settle_recorded(
             true
         }
         Ok(SettlementTransition::Conflict) => {
-            log::error!(
+            tracing::error!(target: "recovery",
                 "send-log recovery recorded settlement conflicted for {}:{}",
                 effect.incarnation,
                 effect.seq
@@ -524,7 +524,7 @@ fn settle_recorded(
             false
         }
         Err(e) => {
-            log::error!(
+            tracing::error!(target: "recovery",
                 "send-log recovery recorded settlement failed for {}:{}: {e}",
                 effect.incarnation,
                 effect.seq
@@ -546,7 +546,7 @@ fn settle_state(
             true
         }
         Ok(SettlementTransition::Conflict) => {
-            log::error!(
+            tracing::error!(target: "recovery",
                 "send-log recovery {state} settlement conflicted for {}:{}",
                 effect.incarnation,
                 effect.seq
@@ -554,7 +554,7 @@ fn settle_state(
             false
         }
         Err(e) => {
-            log::error!(
+            tracing::error!(target: "recovery",
                 "send-log recovery {state} settlement failed for {}:{}: {e}",
                 effect.incarnation,
                 effect.seq
@@ -570,7 +570,9 @@ async fn advance_watermark(store: &FedStore, peer_fp: &str, handle: &SessionHand
             let _ = handle.set_watermark(watermark).await;
         }
         Ok(None) => {}
-        Err(e) => log::error!("send-log recovery watermark advance failed for {peer_fp}: {e}"),
+        Err(e) => {
+            tracing::error!(target: "recovery", "send-log recovery watermark advance failed for {peer_fp}: {e}")
+        }
     }
 }
 

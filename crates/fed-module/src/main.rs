@@ -174,15 +174,10 @@ fn main() -> ExitCode {
         return cli::run_from_env();
     }
 
-    // Serve mode only: the runtime logs control-WS, discovery, dial, and
-    // session events via the `log` facade; default to `info` so a supervised
-    // daemon is observable out of the box (`RUST_LOG` overrides). The CLI does
-    // not init a backend, keeping its stdout/stderr clean for operators.
-    let _ = env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,fed_module=debug"),
-    )
-    .format_timestamp_millis()
-    .try_init();
+    // Serve mode only. The CLI installs no logger at all: its stdout and
+    // stderr are the operator's output, and a logger there would interleave
+    // log lines with command results.
+    let _log_handle = init_serve_logging();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -193,6 +188,37 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("ck-callosum: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Installs the fleet logger for serve mode and returns its handle, which the
+/// caller keeps alive for the life of the process.
+///
+/// The module's own call sites log through `tracing` with an explicit
+/// component target (`runtime`, `rdv-control`, ...), which the fleet logger
+/// renders as `callosum.<component>` and `CK_LOG` filters on. Dependencies
+/// such as mdns-sd still log through the `log` facade; without the
+/// `LogTracer` bridge those records would reach no subscriber and be dropped
+/// silently. Bridged records arrive with the placeholder target `log` (the
+/// original crate path is only a field on the event), so they render as
+/// `callosum.log`: still rooted at the module id and filterable, but not
+/// attributable to a component, which is the most a bridge can offer.
+///
+/// The level comes from `CK_LOG`, which the supervising daemon injects at
+/// spawn together with `SUBC_MODULE_ID`; there is no module-local default.
+///
+/// A failure here degrades logging, never serving: the reason goes to stderr
+/// (which the daemon captures) and the module carries on.
+fn init_serve_logging() -> Option<cortexkit_log::Handle> {
+    if let Err(error) = tracing_log::LogTracer::init() {
+        eprintln!("ck-callosum: dependency log records will be dropped: {error}");
+    }
+    match cortexkit_log::init_from_env() {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            eprintln!("ck-callosum: fleet logging unavailable, running without it: {error}");
+            None
         }
     }
 }
@@ -421,12 +447,12 @@ async fn run_module() -> Result<(), String> {
     // is not a typo but a stale intention, and a stale intention looks exactly
     // like a deliberate setting until something contradicts it.
     for setting in shared.profile.non_default_settings() {
-        log::warn!("profile override in force: {setting}");
+        tracing::warn!(target: "callosum", "profile override in force: {setting}");
     }
 
     let router = Arc::new(router);
     if let Some(listener) = listener {
-        log::info!(
+        tracing::info!(target: "callosum",
             "fed listener on {}",
             listener
                 .local_addr()
@@ -662,7 +688,7 @@ fn handle_local_identity_read(keypair: Option<&DeviceKeypair>) -> HandlerOutcome
         };
     };
     let Some(ed25519_pubkey_hex) = keypair.cloud_signing_public_hex() else {
-        log::error!("callosum.identity_read requested without an Ed25519 signing key");
+        tracing::error!(target: "callosum", "callosum.identity_read requested without an Ed25519 signing key");
         return HandlerOutcome::Error {
             code: "fed_internal".to_string(),
             message: "device identity signing key is unavailable".to_string(),
@@ -691,7 +717,7 @@ async fn handle_local_push_device_read(reader: &PushDeviceReader, body: &[u8]) -
     match reader.read(&target_x25519_pubkey_hex).await {
         Ok(body) => HandlerOutcome::Response(body),
         Err(error) => {
-            log::warn!("callosum.push_device_read failed: {error}");
+            tracing::warn!(target: "callosum", "callosum.push_device_read failed: {error}");
             HandlerOutcome::Error {
                 code: "fed_target_unavailable".to_string(),
                 message: "could not read push device state".to_string(),
@@ -780,7 +806,7 @@ fn handle_local_effect_status(store: &FedStore, body: &[u8]) -> HandlerOutcome {
     let response = match store.send_log_get(&effect) {
         Ok(row) => local_effect_status_response(row, &effect.incarnation, store.incarnation()),
         Err(e) => {
-            log::error!("fed.effect_status send-log lookup failed: {e}");
+            tracing::error!(target: "callosum", "fed.effect_status send-log lookup failed: {e}");
             return HandlerOutcome::Error {
                 code: "fed_internal".to_string(),
                 message: "send-log lookup failed".to_string(),

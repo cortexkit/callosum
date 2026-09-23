@@ -238,7 +238,7 @@ where
             .map_err(|error| format!("rendezvous HTTP handshake failed: {error}"))?;
         tokio::spawn(async move {
             if let Err(error) = connection.await {
-                log::debug!("rendezvous HTTP connection ended: {error}");
+                tracing::debug!(target: "wan-mapping", "rendezvous HTTP connection ended: {error}");
             }
         });
 
@@ -478,7 +478,7 @@ where
         match self.resolver.gateway_mac(interface.gateway_ip).await {
             Ok(mac) => Some(network_fingerprint(mac, interface, echoed_ip)),
             Err(error) => {
-                log::debug!(
+                tracing::debug!(target: "wan-mapping",
                     "gateway MAC unavailable; WAN reachability verdict will not be cached: {error}"
                 );
                 None
@@ -794,7 +794,7 @@ where
         replaced_mapping: bool,
     ) -> MappingUpdate {
         if let Err(error) = self.client.discover().await {
-            log::debug!(
+            tracing::debug!(target: "wan-mapping",
                 "UPnP-IGD discovery unavailable: {error}; retrying no sooner than 30 minutes"
             );
             self.retry_at = now + MAPPING_RETRY_AFTER;
@@ -811,7 +811,7 @@ where
         {
             Ok(external_port) => {
                 if let Ok(router_external_ip) = self.client.external_ip().await {
-                    log::debug!(
+                    tracing::debug!(target: "wan-mapping",
                         "UPnP-IGD reports external address {router_external_ip}; using interface-bound echo for candidate composition"
                     );
                 }
@@ -889,7 +889,7 @@ where
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    log::debug!("WAN reachability verdict lookup failed; probing instead: {error}")
+                    tracing::debug!(target: "wan-mapping", "WAN reachability verdict lookup failed; probing instead: {error}")
                 }
             }
         }
@@ -907,13 +907,15 @@ where
         );
         self.probe_watch.disarm(&nonce);
         match diagnostic {
-            Ok(diagnostic) => log::debug!(
+            Ok(diagnostic) => tracing::debug!(target: "wan-mapping",
                 "WAN reachability worker diagnostic: connected={}, preface_written={:?}, reason={:?}",
                 diagnostic.connected,
                 diagnostic.preface_written,
                 diagnostic.reason
             ),
-            Err(error) => log::debug!("WAN reachability probe request failed: {error}"),
+            Err(error) => {
+                tracing::debug!(target: "wan-mapping", "WAN reachability probe request failed: {error}")
+            }
         }
         let knocked = matches!(knock, Ok(Ok(())));
         let expires_unix_ms = unix_ms.saturating_add(
@@ -938,7 +940,7 @@ where
                 expires_unix_ms,
             };
             if let Err(error) = self.memory.record(&row) {
-                log::debug!("could not store WAN reachability verdict: {error}");
+                tracing::debug!(target: "wan-mapping", "could not store WAN reachability verdict: {error}");
             }
         }
 
@@ -965,7 +967,7 @@ where
     ) -> MappingUpdate {
         if let Some(held) = self.held.take() {
             if let Err(error) = self.client.delete_tcp(held.external_port).await {
-                log::debug!("could not release unreachable WAN mapping: {error}");
+                tracing::debug!(target: "wan-mapping", "could not release unreachable WAN mapping: {error}");
             }
         }
         self.echoed_ip = None;

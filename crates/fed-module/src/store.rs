@@ -11985,7 +11985,7 @@ fn send_log_body_digest(body: &[u8]) -> [u8; 32] {
 }
 
 fn send_log_corruption(message: &str) -> rusqlite::Error {
-    log::error!("{message}");
+    tracing::error!(target: "store", "{message}");
     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         message.to_string(),

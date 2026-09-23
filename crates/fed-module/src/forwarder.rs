@@ -1387,7 +1387,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             let typed = match transition {
                 PrecommitTransition::Completed(Ok(result)) => result,
                 PrecommitTransition::Completed(Err(message)) => {
-                    log::error!(
+                    tracing::error!(target: "forwarder",
                         "forwarder admission transaction failed for {}:{}: {message}",
                         effect.incarnation,
                         effect.seq
@@ -1404,7 +1404,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             match typed.decision {
                 AdmissionDecision::Refuse { code, message } => {
                     if code == "fed_internal" {
-                        log::error!(
+                        tracing::error!(target: "forwarder",
                             "forwarder admission refused for {}:{}: {message}",
                             effect.incarnation,
                             effect.seq
@@ -1467,13 +1467,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             };
             let Some(permit) = permit else {
                 if occupied {
-                    log::error!(
+                    tracing::error!(target: "forwarder",
                         "committed ledger admission collided with an existing in-flight owner for {}:{}",
                         effect.incarnation,
                         effect.seq
                     );
                 } else {
-                    log::error!(
+                    tracing::error!(target: "forwarder",
                         "committed admission could not promote pending owner for {}:{}",
                         effect.incarnation,
                         effect.seq
@@ -1541,7 +1541,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 Ok(admitted) => admitted,
                 Err(AdmissionDecision::Refuse { code, message }) => {
                     if code == "fed_internal" {
-                        log::error!(
+                        tracing::error!(target: "forwarder",
                             "forwarder admission refused for {}:{}: {message}",
                             effect.incarnation,
                             effect.seq
@@ -1744,12 +1744,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                 // completes so closure cannot overtake the terminal handoff.
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     if let Err(error) = audit_store.append_audit_batch(&audit_events) {
-                        log::error!("audit append failed: {error}");
+                        tracing::error!(target: "forwarder", "audit append failed: {error}");
                     }
                 })
                 .await
                 {
-                    log::error!("audit append task failed: {error}");
+                    tracing::error!(target: "forwarder", "audit append task failed: {error}");
                 }
                 #[cfg(test)]
                 output_attempt_order
@@ -1858,7 +1858,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                     &settlement_peer_fingerprint,
                                     &settlement_effect,
                                 );
-                                log::error!(
+                                tracing::error!(target: "forwarder",
                                     "forwarder settle failed for {}:{}: {error}",
                                     settlement_effect.incarnation,
                                     settlement_effect.seq
@@ -1898,7 +1898,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            log::error!(
+                            tracing::error!(target: "forwarder",
                                 "ledgered terminal completion task failed for {}:{}: {error}",
                                 effect.incarnation,
                                 effect.seq
@@ -1962,7 +1962,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                         &frame.body,
                                     ) {
                                         admission.abandon_admitted(&peer_fingerprint, &effect);
-                                        log::error!(
+                                        tracing::error!(target: "forwarder",
                                             "late serving ledger settle failed for {}:{}: {error}",
                                             effect.incarnation,
                                             effect.seq
@@ -2135,7 +2135,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         if let Err(e) = self.store.append_audit(&event) {
             // Audit failure must not take down the data plane, but it must
             // scream: it means the tamper-evident record has a gap.
-            log::error!("audit append failed: {e}");
+            tracing::error!(target: "forwarder", "audit append failed: {e}");
         }
     }
 }
@@ -2493,7 +2493,7 @@ fn dispatch_outcome_to_frame(
             )
         }
         DispatchOutcome::Unavailable(detail) => {
-            log::warn!("dispatch unavailable for {module}: {detail}");
+            tracing::warn!(target: "forwarder", "dispatch unavailable for {module}: {detail}");
             if ledgered {
                 // The SDK can prove that it did not send, but the serving-ledger
                 // vocabulary cannot persist that proof without a fed-wire amendment.
@@ -2511,7 +2511,7 @@ fn dispatch_outcome_to_frame(
             )
         }
         DispatchOutcome::Internal(detail) => {
-            log::warn!("dispatch internal failure for {module}: {detail}");
+            tracing::warn!(target: "forwarder", "dispatch internal failure for {module}: {detail}");
             if ledgered {
                 return DispatchFrame::Ambiguous;
             }
@@ -2522,7 +2522,7 @@ fn dispatch_outcome_to_frame(
             )
         }
         DispatchOutcome::Ambiguous(detail) => {
-            log::warn!("dispatch outcome ambiguous for {module}: {detail}");
+            tracing::warn!(target: "forwarder", "dispatch outcome ambiguous for {module}: {detail}");
             return DispatchFrame::Ambiguous;
         }
     };
@@ -2584,7 +2584,7 @@ fn append_allowed_audit(
         detail: None,
     };
     if let Err(error) = store.append_audit(&event) {
-        log::error!("audit append failed: {error}");
+        tracing::error!(target: "forwarder", "audit append failed: {error}");
     }
 }
 
@@ -2611,7 +2611,7 @@ fn append_settled_audit(
         detail: audit_module_error_detail(outcome, detail.map(str::to_string)),
     };
     if let Err(e) = store.append_audit(&event) {
-        log::error!("audit append failed: {e}");
+        tracing::error!(target: "forwarder", "audit append failed: {e}");
     }
 }
 

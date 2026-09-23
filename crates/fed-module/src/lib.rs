@@ -34,3 +34,82 @@ pub use admission::{
     OrgTransportGate, OrgTransportInputs, ServiceJwtClaims, ServicePubkeyLookup,
     ServicePubkeyLookupError, ServiceTransportBinding,
 };
+
+#[cfg(test)]
+mod logger_name_tests {
+    /// Every source file that logs, paired with the one `tracing` target its
+    /// lines are emitted under. The fleet logger turns a target into the
+    /// logger name `callosum.<target>`; `main.rs` uses the module id itself,
+    /// which the logger renders as the bare root `callosum`.
+    const LOGGING_FILES: &[(&str, &str, &str)] = &[
+        ("forwarder.rs", include_str!("forwarder.rs"), "forwarder"),
+        ("ledger.rs", include_str!("ledger.rs"), "ledger"),
+        ("main.rs", include_str!("main.rs"), "callosum"),
+        (
+            "rdv_control.rs",
+            include_str!("rdv_control.rs"),
+            "rdv-control",
+        ),
+        (
+            "reachability.rs",
+            include_str!("reachability.rs"),
+            "reachability",
+        ),
+        ("recovery.rs", include_str!("recovery.rs"), "recovery"),
+        ("reexport.rs", include_str!("reexport.rs"), "reexport"),
+        ("runtime.rs", include_str!("runtime.rs"), "runtime"),
+        ("store.rs", include_str!("store.rs"), "store"),
+        ("subc.rs", include_str!("subc.rs"), "subc"),
+        (
+            "wan_mapping.rs",
+            include_str!("wan_mapping.rs"),
+            "wan-mapping",
+        ),
+    ];
+
+    /// The fleet logger's segment rule: a lowercase ASCII letter, then only
+    /// lowercase letters, digits and `-`. This mirrors `is_segment` in
+    /// cortexkit-log, which is crate-private and so cannot be called here. A
+    /// target that breaks the rule is not rejected by the logger: it silently
+    /// collapses to the bare module root, so the component vanishes from every
+    /// line and `CK_LOG` can no longer select it. Hence this fence.
+    fn is_segment(segment: &str) -> bool {
+        let mut chars = segment.chars();
+        matches!(chars.next(), Some('a'..='z'))
+            && chars.all(|character| matches!(character, 'a'..='z' | '0'..='9' | '-'))
+    }
+
+    /// Every string literal passed as `target: "..."` in `source`.
+    fn targets_in(source: &str) -> Vec<&str> {
+        const MARKER: &str = "target: \"";
+        source
+            .match_indices(MARKER)
+            .map(|(start, _)| {
+                let rest = &source[start + MARKER.len()..];
+                &rest[..rest.find('"').expect("target literal is closed")]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_log_target_is_a_valid_logger_segment_for_its_file() {
+        for (file, source, component) in LOGGING_FILES {
+            let targets = targets_in(source);
+            assert!(
+                !targets.is_empty(),
+                "{file} has no `target:` literal to check"
+            );
+            for target in targets {
+                assert!(
+                    target.split('.').all(is_segment),
+                    "{file}: log target {target:?} is not a valid logger segment and would \
+                     collapse to the bare `callosum` logger"
+                );
+                assert_eq!(
+                    target, *component,
+                    "{file}: log target {target:?} differs from the file's component"
+                );
+            }
+        }
+    }
+}

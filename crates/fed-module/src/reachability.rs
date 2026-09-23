@@ -82,7 +82,7 @@ impl ProbeWatch {
         let probe = armed.take().expect("armed probe was checked");
         let elapsed = Instant::now().saturating_duration_since(probe.armed_at);
         let _ = probe.tx.send(());
-        log::debug!(
+        tracing::debug!(target: "reachability",
             "attributed WAN reachability probe after {}ms",
             elapsed.as_millis()
         );

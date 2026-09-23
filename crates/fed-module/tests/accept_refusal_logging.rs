@@ -4,7 +4,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
     task::{Context, Poll},
     time::Duration,
 };
@@ -20,49 +20,80 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use tokio_util::sync::CancellationToken;
+use tracing::Level;
+use tracing_subscriber::{
+    layer::{self, SubscriberExt},
+    Layer, Registry,
+};
 
+/// One captured `tracing` event.
 struct TestLog {
-    level: log::Level,
+    level: Level,
+    target: String,
     message: String,
 }
 
-struct TestLogger {
-    records: Mutex<Vec<TestLog>>,
-}
-
-impl log::Log for TestLogger {
-    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        self.records.lock().unwrap().push(TestLog {
-            level: record.level(),
-            message: record.args().to_string(),
-        });
-    }
-
-    fn flush(&self) {}
-}
-
-static LOGGER: TestLogger = TestLogger {
-    records: Mutex::new(Vec::new()),
-};
+/// Every DEBUG-or-louder event in this test binary. The accept path under
+/// test logs from tasks the listener spawns onto the runtime, so the capture
+/// must be the GLOBAL subscriber: a thread-scoped one would see nothing.
+static RECORDS: Mutex<Vec<TestLog>> = Mutex::new(Vec::new());
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn install_logger() {
-    let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Debug);
-    LOGGER.records.lock().unwrap().clear();
+struct CaptureLayer;
+
+impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>, _: layer::Context<'_, S>) -> bool {
+        metadata.is_span() || *metadata.level() <= Level::DEBUG
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, _: layer::Context<'_, S>) {
+        let mut message = MessageVisitor(String::new());
+        event.record(&mut message);
+        RECORDS.lock().unwrap().push(TestLog {
+            level: *event.metadata().level(),
+            target: event.metadata().target().to_owned(),
+            message: message.0,
+        });
+    }
 }
 
-fn records() -> Vec<(log::Level, String)> {
-    LOGGER
-        .records
+/// Collects the `message` field, which is where `tracing`'s macros put the
+/// formatted text.
+struct MessageVisitor(String);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+fn install_logger() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        tracing::subscriber::set_global_default(Registry::default().with(CaptureLayer))
+            .expect("no other global subscriber in this test binary");
+    });
+    RECORDS.lock().unwrap().clear();
+}
+
+fn records() -> Vec<(Level, String)> {
+    RECORDS
         .lock()
         .unwrap()
         .iter()
         .map(|record| (record.level, record.message.clone()))
+        .collect()
+}
+
+fn targets_of(message_part: &str) -> Vec<String> {
+    RECORDS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|record| record.message.contains(message_part))
+        .map(|record| record.target.clone())
         .collect()
 }
 
@@ -174,7 +205,7 @@ async fn exchange_preface(addr: SocketAddr, preface: [u8; PROBE_PREFACE_BYTES]) 
     response
 }
 
-async fn wait_for_records() -> Vec<(log::Level, String)> {
+async fn wait_for_records() -> Vec<(Level, String)> {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let current = records();
@@ -208,11 +239,19 @@ async fn unrostered_inbound_connection_warns_with_fingerprint_and_sends_zero_byt
     let captured = wait_for_records().await;
     let warnings: Vec<_> = captured
         .iter()
-        .filter(|(level, _)| *level == log::Level::Warn)
+        .filter(|(level, _)| *level == Level::WARN)
         .collect();
     assert_eq!(warnings.len(), 1, "expected exactly one refusal warning");
     assert!(warnings[0].1.contains(&knocking_key.public().fingerprint()));
     assert!(warnings[0].1.contains("ck callosum pair"));
+    // The accept path is runtime code: its lines must carry the `runtime`
+    // component target, which the fleet logger renders as `callosum.runtime`
+    // and `CK_LOG=callosum.runtime=...` selects.
+    let targets = targets_of(&knocking_key.public().fingerprint());
+    assert!(
+        !targets.is_empty() && targets.iter().all(|target| target == "runtime"),
+        "the refusal lines must be emitted under the runtime target, got {targets:?}"
+    );
     assert_eq!(stream.read_bytes, 0, "I2 requires zero response bytes");
 
     shutdown.cancel();
@@ -233,12 +272,12 @@ async fn garbage_handshake_failure_is_debug_only() {
     let captured = wait_for_records().await;
     assert!(
         captured.iter().any(|(level, message)| {
-            *level == log::Level::Debug && message.contains("inbound handshake failed")
+            *level == Level::DEBUG && message.contains("inbound handshake failed")
         }),
         "debug capture positive control was not observed"
     );
     assert!(
-        !captured.iter().any(|(level, _)| *level == log::Level::Warn),
+        !captured.iter().any(|(level, _)| *level == Level::WARN),
         "garbage handshake must not emit a warning"
     );
 
@@ -323,7 +362,7 @@ async fn probe_magic_without_armed_watch_falls_through_to_noise() {
     );
     let captured = wait_for_records().await;
     assert!(captured.iter().any(|(level, message)| {
-        *level == log::Level::Debug && message.contains("inbound handshake failed")
+        *level == Level::DEBUG && message.contains("inbound handshake failed")
     }));
     assert!(!captured
         .iter()

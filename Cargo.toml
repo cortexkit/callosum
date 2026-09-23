@@ -20,6 +20,7 @@ members = ["crates/fed-core", "crates/fed-module"]
 # and one path crate from the same family resolves two copies of subc-protocol.
 # The end-to-end rigs do not link the daemon; they build `ck-subc` from the
 # sibling checkout (../subconscious) and spawn it, so no subc-core dependency.
+# cortexkit-log is the fleet logger (serve mode only; see fed-module main.rs).
 # cortexkit-store provides the managed sqlite (incarnation uuid, seq/generation
 # block reservation, audit log) delivered via the HELLO_ACK storage descriptor.
 [workspace.dependencies]
@@ -29,6 +30,10 @@ subc-control = "0.13"
 subc-client-rs = "0.15"
 cortexkit-store = { path = "../commons/crates/cortexkit-store" }
 cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
+# cortexkit-log writes the fleet-format dated log segments under the module's
+# data dir. `store-paths` derives that dir through the same cortexkit-store-types
+# path dependency declared above, so the lock carries one copy of that crate.
+cortexkit-log = { path = "../commons/crates/cortexkit-log", features = ["store-paths"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

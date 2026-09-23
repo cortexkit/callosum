@@ -386,7 +386,7 @@ impl AuthorityDomains {
             boot_status: AuthorityBootStatus::Failed(error.clone()),
             ..AuthorityDomainState::default()
         };
-        log::error!(
+        tracing::error!(target: "runtime",
             "durable authority reconstruction failed; org admission remains closed: {error}"
         );
     }
@@ -669,7 +669,7 @@ fn report_dropped_frames(shared: &Shared, previous: &mut crate::subc::DroppedFra
     if delta.is_empty() {
         return;
     }
-    log::warn!(
+    tracing::warn!(target: "runtime",
         "subc dropped frames since the last catalog poll: {} route frame(s), {} push(es) with no \
          receiver, {} push(es) with a full receiver, {} control push(es). A federated call whose \
          module pushed has returned an incomplete result to its caller.",
@@ -695,7 +695,7 @@ pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
                 ));
             }
             Err(error) if attempt < CATALOG_SEED_ATTEMPTS => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "startup catalog.list attempt {attempt}/{CATALOG_SEED_ATTEMPTS} failed: {error}"
                 );
                 sleep(CATALOG_SEED_RETRY_DELAY).await;
@@ -747,7 +747,7 @@ async fn run_catalog_hub_loop(
                         publish_catalog_if_changed(&shared, local);
                     }
                     Err(CatalogClientError::IncompatibleDaemon(message)) => {
-                        log::error!("catalog daemon wire-version incompatibility; refusing to retry: {message}");
+                        tracing::error!(target: "runtime", "catalog daemon wire-version incompatibility; refusing to retry: {message}");
                         shared.catalog_tx.send_replace(Some(Err(IncompatibleTerminal { message })));
                         if let Some(hook) = before_incompatible_cancel.take() {
                             let _ = hook.published.send(());
@@ -757,7 +757,7 @@ async fn run_catalog_hub_loop(
                         return;
                     }
                     Err(error) => {
-                        log::warn!("catalog.list failed: {error}");
+                        tracing::warn!(target: "runtime", "catalog.list failed: {error}");
                     }
                 }
             }
@@ -773,14 +773,14 @@ pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
         match hub.await {
             Ok(()) => {}
             Err(error) if error.is_panic() => {
-                log::error!("process-wide catalog hub panicked: {error}");
+                tracing::error!(target: "runtime", "process-wide catalog hub panicked: {error}");
                 // Deployment is assumed to have an external daemon supervisor
                 // that restarts aborted modules; without one, a loud stop is still
                 // safer and more diagnosable than a silently frozen catalog.
                 std::process::abort();
             }
             Err(error) => {
-                log::error!("process-wide catalog hub stopped unexpectedly: {error}");
+                tracing::error!(target: "runtime", "process-wide catalog hub stopped unexpectedly: {error}");
             }
         }
     })
@@ -865,7 +865,7 @@ async fn run_audit_retention_wake_with_clock(
         let status = match read_audit_retention_status(store, cutoff_unix_ms).await {
             Ok(status) => status,
             Err(error) => {
-                log::error!("audit retention status read failed: {error}");
+                tracing::error!(target: "runtime", "audit retention status read failed: {error}");
                 return AuditRetentionWakeOutcome {
                     continuation_target: None,
                     self_reschedule: false,
@@ -917,14 +917,14 @@ async fn run_audit_retention_wake_with_clock(
         let outcome = match outcome {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => {
-                log::error!("audit retention prune batch failed: {error}");
+                tracing::error!(target: "runtime", "audit retention prune batch failed: {error}");
                 return AuditRetentionWakeOutcome {
                     continuation_target,
                     self_reschedule: false,
                 };
             }
             Err(error) => {
-                log::error!("audit retention prune batch task failed: {error}");
+                tracing::error!(target: "runtime", "audit retention prune batch task failed: {error}");
                 return AuditRetentionWakeOutcome {
                     continuation_target,
                     self_reschedule: false,
@@ -948,7 +948,7 @@ async fn run_audit_retention_wake_with_clock(
     // of the process, so logging an idle wake would bury the real event under
     // thousands of lines saying nothing occurred.
     if wake_deleted_rows > 0 {
-        log::info!(
+        tracing::info!(target: "runtime",
             "audit retention pruned {wake_deleted_rows} row(s); seal now at row {}",
             wake_sealed_row_id
                 .map(|row| row.to_string())
@@ -992,11 +992,11 @@ async fn run_relay_attempt_retention_wake(
             Ok(Ok(0)) => return,
             Ok(Ok(_)) => tokio::task::yield_now().await,
             Ok(Err(error)) => {
-                log::error!("relay-attempt retention prune failed: {error}");
+                tracing::error!(target: "runtime", "relay-attempt retention prune failed: {error}");
                 return;
             }
             Err(error) => {
-                log::error!("relay-attempt retention task failed: {error}");
+                tracing::error!(target: "runtime", "relay-attempt retention task failed: {error}");
                 return;
             }
         }
@@ -1314,7 +1314,7 @@ impl HealthState {
         let mut warnings = Vec::new();
         if reservation_bytes > quota_bytes {
             warnings.push("peer_body_cap_exceeds_ledger_byte_quota".to_string());
-            log::warn!(
+            tracing::warn!(target: "runtime",
                 "peer {peer_name} body cap {reservation_bytes} exceeds ledger byte quota {quota_bytes}"
             );
         }
@@ -1350,7 +1350,7 @@ impl HealthState {
             capacity
                 .warnings
                 .push("observed_reservation_pressure_below_execution_target".to_string());
-            log::warn!(
+            tracing::warn!(target: "runtime",
                 "peer {peer_name} observed reservation-driven fed_ledger_full with capacity {} below local execution target {}",
                 capacity.guaranteed_concurrent_admissions,
                 capacity.local_execution_target
@@ -1622,7 +1622,7 @@ pub(crate) fn capture_relay_attempt_receipt(store: &FedStore, ticket: &mut Relay
         ticket.receipt.local_received_at_ms,
     ) {
         Ok(row_id) => ticket.receipt.set_relay_attempt_row_id(row_id),
-        Err(error) => log::warn!(
+        Err(error) => tracing::warn!(target: "runtime",
             "dropping relay-attempt receipt stamp for pipe {}: {error}",
             ticket.grant.pipe_id
         ),
@@ -2301,7 +2301,7 @@ impl AcceptRouter {
             Ok(true) => return,
             Ok(false) => {}
             Err(e) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "tombstone lookup for accepted peer {} failed: {e}",
                     peer_static.fingerprint()
                 );
@@ -2322,14 +2322,14 @@ impl AcceptRouter {
             }
             Ok(Some(_)) => {}
             Ok(None) => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "accepted peer {} has no roster authority; refusing connection",
                     peer_static.fingerprint()
                 );
                 return;
             }
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "roster lookup for accepted peer {} failed: {error}",
                     peer_static.fingerprint()
                 );
@@ -2352,19 +2352,19 @@ impl AcceptRouter {
                         .inbound_subnets
                         .record(local_addr, recorded_at_ms)
                     {
-                        Ok(()) => log::debug!(
+                        Ok(()) => tracing::debug!(target: "runtime",
                             "inbound peer {} reached local subnet {:?} at {recorded_at_ms}ms",
                             peer_static.fingerprint(),
                             InboundSubnet::from_ip(local_addr.ip())
                         ),
-                        Err(error) => log::debug!(
+                        Err(error) => tracing::debug!(target: "runtime",
                             "could not record inbound local subnet for peer {}: {error}",
                             peer_static.fingerprint()
                         ),
                     }
                 }
                 Err(error) => {
-                    log::debug!(
+                    tracing::debug!(target: "runtime",
                         "could not read inbound local address for peer {}: {error}",
                         peer_static.fingerprint()
                     );
@@ -2512,7 +2512,7 @@ impl RendezvousRuntime {
             Ok(Some(entry)) => Some(entry),
             Ok(None) => self.shared.roster.entry(peer.public_key),
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "roster lookup during peer creation failed for {}; refusing peer: {error}",
                     peer.public_key.fingerprint()
                 );
@@ -2564,7 +2564,7 @@ impl RendezvousRuntime {
             || match self.shared.store.rdv_is_tombstoned(peer.public_key) {
                 Ok(tombstoned) => tombstoned,
                 Err(error) => {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "tombstone lookup after peer insertion failed for {}: {error}; refusing peer",
                         peer.public_key.fingerprint()
                     );
@@ -2677,7 +2677,7 @@ impl RendezvousRuntime {
             // arrived. An operator restarting a daemon that mysteriously serves
             // nothing is the likeliest moment for this to be discovered, and it
             // is exactly the moment the old behaviour said nothing at all.
-            log::error!(
+            tracing::error!(target: "runtime",
                 "LOCAL DEVICE KEY {} IS TOMBSTONED (enrollment {}): starting with federation \
                  refused. This key can never be un-fenced. To serve again, mint a NEW key \
                  (`ck callosum keygen`), enroll it, and repoint device_key_path -- re-enrolling \
@@ -2835,7 +2835,7 @@ impl RendezvousRuntime {
                 }
             }
             RdvSupersessionDisposition::ValidationFailed { reason } => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "tombstone history validation failed for {}: {reason}; refusal remains active",
                     pubkey.fingerprint()
                 );
@@ -2909,7 +2909,7 @@ impl RendezvousRuntime {
             RdvReenrollmentResetRequirement::ValidationFailed { reason } => {
                 // The authoritative transaction retains this peer's refusal and
                 // returns a peer-local failure, so valid peers can still commit.
-                log::error!(
+                tracing::error!(target: "runtime",
                     "tombstone history preflight failed for {}: {reason}; retaining refusal",
                     pubkey.fingerprint()
                 );
@@ -2932,7 +2932,7 @@ impl RendezvousRuntime {
         authoritative_server_seq: u64,
     ) -> Result<(), StoreError> {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
-            log::warn!(
+            tracing::warn!(target: "runtime",
                 "rendezvous registry row with invalid X25519 key ignored: {}",
                 row.x25519_pubkey_hex
             );
@@ -2949,7 +2949,7 @@ impl RendezvousRuntime {
         let supersession_generation = match supersession_generation {
             Ok(generation) => generation,
             Err(error) => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "could not validate authoritative registry row for {}: {error}",
                     pubkey.fingerprint()
                 );
@@ -2992,7 +2992,7 @@ impl RendezvousRuntime {
 
     pub(crate) async fn notify_registry_row(&self, row: &RegistryRow) {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
-            log::warn!(
+            tracing::warn!(target: "runtime",
                 "rendezvous registry row with invalid X25519 key ignored: {}",
                 row.x25519_pubkey_hex
             );
@@ -3082,14 +3082,14 @@ impl RendezvousRuntime {
                         Ok(true) => {}
                         Ok(false) => {
                             reset_ready = false;
-                            log::warn!(
+                            tracing::warn!(target: "runtime",
                                 "authoritative re-enrollment reset for {} was not durable",
                                 pubkey.fingerprint()
                             );
                         }
                         Err(error) => {
                             reset_ready = false;
-                            log::warn!(
+                            tracing::warn!(target: "runtime",
                                 "could not prepare authoritative re-enrollment for {}: {error}",
                                 pubkey.fingerprint()
                             );
@@ -3122,7 +3122,7 @@ impl RendezvousRuntime {
                 }
             }
             Err(error) => {
-                log::warn!("could not validate rendezvous registry snapshot: {error}");
+                tracing::warn!(target: "runtime", "could not validate rendezvous registry snapshot: {error}");
                 None
             }
         };
@@ -3141,7 +3141,7 @@ impl RendezvousRuntime {
                         true
                     }
                     Err(error) => {
-                        log::warn!("could not persist rendezvous registry snapshot: {error}");
+                        tracing::warn!(target: "runtime", "could not persist rendezvous registry snapshot: {error}");
                         false
                     }
                 }
@@ -3169,7 +3169,7 @@ impl RendezvousRuntime {
                 .collect::<Vec<_>>()
         };
         for (pubkey, control) in withdrawals {
-            log::info!(
+            tracing::info!(target: "runtime",
                 "withdrawing rendezvous state for peer {} absent from authoritative snapshot",
                 pubkey.fingerprint()
             );
@@ -3202,7 +3202,7 @@ impl RendezvousRuntime {
         let pubkey = match PublicKey::from_hex(&ticket.grant.peer) {
             Ok(pubkey) => pubkey,
             Err(e) => {
-                log::warn!("relay_grant peer is not a public key: {e}");
+                tracing::warn!(target: "runtime", "relay_grant peer is not a public key: {e}");
                 return;
             }
         };
@@ -3218,7 +3218,7 @@ impl RendezvousRuntime {
                 .send(PeerControl::RelayGrant(Box::new(ticket)))
                 .await;
         } else {
-            log::warn!("relay_grant for unknown peer {}", pubkey.fingerprint());
+            tracing::warn!(target: "runtime", "relay_grant for unknown peer {}", pubkey.fingerprint());
         }
     }
 
@@ -3304,7 +3304,7 @@ impl RendezvousRuntime {
                 true
             }
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "could not persist roster change for {}; refusal remains active: {error}",
                     pubkey.fingerprint()
                 );
@@ -3315,7 +3315,7 @@ impl RendezvousRuntime {
                         expected_predecessor,
                         freshness_generation,
                     ),
-                    Err(predecessor_error) => log::error!(
+                    Err(predecessor_error) => tracing::error!(target: "runtime",
                         "could not capture a safe roster retry predecessor for {}: {predecessor_error}",
                         pubkey.fingerprint()
                     ),
@@ -3379,7 +3379,7 @@ impl RendezvousRuntime {
         let claims = match parse_a2_member_exposure_claims(a2, has_org_membership) {
             Ok(claims) => claims,
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "malformed federation_exposure claim for {}; retaining durable authority: {error}",
                     pubkey.fingerprint()
                 );
@@ -3444,7 +3444,7 @@ impl RendezvousRuntime {
                     ) {
                         Ok(outcome) => break outcome,
                         Err(error) => {
-                            log::error!(
+                            tracing::error!(target: "runtime",
                                 "roster retry for {} failed: {error}",
                                 pubkey.fingerprint()
                             );
@@ -3560,7 +3560,7 @@ impl RendezvousRuntime {
         if let Some(current) = &current {
             if let Some(recorded) = current.membership_epoch {
                 if claims.new_epoch < recorded {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "refusing epoch push rollback for {}: {} < {}",
                         pubkey.fingerprint(),
                         claims.new_epoch,
@@ -3597,7 +3597,7 @@ impl RendezvousRuntime {
                     if !upgrade {
                         if let Some(recorded) = recorded_downgrade {
                             if recorded != pushed_membership {
-                                log::warn!(
+                                tracing::warn!(target: "runtime",
                                     "equal-epoch push for {} carries {pushed_membership:?} but the recorded remediation {recorded:?} is at least as strong; keeping the stronger remediation",
                                     pubkey.fingerprint(),
                                 );
@@ -3613,14 +3613,14 @@ impl RendezvousRuntime {
                             Ok(None) if local => (*current).clone(),
                             Ok(None) => return EpochPushDisposition::Refused,
                             Err(error) if local => {
-                                log::warn!(
+                                tracing::warn!(target: "runtime",
                                     "could not durably clear local roster resync mark for {}; reconciling the equal-epoch authority from the retained row: {error}",
                                     pubkey.fingerprint()
                                 );
                                 (*current).clone()
                             }
                             Err(error) => {
-                                log::error!(
+                                tracing::error!(target: "runtime",
                                     "could not durably clear roster resync mark for {}: {error}",
                                     pubkey.fingerprint()
                                 );
@@ -3631,7 +3631,7 @@ impl RendezvousRuntime {
                         self.shared.roster.mark_fresh(pubkey, freshness_generation);
                         return EpochPushDisposition::Idempotent;
                     }
-                    log::warn!(
+                    tracing::warn!(target: "runtime",
                         "equal-epoch push for {} upgrades the recorded remediation {recorded_downgrade:?} to the stronger {pushed_membership:?}; applying the stronger severity",
                         pubkey.fingerprint(),
                     );
@@ -3812,7 +3812,7 @@ impl RendezvousRuntime {
                         Ok(Some(entry)) => entry,
                         Ok(None) => return EpochPushDisposition::Refused,
                         Err(error) => {
-                            log::error!(
+                            tracing::error!(target: "runtime",
                                 "could not durably refresh org grant for {}: {error}",
                                 pubkey.fingerprint()
                             );
@@ -3957,7 +3957,7 @@ impl RendezvousRuntime {
                 false
             }
             RosterCasCommit::Superseded { current: None } => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "assertion grace CAS for {} lost to a deleted roster row; refusal remains latched",
                     pubkey.fingerprint()
                 );
@@ -4004,7 +4004,7 @@ impl RendezvousRuntime {
                     ) {
                         Ok(outcome) => break outcome,
                         Err(error) => {
-                            log::error!(
+                            tracing::error!(target: "runtime",
                                 "assertion grace CAS retry for {} failed: {error}",
                                 pubkey.fingerprint()
                             );
@@ -4026,7 +4026,7 @@ impl RendezvousRuntime {
         suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
         let Some(next_version) = predecessor.roster_version.checked_add(1) else {
             self.publish_grace_refusal_latch(pubkey, &suspended);
-            log::error!(
+            tracing::error!(target: "runtime",
                 "assertion grace suspension for {} exhausted roster_version; refusal remains latched",
                 pubkey.fingerprint()
             );
@@ -4045,7 +4045,7 @@ impl RendezvousRuntime {
         ) {
             Ok(outcome) => self.reconcile_grace_cas_outcome(pubkey, outcome).await,
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "assertion grace CAS for {} failed; refusal remains latched: {error}",
                     pubkey.fingerprint()
                 );
@@ -4060,7 +4060,7 @@ impl RendezvousRuntime {
     /// complete observed Member row is still the durable predecessor.
     pub async fn sweep_assertion_grace(&self, now_ms: u64) {
         let Ok(expired) = self.shared.store.roster_grace_expired(now_ms) else {
-            log::error!("assertion grace sweep could not read roster");
+            tracing::error!(target: "runtime", "assertion grace sweep could not read roster");
             return;
         };
         for (pubkey, current) in expired {
@@ -4102,7 +4102,7 @@ impl RendezvousRuntime {
         for (pubkey, admission) in targets {
             if let Err(error) = admission.recover_indeterminate_exposure().await {
                 unresolved += 1;
-                log::error!(
+                tracing::error!(target: "runtime",
                     "durable exposure for {} remains unreadable; federation exposure stays denied: {error}",
                     pubkey.fingerprint()
                 );
@@ -4267,7 +4267,7 @@ impl RendezvousRuntime {
                 }
             }
             Err(error) => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "roster refresh failed for peer {}: {error}; retaining current fail-closed authority",
                     pubkey.fingerprint()
                 );
@@ -4279,7 +4279,7 @@ impl RendezvousRuntime {
     pub async fn refresh_roster_from_store(&self) {
         let loaded = self.shared.roster.entries();
         let Ok(entries) = self.shared.store.roster_entries() else {
-            log::warn!("roster refresh failed; retaining current fail-closed authority");
+            tracing::warn!(target: "runtime", "roster refresh failed; retaining current fail-closed authority");
             return;
         };
         let durable_pubkeys = entries
@@ -4338,7 +4338,7 @@ impl RendezvousRuntime {
                 // compromised but is not something an operator can guess from
                 // silence. Peers simply stop connecting, which reads as a network
                 // fault from both ends.
-                log::error!(
+                tracing::error!(target: "runtime",
                     "LOCAL DEVICE KEY {} TOMBSTONED (enrollment {}): this daemon will refuse all \
                      federation sessions from now on, including after restart. Nothing clears a \
                      self-tombstone. Recovery is a NEW device key: `ck callosum keygen` to a fresh \
@@ -4351,7 +4351,7 @@ impl RendezvousRuntime {
                 true
             }
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "could not persist local rendezvous tombstone for {}; refusal remains active: {error}",
                     pubkey.fingerprint()
                 );
@@ -4385,7 +4385,7 @@ fn reconcile_tombstone_inner(
     let durable_tombstoned = match store.rdv_is_tombstoned(pubkey) {
         Ok(value) => value,
         Err(error) => {
-            log::error!(
+            tracing::error!(target: "runtime",
                 "tombstone reconciliation lookup for {} failed: {error}; refusal remains active",
                 pubkey.fingerprint()
             );
@@ -4407,7 +4407,7 @@ fn reconcile_tombstone_inner(
     let watermark = match store.rdv_supersession_for(pubkey) {
         Ok(state) => state.map(|state| state.superseded_through_generation),
         Err(error) => {
-            log::error!(
+            tracing::error!(target: "runtime",
                 "tombstone reconciliation watermark lookup for {} failed: {error}; refusal remains active",
                 pubkey.fingerprint()
             );
@@ -4425,7 +4425,7 @@ fn reconcile_tombstone_inner(
     let roster = match store.roster_entry(pubkey) {
         Ok(roster) => roster,
         Err(error) => {
-            log::error!(
+            tracing::error!(target: "runtime",
                 "tombstone reconciliation roster lookup for {} failed: {error}; refusal remains active",
                 pubkey.fingerprint()
             );
@@ -4461,7 +4461,7 @@ async fn apply_tombstone_inner(
     record: &LocalTombstoneRecord,
 ) -> bool {
     let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
-        log::warn!(
+        tracing::warn!(target: "runtime",
             "rendezvous tombstone with invalid X25519 key ignored: {}",
             record.x25519_pubkey_hex
         );
@@ -4504,7 +4504,7 @@ async fn apply_tombstone_inner(
             true
         }
         Err(error) => {
-            log::error!(
+            tracing::error!(target: "runtime",
                 "could not persist rendezvous tombstone for {}: {error}; refusal remains active and durable retry is armed",
                 pubkey.fingerprint()
             );
@@ -4569,7 +4569,7 @@ fn spawn_tombstone_retry(
                     {
                         peer.control.send_terminal(PeerControl::Tombstone);
                     }
-                    log::info!(
+                    tracing::info!(target: "runtime",
                         "rendezvous tombstone retry persisted {} generation {}",
                         pubkey.fingerprint(),
                         current.generation.as_str()
@@ -4581,7 +4581,7 @@ fn spawn_tombstone_retry(
                     backoff = TOMBSTONE_RETRY_INITIAL;
                 }
                 Err(error) => {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "rendezvous tombstone retry for {} failed: {error}; retrying in {:?}",
                         pubkey.fingerprint(),
                         (backoff * 2).min(TOMBSTONE_RETRY_CAP)
@@ -4750,25 +4750,25 @@ pub async fn run_listener(
             match result {
                 Ok(Ok(Some((stream, session)))) => router.route(stream.into_inner(), session),
                 Ok(Ok(None)) => {
-                    log::debug!("accepted attributed WAN reachability probe from {addr}");
+                    tracing::debug!(target: "runtime", "accepted attributed WAN reachability probe from {addr}");
                 }
                 Ok(Err(ListenerHandshakeError::Transport(
                     fed_core::transport::TransportError::UnknownInitiator { key },
                 ))) => {
-                    log::warn!(
+                    tracing::warn!(target: "runtime",
                         "refused inbound connection from unrostered device (fp {}, {}); if this device is yours, roster it: ck callosum pair",
                         key.fingerprint(),
                         addr
                     );
                 }
                 Ok(Err(ListenerHandshakeError::Transport(error))) => {
-                    log::debug!("inbound handshake failed from {addr}: {error}");
+                    tracing::debug!(target: "runtime", "inbound handshake failed from {addr}: {error}");
                 }
                 Ok(Err(ListenerHandshakeError::Preface(error))) => {
-                    log::debug!("inbound handshake failed from {addr}: {error}");
+                    tracing::debug!(target: "runtime", "inbound handshake failed from {addr}: {error}");
                 }
                 Err(_) => {
-                    log::debug!("inbound handshake timed out from {addr}");
+                    tracing::debug!(target: "runtime", "inbound handshake timed out from {addr}");
                 }
             }
         });
@@ -4837,7 +4837,7 @@ impl CandidateSet {
                     ));
                 }
             }
-            Err(e) => log::warn!(
+            Err(e) => tracing::warn!(target: "runtime",
                 "could not load persisted rendezvous candidates for {}: {e}",
                 peer.name
             ),
@@ -5699,12 +5699,12 @@ impl PeerAdmission {
                     .get_mut()
                     .expect("new authority lock is not poisoned");
                 if !mark_exposure_indeterminate_locked(state) {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "exposure authority generation exhausted while latching restart failure for {}",
                         peer.fingerprint()
                     );
                 }
-                log::error!(
+                tracing::error!(target: "runtime",
                     "restart reload of durable exposure failed for {}; \
                      exposure remains indeterminate and denied until recovery: {error}",
                     peer.fingerprint()
@@ -5761,7 +5761,7 @@ impl PeerAdmission {
 
     fn checked_generation_increment(value: u64, counter: &'static str) -> Option<u64> {
         value.checked_add(1).or_else(|| {
-            log::error!("{counter} exhausted; refusing the authority transition");
+            tracing::error!(target: "runtime", "{counter} exhausted; refusing the authority transition");
             None
         })
     }
@@ -6058,7 +6058,7 @@ impl PeerAdmission {
                 authority_generation: 0,
             },
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "exposure CAS winner read failed for {}; authority is indeterminate: {error}",
                     peer.fingerprint()
                 );
@@ -6155,14 +6155,14 @@ impl PeerAdmission {
                         let _ = self.publish_exposure_retry_commit(&request, committed);
                     }
                     Ok(None) => {
-                        log::error!(
+                        tracing::error!(target: "runtime",
                             "exposure retry committed for {} but the durable row is absent; authority is indeterminate",
                             peer.fingerprint()
                         );
                         let _ = self.mark_exposure_retry_indeterminate(&request);
                     }
                     Err(error) => {
-                        log::error!(
+                        tracing::error!(target: "runtime",
                             "exposure retry publish read failed for {}; authority is indeterminate: {error}",
                             peer.fingerprint()
                         );
@@ -6173,7 +6173,7 @@ impl PeerAdmission {
                     let _ = self.install_exposure_cas_winner(peer, &store, &request);
                 }
                 Err(error) => {
-                    log::warn!(
+                    tracing::warn!(target: "runtime",
                         "exposure retry failed for {} at generation {}: {error}",
                         peer.fingerprint(),
                         request.cas_base
@@ -6240,7 +6240,7 @@ impl PeerAdmission {
             return match self.recover_indeterminate_exposure_locked(peer, &store) {
                 Ok(_) => true,
                 Err(error) => {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "exposure recovery read failed for {}; retaining indeterminate denial: {error}",
                         peer.fingerprint()
                     );
@@ -6250,7 +6250,7 @@ impl PeerAdmission {
         }
         if self.exposure_indeterminate() {
             if let Err(error) = self.recover_indeterminate_exposure_locked(peer, &store) {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "exposure recovery before reconcile failed for {}; retaining indeterminate denial: {error}",
                     peer.fingerprint()
                 );
@@ -6268,14 +6268,14 @@ impl PeerAdmission {
             ),
             ExposureClaimPresence::PresentNonEmpty => {
                 let Some(exposure) = claims.federation_exposure else {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "present-nonempty exposure claim was missing its payload for {}",
                         peer.fingerprint()
                     );
                     return false;
                 };
                 if exposure.is_empty() {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "present-nonempty exposure claim was empty for {}; refusing transition",
                         peer.fingerprint()
                     );
@@ -6287,7 +6287,7 @@ impl PeerAdmission {
         let durable = match store.exposure_record(peer) {
             Ok(record) => record,
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "exposure reconcile read failed for {}; retaining fail-closed state: {error}",
                     peer.fingerprint()
                 );
@@ -6393,7 +6393,7 @@ impl PeerAdmission {
         let next_exposure_generation = match cas_base.checked_add(1) {
             Some(next) => next,
             None => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "exposure generation exhausted for {}; fencing the peer",
                     peer.fingerprint()
                 );
@@ -6448,7 +6448,7 @@ impl PeerAdmission {
                     break;
                 }
                 Err(error) => {
-                    log::warn!(
+                    tracing::warn!(target: "runtime",
                         "exposure CAS attempt {} failed for {}: {error}",
                         attempt + 1,
                         peer.fingerprint()
@@ -6481,7 +6481,7 @@ impl PeerAdmission {
                 let committed = match store.exposure_record(peer) {
                     Ok(Some(record)) => record,
                     Ok(None) => {
-                        log::error!(
+                        tracing::error!(target: "runtime",
                             "exposure CAS committed for {} but the durable row is absent",
                             peer.fingerprint()
                         );
@@ -6489,7 +6489,7 @@ impl PeerAdmission {
                         return false;
                     }
                     Err(error) => {
-                        log::error!(
+                        tracing::error!(target: "runtime",
                             "exposure publish read failed for {}; retaining latch for retry: {error}",
                             peer.fingerprint()
                         );
@@ -6619,7 +6619,7 @@ impl PeerAdmission {
             .session
             .as_ref()
             .expect("validated session disappeared");
-        log::trace!(
+        tracing::trace!(target: "runtime",
             "opening peer admission generation {generation}: incarnation={}, epoch={}, effects_v1={}, body_cap={}",
             session.facts.peer_incarnation,
             session.facts.peer_ledger_epoch,
@@ -6916,7 +6916,7 @@ impl PeerAdmission {
             Ok(Some(entry)) => !entry.effective_verified(),
             Ok(None) => true,
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "membership lookup for {} failed; refusing reach: {error}",
                     peer.name
                 );
@@ -7318,7 +7318,7 @@ impl PeerAdmission {
         let snapshot = match store.send_log_capacity_snapshot(peer_fp) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                log::error!("send-log capacity reconstruction failed for {peer_fp}: {error}");
+                tracing::error!(target: "runtime", "send-log capacity reconstruction failed for {peer_fp}: {error}");
                 let mut state = self
                     .state
                     .lock()
@@ -7938,7 +7938,7 @@ impl PeerAdmission {
         drop(state);
         self.mirror_gate(&gate);
         self.changed.notify_waiters();
-        log::debug!("peer admission session fenced: {reason}");
+        tracing::debug!(target: "runtime", "peer admission session fenced: {reason}");
     }
 
     fn close_session_admission_locked(state: &mut PeerAdmissionState, reason: &str) {
@@ -8150,7 +8150,7 @@ struct ExactSession {
 
 impl ExactSession {
     async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
-        log::trace!(
+        tracing::trace!(target: "runtime",
             "sending follow-up through peer session generation {}",
             self.generation
         );
@@ -8168,7 +8168,7 @@ impl TransmitToken {
         frame: OutboundFrame,
         deadline: Duration,
     ) -> Result<ExactSession, SessionClosed> {
-        log::trace!(
+        tracing::trace!(target: "runtime",
             "transmitting through peer session generation {}",
             self.generation
         );
@@ -9124,7 +9124,7 @@ impl PeerLink {
                     }
                     if result.retry_registration() {
                         if current.attempts >= PROVIDER_RECONCILE_RETRY_ATTEMPTS {
-                            log::error!(
+                            tracing::error!(target: "runtime",
                                 "re-export provider reconciliation for peer {} exhausted {} local retries",
                                 self.peer_fp,
                                 PROVIDER_RECONCILE_RETRY_ATTEMPTS
@@ -9548,7 +9548,7 @@ impl ConnectionManager {
                 // released correctly, which can lead to opening the same relay
                 // path twice.
                 if link_has_live_session_without_manager_owner(&active, &self.link.session) {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "ConnectionManager active slot is empty for peer {} but PeerLink still holds a live session handle; manager/session ownership is inconsistent and can cause duplicate relay dials",
                         peer_name
                     );
@@ -9584,7 +9584,7 @@ impl ConnectionManager {
             .await
             {
                 ActiveEvent::SessionClosed(reason) => {
-                    log::info!(
+                    tracing::info!(target: "runtime",
                         "session with {} ({:?}) closed: {reason:?}",
                         self.peer().name,
                         current_carrier
@@ -9648,7 +9648,7 @@ impl ConnectionManager {
         match store.rdv_is_tombstoned(peer.public_key) {
             Ok(tombstoned) => tombstoned,
             Err(e) => {
-                log::error!("tombstone lookup for {} failed: {e}", peer.name);
+                tracing::error!(target: "runtime", "tombstone lookup for {} failed: {e}", peer.name);
                 // Fail closed: a lookup error must never admit a possibly-revoked peer.
                 true
             }
@@ -9663,7 +9663,7 @@ impl ConnectionManager {
             Ok(false) => {}
             Ok(true) => return false,
             Err(error) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "tombstone lookup before dial for {} failed: {error}",
                     peer.fingerprint()
                 );
@@ -9714,7 +9714,7 @@ impl ConnectionManager {
                 .await;
             return DormantTransition::Cleared;
         }
-        log::trace!(
+        tracing::trace!(target: "runtime",
             "peer {} has been dormant for {:?} on incarnation {}",
             self.peer().name,
             dormant.since.elapsed(),
@@ -9946,7 +9946,7 @@ impl ConnectionManager {
                 }
             }
             ActivationRecovery::SynchronousReconnect => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "peer {} changed ledger epoch during dormant reconnect; settling old rows before activation",
                     self.peer().name
                 );
@@ -9997,7 +9997,7 @@ impl ConnectionManager {
     }
 
     async fn partition_dormant(&self, detail: &str) {
-        log::warn!("peer {} left dormant: {detail}", self.peer().name);
+        tracing::warn!(target: "runtime", "peer {} left dormant: {detail}", self.peer().name);
         self.link.teardown_reachable_close().await;
         self.runtime
             .shared
@@ -10161,7 +10161,7 @@ impl ConnectionManager {
                 DirectCandidateKind::Rendezvous(CandidateKind::Relay)
             ) {
                 let Some(control) = relay_control.as_ref() else {
-                    log::warn!(
+                    tracing::warn!(target: "runtime",
                         "relay candidate for {peer_name} cannot dial without rendezvous control"
                     );
                     continue;
@@ -10174,11 +10174,11 @@ impl ConnectionManager {
                 let ticket = match grant {
                     Ok(Ok(ticket)) => ticket,
                     Ok(Err(e)) => {
-                        log::warn!("relay grant for {peer_name} failed: {e}");
+                        tracing::warn!(target: "runtime", "relay grant for {peer_name} failed: {e}");
                         return None;
                     }
                     Err(_) => {
-                        log::warn!("relay grant for {peer_name} timed out");
+                        tracing::warn!(target: "runtime", "relay grant for {peer_name} timed out");
                         return None;
                     }
                 };
@@ -10197,7 +10197,7 @@ impl ConnectionManager {
                 .await
                 {
                     Some(raw) => {
-                        log::info!("connected to {peer_name} via relay websocket (pipe {pipe_id})");
+                        tracing::info!(target: "runtime", "connected to {peer_name} via relay websocket (pipe {pipe_id})");
                         return Some(raw);
                     }
                     None => return None,
@@ -10215,7 +10215,7 @@ impl ConnectionManager {
                 // Log the skip so the direct->relay fallover ordering is visible:
                 // without this, a blocked or unreachable direct candidate is
                 // dropped silently and the log jumps straight to the relay dial.
-                log::debug!(
+                tracing::debug!(target: "runtime",
                     "direct dial to {} via {:?} candidate {} failed (connect timeout/refused); trying next candidate",
                     peer_name,
                     candidate.kind,
@@ -10231,7 +10231,7 @@ impl ConnectionManager {
             .await;
             match handshake {
                 Ok(Ok(noise)) => {
-                    log::info!(
+                    tracing::info!(target: "runtime",
                         "connected to {} via {:?} candidate {}",
                         peer_name,
                         candidate.kind,
@@ -10246,7 +10246,7 @@ impl ConnectionManager {
                     });
                 }
                 Ok(Err(e)) => {
-                    log::warn!(
+                    tracing::warn!(target: "runtime",
                         "Noise handshake to {} via {} failed: {e}; trying next candidate",
                         peer_name,
                         addr
@@ -10254,7 +10254,7 @@ impl ConnectionManager {
                     continue;
                 }
                 Err(_) => {
-                    log::debug!(
+                    tracing::debug!(target: "runtime",
                         "Noise handshake to {} via {} timed out; trying next candidate",
                         peer_name,
                         addr
@@ -10309,7 +10309,7 @@ impl ConnectionManager {
                     .receipt_to_dial_monotonic_ms(dial_started_monotonic.into()),
             ) {
                 // The dial remains authoritative; this row is diagnostic only.
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "dropping relay-attempt dial-start stamp for pipe {}: {error}",
                     ticket.grant.pipe_id
                 );
@@ -10323,7 +10323,7 @@ impl ConnectionManager {
                     if let Err(error) =
                         store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
                     {
-                        log::warn!(
+                        tracing::warn!(target: "runtime",
                             "dropping relay-attempt success stamp for pipe {}: {error}",
                             ticket.grant.pipe_id
                         );
@@ -10342,13 +10342,13 @@ impl ConnectionManager {
                     if let Err(record_error) =
                         store.rdv_finish_relay_attempt(row_id, relay_attempt_failure(&error))
                     {
-                        log::warn!(
+                        tracing::warn!(target: "runtime",
                             "dropping relay-attempt failure stamp for pipe {}: {record_error}",
                             ticket.grant.pipe_id
                         );
                     }
                 }
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "relay websocket dial to {} for pipe {} failed: {error}",
                     ticket.grant.peer,
                     ticket.grant.pipe_id
@@ -10385,7 +10385,7 @@ impl ConnectionManager {
         let negotiated = match exchange_hello(&mut raw.stream, &mut raw.noise, &ours).await {
             Ok(n) => n,
             Err(e) => {
-                log::warn!("hello with {} failed: {e}", peer.name);
+                tracing::warn!(target: "runtime", "hello with {} failed: {e}", peer.name);
                 return None;
             }
         };
@@ -10407,7 +10407,7 @@ impl ConnectionManager {
                 .ensure_admission_facts_relay()
                 .await
             {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "org-member session with {} lacks admission-facts relay capability: {error}",
                     peer.name
                 );
@@ -10429,7 +10429,7 @@ impl ConnectionManager {
             .send_log_has_unsettled_for_peer(&peer_fp)
         {
             Ok(true) if !negotiated.peer_supports_effects() => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "peer {} omitted effects-v1 while unsettled mutating effects exist",
                     peer.name
                 );
@@ -10444,7 +10444,7 @@ impl ConnectionManager {
             }
             Ok(_) => {}
             Err(e) => {
-                log::error!("send-log feature-stability check failed: {e}");
+                tracing::error!(target: "runtime", "send-log feature-stability check failed: {e}");
                 return None;
             }
         }
@@ -10572,7 +10572,7 @@ impl ConnectionManager {
         {
             Ok(has_rows) => has_rows,
             Err(error) => {
-                log::error!("send-log activation scan failed for peer {peer_fp}: {error}");
+                tracing::error!(target: "runtime", "send-log activation scan failed for peer {peer_fp}: {error}");
                 true
             }
         };
@@ -10608,7 +10608,7 @@ impl ConnectionManager {
         {
             Ok(present) => present,
             Err(error) => {
-                log::error!("send-log sentinel activation scan failed for peer {peer_fp}: {error}");
+                tracing::error!(target: "runtime", "send-log sentinel activation scan failed for peer {peer_fp}: {error}");
                 true
             }
         }
@@ -10628,7 +10628,7 @@ impl ConnectionManager {
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
         if !self.link.admission.transport_gate_ready() {
-            log::warn!(
+            tracing::warn!(target: "runtime",
                 "refusing org transport session for {} before session-driver creation",
                 peer.name
             );
@@ -10670,7 +10670,9 @@ impl ConnectionManager {
                 let _ = handle.set_watermark(watermark).await;
             }
             Ok(None) => {}
-            Err(e) => log::error!("send-log session watermark load failed: {e}"),
+            Err(e) => {
+                tracing::error!(target: "runtime", "send-log session watermark load failed: {e}")
+            }
         }
 
         let pending_status = Arc::clone(&self.link.pending_status);
@@ -10786,7 +10788,7 @@ impl ConnectionManager {
             ) {
                 // A failed attestation read leaves this incarnation unmapped, so
                 // quota remains fail-closed while the otherwise healthy session runs.
-                log::error!(
+                tracing::error!(target: "runtime",
                     "serving quota supersession observation failed for {}:{}: {error}",
                     peer_fp,
                     negotiated.peer_incarnation
@@ -11081,7 +11083,7 @@ impl ConnectionManager {
             .wait_for_drain(Instant::now() + drain_budget)
             .await;
         if !settled {
-            log::warn!(
+            tracing::warn!(target: "runtime",
                 "peer {} drain deadline expired; fencing without cancelling ledgered work",
                 self.peer().name
             );
@@ -11274,11 +11276,11 @@ async fn run_origin_compaction_pass(
     {
         Ok(Ok(epochs)) => epochs,
         Ok(Err(error)) => {
-            log::error!("send-log compaction epoch scan failed for {peer_fp}: {error}");
+            tracing::error!(target: "runtime", "send-log compaction epoch scan failed for {peer_fp}: {error}");
             return false;
         }
         Err(error) => {
-            log::error!("send-log compaction epoch scan task failed for {peer_fp}: {error}");
+            tracing::error!(target: "runtime", "send-log compaction epoch scan task failed for {peer_fp}: {error}");
             return false;
         }
     };
@@ -11326,11 +11328,11 @@ async fn run_origin_compaction_pass(
             }
             Ok(OriginCompactionEpochOutcome::Compacted { .. }) => {}
             Ok(OriginCompactionEpochOutcome::Failed { error }) => {
-                log::error!("send-log compaction failed for {peer_fp} epoch {epoch}: {error}");
+                tracing::error!(target: "runtime", "send-log compaction failed for {peer_fp} epoch {epoch}: {error}");
                 return false;
             }
             Err(error) => {
-                log::error!("send-log compaction task failed for {peer_fp} epoch {epoch}: {error}");
+                tracing::error!(target: "runtime", "send-log compaction task failed for {peer_fp} epoch {epoch}: {error}");
                 return false;
             }
         }
@@ -12157,7 +12159,7 @@ impl PeerSession {
             wire_handoff,
         } = out;
         if body.len() as u64 > self.negotiated.peer_max_body_bytes {
-            log::error!(
+            tracing::error!(target: "runtime",
                 "forwarder emitted {} bytes above peer body cap {} for {}:{}",
                 body.len(),
                 self.negotiated.peer_max_body_bytes,
@@ -12284,7 +12286,7 @@ impl PeerSession {
                     }
                     Some(SessionEvent::Closed(reason)) => {
                         barrier.pending_status.lock().await.clear();
-                        log::info!("session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
+                        tracing::info!(target: "runtime", "session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
                         self.shared
                             .health
                             .set(&self.peer().name, format!("closed:{reason:?}"));
@@ -12368,7 +12370,7 @@ impl PeerSession {
     ) -> CloseReason {
         buffered_events.clear();
         pending_status.lock().await.clear();
-        log::warn!(
+        tracing::warn!(target: "runtime",
             "startup recovery buffer overflow for {} ({overflow:?}); closing fail-closed",
             self.peer().name
         );
@@ -12477,7 +12479,7 @@ impl PeerSession {
                 None
             }
             Some(SessionEvent::Closed(reason)) => {
-                log::info!("session with {} closed: {reason:?}", self.peer().name);
+                tracing::info!(target: "runtime", "session with {} closed: {reason:?}", self.peer().name);
                 self.shared
                     .health
                     .set(&self.peer().name, format!("closed:{reason:?}"));
@@ -12500,7 +12502,7 @@ impl PeerSession {
                 None
             }
             Some(Err(terminal)) => {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "catalog daemon wire-version incompatibility; refusing to retry: {}",
                     terminal.message
                 );
@@ -12576,7 +12578,7 @@ impl PeerSession {
             {
                 #[cfg(test)]
                 self.shared.health.note_sender_catalog_suppression_log();
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "peer {} entering sender catalog suppression: {reason}",
                     self.peer().name
                 );
@@ -12590,7 +12592,7 @@ impl PeerSession {
             {
                 #[cfg(test)]
                 self.shared.health.note_sender_catalog_suppression_log();
-                log::info!(
+                tracing::info!(target: "runtime",
                     "peer {} leaving sender catalog suppression",
                     self.peer().name
                 );
@@ -12606,12 +12608,12 @@ impl PeerSession {
         let generation = match self.shared.store.next_catalog_generation() {
             Ok(g) => g,
             Err(e) => {
-                log::error!("catalog generation mint failed: {e}");
+                tracing::error!(target: "runtime", "catalog generation mint failed: {e}");
                 return;
             }
         };
         if body.len() as u64 > self.negotiated.peer_max_body_bytes {
-            log::error!(
+            tracing::error!(target: "runtime",
                 "exposed snapshot ({} bytes) exceeds peer cap; not sending",
                 body.len()
             );
@@ -12712,7 +12714,7 @@ impl PeerSession {
                 debug_assert!(catalog_credit.is_none());
                 drop(catalog_credit);
                 if self.negotiated.peer_supports_effects() && mutating.is_none() {
-                    log::warn!(
+                    tracing::warn!(target: "runtime",
                         "peer {} omitted mutating on an effects-v1 call",
                         self.peer().name
                     );
@@ -12840,7 +12842,7 @@ impl PeerSession {
             }
             FedHeader::Catalog { generation } => {
                 let Some(credit) = catalog_credit else {
-                    log::error!("session driver delivered a catalog without scheduling credit");
+                    tracing::error!(target: "runtime", "session driver delivered a catalog without scheduling credit");
                     return self.begin_protocol_close().await;
                 };
                 if let Err(error) = self
@@ -12853,7 +12855,7 @@ impl PeerSession {
                     )
                     .await
                 {
-                    log::warn!("peer snapshot rejected: {error}");
+                    tracing::warn!(target: "runtime", "peer snapshot rejected: {error}");
                     return self.begin_protocol_close().await;
                 }
             }
@@ -12914,7 +12916,7 @@ impl PeerSession {
                     let (header, body) = match answer {
                         Ok(answer) => answer,
                         Err(error) => {
-                            log::error!(
+                            tracing::error!(target: "runtime",
                                 "effect-status lookup task failed for {}:{} from {}: {error}",
                                 fallback_effect.incarnation,
                                 fallback_effect.seq,
@@ -12953,7 +12955,7 @@ impl PeerSession {
                     .await;
             }
             EffectStatusAdmission::Drop => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "dropping over-rate effect_status from {} for {}:{}",
                     self.peer().name,
                     effect.incarnation,
@@ -12973,7 +12975,7 @@ fn effect_status_answer(
     match store.ledger_lookup_capped(peer_fp, effect, peer_max_body) {
         Ok(CappedLedgerAnswer::Recorded { kind, body }) => {
             let Some(kind) = terminal_kind_from_store(&kind) else {
-                log::error!(
+                tracing::error!(target: "runtime",
                     "ledger row for {}:{} has invalid recorded kind '{kind}'",
                     effect.incarnation,
                     effect.seq
@@ -13020,7 +13022,7 @@ fn effect_status_answer(
             Vec::new(),
         ),
         Err(e) => {
-            log::error!(
+            tracing::error!(target: "runtime",
                 "ledger lookup failed for {}:{} from {peer_fp}: {e}",
                 effect.incarnation,
                 effect.seq
@@ -13370,7 +13372,7 @@ impl ProviderSet {
                 admission.wait_provider_fully_quiescent(generation).await;
                 let _ = admission.retire_provider(generation);
             });
-            log::info!(
+            tracing::info!(target: "runtime",
                 "re-export fed:{}:{id} withdrawn after membership drain",
                 self.fingerprint
             );
@@ -13442,7 +13444,7 @@ impl ProviderSet {
             match translated_manifest_bytes(&self.fingerprint, incoming.values().copied()) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "translated manifest serialization failed for peer {}: {error}",
                         self.fingerprint
                     );
@@ -13459,7 +13461,7 @@ impl ProviderSet {
             self.shared
                 .health
                 .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
-            log::warn!("peer {} catalog locally refused: {reason}", self.peer_name);
+            tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
             return ProviderReconcileStage::Ignored;
         }
         let catalog_reservation = match self
@@ -13473,7 +13475,7 @@ impl ProviderSet {
                 self.shared
                     .health
                     .set_catalog_refusal(&self.peer_name, Some(reason.clone()));
-                log::warn!("peer {} catalog locally refused: {reason}", self.peer_name);
+                tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
                 return ProviderReconcileStage::Ignored;
             }
         };
@@ -13541,7 +13543,7 @@ impl ProviderSet {
                             continue;
                         }
                         Err(e) => {
-                            log::warn!(
+                            tracing::warn!(target: "runtime",
                                 "catalog.update for fed:{}:{id} failed ({e}); re-HELLO",
                                 self.fingerprint
                             );
@@ -13613,7 +13615,7 @@ impl ProviderSet {
             let drained = match force_cancelled {
                 Some(force_cancelled) => {
                     if force_cancelled {
-                        log::warn!(
+                        tracing::warn!(target: "runtime",
                             "re-export fed:{}:{remote_id} drain deadline elapsed during {reason}; accepted handlers were force-cancelled",
                             self.fingerprint
                         );
@@ -13630,13 +13632,13 @@ impl ProviderSet {
             if replacing {
                 if !drained {
                     spawn_ids.remove(&remote_id);
-                    log::warn!(
+                    tracing::warn!(target: "runtime",
                         "re-export fed:{}:{remote_id} remains deferred until old-generation recovery quiesces",
                         self.fingerprint
                     );
                 }
             } else {
-                log::info!(
+                tracing::info!(target: "runtime",
                     "re-export fed:{}:{remote_id} withdrawn (module gone)",
                     self.fingerprint
                 );
@@ -13652,7 +13654,7 @@ impl ProviderSet {
                 Ok(provider) => spawned.push((id, provider)),
                 Err(e) => {
                     registration_failed = true;
-                    log::error!(
+                    tracing::error!(target: "runtime",
                         "re-export provider fed:{}:{id} failed to register: {e}",
                         self.fingerprint
                     );
@@ -13791,7 +13793,7 @@ impl ProviderSet {
         let task = tokio::spawn(ProviderServeTask::new(
             async move {
                 if let Err(e) = serve_future.await {
-                    log::warn!("re-export provider serve loop ended: {e}");
+                    tracing::warn!(target: "runtime", "re-export provider serve loop ended: {e}");
                 }
             },
             termination,
@@ -13799,7 +13801,7 @@ impl ProviderSet {
         registration.attach_task(&task);
         #[cfg(test)]
         self.wait_after_provider_attached().await;
-        log::info!("re-export fed:{}:{remote_id} registered", self.fingerprint);
+        tracing::info!(target: "runtime", "re-export fed:{}:{remote_id} registered", self.fingerprint);
         Ok(SpawnedProvider {
             entry: ProviderEntry {
                 modules_hash: module_hash(module),
@@ -13828,7 +13830,7 @@ impl ProviderSet {
                 admission.wait_provider_fully_quiescent(generation).await;
                 let _ = admission.retire_provider(generation);
             });
-            log::info!(
+            tracing::info!(target: "runtime",
                 "re-export fed:{}:{id} torn down (session loss)",
                 self.fingerprint
             );
@@ -14340,7 +14342,7 @@ impl ReexportHandler {
                 if let Some(admission) = mutation.as_mut() {
                     admission.guard.commit_failed();
                 }
-                log::error!("seq mint failed: {error}");
+                tracing::error!(target: "runtime", "seq mint failed: {error}");
                 return subc_client_rs::HandlerOutcome::Error {
                     code: "fed_internal".to_string(),
                     message: "effect id mint failed".to_string(),
@@ -14362,7 +14364,7 @@ impl ReexportHandler {
                 call_name.as_deref().unwrap_or(""),
             ) {
                 admission.guard.commit_failed();
-                log::error!("send-log intent failed: {error}");
+                tracing::error!(target: "runtime", "send-log intent failed: {error}");
                 return subc_client_rs::HandlerOutcome::Error {
                     code: "fed_internal".to_string(),
                     message: "send-log intent failed".to_string(),
@@ -14395,7 +14397,7 @@ impl ReexportHandler {
             match self.store.send_log_settled_watermark(&self.peer_fp) {
                 Ok(watermark) => watermark,
                 Err(error) => {
-                    log::error!("send-log watermark read failed: {error}");
+                    tracing::error!(target: "runtime", "send-log watermark read failed: {error}");
                     None
                 }
             }
@@ -14734,7 +14736,7 @@ impl ReexportHandler {
         let error = match serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body) {
             Ok(error) => error,
             Err(error) => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "peer returned an undecodable error terminal for ledgered effect {}:{}; settling ambiguous: {error}",
                     effect.incarnation,
                     effect.seq
@@ -14765,7 +14767,7 @@ impl ReexportHandler {
             "fed_seq_fenced" | "fed_outcome_expired" => LedgeredTerminalDisposition::Ambiguous,
             code if !code.starts_with("fed_") => LedgeredTerminalDisposition::Recorded,
             code => {
-                log::warn!(
+                tracing::warn!(target: "runtime",
                     "peer returned unrecognized federation error terminal {code} for ledgered effect {}:{}; settling ambiguous",
                     effect.incarnation,
                     effect.seq
@@ -14829,7 +14831,7 @@ impl ReexportHandler {
             }
             Err(error) => {
                 guard.handoff("durable terminal settlement failed");
-                log::error!("send-log settle failed: {error}");
+                tracing::error!(target: "runtime", "send-log settle failed: {error}");
                 return Err(self.ambiguous_error(
                     true,
                     effect,
@@ -14848,7 +14850,9 @@ impl ReexportHandler {
                 }
             }
             Ok(None) => {}
-            Err(error) => log::error!("send-log watermark advance failed: {error}"),
+            Err(error) => {
+                tracing::error!(target: "runtime", "send-log watermark advance failed: {error}")
+            }
         }
         Ok(())
     }
@@ -14901,7 +14905,7 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
 
     async fn on_bound(&self, handle: &subc_client_rs::RouteHandle) {
         if self.surface_for_channel(handle.channel).is_none() {
-            log::error!(
+            tracing::error!(target: "runtime",
                 "re-export route channel {} completed binding without a call surface",
                 handle.channel
             );

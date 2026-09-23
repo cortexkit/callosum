@@ -334,7 +334,7 @@ impl SessionState {
             return;
         }
         if self.connect_retry_set.len() >= MAX_CONNECT_RETRY_PEERS {
-            log::warn!(
+            tracing::warn!(target: "rdv-control",
                 "dropping connect_request retry for {} because the session queue reached its roster bound",
                 peer.fingerprint()
             );
@@ -392,7 +392,7 @@ impl SessionState {
         let Some(server_seq) = server_seq else {
             if self.server_cursor.expected_next.is_none() && !self.server_cursor.legacy {
                 self.server_cursor.legacy = true;
-                log::info!(
+                tracing::info!(target: "rdv-control",
                     "rendezvous server did not provide a snapshot barrier; using legacy control sequencing"
                 );
             }
@@ -406,7 +406,7 @@ impl SessionState {
         if self.server_cursor.expected_next.is_none() {
             if !is_snapshot {
                 self.server_cursor.legacy = true;
-                log::info!(
+                tracing::info!(target: "rdv-control",
                     "rendezvous session began without a registry_snapshot barrier; using legacy control sequencing"
                 );
                 return CursorAction::Process;
@@ -443,19 +443,19 @@ impl SessionState {
                 self.server_cursor.duplicate_count.saturating_add(1);
             if let Some(previous) = self.server_cursor.seen.get(&server_seq) {
                 if *previous != FrameDigest::from_bytes(bytes) {
-                    log::error!(
+                    tracing::error!(target: "rdv-control",
                         "rendezvous server_seq {} carried different bytes on a repeated frame; closing control WS",
                         server_seq
                     );
                     return CursorAction::Close;
                 }
-                log::debug!(
+                tracing::debug!(target: "rdv-control",
                     "dropping exact duplicate rendezvous server_seq {} (duplicate count {})",
                     server_seq,
                     self.server_cursor.duplicate_count
                 );
             } else {
-                log::debug!(
+                tracing::debug!(target: "rdv-control",
                     "dropping regressed rendezvous server_seq {} (duplicate count {})",
                     server_seq,
                     self.server_cursor.duplicate_count
@@ -465,7 +465,7 @@ impl SessionState {
         }
 
         self.server_cursor.quarantined = true;
-        log::warn!(
+        tracing::warn!(target: "rdv-control",
             "rendezvous server_seq gap: expected {}, received {}; closing control WS",
             expected,
             server_seq
@@ -586,7 +586,7 @@ impl PendingRelayGrants {
                 let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
                     .map(|p| p.fingerprint())
                     .unwrap_or_else(|_| "<unparseable>".to_string());
-                log::info!(
+                tracing::info!(target: "rdv-control",
                     "relay_grant discarded as stale for peer {grant_peer} answering relay_open seq {of_seq}"
                 );
                 return None;
@@ -595,7 +595,7 @@ impl PendingRelayGrants {
                 return None;
             };
             if grant_peer != *stored_peer {
-                log::info!(
+                tracing::info!(target: "rdv-control",
                     "relay_grant discarded for relay_open seq {of_seq}: grant peer {} does not match pending peer {}",
                     grant_peer.fingerprint(),
                     stored_peer.fingerprint()
@@ -616,7 +616,7 @@ impl PendingRelayGrants {
         self.by_peer.remove(&peer);
         capture_receipt(&mut ticket);
         let _ = response.send(Ok(ticket));
-        log::info!(
+        tracing::info!(target: "rdv-control",
             "relay_grant routed to waiter for peer {} answering relay_open seq {seq}",
             peer.fingerprint()
         );
@@ -788,7 +788,7 @@ pub fn spawn_control_client(
                     backoff = CONTROL_BACKOFF_INITIAL;
                 }
                 Err(ControlError::AccountKeyMismatch) => {
-                    log::error!(
+                    tracing::error!(target: "rdv-control",
                         "rendezvous account signing key mismatch; cloud state is locked out until interactive reset"
                     );
                     shared
@@ -797,14 +797,14 @@ pub fn spawn_control_client(
                     return;
                 }
                 Err(e) => {
-                    log::warn!("rendezvous control websocket unavailable: {e}");
+                    tracing::warn!(target: "rdv-control", "rendezvous control websocket unavailable: {e}");
                     let deterministic = record_control_failure_health(
                         &mut deterministic_refusal,
                         &shared.health,
                         &e,
                     );
                     if deterministic {
-                        log::error!(
+                        tracing::error!(target: "rdv-control",
                             "rendezvous control plane is down after {} consecutive identical refusals: {e}",
                             DETERMINISTIC_REFUSAL_THRESHOLD
                         );
@@ -831,7 +831,7 @@ async fn commit_reconnect_resync(
         .mark_org_resync_required(generation)
         .await
         .map_err(|error| {
-            log::error!("could not persist org roster resync mark: {error}");
+            tracing::error!(target: "rdv-control", "could not persist org roster resync mark: {error}");
             ControlError::RosterResyncNotDurable
         })
 }
@@ -1087,7 +1087,7 @@ where
         // later in the message loop. Reading it here printed 0 unconditionally on
         // every connect regardless of what was advertised — a mislabelled read that
         // agreed with a real defect while being unable to observe it.
-        log::info!(
+        tracing::info!(target: "rdv-control", 
             "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
             claims.account_id,
             advertised
@@ -1112,7 +1112,7 @@ where
                     let candidates = candidate_updates.borrow_and_update().clone();
                     let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
                     next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
-                    log::info!(
+                    tracing::info!(target: "rdv-control", 
                         "local address change detected; re-advertised {} candidate(s)",
                         advertised
                     );
@@ -1123,7 +1123,7 @@ where
                     let candidates = candidate_updates.borrow().clone();
                     let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
                     next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
-                    log::debug!(
+                    tracing::debug!(target: "rdv-control", 
                         "candidate advertisement keepalive; re-advertised {} candidate(s)",
                         advertised
                     );
@@ -1151,7 +1151,7 @@ where
                         .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
                     if let Message::Close(Some(frame)) = &message {
                         if frame.code == CloseCode::from(4008) {
-                            log::warn!(
+                            tracing::warn!(target: "rdv-control", 
                                 "rendezvous server rejected device_joined_ack (legacy server); retaining ACK outbox rows"
                             );
                             break;
@@ -1169,7 +1169,7 @@ where
                             // AccountDO evicts on 4002 only when another connection
                             // completes hello with THIS device key, so the cause is
                             // always a second holder of the key, never the network.
-                            log::warn!(
+                            tracing::warn!(target: "rdv-control", 
                                 "rendezvous evicted this control session (4002 superseded): another \
                                  connection authenticated with this device key. Each daemon needs its \
                                  own enrolled key -- two sharing one device_key_path will evict each \
@@ -1295,13 +1295,13 @@ where
 
 fn log_dropped_registry_rows(rows: &[RegistryRow], local_pubkey: PublicKey) {
     for row in rows {
-        log::warn!(
+        tracing::warn!(target: "rdv-control",
             "dropped registry row for device '{}' ({}): candidate list exceeds protocol caps",
             row.name,
             row.x25519_pubkey_hex
         );
         if row.x25519_pubkey_hex == local_pubkey.to_hex() {
-            log::warn!(
+            tracing::warn!(target: "rdv-control",
                 "dropped our own registry row for device '{}': rendezvous is holding more candidates than this daemon published",
                 row.name
             );
@@ -1369,14 +1369,14 @@ where
                 let of_seq = match decimal_u64(refusal.of_seq.as_str()) {
                     Ok(of_seq) => of_seq,
                     Err(error) => {
-                        log::warn!(
+                        tracing::warn!(target: "rdv-control",
                             "rendezvous returned an invalid connect_request refusal sequence: {error}"
                         );
                         return Ok(());
                     }
                 };
                 let Some(peer) = state.clear_requested_seq(of_seq) else {
-                    log::debug!("ignoring stale connect_request refusal for cleared seq {of_seq}");
+                    tracing::debug!(target: "rdv-control", "ignoring stale connect_request refusal for cleared seq {of_seq}");
                     return Ok(());
                 };
                 if refusal.code == "rate_limited" {
@@ -1394,7 +1394,7 @@ where
                         .unwrap_or(now);
                     state.enqueue_connect_retry(peer, due, false);
                 } else {
-                    log::warn!(
+                    tracing::warn!(target: "rdv-control",
                         "rendezvous refused connect_request seq {} with {}: {}",
                         refusal.of_seq.as_str(),
                         refusal.code,
@@ -1409,7 +1409,7 @@ where
                     refusal.code, refusal.message
                 )));
             } else {
-                log::warn!(
+                tracing::warn!(target: "rdv-control",
                     "rendezvous refused {} seq {} with {}: {}",
                     refusal.of_type,
                     refusal.of_seq.as_str(),
@@ -1620,7 +1620,7 @@ where
                 // `local_candidates` simply stays empty and every ConnectAccept
                 // offers the peer no address, which presents to the far end as a
                 // peer that cannot be dialled rather than as an error here.
-                log::warn!(
+                tracing::warn!(target: "rdv-control",
                     "registry snapshot carried {row_count} row(s) and none was this device; \
                      the rendezvous service is holding no row for us, so peers will be \
                      offered no address to dial"
@@ -1664,7 +1664,7 @@ where
                 {
                     Ok(open) => open,
                     Err(error) => {
-                        log::warn!(
+                        tracing::warn!(target: "rdv-control",
                             "pairing-window lookup failed for peer {}; dropping offer: {error}",
                             pubkey.fingerprint()
                         );
@@ -1768,7 +1768,7 @@ where
                 crate::runtime::EpochPushDisposition::Applied
                 | crate::runtime::EpochPushDisposition::Idempotent => {}
                 crate::runtime::EpochPushDisposition::Refused => {
-                    log::error!("epoch push refused; no new authority was admitted");
+                    tracing::error!(target: "rdv-control", "epoch push refused; no new authority was admitted");
                 }
             }
         }
@@ -1822,7 +1822,7 @@ where
             })
             .collect::<Vec<_>>()
             .join(",");
-        log::info!(
+        tracing::info!(target: "rdv-control",
             "rendezvous mirror of this device: {} candidate(s) [{}]",
             row.candidates.len(),
             if kinds.is_empty() { "none" } else { &kinds }
@@ -1897,7 +1897,7 @@ where
         .filter(|seen| now_ms.saturating_sub(*seen) > REGISTRY_ROW_STALE_AFTER_MS)
         .map(|seen| now_ms.saturating_sub(seen) / (60 * 60 * 1000));
     match stale_hours {
-        Some(hours) if row.candidates.is_empty() => log::warn!(
+        Some(hours) if row.candidates.is_empty() => tracing::warn!(target: "rdv-control",
             "rendezvous peer {peer_name} ({}…, fp {}…) has no candidates and has not been \
              seen for {hours}h; past the {}h candidate lifetime this row cannot become \
              dialable on its own, so the device may have enrolled into another account \
@@ -1906,7 +1906,7 @@ where
             &pubkey.fingerprint()[..8],
             REGISTRY_ROW_STALE_AFTER_MS / (60 * 60 * 1000),
         ),
-        _ => log::info!(
+        _ => tracing::info!(target: "rdv-control",
             "rendezvous discovered peer {peer_name} ({}…, fp {}…) with {} candidate(s)",
             &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
             &pubkey.fingerprint()[..8],
@@ -1919,7 +1919,7 @@ where
                 .apply_registry_row(&row, authoritative_server_seq)
                 .await
             {
-                log::warn!(
+                tracing::warn!(target: "rdv-control",
                     "could not persist authoritative rendezvous delta for {}: {error}",
                     pubkey.fingerprint()
                 );
@@ -1965,7 +1965,7 @@ where
         .cloned()
         .collect::<Vec<_>>();
     if found_lan != lan_candidates.len() || found_public != public_candidates.len() {
-        log::warn!(
+        tracing::warn!(target: "rdv-control",
             "truncated local candidate advertisement: found {found_lan} lan and {found_public} public candidates; sent {} lan and {} public",
             lan_candidates.len(),
             public_candidates.len()
@@ -1975,13 +1975,16 @@ where
     // built here and handed straight to the socket, so nothing durable holds it:
     // `rdv_candidates` stores what PEERS sent us, and the rendezvous registry that
     // receives this lives in the cloud.
-    log::debug!(
+    tracing::debug!(target: "rdv-control",
         "publishing candidate advertisement: port {listen_port}, {} lan, {} public",
         lan_candidates.len(),
         public_candidates.len()
     );
-    if log::log_enabled!(log::Level::Trace) {
-        log::trace!(
+    // The guard names the same target the line below is emitted under, so a
+    // `CK_LOG` that enables trace for this component is what pays for the
+    // address lists.
+    if tracing::enabled!(target: "rdv-control", tracing::Level::TRACE) {
+        tracing::trace!(target: "rdv-control",
             "candidate advertisement addresses: lan {:?}, public {:?}",
             lan_candidates
                 .iter()
@@ -2195,7 +2198,7 @@ impl LocalMdnsPublisher {
         match MdnsSdPublisher::new() {
             Ok(publisher) => Self::Active(publisher),
             Err(error) => {
-                log::warn!("could not start local mDNS advertiser: {error}");
+                tracing::warn!(target: "rdv-control", "could not start local mDNS advertiser: {error}");
                 Self::Disabled
             }
         }
@@ -2253,13 +2256,13 @@ impl MdnsSdPublisher {
         ) {
             Ok(service) => service,
             Err(error) => {
-                log::warn!("could not construct local mDNS advertisement: {error}");
+                tracing::warn!(target: "rdv-control", "could not construct local mDNS advertisement: {error}");
                 return MdnsPublicationOutcome::Failed;
             }
         };
         let fullname = service.get_fullname().to_string();
         if let Err(error) = self.daemon.register(service) {
-            log::warn!("could not publish local mDNS advertisement: {error}");
+            tracing::warn!(target: "rdv-control", "could not publish local mDNS advertisement: {error}");
             return MdnsPublicationOutcome::Failed;
         }
         self.fullname = Some(fullname);
@@ -2271,7 +2274,7 @@ impl MdnsSdPublisher {
             return MdnsPublicationOutcome::Withdrawn;
         };
         if let Err(error) = self.daemon.unregister(&fullname) {
-            log::warn!("could not withdraw local mDNS advertisement: {error}");
+            tracing::warn!(target: "rdv-control", "could not withdraw local mDNS advertisement: {error}");
             return MdnsPublicationOutcome::Failed;
         }
         MdnsPublicationOutcome::Withdrawn
@@ -2280,7 +2283,7 @@ impl MdnsSdPublisher {
     fn shutdown(&mut self) {
         let _ = self.withdraw();
         if let Err(error) = self.daemon.shutdown() {
-            log::warn!("could not stop local mDNS advertiser: {error}");
+            tracing::warn!(target: "rdv-control", "could not stop local mDNS advertiser: {error}");
         }
     }
 }
@@ -2334,25 +2337,25 @@ where
             });
         match (mdns.set_advertisement(advertisement), registration) {
             (MdnsPublicationOutcome::Registered, Some((service_name, port, address_count))) => {
-                log::info!(
+                tracing::info!(target: "rdv-control",
                     "registered local mDNS advertisement: service_name={service_name} service_type={MDNS_SERVICE_TYPE} port={port} address_count={address_count}"
                 );
             }
             (MdnsPublicationOutcome::Withdrawn, None) if had_previous_candidates => {
-                log::info!(
+                tracing::info!(target: "rdv-control",
                     "withdrew local mDNS advertisement: {}",
                     absence_reason.expect("an absent advertisement has a reason")
                 );
             }
             (MdnsPublicationOutcome::Withdrawn, None) => {
-                log::info!(
+                tracing::info!(target: "rdv-control",
                     "did not register local mDNS advertisement: {}",
                     absence_reason.expect("an absent advertisement has a reason")
                 );
             }
             (MdnsPublicationOutcome::Disabled, _) | (MdnsPublicationOutcome::Failed, _) => {}
             (outcome, registration) => {
-                log::warn!(
+                tracing::warn!(target: "rdv-control",
                     "local mDNS publisher returned unexpected outcome {outcome:?} for registration={}",
                     registration.is_some()
                 );
@@ -2443,7 +2446,9 @@ fn mapping_controller(
         &rendezvous.control_url,
         &rendezvous.device_token_path,
     )
-    .map_err(|error| log::debug!("WAN mapping echo unavailable: {error}"))
+    .map_err(
+        |error| tracing::debug!(target: "rdv-control", "WAN mapping echo unavailable: {error}"),
+    )
     .ok()?;
     Some(PortMappingController::new(
         NativeIgdPortMapper::new(),
@@ -2560,13 +2565,13 @@ fn refresh_local_candidates_with<M, F>(
         }
         Err(error) => {
             *consecutive_failures = consecutive_failures.saturating_add(1);
-            log::warn!("could not enumerate local interfaces for candidate publication: {error}");
+            tracing::warn!(target: "rdv-control", "could not enumerate local interfaces for candidate publication: {error}");
             if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
                 shared
                     .health
                     .set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
                 if *consecutive_failures == CANDIDATE_ENUMERATION_FAILURE_BOUND {
-                    log::error!(
+                    tracing::error!(target: "rdv-control",
                         "local candidate enumeration reached the failure bound after {} consecutive failures; health is being escalated and route-unavailable candidates will be withdrawn",
                         CANDIDATE_ENUMERATION_FAILURE_BOUND
                     );
@@ -2690,7 +2695,7 @@ fn interface_records(
     let (address_flags, flags_unreadable) = match address_flags {
         Ok(flags) => (flags, false),
         Err(error) => {
-            log::warn!(
+            tracing::warn!(target: "rdv-control",
                 "could not read IPv6 address flags; withholding every IPv6 address from candidate publication until the read succeeds: {error}"
             );
             (Ipv6AddressFlagsByInterface::default(), true)
@@ -6956,36 +6961,77 @@ mod tests {
         assert!(receive.await.unwrap().is_ok());
     }
 
-    /// A process-wide sink that records every log line so tests can assert on
-    /// what the control path SAYS. Tests run in parallel, so each test drains
-    /// only the records it produced by snapshotting the length before acting.
-    struct TestLogSink {
-        records: std::sync::Mutex<Vec<String>>,
+    /// One captured `tracing` event: the target it was emitted under and its
+    /// rendered message.
+    struct TestLogRecord {
+        target: String,
+        message: String,
     }
 
-    impl log::Log for TestLogSink {
-        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-            true
+    /// A process-wide sink that records every INFO-or-louder event so tests
+    /// can assert on what the control path SAYS. It is installed as the GLOBAL
+    /// subscriber because the lines under test may be emitted from spawned
+    /// tasks on other threads, which a thread-scoped subscriber would miss.
+    static TEST_LOG: std::sync::Mutex<Vec<TestLogRecord>> = std::sync::Mutex::new(Vec::new());
+
+    struct TestLogLayer;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TestLogLayer {
+        fn enabled(
+            &self,
+            metadata: &tracing::Metadata<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) -> bool {
+            metadata.is_span() || *metadata.level() <= tracing::Level::INFO
         }
-        fn log(&self, record: &log::Record<'_>) {
-            self.records.lock().unwrap().push(record.args().to_string());
+
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = MessageVisitor(String::new());
+            event.record(&mut message);
+            TEST_LOG.lock().unwrap().push(TestLogRecord {
+                target: event.metadata().target().to_owned(),
+                message: message.0,
+            });
         }
-        fn flush(&self) {}
     }
 
-    static TEST_LOG: TestLogSink = TestLogSink {
-        records: std::sync::Mutex::new(Vec::new()),
-    };
+    /// Collects the `message` field, which is where `tracing`'s macros put
+    /// the formatted text.
+    struct MessageVisitor(String);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
 
     fn install_test_logger() {
-        // Only the first caller wins; every later caller reads the same static
-        // sink, so parallel tests all capture into TEST_LOG.
-        let _ = log::set_logger(&TEST_LOG);
-        log::set_max_level(log::LevelFilter::Info);
+        use tracing_subscriber::layer::SubscriberExt;
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        // Only the first caller installs; every later caller shares the same
+        // static sink, so parallel tests all capture into TEST_LOG.
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::Registry::default().with(TestLogLayer);
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in the unit-test binary");
+        });
+    }
+
+    fn drain_test_records() -> Vec<TestLogRecord> {
+        std::mem::take(&mut *TEST_LOG.lock().unwrap())
     }
 
     fn drain_test_log() -> Vec<String> {
-        std::mem::take(&mut *TEST_LOG.records.lock().unwrap())
+        drain_test_records()
+            .into_iter()
+            .map(|record| record.message)
+            .collect()
     }
 
     #[test]
@@ -7100,13 +7146,20 @@ mod tests {
         row.name = "oversized-device".to_string();
 
         log_dropped_registry_rows(std::slice::from_ref(&row), local);
-        let logs = drain_test_log();
-        assert!(logs.iter().any(|line| {
-            line.contains("oversized-device") && line.contains(&row.x25519_pubkey_hex)
-        }));
-        assert!(logs
+        let records = drain_test_records();
+        let named = records
             .iter()
-            .any(|line| line.contains("dropped our own registry row")));
+            .find(|record| {
+                record.message.contains("oversized-device")
+                    && record.message.contains(&row.x25519_pubkey_hex)
+            })
+            .expect("the dropped row is named in a log line");
+        // The component target is what the fleet logger renders as
+        // `callosum.rdv-control` and what `CK_LOG` filters on.
+        assert_eq!(named.target, "rdv-control");
+        assert!(records
+            .iter()
+            .any(|record| record.message.contains("dropped our own registry row")));
     }
 
     fn make_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
