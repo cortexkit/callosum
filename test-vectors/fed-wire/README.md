@@ -20,6 +20,14 @@ body. `crates/fed-module/src/forwarder.rs`
 the production classifier and relay and checks the `absent` list; regenerate
 with the ignored `print_generated_host_refusal_vectors` test.
 
+`verification-code.jsonl` pins the pairing verification code (fed-wire §4):
+v1 whenever either machine id is absent, v2 when both are present, and the
+same code from either side. Its header comment states the exact byte encoding.
+`crates/fed-core/src/identity.rs`
+(`verification_code_vectors_match_the_production_function`) recomputes every
+row; regenerate with the ignored `print_generated_verification_code_vectors`
+test and commit its output.
+
 `headers.jsonl` is consumed by `crates/fed-core/tests/rdv_wire.rs`
 (`fed_wire_header_vectors_pin_every_field_name`), which rebuilds each header
 through the production path and asserts byte-equality, so drift in either
