@@ -1538,6 +1538,41 @@ mod tests {
         assert_eq!(hello.negotiate_version(&[3]), None);
     }
 
+    /// A hello carrying a field this build does not know still parses as a
+    /// hello, and the fields it does know keep their values. New optional hello
+    /// fields are added by shipping the parser before the emitter, and that
+    /// order is only safe while every deployed parser ignores keys it does not
+    /// recognise. `parse_header` reads named fields, so it does today; this pins
+    /// it, because nothing else would notice if a strict key check were added.
+    ///
+    /// The unknown value is a nested object, not a scalar, so a parser that
+    /// tolerated only unknown scalars would still fail here.
+    ///
+    /// The regression this catches: `parse_header` refusing any key outside the
+    /// hello schema. Adding that check must turn this test red.
+    #[test]
+    fn hello_ignores_unknown_fields() {
+        let bytes = br#"{
+            "type":"hello",
+            "versions":[1],
+            "features":[],
+            "max_body_bytes":16777216,
+            "max_in_flight":64,
+            "keepalive_interval_ms":15000,
+            "incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+            "ledger_epoch":"epoch-a",
+            "device_name":"alex-laptop",
+            "zz_field_from_a_later_build":{"nested":[1,"two",null]}
+        }"#;
+        let FedHeader::Hello(hello) =
+            parse_header(bytes).expect("an unknown field must not fail the hello")
+        else {
+            panic!("expected hello");
+        };
+        assert_eq!(hello.ledger_epoch, "epoch-a");
+        assert_eq!(hello.device_name.as_deref(), Some("alex-laptop"));
+    }
+
     #[test]
     fn hello_accepts_optional_connection_attempt_id() {
         let bytes = br#"{
