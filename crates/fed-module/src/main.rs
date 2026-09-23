@@ -20,14 +20,15 @@ use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
+use fed_module::forwarder::PEER_KEYS_READ_OPERATION;
 use fed_module::rdv_control::{
     load_credential, spawn_control_client, spawn_local_candidate_advertiser,
 };
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
-    spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, RendezvousHealth,
-    RendezvousRuntime, Shared,
+    spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, PeerKeys,
+    RendezvousHealth, RendezvousRuntime, Shared,
 };
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
@@ -335,6 +336,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: PEER_KEYS_READ_OPERATION.to_string(),
+                    description: Some("Returns each paired peer this device will name or seal to right now, with the machine id bound at pairing and the peer's public key record; local only, never served to a remote peer.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: PUSH_DEVICE_READ_OPERATION.to_string(),
                     description: Some("Queries push-device state for a target public key through rendezvous access, exposing that device's state without changing federation state.".to_string()),
                     kind: ManagementOperationKind::Query,
@@ -397,6 +403,7 @@ async fn run_module() -> Result<Stop, String> {
         store: std::sync::Mutex::new(None),
         push_device_reader: std::sync::Mutex::new(None),
         device_keypair: std::sync::Mutex::new(None),
+        peer_keys: std::sync::Mutex::new(None),
         health: Arc::clone(&health),
     });
     let handler = FedModuleHandler {
@@ -508,6 +515,10 @@ async fn run_module() -> Result<Stop, String> {
     // The roster replay is the authority barrier: every durable row is
     // published into each in-memory admission before the WAN socket binds.
     let (runtimes, router, rendezvous_runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    *handler_state
+        .peer_keys
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&rendezvous_runtime));
     let listener = replay_roster_then_bind(
         &store,
         &rendezvous_runtime,
@@ -669,6 +680,9 @@ struct FedModuleHandlerState {
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
     device_keypair: std::sync::Mutex<Option<Arc<DeviceKeypair>>>,
+    /// The runtime that owns the one accessor for peer names and keys, set
+    /// once the peer runtimes are built.
+    peer_keys: std::sync::Mutex<Option<Arc<RendezvousRuntime>>>,
     health: Arc<HealthState>,
 }
 
@@ -706,6 +720,15 @@ impl ModuleHandler for FedModuleHandler {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
                 handle_local_identity_read(keypair.as_deref())
+            }
+            PEER_KEYS_READ_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                handle_local_peer_keys_read(runtime.as_deref())
             }
             PUSH_DEVICE_READ_OPERATION => {
                 let reader = self
@@ -852,6 +875,38 @@ fn handle_local_identity_read(keypair: Option<&DeviceKeypair>) -> HandlerOutcome
     HandlerOutcome::Response(
         serde_json::to_vec(&response).expect("identity response serialization cannot fail"),
     )
+}
+
+fn handle_local_peer_keys_read(runtime: Option<&RendezvousRuntime>) -> HandlerOutcome {
+    let Some(runtime) = runtime else {
+        return HandlerOutcome::Error {
+            code: "fed_not_ready".to_string(),
+            message: "peer runtimes are not ready yet".to_string(),
+        };
+    };
+    HandlerOutcome::Response(
+        serde_json::to_vec(&peer_keys_response(&runtime.peer_keys_read()))
+            .expect("peer keys response serialization cannot fail"),
+    )
+}
+
+/// `{"peers": [{fingerprint, machine_id?, key_record?}]}`: a field is omitted
+/// when the accessor serves none for that peer, never sent empty.
+fn peer_keys_response(peers: &[PeerKeys]) -> Value {
+    let peers: Vec<Value> = peers
+        .iter()
+        .map(|peer| {
+            let mut entry = serde_json::json!({ "fingerprint": peer.public_key.fingerprint() });
+            if let Some(machine_id) = &peer.machine_id {
+                entry["machine_id"] = Value::String(machine_id.clone());
+            }
+            if let Some(record) = &peer.key_record {
+                entry["key_record"] = record.to_wire();
+            }
+            entry
+        })
+        .collect();
+    serde_json::json!({ "peers": peers })
 }
 
 async fn handle_local_push_device_read(reader: &PushDeviceReader, body: &[u8]) -> HandlerOutcome {

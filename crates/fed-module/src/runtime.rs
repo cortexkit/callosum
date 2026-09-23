@@ -51,7 +51,7 @@ use fed_core::{
     },
     frame::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
-        MAX_CATALOG_BODY_BYTES,
+        HelloAnnouncement, KeyRecord, MAX_CATALOG_BODY_BYTES,
     },
     identity::{DeviceKeypair, PublicKey},
     profile::{
@@ -68,7 +68,7 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello, CatalogCredit, CatalogCreditPool,
+        effect_status_result_header, exchange_hello_announcing, CatalogCredit, CatalogCreditPool,
         CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
         SessionClosed, SessionDriver, SessionEvent, SessionHandle, RECIPIENT_TOMBSTONED_BYE,
         SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
@@ -123,7 +123,7 @@ use crate::{
         AuditPruneContinuation, AuthorityBootSnapshot, AuthorityRegressionLatch, AuthoritySeverity,
         CappedLedgerAnswer, CappedLedgerBody, DurableExposureRecord, FedStore,
         RdvReenrollmentResetRequirement, RdvSupersessionDisposition, RdvSupersessionReconciliation,
-        RelayAttemptOutcome, SettlementTransition,
+        RelayAttemptOutcome, SessionFactsOutcome, SettlementTransition,
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
@@ -1083,8 +1083,47 @@ pub struct HealthState {
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,
+    /// Where this machine's own key record comes from. It lives here, beside
+    /// the alerts it feeds, because every peer runtime already shares this
+    /// value and no other shared value can be extended without touching every
+    /// place that builds one.
+    own_key_record: std::sync::RwLock<Arc<dyn OwnKeyRecordSource>>,
+    identity_alerts: std::sync::Mutex<IdentityAlerts>,
     #[cfg(test)]
     sender_catalog_suppression_log_events: AtomicU64,
+}
+
+/// The source of this machine's own key record (N1 design §3.2).
+///
+/// Claustrum owns the keys and their generation. Until callosum can read
+/// them from it, the only implementation is [`NoOwnKeyRecord`], and a machine
+/// with no record announces none: a record is never invented here.
+pub trait OwnKeyRecordSource: Send + Sync {
+    /// The highest-generation record this machine can open, if any.
+    fn current(&self) -> Option<KeyRecord>;
+}
+
+/// The production source today: this machine has no record to announce.
+pub struct NoOwnKeyRecord;
+
+impl OwnKeyRecordSource for NoOwnKeyRecord {
+    fn current(&self) -> Option<KeyRecord> {
+        None
+    }
+}
+
+/// Operator-facing identity alerts, each keyed by the peer's fingerprint.
+#[derive(Default)]
+struct IdentityAlerts {
+    /// Peers that echoed a generation above the highest this machine can
+    /// open: (peer name, the generation that peer echoed).
+    key_record_echoes: BTreeMap<String, (String, u64)>,
+    /// Peers announcing a machine id other than the one bound at pairing:
+    /// (peer name, bound id, announced id).
+    machine_id_conflicts: BTreeMap<String, (String, String, String)>,
+    /// Peers whose announced record contradicted the stored one:
+    /// (peer name, what happened).
+    key_record_warnings: BTreeMap<String, (String, String)>,
 }
 
 impl Default for HealthState {
@@ -1098,6 +1137,8 @@ impl Default for HealthState {
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
+            own_key_record: std::sync::RwLock::new(Arc::new(NoOwnKeyRecord)),
+            identity_alerts: std::sync::Mutex::new(IdentityAlerts::default()),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
         }
@@ -1453,6 +1494,127 @@ impl HealthState {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Replace the source of this machine's own key record.
+    pub fn set_own_key_record_source(&self, source: Arc<dyn OwnKeyRecordSource>) {
+        *self
+            .own_key_record
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = source;
+    }
+
+    fn own_key_record(&self) -> Option<KeyRecord> {
+        self.own_key_record
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .current()
+    }
+
+    fn identity_alerts(&self) -> std::sync::MutexGuard<'_, IdentityAlerts> {
+        self.identity_alerts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Record a peer's `key_record_seen` echo (N1 design §3.3). An echo above
+    /// the highest generation this machine can open (any echo at all, when
+    /// it can open none) alarms and withholds this machine's record from
+    /// that peer only. An echo this machine can open clears that peer's
+    /// entry; an absent echo changes nothing.
+    fn observe_key_record_echo(
+        &self,
+        fingerprint: &str,
+        peer_name: &str,
+        echoed: Option<u64>,
+        own_generation: Option<u64>,
+    ) {
+        let Some(echoed) = echoed else {
+            return;
+        };
+        let mut alerts = self.identity_alerts();
+        if own_generation.is_none_or(|own| echoed > own) {
+            alerts
+                .key_record_echoes
+                .insert(fingerprint.to_string(), (peer_name.to_string(), echoed));
+        } else {
+            alerts.key_record_echoes.remove(fingerprint);
+        }
+    }
+
+    /// Whether this machine's record at `own_generation` is withheld from the
+    /// peer with this fingerprint, because that peer echoed a higher one.
+    fn withholds_key_record_from(&self, fingerprint: &str, own_generation: u64) -> bool {
+        self.identity_alerts()
+            .key_record_echoes
+            .get(fingerprint)
+            .is_some_and(|(_, echoed)| *echoed > own_generation)
+    }
+
+    fn observe_machine_id_conflict(
+        &self,
+        fingerprint: &str,
+        peer_name: &str,
+        bound: &str,
+        announced: &str,
+    ) {
+        self.identity_alerts().machine_id_conflicts.insert(
+            fingerprint.to_string(),
+            (
+                peer_name.to_string(),
+                bound.to_string(),
+                announced.to_string(),
+            ),
+        );
+    }
+
+    fn observe_key_record_warning(&self, fingerprint: &str, peer_name: &str, detail: String) {
+        self.identity_alerts()
+            .key_record_warnings
+            .insert(fingerprint.to_string(), (peer_name.to_string(), detail));
+    }
+
+    fn identity_alerts_snapshot(&self) -> serde_json::Value {
+        let alerts = self.identity_alerts();
+        let echoes: Vec<serde_json::Value> = alerts
+            .key_record_echoes
+            .iter()
+            .map(|(fingerprint, (peer, echoed))| {
+                serde_json::json!({
+                    "peer": peer,
+                    "fingerprint": fingerprint,
+                    "n": echoed.to_string(),
+                })
+            })
+            .collect();
+        let conflicts: Vec<serde_json::Value> = alerts
+            .machine_id_conflicts
+            .iter()
+            .map(|(fingerprint, (peer, bound, announced))| {
+                serde_json::json!({
+                    "peer": peer,
+                    "fingerprint": fingerprint,
+                    "bound": bound,
+                    "announced": announced,
+                })
+            })
+            .collect();
+        let warnings: Vec<serde_json::Value> = alerts
+            .key_record_warnings
+            .iter()
+            .map(|(fingerprint, (peer, detail))| {
+                serde_json::json!({
+                    "peer": peer,
+                    "fingerprint": fingerprint,
+                    "detail": detail,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "key_record_echoes": echoes,
+            "machine_id_conflicts": conflicts,
+            "key_record_warnings": warnings,
+        })
+    }
+
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let profile = self.profile_snapshot();
@@ -1477,6 +1639,7 @@ impl HealthState {
             "wan_port_mapping": wan_port_mapping,
             "last_successful_poll_ms": last_successful_poll_ms,
             "unverified_offers_dropped": unverified_offers_dropped,
+            "identity": self.identity_alerts_snapshot(),
         })
     }
 
@@ -1539,13 +1702,17 @@ impl HealthState {
             })
             .count();
         let dormant = peers.values().any(|p| p.tunnel == "dormant");
+        // The first echo above what this machine can open is enough: it is
+        // how a machine restored from an old backup learns it.
+        let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
         let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
         let degraded = down > 0
             || dormant
             || rendezvous_down
             || candidate_publication_down
             || wan_port_mapping_down
-            || profile_down;
+            || profile_down
+            || key_record_echoed;
         (all_down, degraded)
     }
 }
@@ -1627,6 +1794,55 @@ pub(crate) fn capture_relay_attempt_receipt(store: &FedStore, ticket: &mut Relay
             ticket.grant.pipe_id
         ),
     }
+}
+
+/// A peer's name and sealing keys, as the one accessor serves them to local
+/// consumers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerKeys {
+    pub public_key: PublicKey,
+    /// The machine id bound at pairing, unless the peer has contradicted it.
+    pub machine_id: Option<String>,
+    pub key_record: Option<KeyRecord>,
+}
+
+/// The one accessor for a peer's name and key record (N1 design §4.2).
+///
+/// The durable facts are read FIRST and the in-memory gate is evaluated
+/// SECOND. The admission lock is never held across I/O, so evaluating the
+/// gate first would leave a window in which a downgrade lands after the gate
+/// passed and stale facts are served once. Returns `None` unless the durable
+/// row is verified and not tombstoned and the peer passes the gate, and when
+/// there is nothing to serve. The name is served only from the id bound at
+/// pairing, and only while the peer has not contradicted it.
+fn serve_peer_keys(
+    store: &FedStore,
+    peer: PublicKey,
+    admission: &PeerAdmission,
+) -> Option<PeerKeys> {
+    let facts = match store.learned_facts_read(peer) {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(target: "runtime",
+                "reading the learned facts of {} failed; serving none: {error}",
+                peer.fingerprint()
+            );
+            return None;
+        }
+    };
+    if !facts.row_verified || facts.row_tombstoned || !admission.serves_learned_facts() {
+        return None;
+    }
+    let machine_id = facts.bound_machine_id.filter(|_| !facts.name_withheld);
+    if machine_id.is_none() && facts.key_record.is_none() {
+        return None;
+    }
+    Some(PeerKeys {
+        public_key: peer,
+        machine_id,
+        key_record: facts.key_record,
+    })
 }
 
 /// Per-peer state machine handle.
@@ -2686,6 +2902,35 @@ impl RendezvousRuntime {
                 record.enrollment_id
             );
         }
+    }
+
+    /// Every peer the one accessor serves right now, in fingerprint order.
+    pub fn peer_keys_read(&self) -> Vec<PeerKeys> {
+        let mut admissions: Vec<(PublicKey, Arc<PeerAdmission>)> = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(pubkey, entry)| (*pubkey, Arc::clone(&entry.admission)))
+            .collect();
+        admissions.sort_by_key(|(pubkey, _)| pubkey.fingerprint());
+        admissions
+            .into_iter()
+            .filter_map(|(pubkey, admission)| {
+                serve_peer_keys(&self.shared.store, pubkey, &admission)
+            })
+            .collect()
+    }
+
+    /// One peer through the one accessor.
+    pub fn peer_keys(&self, pubkey: PublicKey) -> Option<PeerKeys> {
+        let admission = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| Arc::clone(&entry.admission))?;
+        serve_peer_keys(&self.shared.store, pubkey, &admission)
     }
 
     pub fn effective_verified(&self, pubkey: PublicKey) -> Option<bool> {
@@ -6925,6 +7170,20 @@ impl PeerAdmission {
         }
     }
 
+    /// The in-memory half of the one accessor's gate (N1 design §4.2): the
+    /// conjunction `new_session_allowed` uses, plus the peer being effectively
+    /// verified and not tombstoned. A peer that could not open a new session
+    /// right now is not named and not sealed to either.
+    fn serves_learned_facts(&self) -> bool {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.gate();
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        local.allows_new
+            && self.new_session_allowed_locked(&state, unix_now_ms())
+            && Self::effective_verified_locked(&state)
+            && !state.tombstoned
+    }
+
     fn new_session_allowed(&self) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
@@ -10358,6 +10617,125 @@ impl ConnectionManager {
         }
     }
 
+    /// This machine's r6.5 hello fields toward this peer: its machine id when
+    /// the daemon supplied one, the generation it holds for the peer's record
+    /// (read through the one accessor), and its own record unless this peer
+    /// has echoed a generation above it (N1 design §3.3).
+    fn local_announcement(&self) -> HelloAnnouncement {
+        let shared = &self.runtime.shared;
+        let peer = self.peer();
+        let machine_id = match shared.store.machine_id() {
+            Ok(id) => id.map(|id| id.as_str().to_string()),
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "could not read this machine's id; the hello to {} omits it: {error}",
+                    peer.name
+                );
+                None
+            }
+        };
+        let key_record_seen =
+            serve_peer_keys(&shared.store, peer.public_key, &self.runtime.admission)
+                .and_then(|keys| keys.key_record)
+                .map(|record| record.generation());
+        let fingerprint = peer.public_key.fingerprint();
+        let key_record = shared.health.own_key_record().filter(|record| {
+            !shared
+                .health
+                .withholds_key_record_from(&fingerprint, record.generation())
+        });
+        HelloAnnouncement {
+            machine_id,
+            key_record,
+            key_record_seen,
+        }
+    }
+
+    /// Act on the peer's r6.5 hello fields: its echo, then its machine id and
+    /// key record through the session writer. Nothing here can refuse the
+    /// session; a contradiction is reported on health and the session goes on.
+    fn record_peer_announcement(
+        &self,
+        captured_ceremony_counter: Option<i64>,
+        announced: &HelloAnnouncement,
+    ) {
+        let shared = &self.runtime.shared;
+        let peer = self.peer();
+        let fingerprint = peer.public_key.fingerprint();
+        // Only a verified peer's echo counts: anything else could raise the
+        // alarm without ever having been sent a record.
+        if self.runtime.admission.effective_verified() {
+            let own_generation = shared.health.own_key_record().map(|r| r.generation());
+            if let Some(echoed) = announced.key_record_seen {
+                if own_generation.is_none_or(|own| echoed > own) {
+                    tracing::warn!(target: "runtime",
+                        "peer {} holds generation {echoed} of this machine's key record, above \
+                         the highest this machine can open ({own_generation:?}); withholding \
+                         this machine's record from that peer from its next session",
+                        peer.name
+                    );
+                }
+            }
+            shared.health.observe_key_record_echo(
+                &fingerprint,
+                &peer.name,
+                announced.key_record_seen,
+                own_generation,
+            );
+        }
+        let Some(captured) = captured_ceremony_counter else {
+            return;
+        };
+        match shared
+            .store
+            .record_session_facts(peer.public_key, captured, announced, unix_now_ms())
+        {
+            Ok(SessionFactsOutcome::Applied {
+                name_conflict,
+                key_record,
+            }) => {
+                if let Some(conflict) = name_conflict {
+                    tracing::warn!(target: "runtime",
+                        "peer {} ({fingerprint}) announced machine id {} but was paired as {}; \
+                         its name is withheld until it is re-paired",
+                        peer.name,
+                        conflict.announced,
+                        conflict.bound
+                    );
+                    shared.health.observe_machine_id_conflict(
+                        &fingerprint,
+                        &peer.name,
+                        &conflict.bound,
+                        &conflict.announced,
+                    );
+                }
+                if key_record.warns() {
+                    let detail = format!("{key_record:?}");
+                    tracing::warn!(target: "runtime",
+                        "peer {} ({fingerprint}) announced a key record contradicting the stored \
+                         one: {detail}",
+                        peer.name
+                    );
+                    shared
+                        .health
+                        .observe_key_record_warning(&fingerprint, &peer.name, detail);
+                }
+            }
+            Ok(SessionFactsOutcome::Skipped(reason)) => {
+                tracing::debug!(target: "runtime",
+                    "facts announced by {} were not recorded: {reason:?}",
+                    peer.name
+                );
+            }
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "recording the facts announced by {} failed: {error}",
+                    peer.name
+                );
+            }
+        }
+    }
+
     async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let peer = self.peer();
         if !self.runtime.admission.new_session_allowed() {
@@ -10379,10 +10757,36 @@ impl ConnectionManager {
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),
         };
+        // Captured BEFORE the peer's hello is read, so every fact this session
+        // writes was announced after the capture. A pairing ceremony between
+        // here and the write moves the counter, and the write is skipped.
+        let captured_ceremony_counter = match self
+            .runtime
+            .shared
+            .store
+            .roster_ceremony_counter(peer.public_key)
+        {
+            Ok(counter) => counter,
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "could not capture the ceremony counter of {}; this session records no facts: {error}",
+                    peer.name
+                );
+                None
+            }
+        };
+        let announce = self.local_announcement();
 
         #[cfg(test)]
         self.wait_before_hello().await;
-        let negotiated = match exchange_hello(&mut raw.stream, &mut raw.noise, &ours).await {
+        let negotiated = match exchange_hello_announcing(
+            &mut raw.stream,
+            &mut raw.noise,
+            &ours,
+            &announce,
+        )
+        .await
+        {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!(target: "runtime", "hello with {} failed: {e}", peer.name);
@@ -10448,6 +10852,7 @@ impl ConnectionManager {
                 return None;
             }
         }
+        self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement);
 
         let local_is_initiator = raw.noise.is_initiator();
         let candidate = SessionCandidate {
@@ -21053,6 +21458,7 @@ mod tests {
             peer_ledger_epoch: "peer-ledger-epoch".to_string(),
             peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
             peer_connection_attempt_id: None,
+            peer_announcement: HelloAnnouncement::default(),
         }
     }
 
@@ -22691,6 +23097,7 @@ mod tests {
                 peer_ledger_epoch: "peer-ledger-epoch".to_string(),
                 peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
                 peer_connection_attempt_id: None,
+                peer_announcement: HelloAnnouncement::default(),
             },
             demand_gate: manager.link.enter_dormant(deadline, 1),
         };
@@ -29448,6 +29855,7 @@ mod tests {
                 peer_ledger_epoch: "1".into(),
                 peer_features: vec![FEATURE_EFFECTS_V1.into()],
                 peer_connection_attempt_id: None,
+                peer_announcement: HelloAnnouncement::default(),
             },
             demand_gate,
         };

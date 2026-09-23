@@ -15,12 +15,13 @@ use std::path::{Path, PathBuf};
 const GUARDED: &[&str] = &["peer_facts", "peer_machine_id"];
 
 /// `(file name, enclosing item)` pairs allowed to name a guarded literal.
-///
-/// Two functions are still to be built and will be added here when they are:
-/// the session writer that records a peer's key record and name conflict, and
-/// the one accessor every consumer reads a peer's name and record through.
-/// Nothing else should be.
 const ALLOWED: &[(&str, &str)] = &[
+    // The one accessor every consumer reads a peer's name and record through:
+    // its durable read. The runtime's `serve_peer_keys` gates what this
+    // returns and names neither literal itself.
+    ("store.rs", "learned_facts_read"),
+    // The session writer that records a peer's key record and name conflict.
+    ("store.rs", "record_session_facts_with_barrier"),
     // Schema: the migration that creates the column and the table.
     ("store.rs", "MIGRATIONS"),
     // The pairing ceremony: its column probe for a store migrated before the

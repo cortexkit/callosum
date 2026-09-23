@@ -41,13 +41,20 @@ const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
 const FED_MUTABILITY_STALE: &str = "fed_mutability_stale";
 const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 
+/// Local management operation that returns every peer the one accessor for
+/// peer names and sealing keys serves.
+pub const PEER_KEYS_READ_OPERATION: &str = "callosum.peer_keys_read";
+
 /// Locally-served operations that are never callable through federation.
 /// `identity_read` returns public values, but has no legitimate remote caller;
-/// `push_device_read` can expose account-scoped state. The peer expose list is
-/// not trusted for either operation, so accidental entries cannot widen access.
+/// `push_device_read` can expose account-scoped state; `peer_keys_read` would
+/// let a remote peer ask for another machine's sealing keys. The peer expose
+/// list is not trusted for any of them, so accidental entries cannot widen
+/// access.
 const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::IDENTITY_READ_OPERATION,
     crate::PUSH_DEVICE_READ_OPERATION,
+    PEER_KEYS_READ_OPERATION,
 ];
 
 /// The loopback route surface the forwarder dispatches to.
@@ -6449,6 +6456,30 @@ mod tests {
         fwd.on_call(
             peer,
             management_call(1, "callosum", crate::PUSH_DEVICE_READ_OPERATION),
+        )
+        .await;
+
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A remote peer can never ask this node for another machine's sealing
+    /// keys, even when an operator's expose list names the operation.
+    #[tokio::test]
+    async fn federated_peer_keys_read_is_refused_even_when_exposed() {
+        let profile = profile_with_expose(&format!(
+            r#"{{ "module": "callosum", "operation": "{}" }}"#,
+            PEER_KEYS_READ_OPERATION
+        ));
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("never-federate-peer-keys-read");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        fwd.on_call(
+            peer,
+            management_call(1, "callosum", PEER_KEYS_READ_OPERATION),
         )
         .await;
 
