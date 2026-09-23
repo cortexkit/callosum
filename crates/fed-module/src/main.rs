@@ -40,6 +40,7 @@ use subc_protocol::manifest::{
     GitTreeState, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
     TrustTier,
 };
+use subc_protocol::MachineId;
 use tokio_util::sync::CancellationToken;
 
 /// The environment variable carrying the profile path (set in the module's
@@ -318,6 +319,26 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
 
 /// The supervised module: HELLO under the daemon-supplied id, then run
 /// federation.
+/// Record the machine id the daemon sent on HELLO_ACK in the store, so a
+/// backup of the store carries the id of the machine its trust belongs to and
+/// a trust export taken from that backup elsewhere still names it.
+///
+/// An absent id (a daemon that predates it, or a malformed value the client
+/// library dropped) leaves the recorded id untouched: it says nothing about
+/// the machine, so it neither clears the column nor stands in for a value.
+fn record_daemon_machine_id(
+    store: &FedStore,
+    machine_id: Option<&MachineId>,
+) -> Result<(), String> {
+    let Some(machine_id) = machine_id else {
+        return Ok(());
+    };
+    store
+        .record_machine_id(machine_id)
+        .map(|_changed| ())
+        .map_err(|e| format!("record machine id {machine_id}: {e}"))
+}
+
 async fn run_module() -> Result<(), String> {
     let connection_file = parse_subc_arg().ok_or("missing --subc <connection-file>")?;
     let module_id = std::env::var("SUBC_MODULE_ID")
@@ -347,7 +368,7 @@ async fn run_module() -> Result<(), String> {
     let handler = FedModuleHandler {
         state: Arc::clone(&handler_state),
     };
-    let (_handle, serve_future) = serve_with_handle(&connection_file, manifest, handler)
+    let (handle, serve_future) = serve_with_handle(&connection_file, manifest, handler)
         .await
         .map_err(|e| format!("module registration failed: {e}"))?;
     let serve_task = tokio::spawn(serve_future);
@@ -363,6 +384,7 @@ async fn run_module() -> Result<(), String> {
         serde_json::from_value(storage_value)
             .map_err(|e| format!("undecodable storage descriptor: {e}"))?;
     let store = Arc::new(FedStore::open(&descriptor).map_err(|e| format!("store open: {e}"))?);
+    record_daemon_machine_id(&store, handle.machine_id())?;
     *handler_state
         .store
         .lock()
@@ -1379,6 +1401,42 @@ mod tests {
         );
         request.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The HELLO_ACK machine id reaches `fed_identity`, a changed id replaces
+    /// it, and an absent id leaves the recorded one untouched.
+    ///
+    /// MUTATION: make `record_daemon_machine_id` write any value on `None` and
+    /// the absence assertions fail.
+    #[test]
+    fn daemon_machine_id_is_recorded_and_absence_leaves_it() {
+        let dir = temp_dir("daemon-machine-id");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert_eq!(store.machine_id().unwrap(), None);
+        let first = MachineId::parse("853ecdb6e1681c3dc8c1c578d14c23a2").unwrap();
+        let second = MachineId::parse("0123456789abcdef0123456789abcdef").unwrap();
+
+        record_daemon_machine_id(&store, None).unwrap();
+        assert_eq!(store.machine_id().unwrap(), None, "absence must not mint");
+
+        record_daemon_machine_id(&store, Some(&first)).unwrap();
+        assert_eq!(store.machine_id().unwrap(), Some(first.clone()));
+
+        record_daemon_machine_id(&store, None).unwrap();
+        assert_eq!(
+            store.machine_id().unwrap(),
+            Some(first.clone()),
+            "absence must leave the recorded id untouched"
+        );
+
+        assert!(
+            !store.record_machine_id(&first).unwrap(),
+            "same id: no write"
+        );
+        record_daemon_machine_id(&store, Some(&second)).unwrap();
+        assert_eq!(store.machine_id().unwrap(), Some(second));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

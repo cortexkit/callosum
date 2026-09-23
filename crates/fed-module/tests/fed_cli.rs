@@ -842,6 +842,7 @@ fn trust_import_refuses_digest_mismatch_without_changes() {
 
 const MACHINE_X: &str = "853ecdb6e1681c3dc8c1c578d14c23a2";
 const MACHINE_Y: &str = "0123456789abcdef0123456789abcdef";
+const MACHINE_Z: &str = "fedcba9876543210fedcba9876543210";
 
 /// Write `<data home>/cortexkit/machine-id` with `contents` verbatim, the way
 /// the daemon lays it out (the daemon itself writes the id and one newline).
@@ -896,7 +897,34 @@ struct MachineIdCase {
     document: Value,
 }
 
-fn machine_id_case(tag: &str, export_machine_id: Option<&str>) -> MachineIdCase {
+/// The `fed_identity.machine_id` of a store, read directly.
+fn stored_machine_id(path: &Path) -> Option<String> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT machine_id FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn set_stored_machine_id(path: &Path, machine_id: &str) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE fed_identity SET machine_id = ?1 WHERE id = 0",
+            [machine_id],
+        )
+        .unwrap();
+}
+
+/// Build a case whose source store records `store_machine_id` (or nothing).
+/// The export runs under a data home whose machine-id file holds a THIRD id,
+/// `MACHINE_Z`, and the target store already records `MACHINE_Z`: any id that
+/// shows up in the document or survives in the target was read from the wrong
+/// place.
+fn machine_id_case(tag: &str, store_machine_id: Option<&str>) -> MachineIdCase {
     let temp = TempDir::new(tag);
     let source_directory = temp.path.join("source");
     let target_directory = temp.path.join("target");
@@ -904,14 +932,16 @@ fn machine_id_case(tag: &str, export_machine_id: Option<&str>) -> MachineIdCase 
     std::fs::create_dir_all(&target_directory).unwrap();
     let source_path = source_directory.join("store.db");
     seed_full_trust_store(&source_path);
-    let export_home = temp.path.join("export-home");
-    if let Some(contents) = export_machine_id {
-        write_machine_id_file(&export_home, contents);
+    if let Some(machine_id) = store_machine_id {
+        set_stored_machine_id(&source_path, machine_id);
     }
+    let export_home = temp.path.join("export-home");
+    write_machine_id_file(&export_home, &format!("{MACHINE_Z}\n"));
     let document_path = temp.path.join("trust.json");
     let document = export_trust_with_data_home(&export_home, &source_path, &document_path);
     let target_path = target_directory.join("store.db");
     initialize_trust_store(&target_path);
+    set_stored_machine_id(&target_path, MACHINE_Z);
     MachineIdCase {
         temp,
         document_path,
@@ -966,6 +996,31 @@ fn trust_import_without_recorded_machine_id_skips_comparison() {
         String::from_utf8_lossy(&imported.stderr)
     );
     assert_eq!(table_count(&case.target_path, "roster"), 3);
+    assert_eq!(stored_machine_id(&case.target_path), None);
+}
+
+/// The document records the id stored in the exported store, not the id of
+/// the machine running the export. A restore exports from a backup copy on the
+/// restoring machine, so reading the local file there would record the
+/// restoring machine's own id and the import comparison could never refuse.
+///
+/// MUTATION: make `export_trust_document` take the id from
+/// `read_local_machine_id` in cli.rs instead of `fed_identity`, and the
+/// document records `MACHINE_Z`.
+#[test]
+fn trust_export_records_the_store_machine_id_not_the_local_file() {
+    let case = machine_id_case("trust-machine-export-source", Some(MACHINE_X));
+    assert_eq!(
+        case.document["machine_id"],
+        Value::from(MACHINE_X),
+        "export must record the store's id, not the exporting machine's file"
+    );
+    let unrecorded = machine_id_case("trust-machine-export-unrecorded", None);
+    assert!(
+        unrecorded.document.get("machine_id").is_none(),
+        "a store with no recorded id must export none: {}",
+        unrecorded.document["machine_id"]
+    );
 }
 
 /// A recorded id and no machine-id file on the importing machine is
@@ -975,10 +1030,7 @@ fn trust_import_without_recorded_machine_id_skips_comparison() {
 /// the local id is `None` and this import succeeds.
 #[test]
 fn trust_import_refuses_recorded_machine_id_when_local_file_absent() {
-    let case = machine_id_case(
-        "trust-machine-local-absent",
-        Some(&format!("{MACHINE_X}\n")),
-    );
+    let case = machine_id_case("trust-machine-local-absent", Some(MACHINE_X));
     assert_eq!(case.document["machine_id"], Value::from(MACHINE_X));
     let import_home = case.temp.path.join("import-home");
     let before = file_digest(&case.target_path);
@@ -991,7 +1043,7 @@ fn trust_import_refuses_recorded_machine_id_when_local_file_absent() {
 /// A recorded id that differs from this machine's id is refused.
 #[test]
 fn trust_import_refuses_recorded_machine_id_that_differs() {
-    let case = machine_id_case("trust-machine-differs", Some(&format!("{MACHINE_X}\n")));
+    let case = machine_id_case("trust-machine-differs", Some(MACHINE_X));
     let import_home = case.temp.path.join("import-home");
     write_machine_id_file(&import_home, &format!("{MACHINE_Y}\n"));
     let before = file_digest(&case.target_path);
@@ -1008,7 +1060,7 @@ fn trust_import_refuses_recorded_machine_id_that_differs() {
 /// A recorded id equal to this machine's id imports.
 #[test]
 fn trust_import_accepts_recorded_machine_id_that_matches() {
-    let case = machine_id_case("trust-machine-matches", Some(&format!("{MACHINE_X}\n")));
+    let case = machine_id_case("trust-machine-matches", Some(MACHINE_X));
     let import_home = case.temp.path.join("import-home");
     write_machine_id_file(&import_home, &format!("{MACHINE_X}\n"));
     let imported =
@@ -1019,6 +1071,31 @@ fn trust_import_accepts_recorded_machine_id_that_matches() {
         String::from_utf8_lossy(&imported.stderr)
     );
     assert_eq!(table_count(&case.target_path, "roster"), 3);
+}
+
+/// The import mints a fresh identity, machine id included: it neither copies
+/// the document's id nor keeps the one the target recorded before (`MACHINE_Z`
+/// here). The next daemon start writes this machine's own id.
+///
+/// MUTATION: drop `machine_id = NULL` from the fed_identity upsert in
+/// `import_trust_document` and the target keeps `MACHINE_Z`.
+#[test]
+fn trust_import_mints_identity_without_a_machine_id() {
+    let case = machine_id_case("trust-machine-fresh-identity", Some(MACHINE_X));
+    assert_eq!(
+        stored_machine_id(&case.target_path).as_deref(),
+        Some(MACHINE_Z)
+    );
+    let import_home = case.temp.path.join("import-home");
+    write_machine_id_file(&import_home, &format!("{MACHINE_X}\n"));
+    let imported =
+        import_trust_with_data_home(&import_home, &case.document_path, &case.target_directory);
+    assert!(
+        imported.status.success(),
+        "trust import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_eq!(stored_machine_id(&case.target_path), None);
 }
 
 /// A document exported with no machine id hashes exactly as documents did
@@ -1061,7 +1138,7 @@ fn trust_digest_without_machine_id_is_unchanged() {
 /// `trust_digest` in store.rs and this import succeeds.
 #[test]
 fn trust_import_refuses_edited_machine_id_by_digest() {
-    let mut case = machine_id_case("trust-machine-tamper", Some(&format!("{MACHINE_X}\n")));
+    let mut case = machine_id_case("trust-machine-tamper", Some(MACHINE_X));
     assert_eq!(case.document["machine_id"], Value::from(MACHINE_X));
     case.document["machine_id"] = Value::from(MACHINE_Y);
     write_document(&case.document_path, &case.document);
@@ -1081,31 +1158,22 @@ fn trust_import_refuses_edited_machine_id_by_digest() {
     assert_eq!(table_count(&case.target_path, "roster"), 0);
 }
 
-/// A machine-id file that is not exactly 32 lowercase hex characters (plus the
-/// daemon's trailing newline) reads as absent on both sides: export records no
-/// id, and import against a recorded id refuses as if the file were missing.
+/// A machine-id file on the importing machine that is not exactly 32 lowercase
+/// hex characters (plus the daemon's trailing newline) reads as absent: import
+/// against a recorded id refuses as if the file were missing. (Export never
+/// reads the file; it records the id stored in the exported store.)
 ///
 /// MUTATION: lowercase the file contents before parsing in
-/// `read_local_machine_id` in cli.rs; the uppercase case then records an id on
-/// export and matches on import.
+/// `read_local_machine_id` in cli.rs; the uppercase file then matches the
+/// recorded id and the import succeeds.
 #[test]
 fn trust_malformed_machine_id_file_reads_as_absent() {
     let short = format!("{}\n", &MACHINE_X[..31]);
     let uppercase = format!("{}\n", MACHINE_X.to_ascii_uppercase());
     for (tag, contents) in [("short", &short), ("uppercase", &uppercase)] {
         let case = machine_id_case(
-            &format!("trust-machine-malformed-export-{tag}"),
-            Some(contents),
-        );
-        assert!(
-            case.document.get("machine_id").is_none(),
-            "a {tag} machine-id file must not be recorded: {}",
-            case.document["machine_id"]
-        );
-
-        let case = machine_id_case(
             &format!("trust-machine-malformed-import-{tag}"),
-            Some(&format!("{MACHINE_X}\n")),
+            Some(MACHINE_X),
         );
         let import_home = case.temp.path.join("import-home");
         write_machine_id_file(&import_home, contents);

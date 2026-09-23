@@ -90,10 +90,10 @@ type TrustRow = BTreeMap<String, TrustSqlValue>;
 struct TrustDocument {
     schema_version: u32,
     source_incarnation: String,
-    /// The machine id of the machine that exported this document, read from
-    /// the daemon's `<data home>/cortexkit/machine-id` file. Absent when that
-    /// file was missing or malformed at export, and in every document exported
-    /// before the field existed; import compares it only when present.
+    /// The machine id recorded in the exported store's `fed_identity`: the
+    /// machine the trust belongs to, not necessarily the one that ran the
+    /// export. Absent when the store recorded none, and in every document
+    /// exported before the field existed; import compares it only when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     machine_id: Option<MachineId>,
     tables: BTreeMap<String, Vec<TrustRow>>,
@@ -1047,6 +1047,19 @@ const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 32,
+        statements: "
+            -- The daemon's machine id for the machine this store serves, written
+            -- from HELLO_ACK in serve mode. It travels with a backup of this
+            -- file, so a trust export taken from that backup on another machine
+            -- still records the machine the trust belongs to. NULL until a
+            -- daemon that sends an id has served this store.
+            ALTER TABLE fed_identity ADD COLUMN machine_id TEXT
+                CHECK (machine_id IS NULL
+                       OR (length(machine_id) = 32 AND machine_id NOT GLOB '*[^0-9a-f]*'));
+        ",
+    },
 ];
 
 fn trust_error(message: impl Into<String>) -> StoreError {
@@ -1097,6 +1110,41 @@ fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bo
         [table],
         |row| row.get(0),
     )
+}
+
+/// The machine id recorded in `fed_identity`, or `None` when none is recorded
+/// or the store predates the column (a backup taken before it existed).
+fn recorded_machine_id_conn(conn: &rusqlite::Connection) -> Result<Option<MachineId>, StoreError> {
+    let has_column: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM pragma_table_info('fed_identity') WHERE name = 'machine_id'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| trust_error(format!("inspect fed_identity columns: {error}")))?;
+    if !has_column {
+        return Ok(None);
+    }
+    let recorded: Option<String> = conn
+        .query_row(
+            "SELECT machine_id FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| trust_error(format!("read fed_identity.machine_id: {error}")))?
+        .flatten();
+    recorded
+        .map(|value| {
+            MachineId::parse(&value).map_err(|error| {
+                trust_error(format!(
+                    "fed_identity.machine_id {value:?} is malformed: {error}"
+                ))
+            })
+        })
+        .transpose()
 }
 
 fn open_read_only_store(path: &Path) -> Result<rusqlite::Connection, StoreError> {
@@ -1244,13 +1292,12 @@ fn export_table_rows(
 
 /// Export the complete Trust and Peer-memory axes from one read transaction.
 ///
-/// `machine_id` is this machine's id as the daemon recorded it, or `None` when
-/// the daemon's file is missing or malformed; the document records it so an
-/// import can refuse to land on a different machine.
-pub fn export_trust_document(
-    store_path: &Path,
-    machine_id: Option<&MachineId>,
-) -> Result<TrustExportArtifact, StoreError> {
+/// The document records the machine id stored in the exported store's
+/// `fed_identity`, never the id of the machine running the export: a restore
+/// exports from a backup copy on the restoring machine, and only the store
+/// knows which machine the trust belongs to. A store with no recorded id
+/// exports a document with no `machine_id`.
+pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, StoreError> {
     let directory = store_path.parent().unwrap_or_else(|| Path::new("."));
     let _shared_leases = shared_lease_files(directory, None)?;
     let mut connection = open_read_only_store(store_path)?;
@@ -1266,6 +1313,7 @@ pub fn export_trust_document(
             |row| row.get::<_, String>(0),
         )
         .map_err(|error| trust_error(format!("read source incarnation: {error}")))?;
+    let machine_id = recorded_machine_id_conn(&transaction)?;
     let mut tables = BTreeMap::new();
     for spec in TRUST_TABLES {
         tables.insert(
@@ -1280,7 +1328,7 @@ pub fn export_trust_document(
     let mut document = TrustDocument {
         schema_version,
         source_incarnation: source_incarnation.clone(),
-        machine_id: machine_id.cloned(),
+        machine_id,
         tables,
         digest: String::new(),
     };
@@ -1916,8 +1964,8 @@ fn check_trust_document_machine(
     };
     Err(trust_error(format!(
         "document was exported on machine {recorded} but {found}; if this machine is \
-         the restore of {recorded}, run `ck machine adopt {recorded}`, then restart the \
-         daemon, then re-run the import"
+         the restore of {recorded}, run `ck machine adopt {recorded}`, re-run the \
+         import, then start the daemon"
     )))
 }
 
@@ -2035,11 +2083,17 @@ pub fn import_trust_document(
         rebuild_rdv_tombstone_summaries_conn(&transaction)?;
         let incarnation = uuid::Uuid::new_v4().to_string();
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
+        // The identity is fresh, including its machine id: the document's id
+        // named the exporting machine and is only compared, never copied, and
+        // any id the target recorded before the import is cleared. The next
+        // daemon start writes this machine's own id.
         transaction.execute(
-            "INSERT INTO fed_identity (id, incarnation, ledger_epoch) VALUES (0, ?1, ?2)
+            "INSERT INTO fed_identity (id, incarnation, ledger_epoch, machine_id)
+             VALUES (0, ?1, ?2, NULL)
              ON CONFLICT(id) DO UPDATE SET
                  incarnation = excluded.incarnation,
-                 ledger_epoch = excluded.ledger_epoch",
+                 ledger_epoch = excluded.ledger_epoch,
+                 machine_id = NULL",
             rusqlite::params![incarnation, ledger_epoch],
         )?;
         transaction.execute(
@@ -3937,6 +3991,43 @@ impl FedStore {
             #[cfg(test)]
             authority_byte_limit: std::sync::atomic::AtomicU64::new(MAX_AUTHORITY_BYTES),
         })
+    }
+
+    /// Record the daemon's machine id for this store, writing only when it
+    /// differs from the recorded one. Returns whether the row changed.
+    ///
+    /// There is no way to clear the column through this: a daemon that sends
+    /// no id says nothing about the machine, so the caller leaves the recorded
+    /// id as it is.
+    pub fn record_machine_id(&self, machine_id: &MachineId) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE fed_identity SET machine_id = ?1
+                  WHERE id = 0 AND machine_id IS NOT ?1",
+                [machine_id.as_str()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// The machine id recorded in `fed_identity`, if any.
+    pub fn machine_id(&self) -> Result<Option<MachineId>, StoreError> {
+        let recorded: Option<String> = self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT machine_id FROM fed_identity WHERE id = 0",
+                [],
+                |row| row.get(0),
+            )
+        })?;
+        recorded
+            .map(|value| {
+                MachineId::parse(&value).map_err(|error| {
+                    trust_error(format!(
+                        "fed_identity.machine_id {value:?} is malformed: {error}"
+                    ))
+                })
+            })
+            .transpose()
     }
 
     /// The persisted origin incarnation (fed-wire §8.2).

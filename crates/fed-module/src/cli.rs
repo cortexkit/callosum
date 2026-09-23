@@ -734,8 +734,7 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
             format!("trust export requires {FED_STORE_PATH_ENV}"),
         )
     })?;
-    let machine_id = read_local_machine_id();
-    let artifact = export_trust_document(&store_path, machine_id.as_ref())
+    let artifact = export_trust_document(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust export failed: {error}")))?;
     fs::write(&output_path, artifact.bytes).map_err(|error| {
         CliError::new(
