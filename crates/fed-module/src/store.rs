@@ -1729,8 +1729,14 @@ fn append_roster_retirement_journal(
     }
     .map_err(|error| StoreError::Backend(format!("serialize journal entry: {error}")))?;
 
+    // ONE write for the whole line, newline included. An O_APPEND write of a
+    // line-sized buffer lands whole, so concurrent appenders can interleave
+    // only BETWEEN lines. Writing the body and the newline separately lets two
+    // appenders produce `{a}{b}\n\n`, which the import refuses by line number
+    // -- a torn journal fails the restore closed, but it still fails it.
+    let mut line = line;
+    line.push('\n');
     file.write_all(line.as_bytes())
-        .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.sync_all())
         .map_err(|error| {
             StoreError::Backend(format!(
@@ -12235,10 +12241,6 @@ impl FaultHooks {
 mod tests {
     use super::*;
 
-    /// The trust import skips its OWN lease when taking shared handles on
-    /// co-located leases (the store open takes it exclusively). That skip
-    /// keys on a copied filename derivation; this pins the copy to the file
-    /// cortexkit-store actually creates.
     /// The backup planner declares the journal as a portable file, and an
     /// absent portable path fails the fleet capture; so a store open must
     /// leave the journal present even when nothing has been retired.
@@ -12252,6 +12254,57 @@ mod tests {
         drop(store);
     }
 
+    /// Concurrent appenders must never tear a line. Each append is one
+    /// O_APPEND write of the whole line, so writers interleave only BETWEEN
+    /// lines; writing the body and the newline separately lets two writers
+    /// produce `{a}{b}` on one line, which the production reader refuses.
+    ///
+    /// Asserted through the production reader rather than a line count,
+    /// because a torn journal still has the right number of newlines.
+    ///
+    /// MUTATION: write the body and `\n` as two `write_all` calls. Whether
+    /// that reddens depends on scheduling, so the thread and append counts are
+    /// sized to make an interleave near-certain rather than possible.
+    #[test]
+    fn concurrent_journal_appends_never_tear_a_line() {
+        const THREADS: usize = 8;
+        const APPENDS: usize = 200;
+        let dir = temp_dir("journal-concurrent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let dir = dir.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for n in 0..APPENDS {
+                        // A fixed nonzero leading byte keeps every key off
+                        // the small-order points the reader refuses, so the
+                        // only way a line can fail to parse is by tearing.
+                        let entry = RosterJournalEntry::Retire {
+                            peer_pubkey_hex: format!("a1{thread:02x}{n:060x}"),
+                            roster_version_retired: n as u64,
+                            retired_at_ms: 1_700_000_000_000 + n as u64,
+                        };
+                        append_roster_retirement_journal(&dir, &entry).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let entries = read_roster_retirement_journal(&dir)
+            .expect("every concurrently appended line must parse");
+        assert_eq!(entries.len(), THREADS * APPENDS);
+    }
+
+    /// The trust import skips its OWN lease when taking shared handles on
+    /// co-located leases (the store open takes it exclusively). That skip
+    /// keys on a copied filename derivation; this pins the copy to the file
+    /// cortexkit-store actually creates.
     #[test]
     fn trust_store_lease_filename_matches_cortexkit_store() {
         let dir = temp_dir("lease-name");
