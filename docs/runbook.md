@@ -94,6 +94,16 @@ operators resolve the mismatch.
    Set `FED_STORE_PATH` to that machine's fed SQLite store before running these
    commands.
 
+   **The daemon must have run once on each machine first.** Only the daemon
+   creates and migrates the store. `pair`, `verify-code --confirm` and
+   `roster retire` refuse a store path that does not exist, and a file the
+   daemon never migrated (no `fed` record in its `cortexkit_schema_version`
+   table), with "start the daemon once so it creates and migrates the store,
+   then re-run the command". They never create the file or any table: a store
+   the CLI created first could not be opened by the daemon afterwards (its
+   migrations fail with "table ... already exists"), and the only recovery
+   was deleting the store and the pairing in it.
+
 ```sh
 ck callosum pair /etc/fed/serving-profile.json --peer laptop --window 600 --store "$FED_STORE_PATH"
 ck callosum pair ~/.config/fed/origin-profile.json --peer box --window 600 --store "$FED_STORE_PATH"
@@ -132,7 +142,9 @@ refused. Notes:
   old row (see below). Two live machines with one id: one is a clone and needs
   a new machine id.
 - On a store the daemon has not migrated since this release, the ceremony
-  refuses and says so: start the daemon once, then pair.
+  refuses and says so: start the daemon once, then pair. A window left open
+  across the daemon upgrade that adds schema v34 confirms as missing (v34
+  recreates the ceremony table); open a new window.
 - Plain `verify-code` without `--confirm` always prints the v1 code; use the
   code `pair` printed when ids are bound.
 

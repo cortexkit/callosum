@@ -1099,6 +1099,27 @@ const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 34,
+        statements: "
+            -- The pinned coordinates of an open pairing window, written and
+            -- consumed by the pairing CLI. The CLI used to create this table
+            -- itself; it no longer creates any schema, so the daemon owns it
+            -- like every other table. A store the older CLI already touched
+            -- may hold it with or without expected_machine_id, and SQLite
+            -- cannot add a column only when it is missing, so the table is
+            -- recreated. Its rows live only as long as a pairing window, so
+            -- the cost is that a window open across this upgrade confirms as
+            -- missing and the operator opens a new one.
+            DROP TABLE IF EXISTS rdv_pairing_ceremonies;
+            CREATE TABLE rdv_pairing_ceremonies (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                expected_enrollment_id TEXT NULL,
+                expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0),
+                expected_machine_id TEXT NULL
+            );
+        ",
+    },
 ];
 
 fn trust_error(message: impl Into<String>) -> StoreError {
@@ -3022,8 +3043,7 @@ pub fn rdv_cli_request_join_acks(
     fingerprint: &str,
     requested_at_ms: u64,
 ) -> Result<usize, StoreError> {
-    let mut conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let mut conn = open_daemon_migrated_store(path)?;
     let mut statement = conn
         .prepare(
             "SELECT join_event_id, device_pubkey
@@ -3070,15 +3090,7 @@ pub fn rdv_cli_upsert_pairing_window(
 ) -> Result<(), StoreError> {
     let expires_at_ms = i64::try_from(expires_at_ms)
         .map_err(|_| StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into()))?;
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
-        )",
-    )
-    .map_err(|error| StoreError::Backend(format!("create pairing-window table: {error}")))?;
+    let conn = open_daemon_migrated_store(path)?;
     conn.execute(
         "INSERT INTO rdv_pairing_windows (peer_pubkey_hex, expires_at_ms)
          VALUES (?1, ?2)
@@ -3101,16 +3113,8 @@ pub fn rdv_cli_roster_list(path: &Path) -> Result<Vec<(PublicKey, RosterEntry)>,
 }
 
 pub fn rdv_cli_delete_pairing_window(path: &Path, peer_pubkey_hex: &str) -> Result<(), StoreError> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
-        )",
-    )
-    .map_err(|error| StoreError::Backend(format!("create pairing-window table: {error}")))?;
-    ensure_pairing_ceremonies_table(&conn)?;
+    let conn = open_daemon_migrated_store(path)?;
+    refuse_pre_ceremony_schema(&conn)?;
     conn.execute(
         "DELETE FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
         rusqlite::params![peer_pubkey_hex],
@@ -3184,9 +3188,8 @@ pub fn rdv_cli_begin_pairing_ceremony_for_machine(
 ) -> Result<(), StoreError> {
     let expires_at_ms = i64::try_from(expires_at_ms)
         .map_err(|_| StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into()))?;
-    let mut conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    ensure_pairing_ceremony_schema(&conn)?;
+    let mut conn = open_daemon_migrated_store(path)?;
+    refuse_pre_ceremony_schema(&conn)?;
     // Pin both ceremony coordinates from one SQLite snapshot. An immediate
     // transaction also prevents a concurrent re-enrollment writer from changing
     // the roster between this read and the durable ceremony insert.
@@ -3262,22 +3265,73 @@ fn table_has_column(
     .map_err(|error| StoreError::Backend(format!("inspect {table} columns: {error}")))
 }
 
-/// Create the tables the pairing ceremony touches when they are absent, and
-/// refuse a store the daemon has not migrated far enough.
+/// Open the store for a CLI command that writes it, refusing a store the
+/// daemon has never created and migrated.
 ///
-/// The ceremony runs in the CLI on a raw connection, so it cannot run the
-/// migration chain. A store whose `roster` exists without `peer_machine_id`
-/// predates schema v33: the ceremony could neither run its clone check nor
-/// write the binding, so it refuses and names the fix. The probe is the
-/// column itself, not a schema version number, because a store the CLI
-/// created has v33-shaped tables and no migration record at all.
+/// The CLI runs on a raw connection and never runs the migration chain, and
+/// it must not create any schema either. The daemon's migration chain starts
+/// from zero on a file with no migration record, so a table the CLI created
+/// first makes a plain `CREATE TABLE` in that chain fail with "already
+/// exists", the daemon refuses to start, and the only recovery is deleting
+/// the store and the pairing with it. So a missing file is refused (and the
+/// file is opened without the create flag, so this can never create it),
+/// and so is a file whose `cortexkit_schema_version` ledger, which
+/// cortexkit-store writes as it applies migrations, records no `fed`
+/// migration. How far the daemon migrated is not judged here by a version
+/// number: each command probes the columns it needs, and those refusals name
+/// the same fix.
+fn open_daemon_migrated_store(path: &Path) -> Result<rusqlite::Connection, StoreError> {
+    let refusal = |reason: String| {
+        StoreError::Backend(format!(
+            "{reason}, so the daemon has never created and migrated it; start the daemon once \
+             so it creates and migrates the store, then re-run the command"
+        ))
+    };
+    if !path.exists() {
+        return Err(refusal(format!(
+            "the fed store {} does not exist",
+            path.display()
+        )));
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let ledger_exists = table_exists(&conn, "cortexkit_schema_version")
+        .map_err(|error| StoreError::Backend(format!("inspect schema ledger: {error}")))?;
+    let fed_migrated = ledger_exists
+        && conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM cortexkit_schema_version WHERE namespace = 'fed'
+                 )",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| StoreError::Backend(format!("read schema ledger: {error}")))?;
+    if !fed_migrated {
+        return Err(refusal(format!(
+            "the fed store {} has no record of a fed schema migration",
+            path.display()
+        )));
+    }
+    Ok(conn)
+}
+
+/// Refuse a store an older daemon migrated, before the schema the pairing
+/// ceremony writes existed. The CLI cannot migrate it, so it names the fix.
 ///
-/// The DDL below is kept in lockstep with `MIGRATIONS`, so a table the CLI
-/// creates first has the same columns, index and tables a migrated one has.
-fn ensure_pairing_ceremony_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    let roster_exists = table_exists(conn, "roster")
-        .map_err(|error| StoreError::Backend(format!("inspect roster table: {error}")))?;
-    if roster_exists && !table_has_column(conn, "roster", "peer_machine_id")? {
+/// A roster without `peer_machine_id` predates schema v33: the ceremony could
+/// neither run its clone check nor write the binding. A store without an
+/// `rdv_pairing_ceremonies` table carrying `expected_machine_id` predates
+/// schema v34: the ceremony has nowhere to pin what the code covered. The
+/// probes are the columns themselves rather than a version number, so they
+/// test exactly what the ceremony is about to use.
+fn refuse_pre_ceremony_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    if !table_has_column(conn, "roster", "peer_machine_id")? {
         return Err(StoreError::Backend(
             "this store's roster has no peer_machine_id column, so it predates schema v33 and \
              the pairing ceremony cannot record a peer's machine id; start the daemon once so \
@@ -3285,77 +3339,14 @@ fn ensure_pairing_ceremony_schema(conn: &rusqlite::Connection) -> Result<(), Sto
                 .into(),
         ));
     }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS roster (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            provenance TEXT NOT NULL,
-            roster_version INTEGER NOT NULL,
-            device_epoch INTEGER NOT NULL,
-            org TEXT NULL,
-            account TEXT NULL,
-            membership_epoch INTEGER NULL,
-            grant_ref TEXT NULL,
-            session_assertion_anchor_ms INTEGER NULL,
-            reenrollment_enrollment_id TEXT NULL,
-            resync_required INTEGER NOT NULL DEFAULT 0,
-            peer_machine_id TEXT NULL
-                CHECK (peer_machine_id IS NULL
-                       OR (length(peer_machine_id) = 32
-                           AND peer_machine_id NOT GLOB '*[^0-9a-f]*')),
-            ceremony_counter INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS roster_peer_machine_id_unique
-            ON roster (peer_machine_id) WHERE peer_machine_id IS NOT NULL;
-        CREATE TABLE IF NOT EXISTS ceremony_sequence (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            next INTEGER NOT NULL
-        );
-        INSERT OR IGNORE INTO ceremony_sequence (id, next) VALUES (1, 1);
-        CREATE TABLE IF NOT EXISTS peer_facts (
-            peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
-            key_record TEXT NOT NULL,
-            key_record_generation INTEGER NOT NULL,
-            name_withheld INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS rdv_supersession (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            superseded_through_generation TEXT NOT NULL,
-            reenrollment_enrollment_id TEXT NOT NULL,
-            authoritative_server_seq TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS rdv_pairing_windows (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
-        );",
-    )
-    .map_err(|error| StoreError::Backend(format!("create pairing ceremony tables: {error}")))?;
-    ensure_pairing_ceremonies_table(conn)
-}
-
-/// Create the CLI-owned ceremony table, adding the pinned machine-id column
-/// to one created before that column existed. The daemon never migrates this
-/// table (it is ephemeral and only the CLI writes it), so the CLI upgrades it.
-/// A ceremony opened before the upgrade reads its pin as NULL: a v1 code.
-fn ensure_pairing_ceremonies_table(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS rdv_pairing_ceremonies (
-            peer_pubkey_hex TEXT PRIMARY KEY,
-            expected_enrollment_id TEXT NULL,
-            expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0),
-            expected_machine_id TEXT NULL
-        )",
-    )
-    .map_err(|error| StoreError::Backend(format!("create pairing ceremony table: {error}")))?;
     if !table_has_column(conn, "rdv_pairing_ceremonies", "expected_machine_id")? {
-        conn.execute_batch(
-            "ALTER TABLE rdv_pairing_ceremonies ADD COLUMN expected_machine_id TEXT NULL",
-        )
-        .map_err(|error| {
-            StoreError::Backend(format!(
-                "add pinned machine id to pairing ceremonies: {error}"
-            ))
-        })?;
+        return Err(StoreError::Backend(
+            "this store has no rdv_pairing_ceremonies table with an expected_machine_id column, \
+             so it predates schema v34 and the pairing ceremony has nowhere to pin the code's \
+             coordinates; start the daemon once so it migrates the store, then re-run the \
+             pairing"
+                .into(),
+        ));
     }
     Ok(())
 }
@@ -3364,9 +3355,8 @@ pub fn rdv_cli_pairing_ceremony(
     path: &Path,
     peer_pubkey_hex: &str,
 ) -> Result<Option<RdvPairingCeremony>, StoreError> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    ensure_pairing_ceremonies_table(&conn)?;
+    let conn = open_daemon_migrated_store(path)?;
+    refuse_pre_ceremony_schema(&conn)?;
     read_pairing_ceremony(&conn, peer_pubkey_hex)
 }
 
@@ -3421,9 +3411,8 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
     machine_id: Option<&MachineId>,
     now: impl FnOnce() -> u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    let mut conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    ensure_pairing_ceremony_schema(&conn)?;
+    let mut conn = open_daemon_migrated_store(path)?;
+    refuse_pre_ceremony_schema(&conn)?;
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin pairing confirmation: {error}")))?;
@@ -3542,8 +3531,7 @@ pub fn rdv_cli_retire_roster_entry(
     peer_is_configured: bool,
 ) -> Result<RosterRetirementOutcome, StoreError> {
     let expected_roster_version = decimal_sql_value(expected_roster_version, "roster_version")?;
-    let mut conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
+    let mut conn = open_daemon_migrated_store(path)?;
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin roster retirement: {error}")))?;
@@ -3684,9 +3672,8 @@ pub fn roster_cli_compare_and_grant(
     expected_enrollment_id: Option<&str>,
     expected_roster_version: u64,
 ) -> Result<bool, StoreError> {
-    let mut conn = rusqlite::Connection::open(path)
-        .map_err(|error| StoreError::Backend(format!("open fed store: {error}")))?;
-    ensure_pairing_ceremony_schema(&conn)?;
+    let mut conn = open_daemon_migrated_store(path)?;
+    refuse_pre_ceremony_schema(&conn)?;
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin conditional roster grant: {error}")))?;
@@ -17334,6 +17321,68 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A store an older daemon migrated may already hold the ceremony table the
+    /// CLI used to create, with or without the pinned machine-id column. The
+    /// v34 migration must apply on either and leave the shape the ceremony
+    /// writes; before it, the ceremony refuses by name instead of creating the
+    /// table itself.
+    #[test]
+    fn v34_owns_the_pairing_ceremony_table_whatever_an_older_cli_left() {
+        for (tag, cli_created) in [
+            ("v34-no-table", None),
+            (
+                "v34-pre-pin-table",
+                Some(
+                    "CREATE TABLE rdv_pairing_ceremonies (
+                         peer_pubkey_hex TEXT PRIMARY KEY,
+                         expected_enrollment_id TEXT NULL,
+                         expected_roster_version INTEGER NOT NULL
+                     )",
+                ),
+            ),
+            (
+                "v34-pinned-table",
+                Some(
+                    "CREATE TABLE rdv_pairing_ceremonies (
+                         peer_pubkey_hex TEXT PRIMARY KEY,
+                         expected_enrollment_id TEXT NULL,
+                         expected_roster_version INTEGER NOT NULL,
+                         expected_machine_id TEXT NULL
+                     )",
+                ),
+            ),
+        ] {
+            let dir = temp_dir(tag);
+            let path = dir.join("store.db");
+            let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+            let legacy = open_sqlite(&descriptor(&dir)).unwrap();
+            legacy.migrate("fed", &MIGRATIONS[..33]).unwrap();
+            if let Some(ddl) = cli_created {
+                legacy
+                    .with_conn(|conn| {
+                        conn.execute_batch(ddl)?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            if cli_created.is_none() {
+                let error = rdv_cli_begin_pairing_ceremony(&path, &peer, u64::MAX >> 2)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("predates schema v34"), "{tag}: {error}");
+            }
+            legacy.migrate("fed", &MIGRATIONS[33..]).unwrap();
+            drop(legacy);
+
+            rdv_cli_begin_pairing_ceremony(&path, &peer, u64::MAX >> 2).unwrap();
+            assert_eq!(
+                rdv_cli_confirm_pairing_ceremony(&path, &peer).unwrap(),
+                RdvPairingConfirmationOutcome::Granted,
+                "{tag}"
+            );
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
     #[test]
     fn record_rejects_oversize_and_counter_underflow_without_mutation() {
         let dir = temp_dir("ledger-counter-invariants");

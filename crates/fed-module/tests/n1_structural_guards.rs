@@ -23,9 +23,10 @@ const GUARDED: &[&str] = &["peer_facts", "peer_machine_id"];
 const ALLOWED: &[(&str, &str)] = &[
     // Schema: the migration that creates the column and the table.
     ("store.rs", "MIGRATIONS"),
-    // The pairing ceremony: inline schema and its column probe, the clone
-    // check, and the grant that writes the binding and clears the facts.
-    ("store.rs", "ensure_pairing_ceremony_schema"),
+    // The pairing ceremony: its column probe for a store migrated before the
+    // column existed, the clone check, and the grant that writes the binding
+    // and clears the facts.
+    ("store.rs", "refuse_pre_ceremony_schema"),
     ("store.rs", "refuse_machine_id_clone_tx"),
     ("store.rs", "roster_cli_compare_and_grant_tx"),
     // Removal: both delete the row's facts with the row.

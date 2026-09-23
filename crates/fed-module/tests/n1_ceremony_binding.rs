@@ -17,9 +17,12 @@ use fed_core::identity::{
     verification_code, verification_code_with_machine_ids, DeviceKeypair, PublicKey, MACHINE_ID_LEN,
 };
 use fed_module::store::{
-    export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
-    rdv_cli_confirm_pairing_ceremony_for_machine, rdv_cli_pairing_ceremony,
-    rdv_cli_retire_roster_entry, FedStore, RdvPairingConfirmationOutcome, RosterRetirementOutcome,
+    export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony,
+    rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony,
+    rdv_cli_confirm_pairing_ceremony_for_machine, rdv_cli_delete_pairing_window,
+    rdv_cli_pairing_ceremony, rdv_cli_request_join_acks, rdv_cli_retire_roster_entry,
+    rdv_cli_upsert_pairing_window, FedStore, RdvPairingConfirmationOutcome,
+    RosterRetirementOutcome,
 };
 use serde_json::Value;
 use subc_protocol::MachineId;
@@ -489,10 +492,21 @@ const PRE_V33_ROSTER: &str = "CREATE TABLE roster (
 fn t5_ceremony_refuses_a_roster_without_the_column_and_names_the_migration() {
     let temp = TempDir::new("pre-v33");
     let store = temp.path.join("store.db");
-    rusqlite::Connection::open(&store)
-        .unwrap()
-        .execute_batch(PRE_V33_ROSTER)
-        .unwrap();
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute_batch(PRE_V33_ROSTER).unwrap();
+    // An older daemon migrated this store: its ledger records the fed
+    // namespace, so the refusal must come from the column probe.
+    conn.execute_batch(
+        "CREATE TABLE cortexkit_schema_version (
+             namespace TEXT NOT NULL,
+             version INTEGER NOT NULL,
+             applied_at_unix INTEGER NOT NULL,
+             PRIMARY KEY (namespace, version)
+         );
+         INSERT INTO cortexkit_schema_version VALUES ('fed', 32, 0);",
+    )
+    .unwrap();
+    drop(conn);
     let key = new_key();
 
     for error in [
@@ -512,28 +526,184 @@ fn t5_ceremony_refuses_a_roster_without_the_column_and_names_the_migration() {
     assert_eq!(count(&store, "SELECT COUNT(*) FROM roster"), 0);
 }
 
-/// The probe is the column, not a schema version: a store the CLI creates has
-/// no migration record at all, and the ceremony must still run on it with
-/// the same shape the migration gives a daemon's store.
+const START_THE_DAEMON: &str =
+    "start the daemon once so it creates and migrates the store, then re-run the command";
+
+/// Every CLI entry point that writes the store, run against `store`, each
+/// returning its error text (or a note that it wrongly succeeded).
+fn cli_store_writes(store: &Path, key: PublicKey) -> Vec<(&'static str, String)> {
+    let hex = key.to_hex();
+    let expiry = now_ms() + 600_000;
+    let id = machine_id(ID_X);
+    fn text<E: std::fmt::Display>(result: Result<String, E>) -> String {
+        match result {
+            Ok(value) => format!("unexpectedly succeeded: {value}"),
+            Err(error) => error.to_string(),
+        }
+    }
+    vec![
+        (
+            "begin v1",
+            text(rdv_cli_begin_pairing_ceremony(store, &hex, expiry).map(|()| String::new())),
+        ),
+        (
+            "begin with machine id",
+            text(
+                rdv_cli_begin_pairing_ceremony_for_machine(store, &hex, expiry, Some(&id))
+                    .map(|()| String::new()),
+            ),
+        ),
+        (
+            "confirm v1",
+            text(rdv_cli_confirm_pairing_ceremony(store, &hex).map(|o| format!("{o:?}"))),
+        ),
+        (
+            "confirm with machine id",
+            text(
+                rdv_cli_confirm_pairing_ceremony_for_machine(store, &hex, Some(&id))
+                    .map(|o| format!("{o:?}")),
+            ),
+        ),
+        (
+            "read the pinned ceremony",
+            text(rdv_cli_pairing_ceremony(store, &hex).map(|c| format!("{c:?}"))),
+        ),
+        (
+            "delete the window",
+            text(rdv_cli_delete_pairing_window(store, &hex).map(|()| String::new())),
+        ),
+        (
+            "open a window",
+            text(rdv_cli_upsert_pairing_window(store, &hex, expiry).map(|()| String::new())),
+        ),
+        (
+            "roster retire",
+            text(rdv_cli_retire_roster_entry(store, &hex, 1, false).map(|o| format!("{o:?}"))),
+        ),
+        (
+            "request join acks",
+            text(
+                rdv_cli_request_join_acks(store, &key.fingerprint(), now_ms())
+                    .map(|n| n.to_string()),
+            ),
+        ),
+    ]
+}
+
+/// The CLI must never create a store the daemon cannot open. A table the CLI
+/// created first used to make the daemon's migration chain, which runs from
+/// zero on a file with no migration record, fail with "already exists"; the
+/// only recovery was deleting the store. So pairing against a path with no
+/// store is refused by name and creates no file, after which the daemon
+/// opens the path cleanly and the same pairing succeeds.
+///
+/// The daemon open runs before the refusals are asserted, so a CLI that
+/// writes schema again fails here with the daemon's own error.
 #[test]
-fn ceremony_on_a_store_the_daemon_never_opened_creates_the_v33_shape() {
-    let temp = TempDir::new("cli-created");
+fn cli_refuses_a_store_the_daemon_never_opened_and_creates_no_file() {
+    let temp = TempDir::new("never-opened");
     let store = temp.path.join("store.db");
     let key = new_key();
 
-    pair(&store, key, Some(&machine_id(ID_X)));
+    let refusals = cli_store_writes(&store, key);
+    let created_by_cli = store.exists();
 
+    let daemon = FedStore::open(&StorageDescriptor {
+        module_id: "callosum".to_string(),
+        storage_namespace: "default".to_string(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: store.to_string_lossy().into_owned(),
+        },
+    });
+    if let Err(error) = &daemon {
+        panic!("the daemon cannot open a store the CLI touched first: {error}");
+    }
+    drop(daemon);
+
+    assert!(!created_by_cli, "the CLI created {}", store.display());
+    for (entry_point, error) in refusals {
+        assert!(
+            error.contains("does not exist") && error.contains(START_THE_DAEMON),
+            "{entry_point}: {error}"
+        );
+    }
+
+    pair(&store, key, Some(&machine_id(ID_X)));
     assert_eq!(binding(&store, key), Some((Some(ID_X.to_string()), 1)));
-    assert_eq!(sequence_next(&store), 2);
-    assert_eq!(
-        count(
-            &store,
-            "SELECT COUNT(*) FROM sqlite_master
-             WHERE (type = 'index' AND name = 'roster_peer_machine_id_unique')
-                OR (type = 'table' AND name = 'peer_facts')"
-        ),
-        2
+}
+
+/// A file that exists is not a migrated store: the decision is the migration
+/// ledger cortexkit-store writes, and it must record the `fed` namespace.
+#[test]
+fn cli_refuses_a_file_without_a_fed_migration_record() {
+    let temp = TempDir::new("no-ledger");
+    let key = new_key();
+
+    let empty = temp.path.join("empty.db");
+    rusqlite::Connection::open(&empty)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 1;")
+        .unwrap();
+    let other_namespace = temp.path.join("other.db");
+    rusqlite::Connection::open(&other_namespace)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE cortexkit_schema_version (
+                 namespace TEXT NOT NULL,
+                 version INTEGER NOT NULL,
+                 applied_at_unix INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, version)
+             );
+             INSERT INTO cortexkit_schema_version VALUES ('not-fed', 1, 0);",
+        )
+        .unwrap();
+
+    for store in [&empty, &other_namespace] {
+        for (entry_point, error) in cli_store_writes(store, key) {
+            assert!(
+                error.contains("has no record of a fed schema migration")
+                    && error.contains(START_THE_DAEMON),
+                "{} {entry_point}: {error}",
+                store.display()
+            );
+        }
+        // Nothing was created: the file holds exactly what the test put there.
+        assert_eq!(
+            count(
+                store,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name != 'cortexkit_schema_version'
+                    AND name NOT LIKE 'sqlite_autoindex_%'"
+            ),
+            0,
+            "{}",
+            store.display()
+        );
+    }
+}
+
+/// Pairing through the operator CLI against a path with no store fails with
+/// the same named fix and leaves no file behind.
+#[test]
+fn cli_pair_refuses_a_path_with_no_store() {
+    let temp = TempDir::new("cli-never-opened");
+    let a = machine(&temp, "a", Some(ID_X));
+    let b = machine(&temp, "b", Some(ID_Y));
+    add_peer(&a, &b);
+    let a = Machine {
+        store: temp.path.join("never-opened.db"),
+        ..a
+    };
+
+    let refused = run(&a.data_home, &pair_args(&a, &["--peer-machine-id", ID_Y]));
+
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("does not exist") && stderr.contains(START_THE_DAEMON),
+        "{stderr}"
     );
+    assert!(!a.store.exists());
 }
 
 // ---------------------------------------------------------------------------
