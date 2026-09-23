@@ -43,6 +43,7 @@ use fed_core::{
     strict_json::MAX_SAFE_INT,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior};
+use subc_protocol::MachineId;
 
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
@@ -89,12 +90,26 @@ type TrustRow = BTreeMap<String, TrustSqlValue>;
 struct TrustDocument {
     schema_version: u32,
     source_incarnation: String,
+    /// The machine id of the machine that exported this document, read from
+    /// the daemon's `<data home>/cortexkit/machine-id` file. Absent when that
+    /// file was missing or malformed at export, and in every document exported
+    /// before the field existed; import compares it only when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_id: Option<MachineId>,
     tables: BTreeMap<String, Vec<TrustRow>>,
     digest: String,
 }
 
+/// The bytes the document digest is computed over, serialized in field order.
+///
+/// `machine_id` is skipped when absent, so a document without it hashes to
+/// exactly the bytes it hashed to before the field existed and older exports
+/// still verify. It is placed first so the field order stays alphabetical,
+/// which is the order a sorted JSON object of the same fields would have.
 #[derive(serde::Serialize)]
 struct TrustDigestInput<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_id: Option<&'a MachineId>,
     schema_version: u32,
     source_incarnation: &'a str,
     tables: &'a BTreeMap<String, Vec<TrustRow>>,
@@ -1051,6 +1066,7 @@ fn trust_store_descriptor(store_path: &Path) -> StorageDescriptor {
 
 fn trust_digest(document: &TrustDocument) -> Result<String, StoreError> {
     let canonical = serde_json::to_vec(&TrustDigestInput {
+        machine_id: document.machine_id.as_ref(),
         schema_version: document.schema_version,
         source_incarnation: &document.source_incarnation,
         tables: &document.tables,
@@ -1227,7 +1243,14 @@ fn export_table_rows(
 }
 
 /// Export the complete Trust and Peer-memory axes from one read transaction.
-pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, StoreError> {
+///
+/// `machine_id` is this machine's id as the daemon recorded it, or `None` when
+/// the daemon's file is missing or malformed; the document records it so an
+/// import can refuse to land on a different machine.
+pub fn export_trust_document(
+    store_path: &Path,
+    machine_id: Option<&MachineId>,
+) -> Result<TrustExportArtifact, StoreError> {
     let directory = store_path.parent().unwrap_or_else(|| Path::new("."));
     let _shared_leases = shared_lease_files(directory, None)?;
     let mut connection = open_read_only_store(store_path)?;
@@ -1257,6 +1280,7 @@ pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, S
     let mut document = TrustDocument {
         schema_version,
         source_incarnation: source_incarnation.clone(),
+        machine_id: machine_id.cloned(),
         tables,
         digest: String::new(),
     };
@@ -1866,14 +1890,51 @@ fn verify_trust_import(
     Ok(())
 }
 
+/// Refuse a document recorded on a different machine than the one importing it.
+///
+/// Trust belongs to a machine: every peer that paired with the exporting
+/// machine trusts that machine, so restoring its trust onto another one would
+/// silently transfer that trust. A document with no recorded id predates the
+/// field and is not compared. A recorded id is compared with this machine's id
+/// and a mismatch or a missing local id both refuse: skipping the comparison
+/// when the local id is unknown would let exactly the wrong-machine restore
+/// through.
+fn check_trust_document_machine(
+    recorded: Option<&MachineId>,
+    local: Option<&MachineId>,
+) -> Result<(), StoreError> {
+    let Some(recorded) = recorded else {
+        return Ok(());
+    };
+    let found = match local {
+        Some(local) if local == recorded => return Ok(()),
+        Some(local) => format!("this machine's id is {local}"),
+        None => {
+            "this machine has no machine id (the daemon's machine-id file is missing or malformed)"
+                .to_string()
+        }
+    };
+    Err(trust_error(format!(
+        "document was exported on machine {recorded} but {found}; if this machine is \
+         the restore of {recorded}, run `ck machine adopt {recorded}`, then restart the \
+         daemon, then re-run the import"
+    )))
+}
+
 /// Import a validated trust document into a never-served canonical store directory.
+///
+/// `local_machine_id` is the importing machine's id from the daemon's file, or
+/// `None` when that file is missing or malformed. It is compared with the id
+/// the document records before anything is written.
 pub fn import_trust_document(
     raw_document: &[u8],
     store_directory: &Path,
+    local_machine_id: Option<&MachineId>,
 ) -> Result<TrustImportReceipt, StoreError> {
     let document: TrustDocument = serde_json::from_slice(raw_document)
         .map_err(|error| trust_error(format!("parse trust document: {error}")))?;
     validate_trust_document(&document)?;
+    check_trust_document_machine(document.machine_id.as_ref(), local_machine_id)?;
     let prepared = prepared_trust_rows(&document)?;
     fs::create_dir_all(store_directory).map_err(|error| {
         trust_error(format!(
