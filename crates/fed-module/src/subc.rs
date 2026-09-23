@@ -364,6 +364,15 @@ fn map_operation_kind(kind: ManagementOperationKind) -> WireOpKind {
     }
 }
 
+/// Maps one local catalog entry to the module this node advertises to peers.
+///
+/// `entry.ready` is deliberately NOT consulted. It says whether the module
+/// currently accepts new route binds, and it flips while a module warms up.
+/// Withholding a not-ready module would make it leave and rejoin the peer
+/// catalog on every warm-up, and each departure tears down and re-registers
+/// the peer's provider re-export. A call that lands during warm-up already
+/// gets a retryable `module_warming` from the daemon, which is the right
+/// answer for a transient condition; catalog membership is not.
 fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
     if !fed_core::profile::valid_identifier(&entry.module_id) {
         return None;
@@ -1293,6 +1302,30 @@ mod tests {
         }
     }
 
+    /// A module that reports itself not ready is still advertised. `ready`
+    /// flips during warm-up; filtering on it would make the module leave and
+    /// rejoin the peer catalog on every warm-up, and each departure tears down
+    /// the peer's provider re-export. See `local_module_from_catalog_entry`.
+    ///
+    /// The regression this catches: a mapper that returns `None` when
+    /// `!entry.ready`. Adding that filter must turn this test red.
+    #[test]
+    fn a_not_ready_module_is_still_advertised_to_peers() {
+        let module = local_module_from_catalog_entry(CatalogEntry {
+            module_id: "warming".to_string(),
+            module_version: None,
+            capabilities: None,
+            roles: vec![management_role(Concurrency::ModuleManaged)],
+            control_ops: vec![],
+            self_signals: None,
+            ready: false,
+        });
+        assert!(
+            module.is_some(),
+            "a module still warming must stay in the peer catalog"
+        );
+    }
+
     #[test]
     fn catalog_entry_maps_management_only_modules_without_concurrency() {
         let module = local_module_from_catalog_entry(CatalogEntry {
@@ -1302,6 +1335,7 @@ mod tests {
             roles: vec![management_role(Concurrency::ModuleManaged)],
             control_ops: vec![],
             self_signals: None,
+            ready: true,
         })
         .expect("management-only module should survive catalog mapping");
 
@@ -1328,6 +1362,7 @@ mod tests {
             roles: vec![tool_role(), management_role(Concurrency::StatelessParallel)],
             control_ops: vec![],
             self_signals: None,
+            ready: true,
         })
         .expect("mixed module should survive catalog mapping");
 
@@ -1346,6 +1381,7 @@ mod tests {
             roles: vec![tool_role()],
             control_ops: vec![],
             self_signals: None,
+            ready: true,
         })
         .expect("tool module should survive catalog mapping");
 
@@ -1361,6 +1397,7 @@ mod tests {
             roles: vec![tool_role()],
             control_ops: vec![],
             self_signals: None,
+            ready: true,
         })
         .expect("tool module should survive catalog mapping");
 
@@ -1386,6 +1423,7 @@ mod tests {
             }],
             control_ops: vec![],
             self_signals: None,
+            ready: true,
         });
 
         assert!(module.is_none());
