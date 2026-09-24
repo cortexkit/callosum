@@ -543,11 +543,15 @@ impl DroppedFrameCounts {
 
 /// Whether a daemon route-lifecycle push reports work that did not finish.
 ///
-/// A `route.closed` body carries the daemon's own account of the drain:
-/// `abandoned` counts in-flight requests dropped, and `drained` is false when
-/// the close did not wait for them. Either means a federated caller received
-/// an error for work it had already sent, so the line deserves to stand out
-/// from the ordinary clean restart that produces `abandoned: 0, drained: true`.
+/// A `route.closed` body carries the daemon's own account of the drain
+/// (subc-control `ControlPush::RouteClosed`). `drained` is the result of the
+/// wait for requests on live routes to finish: false means requests in flight
+/// on those routes may have been lost. `abandoned` counts something else:
+/// pending `route.bind` relays forced down before that wait, which `drained`
+/// does not cover. Either means a caller's work did not finish (a request lost
+/// mid-flight, or a route that never got bound), so the line deserves to stand
+/// out from the ordinary clean restart that produces
+/// `abandoned: 0, drained: true`.
 ///
 /// Absent fields read as "not reported", never as a problem: `route.closing`
 /// carries neither field, and refusing to interpret a shape this code does not
@@ -1067,9 +1071,9 @@ mod tests {
         assert!(!control_push_lost_work(&closed_clean));
     }
 
-    /// Either signal alone means a federated caller got an error for work it
-    /// had already sent: `abandoned` counts dropped in-flight requests, and
-    /// `drained: false` means the close did not wait for them.
+    /// Either signal alone means a caller's work did not finish: `abandoned`
+    /// counts pending `route.bind` relays forced down, and `drained: false`
+    /// means requests in flight on live routes may have been lost.
     ///
     /// MUTATION: drop either arm of the disjunction; one case stops escalating.
     #[test]
