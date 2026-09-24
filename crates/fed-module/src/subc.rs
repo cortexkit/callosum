@@ -1283,13 +1283,16 @@ mod tests {
         address: std::net::SocketAddr,
         wire_version: Option<u8>,
     ) -> (std::path::PathBuf, std::path::PathBuf) {
+        // A per-process counter, not only the clock, makes each directory
+        // unique. Tests sharing a label run in parallel, and on macOS the
+        // clock resolves to microseconds, so two tests starting in the same
+        // microsecond got the same directory. Their atomic writes of
+        // connection.json then raced, and one rename found its temp file gone.
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "fed-catalog-{label}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let connection_path = dir.join("connection.json");
