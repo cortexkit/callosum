@@ -717,6 +717,154 @@ impl PeerDispatch {
     }
 }
 
+/// A call to another LOCAL module's management operation, made as this module.
+///
+/// The caller's principal is not chosen here. The SDK attaches the consumer
+/// identity the module supervisor launched this process with
+/// (`SUBC_MODULE_ID` and `SUBC_LAUNCH_NONCE`) to the route it opens, and the
+/// daemon stamps a route that proves that launch as `reserved:<module id>`.
+/// A process started without them, for example by hand, is an anonymous
+/// direct caller, and a grant-scoped operation then refuses it.
+#[async_trait::async_trait]
+pub trait LocalManagementCall: Send + Sync {
+    /// Send `body` to `module_id`'s management surface and return the
+    /// response body, or why there is none.
+    async fn call_management(
+        &self,
+        module_id: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, String>;
+}
+
+#[async_trait::async_trait]
+impl LocalManagementCall for ConsumerDispatchShared {
+    async fn call_management(
+        &self,
+        module_id: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(test)]
+        let Some(consumer) = self.consumer.as_ref() else {
+            return Err("test consumer is disconnected".to_string());
+        };
+        #[cfg(not(test))]
+        let consumer = &self.consumer;
+        let target = RouteTarget::ManagementSurface {
+            module_id: module_id.to_string(),
+        };
+        // The bind identity describes the calling session, not the principal;
+        // see the trait for where the principal comes from.
+        let identity = BindIdentity::new(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            "fed".to_string(),
+            "callosum-own-key-record".to_string(),
+        );
+        // Both bounds are the caller's deadline: an absent module must fail
+        // this read quickly rather than hold it in route-open retries.
+        let opts = CallOptions {
+            timeout: deadline,
+            route_retry_deadline: deadline,
+            ..CallOptions::default()
+        };
+        consumer
+            .call(target, identity, body, opts)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The module id of the vault (claustrum) on this machine.
+pub const VAULT_MODULE_ID: &str = "claustrum";
+/// The vault credential holding this machine's message-signing key. It has
+/// no host part: each machine has its own vault.
+pub const MSGSIG_CREDENTIAL_ID: &str = "signing:msgsig";
+/// How long one vault operation may take before the read gives up.
+pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Read this machine's message-signing public key and its vault version from
+/// claustrum: `credential.public_key` for the public half and
+/// `credential.status` for the credential's `record_version`.
+///
+/// The status is read before and after the key, and the pair is returned only
+/// when both reads agree, so a key rotated between the two calls is never
+/// announced under the other key's version. A disagreement is retried once;
+/// a second one fails the read, and the next refresh tries again.
+pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(String, u64), String> {
+    for _ in 0..2 {
+        let before = vault_record_version(vault).await?;
+        let public = vault_public_key(vault).await?;
+        let after = vault_record_version(vault).await?;
+        if before == after {
+            return Ok((public, after));
+        }
+    }
+    Err(format!(
+        "{MSGSIG_CREDENTIAL_ID} was rotated while it was being read, twice"
+    ))
+}
+
+/// One vault management operation, returning its `result` object. The vault
+/// answers every route reply as `{"result": ...}`, and reports an operation
+/// refusal inside it as `{"error": {"code": ..., "class": ...}}`.
+async fn vault_operation(
+    vault: &dyn LocalManagementCall,
+    method: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "method": method,
+        "params": { "credential_id": MSGSIG_CREDENTIAL_ID },
+    }))
+    .expect("vault request serialization cannot fail");
+    let response = vault
+        .call_management(VAULT_MODULE_ID, body, VAULT_CALL_DEADLINE)
+        .await
+        .map_err(|error| format!("{method} failed: {error}"))?;
+    let response: serde_json::Value = serde_json::from_slice(&response)
+        .map_err(|error| format!("{method} answered with undecodable JSON: {error}"))?;
+    let result = response
+        .get("result")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("{method} answered without a result object"))?;
+    if let Some(error) = result.get("error") {
+        let code = error
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<no code>");
+        return Err(format!("{method} refused {MSGSIG_CREDENTIAL_ID}: {code}"));
+    }
+    Ok(result.clone())
+}
+
+/// The credential's `record_version`: an unsigned integer that fits the
+/// wire's bound of 2^63-1. Anything else (absent, as the vault answers for a
+/// credential it will not describe to this caller, negative, fractional, a
+/// string) is refused rather than announced.
+async fn vault_record_version(vault: &dyn LocalManagementCall) -> Result<u64, String> {
+    let status = vault_operation(vault, "credential.status").await?;
+    let version = status.get("record_version").ok_or_else(|| {
+        format!(
+            "credential.status names no record_version for {MSGSIG_CREDENTIAL_ID}: the \
+             credential is missing or this module holds no read grant on it"
+        )
+    })?;
+    version
+        .as_u64()
+        .filter(|version| i64::try_from(*version).is_ok())
+        .ok_or_else(|| {
+            format!("credential.status record_version {version} is not an unsigned integer within 2^63-1")
+        })
+}
+
+async fn vault_public_key(vault: &dyn LocalManagementCall) -> Result<String, String> {
+    let key = vault_operation(vault, "credential.public_key").await?;
+    key.get("public_key_hex")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "credential.public_key answered without public_key_hex".to_string())
+}
+
 /// Map an SDK call failure onto the fed-wire §8.5 dispatch taxonomy.
 ///
 /// EXTRACTED SO IT CAN BE TESTED. Inline in `PeerDispatch::call` these arms

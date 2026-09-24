@@ -143,16 +143,22 @@ fn count(store: &Path, sql: &str) -> i64 {
         .unwrap()
 }
 
+/// Learned facts for `key`: a facts row with a withheld name, and one key row
+/// under it, so each removal path has both tables to clear.
 fn seed_peer_facts(store: &Path, key: PublicKey) {
-    rusqlite::Connection::open(store)
-        .unwrap()
-        .execute(
-            "INSERT INTO peer_facts
-                 (peer_pubkey_hex, key_record, key_record_generation, name_withheld, updated_at_ms)
-             VALUES (?1, '{}', 1, 0, 0)",
-            [key.to_hex()],
-        )
-        .unwrap();
+    let conn = rusqlite::Connection::open(store).unwrap();
+    conn.execute(
+        "INSERT INTO peer_facts (peer_pubkey_hex, name_withheld, updated_at_ms)
+         VALUES (?1, 1, 0)",
+        [key.to_hex()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO peer_keys (peer_pubkey_hex, kind, pub, version, updated_at_ms)
+         VALUES (?1, 'msgsig_ed25519', 'aa', 1, 0)",
+        [key.to_hex()],
+    )
+    .unwrap();
 }
 
 fn has_peer_facts(store: &Path, key: PublicKey) -> bool {
@@ -160,6 +166,17 @@ fn has_peer_facts(store: &Path, key: PublicKey) -> bool {
         .unwrap()
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM peer_facts WHERE peer_pubkey_hex = ?1)",
+            [key.to_hex()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn has_peer_keys(store: &Path, key: PublicKey) -> bool {
+    rusqlite::Connection::open(store)
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_keys WHERE peer_pubkey_hex = ?1)",
             [key.to_hex()],
             |row| row.get(0),
         )
@@ -207,7 +224,8 @@ fn ceremony_counter_comes_from_the_sequence_and_rises_across_retire_and_repair()
 }
 
 /// A re-pair starts from a clean slate: the ceremony deletes the row's
-/// learned facts, and only that row's.
+/// learned facts and its per-kind keys, and only that row's. The tables carry
+/// no foreign key here, so no cascade can do the ceremony's work for it.
 #[test]
 fn ceremony_deletes_the_rows_peer_facts() {
     let temp = TempDir::new("repair-facts");
@@ -216,37 +234,61 @@ fn ceremony_deletes_the_rows_peer_facts() {
     let untouched = new_key();
     pair(&store, repaired, None);
     pair(&store, untouched, None);
+    replace_peer_facts_without_cascade(&store);
     seed_peer_facts(&store, repaired);
     seed_peer_facts(&store, untouched);
 
     pair(&store, repaired, None);
 
     assert!(!has_peer_facts(&store, repaired));
+    assert!(
+        !has_peer_keys(&store, repaired),
+        "the re-pair left peer_keys rows"
+    );
     assert!(has_peer_facts(&store, untouched));
+    assert!(has_peer_keys(&store, untouched));
 }
 
 // ---------------------------------------------------------------------------
 // Retire
 // ---------------------------------------------------------------------------
 
-/// Replace `peer_facts` with a copy that has no foreign key. The bundled
-/// SQLite enforces foreign keys by default, so with the real table the
-/// cascade alone would delete the facts and a missing explicit DELETE would
-/// go unseen. The removal paths must not depend on the cascade.
+/// Replace `peer_facts` and `peer_keys` with copies that have no foreign
+/// key, which is what a connection with `PRAGMA foreign_keys = OFF` sees: no
+/// cascade runs. The removal paths open their own connections, so the
+/// pragma cannot be set on them from here; removing the foreign keys from the
+/// schema has the same effect on every connection. The bundled SQLite
+/// enforces foreign keys by default, so with the real tables the cascade
+/// alone would delete the rows and a missing explicit DELETE would go unseen.
 fn replace_peer_facts_without_cascade(store: &Path) {
-    rusqlite::Connection::open(store)
-        .unwrap()
-        .execute_batch(
-            "DROP TABLE peer_facts;
-             CREATE TABLE peer_facts (
-                 peer_pubkey_hex TEXT PRIMARY KEY,
-                 key_record TEXT NOT NULL,
-                 key_record_generation INTEGER NOT NULL,
-                 name_withheld INTEGER NOT NULL,
-                 updated_at_ms INTEGER NOT NULL
-             );",
+    let conn = rusqlite::Connection::open(store).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         DROP TABLE peer_keys;
+         DROP TABLE peer_facts;
+         CREATE TABLE peer_facts (
+             peer_pubkey_hex TEXT PRIMARY KEY,
+             name_withheld INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL
+         );
+         CREATE TABLE peer_keys (
+             peer_pubkey_hex TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             pub TEXT NOT NULL,
+             version INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL,
+             PRIMARY KEY (peer_pubkey_hex, kind)
+         );",
+    )
+    .unwrap();
+    let foreign_keys: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('peer_keys')",
+            [],
+            |row| row.get(0),
         )
         .unwrap();
+    assert_eq!(foreign_keys, 0, "peer_keys must have no cascade to lean on");
 }
 
 #[test]
@@ -264,7 +306,12 @@ fn retire_deletes_the_rows_peer_facts() {
     retire(&store, retired);
 
     assert!(!has_peer_facts(&store, retired));
+    assert!(
+        !has_peer_keys(&store, retired),
+        "retire left peer_keys rows"
+    );
     assert!(has_peer_facts(&store, kept));
+    assert!(has_peer_keys(&store, kept));
 }
 
 #[test]
@@ -293,7 +340,12 @@ fn roster_delete_deletes_the_rows_peer_facts() {
 
     assert_eq!(binding(&store, deleted), None);
     assert!(!has_peer_facts(&store, deleted));
+    assert!(
+        !has_peer_keys(&store, deleted),
+        "roster_delete left peer_keys rows"
+    );
     assert!(has_peer_facts(&store, kept));
+    assert!(has_peer_keys(&store, kept));
 }
 
 /// A store older than `peer_facts` has no facts to leave behind, and retire
@@ -306,12 +358,34 @@ fn retire_succeeds_on_a_store_without_peer_facts() {
     pair(&store, key, None);
     rusqlite::Connection::open(&store)
         .unwrap()
-        .execute_batch("DROP TABLE peer_facts")
+        .execute_batch("DROP TABLE peer_keys; DROP TABLE peer_facts")
         .unwrap();
 
     retire(&store, key);
 
     assert_eq!(binding(&store, key), None);
+}
+
+/// A store migrated before the per-kind key table existed still retires and
+/// re-pairs: the key rows' DELETE is skipped when their table is absent.
+#[test]
+fn retire_and_repair_succeed_on_a_store_without_peer_keys() {
+    let temp = TempDir::new("no-peer-keys");
+    let store = migrated_store(&temp.path);
+    let retired = new_key();
+    let repaired = new_key();
+    pair(&store, retired, None);
+    pair(&store, repaired, None);
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch("DROP TABLE peer_keys")
+        .unwrap();
+
+    pair(&store, repaired, None);
+    retire(&store, retired);
+
+    assert_eq!(binding(&store, retired), None);
+    assert!(binding(&store, repaired).is_some());
 }
 
 // ---------------------------------------------------------------------------

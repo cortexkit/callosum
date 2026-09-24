@@ -509,6 +509,12 @@ async fn run_module() -> Result<Stop, String> {
     // which leaves a shutdown or reload announced in the log without saying
     // what was announced.
     shared.dispatch.spawn_control_push_logger();
+    // This machine's own key record comes from the vault. The read runs in
+    // the background and never blocks startup: the vault is optional, and
+    // until a read succeeds the hello simply announces no record. It stops
+    // on the shutdown token.
+    let _own_key_record_refresh =
+        fed_module::runtime::spawn_own_key_record_refresh(Arc::clone(&shared));
 
     let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
@@ -890,8 +896,10 @@ fn handle_local_peer_keys_read(runtime: Option<&RendezvousRuntime>) -> HandlerOu
     )
 }
 
-/// `{"peers": [{fingerprint, machine_id?, key_record?}]}`: a field is omitted
-/// when the accessor serves none for that peer, never sent empty.
+/// `{"peers": [{fingerprint, machine_id?, key_record?}]}`, where `key_record`
+/// is `{"keys": {kind: {"pub": hex, "version": "<decimal>"}}}`, each kind with
+/// its own version, as fed-wire r6.6 carries it. A field is omitted when the
+/// accessor serves none for that peer, never sent empty.
 fn peer_keys_response(peers: &[PeerKeys]) -> Value {
     let peers: Vec<Value> = peers
         .iter()
@@ -1194,6 +1202,48 @@ mod tests {
     }
 
     use serde_json::json;
+
+    /// `callosum.peer_keys_read` serves each kind with its own `pub` and
+    /// `version`, and omits what the accessor does not serve.
+    #[test]
+    fn peer_keys_response_serves_each_kind_with_its_own_version() {
+        use fed_core::frame::{KeyRecord, VersionedKey};
+        let with_keys = DeviceKeypair::generate().unwrap().public();
+        let name_only = DeviceKeypair::generate().unwrap().public();
+        let record = KeyRecord::new([
+            ("seal_x25519".to_string(), VersionedKey::new("aa01", 2)),
+            ("msgsig_ed25519".to_string(), VersionedKey::new("bb02", 5)),
+        ])
+        .unwrap();
+        let response = peer_keys_response(&[
+            PeerKeys {
+                public_key: with_keys,
+                machine_id: None,
+                key_record: Some(record),
+            },
+            PeerKeys {
+                public_key: name_only,
+                machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
+                key_record: None,
+            },
+        ]);
+        assert_eq!(
+            response,
+            json!({"peers": [
+                {
+                    "fingerprint": with_keys.fingerprint(),
+                    "key_record": {"keys": {
+                        "msgsig_ed25519": {"pub": "bb02", "version": "5"},
+                        "seal_x25519": {"pub": "aa01", "version": "2"},
+                    }},
+                },
+                {
+                    "fingerprint": name_only.fingerprint(),
+                    "machine_id": "853ecdb6e1681c3dc8c1c578d14c23a2",
+                },
+            ]})
+        );
+    }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {
         StorageDescriptor {

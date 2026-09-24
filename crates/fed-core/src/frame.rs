@@ -12,7 +12,7 @@
 //! them* and knows nothing about sessions, IO, or time — the assembly
 //! timeout (§9) is the caller's clock, exposed via [`FrameAssembler::in_progress`].
 
-use std::{error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt};
 
 use serde_json::Value;
 
@@ -219,227 +219,314 @@ pub struct HelloHeader {
     /// with `fed_limits_unsupported`, as r6.5 requires, rather than by the
     /// header parser with a generic protocol violation.
     pub machine_id: Option<Value>,
-    /// fed-wire r6.5 optional `key_record`, exactly as received (see `machine_id`).
+    /// fed-wire r6.6 optional `key_record`, exactly as received (see `machine_id`).
     pub key_record: Option<Value>,
-    /// fed-wire r6.5 optional `key_record_seen`, exactly as received (see `machine_id`).
+    /// fed-wire r6.6 optional `key_record_seen`, exactly as received (see `machine_id`).
     pub key_record_seen: Option<Value>,
 }
 
-/// At most this many kinds in a `key_record` (fed-wire §6 r6.5).
+/// At most this many kinds in a `key_record` or a `key_record_seen` (fed-wire
+/// §6 r6.6).
 pub const KEY_RECORD_MAX_KINDS: usize = 4;
 /// A `key_record` kind name is 1 to this many bytes of `[a-z0-9_]`.
 pub const KEY_RECORD_MAX_KIND_BYTES: usize = 32;
-/// A `key_record` value is at most this many lowercase hex characters, and of
-/// even length.
+/// A key's `pub` is 1 to this many lowercase hex characters, and of even
+/// length.
 pub const KEY_RECORD_MAX_VALUE_HEX: usize = 256;
 
-/// A peer's operational public keys as a hello carries them (fed-wire §6
-/// r6.5): a generation and a map from kind to lowercase hex. callosum treats
-/// the map as opaque; it enforces only the bounds and compares records by
-/// generation and by canonical content.
-///
-/// The kinds are kept in the order they were supplied, and
-/// [`Self::canonical_keys_json`] sorts them. Comparison, including `==`,
-/// therefore never depends on the order a peer, a parser or a caller happened
-/// to produce.
-#[derive(Debug, Clone)]
-pub struct KeyRecord {
-    generation: u64,
-    keys: Vec<(String, String)>,
+/// One announced key: its public half as lowercase hex, and that key's own
+/// version in the sender's vault (fed-wire §6 r6.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionedKey {
+    pub public: String,
+    pub version: u64,
 }
 
-/// Why a key record, a generation or a machine id is outside its r6.5 bounds.
+impl VersionedKey {
+    pub fn new(public: impl Into<String>, version: u64) -> Self {
+        Self {
+            public: public.into(),
+            version,
+        }
+    }
+}
+
+/// A peer's operational public keys as a hello carries them (fed-wire §6
+/// r6.6): a map from kind to `{pub, version}`, each key versioned on its own.
+/// There is no record-wide generation. callosum treats `pub` as opaque bytes;
+/// it enforces only the bounds.
+///
+/// The kinds are held sorted, so comparison, including `==`, never depends on
+/// the order a peer, a parser or a caller happened to produce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRecord {
+    keys: BTreeMap<String, VersionedKey>,
+}
+
+/// For each kind, the version the sender holds of the RECEIVER's key
+/// (`key_record_seen`, fed-wire §6 r6.6). A kind absent from the map means
+/// "not held", never "version zero".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRecordSeen {
+    versions: BTreeMap<String, u64>,
+}
+
+/// Why a key record, a `key_record_seen` map or a version is outside its
+/// r6.6 bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyRecordError {
     TooManyKinds(usize),
-    /// A record with no kinds: a peer with no keys omits `key_record`.
+    /// A map with no kinds: a sender with nothing to say omits the field.
     NoKinds,
     BadKind(String),
     DuplicateKind(String),
-    BadValue {
+    BadPub {
         kind: String,
     },
-    BadGeneration,
+    BadVersion {
+        kind: String,
+    },
+    /// An entry that is not exactly `{"pub": ..., "version": ...}`: not an
+    /// object, a field missing, or a field other than those two.
+    BadEntry {
+        kind: String,
+    },
+    /// The record is not exactly `{"keys": {...}}`, or the map is not an
+    /// object. A record-wide `generation` (the r6.5 shape) lands here.
     NotAnObject,
 }
 
 impl fmt::Display for KeyRecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooManyKinds(count) => write!(
-                f,
-                "key_record has {count} kinds, more than {KEY_RECORD_MAX_KINDS}"
-            ),
-            Self::NoKinds => f.write_str(
-                "key_record carries no kinds; a sender with no keys omits key_record instead",
-            ),
+            Self::TooManyKinds(count) => {
+                write!(f, "{count} kinds, more than {KEY_RECORD_MAX_KINDS}")
+            }
+            Self::NoKinds => {
+                f.write_str("no kinds; a sender with nothing to announce omits the field instead")
+            }
             Self::BadKind(kind) => write!(
                 f,
-                "key_record kind {kind:?} is not 1 to {KEY_RECORD_MAX_KIND_BYTES} bytes of [a-z0-9_]"
+                "kind {kind:?} is not 1 to {KEY_RECORD_MAX_KIND_BYTES} bytes of [a-z0-9_]"
             ),
-            Self::DuplicateKind(kind) => write!(f, "key_record names kind {kind:?} twice"),
-            Self::BadValue { kind } => write!(
+            Self::DuplicateKind(kind) => write!(f, "kind {kind:?} named twice"),
+            Self::BadPub { kind } => write!(
                 f,
-                "key_record value for {kind:?} is not even-length lowercase hex of at most \
+                "pub for {kind:?} is not even-length lowercase hex of 1 to \
                  {KEY_RECORD_MAX_VALUE_HEX} characters"
             ),
-            Self::BadGeneration => f.write_str(
-                "key_record generation is not a non-negative decimal string, without leading zeros, \
-                 within a signed 64-bit integer",
+            Self::BadVersion { kind } => write!(
+                f,
+                "version for {kind:?} is not a decimal string without leading zeros, at most \
+                 2^63-1"
             ),
-            Self::NotAnObject => {
-                f.write_str("key_record must be an object with string generation and object keys")
-            }
+            Self::BadEntry { kind } => write!(
+                f,
+                "entry for {kind:?} is not exactly an object with string pub and version"
+            ),
+            Self::NotAnObject => f.write_str("must be exactly an object {\"keys\": {...}}"),
         }
     }
 }
 
 impl Error for KeyRecordError {}
 
-impl PartialEq for KeyRecord {
-    fn eq(&self, other: &Self) -> bool {
-        self.generation == other.generation && self.same_keys(other)
+/// Check a kind name: 1 to 32 bytes of `[a-z0-9_]`.
+fn check_kind(kind: &str) -> Result<(), KeyRecordError> {
+    if kind.is_empty()
+        || kind.len() > KEY_RECORD_MAX_KIND_BYTES
+        || !kind
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    {
+        return Err(KeyRecordError::BadKind(kind.to_string()));
     }
+    Ok(())
 }
 
-impl Eq for KeyRecord {}
+/// Collect kind-keyed entries into a bounded map, refusing the whole set on
+/// any bound: 1 to 4 kinds, valid names, no kind twice.
+fn bounded_kinds<T>(
+    entries: impl IntoIterator<Item = (String, T)>,
+) -> Result<BTreeMap<String, T>, KeyRecordError> {
+    let mut map = BTreeMap::new();
+    let mut count = 0usize;
+    for (kind, value) in entries {
+        count += 1;
+        check_kind(&kind)?;
+        if map.contains_key(&kind) {
+            return Err(KeyRecordError::DuplicateKind(kind));
+        }
+        map.insert(kind, value);
+    }
+    if count > KEY_RECORD_MAX_KINDS {
+        return Err(KeyRecordError::TooManyKinds(count));
+    }
+    // An empty map would be a second spelling of "nothing to say", which the
+    // sender says by omitting the field.
+    if map.is_empty() {
+        return Err(KeyRecordError::NoKinds);
+    }
+    Ok(map)
+}
+
+fn check_version(kind: &str, version: u64) -> Result<(), KeyRecordError> {
+    if i64::try_from(version).is_err() {
+        return Err(KeyRecordError::BadVersion {
+            kind: kind.to_string(),
+        });
+    }
+    Ok(())
+}
 
 impl KeyRecord {
     /// Build a record, refusing it whole if any bound is exceeded: a record is
     /// never partially accepted.
     pub fn new(
-        generation: u64,
-        keys: impl IntoIterator<Item = (String, String)>,
+        keys: impl IntoIterator<Item = (String, VersionedKey)>,
     ) -> Result<Self, KeyRecordError> {
-        if i64::try_from(generation).is_err() {
-            return Err(KeyRecordError::BadGeneration);
-        }
-        let keys: Vec<(String, String)> = keys.into_iter().collect();
-        if keys.len() > KEY_RECORD_MAX_KINDS {
-            return Err(KeyRecordError::TooManyKinds(keys.len()));
-        }
-        // An empty map would be a second spelling of "no record", which the
-        // sender says by omitting the field.
-        if keys.is_empty() {
-            return Err(KeyRecordError::NoKinds);
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for (kind, value) in &keys {
-            if kind.is_empty()
-                || kind.len() > KEY_RECORD_MAX_KIND_BYTES
-                || !kind
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
-            {
-                return Err(KeyRecordError::BadKind(kind.clone()));
-            }
-            if !seen.insert(kind.as_str()) {
-                return Err(KeyRecordError::DuplicateKind(kind.clone()));
-            }
-            if value.len() > KEY_RECORD_MAX_VALUE_HEX
-                || value.len() % 2 != 0
-                || !value
+        let keys = bounded_kinds(keys)?;
+        for (kind, key) in &keys {
+            let public = &key.public;
+            if public.is_empty()
+                || public.len() > KEY_RECORD_MAX_VALUE_HEX
+                || public.len() % 2 != 0
+                || !public
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             {
-                return Err(KeyRecordError::BadValue { kind: kind.clone() });
+                return Err(KeyRecordError::BadPub { kind: kind.clone() });
             }
+            check_version(kind, key.version)?;
         }
-        Ok(Self { generation, keys })
+        Ok(Self { keys })
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// The kinds and values in the order they were supplied.
-    pub fn keys(&self) -> &[(String, String)] {
+    /// The kinds and their keys, sorted by kind.
+    pub fn keys(&self) -> &BTreeMap<String, VersionedKey> {
         &self.keys
     }
 
-    /// The key map as JSON with its kinds sorted. Two records hold the same
-    /// keys exactly when these strings are equal, whatever order either was
-    /// built or received in.
-    pub fn canonical_keys_json(&self) -> String {
-        let mut sorted: Vec<&(String, String)> = self.keys.iter().collect();
-        sorted.sort();
-        let mut out = String::from("{");
-        for (index, (kind, value)) in sorted.into_iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            out.push_str(&serde_json::to_string(kind).expect("string serializes"));
-            out.push(':');
-            out.push_str(&serde_json::to_string(value).expect("string serializes"));
-        }
-        out.push('}');
-        out
+    pub fn get(&self, kind: &str) -> Option<&VersionedKey> {
+        self.keys.get(kind)
     }
 
-    /// Whether both records hold the same canonical key map.
-    pub fn same_keys(&self, other: &Self) -> bool {
-        self.canonical_keys_json() == other.canonical_keys_json()
+    /// This record with only the kinds `keep` accepts, or `None` when no kind
+    /// is left: a record with no kinds is never announced.
+    pub fn retain(&self, mut keep: impl FnMut(&str, &VersionedKey) -> bool) -> Option<Self> {
+        let keys: BTreeMap<String, VersionedKey> = self
+            .keys
+            .iter()
+            .filter(|(kind, key)| keep(kind, key))
+            .map(|(kind, key)| (kind.clone(), key.clone()))
+            .collect();
+        (!keys.is_empty()).then_some(Self { keys })
     }
 
-    /// Parse a canonical key map written by [`Self::canonical_keys_json`].
-    pub fn from_canonical_keys_json(generation: u64, json: &str) -> Result<Self, KeyRecordError> {
-        let value: Value = serde_json::from_str(json).map_err(|_| KeyRecordError::NotAnObject)?;
-        Self::new(generation, keys_from_value(&value)?)
-    }
-
-    /// The wire shape: `{"generation": "<decimal>", "keys": {...}}`.
+    /// The wire shape: `{"keys": {kind: {"pub": hex, "version": "<decimal>"}}}`.
     pub fn to_wire(&self) -> Value {
         let keys: serde_json::Map<String, Value> = self
             .keys
             .iter()
-            .map(|(kind, value)| (kind.clone(), Value::String(value.clone())))
+            .map(|(kind, key)| {
+                (
+                    kind.clone(),
+                    serde_json::json!({
+                        "pub": key.public,
+                        "version": key.version.to_string(),
+                    }),
+                )
+            })
             .collect();
-        serde_json::json!({
-            "generation": self.generation.to_string(),
-            "keys": keys,
-        })
+        serde_json::json!({ "keys": keys })
     }
 
-    /// Parse and bound the wire shape. Fields of the record other than
-    /// `generation` and `keys` are ignored, as unknown hello fields are.
+    /// Parse and bound the wire shape. The record is closed: exactly one
+    /// field, `keys`, so the r6.5 shape with a record-wide `generation` is
+    /// refused rather than read as something it is not. Each entry is closed
+    /// too, as fed-wire §6 requires.
     pub fn from_wire(value: &Value) -> Result<Self, KeyRecordError> {
         let object = value.as_object().ok_or(KeyRecordError::NotAnObject)?;
-        let generation = object
-            .get("generation")
+        if object.len() != 1 {
+            return Err(KeyRecordError::NotAnObject);
+        }
+        let keys = object
+            .get("keys")
+            .and_then(Value::as_object)
             .ok_or(KeyRecordError::NotAnObject)?;
-        let generation =
-            parse_decimal_generation(generation).ok_or(KeyRecordError::BadGeneration)?;
-        let keys = object.get("keys").ok_or(KeyRecordError::NotAnObject)?;
-        Self::new(generation, keys_from_value(keys)?)
+        let mut entries = Vec::with_capacity(keys.len());
+        for (kind, entry) in keys {
+            let bad_entry = || KeyRecordError::BadEntry { kind: kind.clone() };
+            let fields = entry.as_object().ok_or_else(bad_entry)?;
+            if fields.len() != 2 {
+                return Err(bad_entry());
+            }
+            let public = fields
+                .get("pub")
+                .and_then(Value::as_str)
+                .ok_or_else(bad_entry)?;
+            let version = fields.get("version").ok_or_else(bad_entry)?;
+            let version = parse_decimal_version(version)
+                .ok_or_else(|| KeyRecordError::BadVersion { kind: kind.clone() })?;
+            entries.push((kind.clone(), VersionedKey::new(public, version)));
+        }
+        Self::new(entries)
     }
 }
 
-fn keys_from_value(value: &Value) -> Result<Vec<(String, String)>, KeyRecordError> {
-    let map = value.as_object().ok_or(KeyRecordError::NotAnObject)?;
-    if map.len() > KEY_RECORD_MAX_KINDS {
-        return Err(KeyRecordError::TooManyKinds(map.len()));
+impl KeyRecordSeen {
+    /// Build the map, refusing it whole on any bound (the same kind and
+    /// version bounds as [`KeyRecord`]).
+    pub fn new(versions: impl IntoIterator<Item = (String, u64)>) -> Result<Self, KeyRecordError> {
+        let versions = bounded_kinds(versions)?;
+        for (kind, version) in &versions {
+            check_version(kind, *version)?;
+        }
+        Ok(Self { versions })
     }
-    map.iter()
-        .map(|(kind, value)| {
-            value
-                .as_str()
-                .map(|value| (kind.clone(), value.to_string()))
-                .ok_or_else(|| KeyRecordError::BadValue { kind: kind.clone() })
-        })
-        .collect()
+
+    /// The kinds and the versions held of them, sorted by kind.
+    pub fn versions(&self) -> &BTreeMap<String, u64> {
+        &self.versions
+    }
+
+    pub fn get(&self, kind: &str) -> Option<u64> {
+        self.versions.get(kind).copied()
+    }
+
+    /// The wire shape: `{kind: "<decimal>"}`.
+    pub fn to_wire(&self) -> Value {
+        let map: serde_json::Map<String, Value> = self
+            .versions
+            .iter()
+            .map(|(kind, version)| (kind.clone(), Value::String(version.to_string())))
+            .collect();
+        Value::Object(map)
+    }
+
+    pub fn from_wire(value: &Value) -> Result<Self, KeyRecordError> {
+        let map = value.as_object().ok_or(KeyRecordError::NotAnObject)?;
+        let mut entries = Vec::with_capacity(map.len());
+        for (kind, version) in map {
+            let version = parse_decimal_version(version)
+                .ok_or_else(|| KeyRecordError::BadVersion { kind: kind.clone() })?;
+            entries.push((kind.clone(), version));
+        }
+        Self::new(entries)
+    }
 }
 
-/// A generation on the wire: a non-negative integer written as a decimal
-/// string (fed-wire §6 r6.5), so receivers in any language compare it exactly.
-/// It must fit a signed 64-bit integer, because the store keeps it as an
-/// SQLite INTEGER.
-pub fn parse_decimal_generation(value: &Value) -> Option<u64> {
+/// A version on the wire: a non-negative integer written as a decimal string
+/// (fed-wire §6), so receivers in any language compare it exactly. It must
+/// fit a signed 64-bit integer, because the store keeps it as an SQLite
+/// INTEGER.
+pub fn parse_decimal_version(value: &Value) -> Option<u64> {
     let text = value.as_str()?;
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     // One number, one spelling: "0" is valid, "007" is not, so two peers can
-    // never hold the same generation under different strings.
+    // never hold the same version under different strings.
     if text.len() > 1 && text.starts_with('0') {
         return None;
     }
@@ -453,14 +540,15 @@ pub fn valid_machine_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The r6.5 identity fields of a hello, validated. Absent means exactly what
-/// a peer that predates the field means.
+/// The identity fields of a hello (r6.5 `machine_id`, r6.6 `key_record` and
+/// `key_record_seen`), validated. Absent means exactly what a peer that
+/// predates the field means.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HelloAnnouncement {
     pub machine_id: Option<String>,
     pub key_record: Option<KeyRecord>,
-    /// The generation the sender holds for the RECEIVER's key record.
-    pub key_record_seen: Option<u64>,
+    /// The versions the sender holds of the RECEIVER's keys, per kind.
+    pub key_record_seen: Option<KeyRecordSeen>,
 }
 
 /// The inner protocol version this implementation speaks.
@@ -522,7 +610,7 @@ impl HelloHeader {
         Ok(())
     }
 
-    /// The validated r6.5 identity fields. Any value outside its bounds fails
+    /// The validated identity fields. Any value outside its bounds fails
     /// the whole hello with `fed_limits_unsupported`; nothing is partially
     /// accepted.
     pub fn announcement(&self) -> Result<HelloAnnouncement, HelloRangeError> {
@@ -539,12 +627,12 @@ impl HelloHeader {
             .map(KeyRecord::from_wire)
             .transpose()
             .map_err(HelloRangeError::BadKeyRecord)?;
-        let key_record_seen = match &self.key_record_seen {
-            None => None,
-            Some(value) => {
-                Some(parse_decimal_generation(value).ok_or(HelloRangeError::BadKeyRecordSeen)?)
-            }
-        };
+        let key_record_seen = self
+            .key_record_seen
+            .as_ref()
+            .map(KeyRecordSeen::from_wire)
+            .transpose()
+            .map_err(HelloRangeError::BadKeyRecordSeen)?;
         Ok(HelloAnnouncement {
             machine_id,
             key_record,
@@ -573,7 +661,7 @@ pub enum HelloRangeError {
     EmptyLedgerEpoch,
     BadMachineId,
     BadKeyRecord(KeyRecordError),
-    BadKeyRecordSeen,
+    BadKeyRecordSeen(KeyRecordError),
 }
 
 impl fmt::Display for HelloRangeError {
@@ -590,12 +678,8 @@ impl fmt::Display for HelloRangeError {
             Self::BadMachineId => {
                 write!(f, "hello machine_id is not 32 lowercase hex characters")
             }
-            Self::BadKeyRecord(error) => write!(f, "hello {error}"),
-            Self::BadKeyRecordSeen => write!(
-                f,
-                "hello key_record_seen is not a non-negative decimal string, without leading zeros, \
-                 within a signed 64-bit integer"
-            ),
+            Self::BadKeyRecord(error) => write!(f, "hello key_record: {error}"),
+            Self::BadKeyRecordSeen(error) => write!(f, "hello key_record_seen: {error}"),
         }
     }
 }
