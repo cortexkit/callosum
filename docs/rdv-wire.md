@@ -1208,9 +1208,21 @@ DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
 | `connect_offer` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, snapshot_hash, issued_at_ms, expires_at_ms}` |
 | `connect_accepted` | `{type, server_seq, from, candidates:[<candidate>], offer_nonce, issued_at_ms}` |
 | `device_joined` | `{type, server_seq, join_event_id, device:<row>, issued_at_ms}` (A-C5) |
-| `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, issued_at_ms}` |
+| `tombstone` | `{type, server_seq, x25519_pubkey_hex, enrollment_id, generation, supersession_generation?, issued_at_ms}` |
 | `device_joined_receipt` | `{type, server_seq, join_event_id}` (A-C5; fresh dispatch per valid ack, never cached bytes) |
 | `resync_required` | `{type, server_seq}` |
+
+**Lineage fields travel together.** `supersession_generation` is optional
+on a `<row>` and on a `tombstone`: a canonical decimal string holding a
+u64, the strict-total lineage watermark (`row_generation +
+tombstone_generation`; design: `docs/design/t1-tombstone-supersession.md`).
+It is distinct from a tombstone's `generation`, which counts revocations
+only. A `<row>` carries `supersession_generation` and a non-empty
+`enrollment_id` together or neither; a row with only one of the two is
+refused. A `tombstone` that carries `supersession_generation` must carry a
+non-empty `enrollment_id`. A tombstone WITHOUT `supersession_generation`
+is permanent: no later enrollment supersedes it. An older worker emits
+that form.
 
 ## 14. Conformance checklist (v1)
 

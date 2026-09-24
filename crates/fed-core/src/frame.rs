@@ -513,6 +513,11 @@ impl HelloHeader {
         if !valid_uuid(&self.incarnation) {
             return Err(HelloRangeError::BadIncarnation);
         }
+        // The serving-ledger proof boundary. An empty epoch never reaches the
+        // ledger: this runs before any negotiated session is built.
+        if self.ledger_epoch.is_empty() {
+            return Err(HelloRangeError::EmptyLedgerEpoch);
+        }
         self.announcement()?;
         Ok(())
     }
@@ -565,6 +570,7 @@ pub enum HelloRangeError {
     TooManyFeatures,
     DeviceNameTooLong,
     BadIncarnation,
+    EmptyLedgerEpoch,
     BadMachineId,
     BadKeyRecord(KeyRecordError),
     BadKeyRecordSeen,
@@ -580,6 +586,7 @@ impl fmt::Display for HelloRangeError {
             Self::TooManyFeatures => write!(f, "hello features exceed 64 entries"),
             Self::DeviceNameTooLong => write!(f, "hello device_name exceeds 256 bytes"),
             Self::BadIncarnation => write!(f, "hello incarnation is not a UUID"),
+            Self::EmptyLedgerEpoch => write!(f, "hello ledger_epoch is empty"),
             Self::BadMachineId => {
                 write!(f, "hello machine_id is not 32 lowercase hex characters")
             }
@@ -634,7 +641,11 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             max_in_flight: require_safe_int(obj, "max_in_flight")?,
             keepalive_interval_ms: require_safe_int(obj, "keepalive_interval_ms")?,
             incarnation: require_str(obj, "incarnation")?.to_string(),
-            ledger_epoch: require_nonempty_str(obj, "ledger_epoch")?.to_string(),
+            // Presence and type only. Emptiness is a range check in
+            // `validate_ranges`, so an empty epoch is answered with
+            // `fed_limits_unsupported` as fed-wire section 6 lists it, not as
+            // a malformed header that closes with no reason.
+            ledger_epoch: require_str(obj, "ledger_epoch")?.to_string(),
             device_name: optional_str(obj, "device_name")?.map(str::to_string),
             connection_attempt_id: optional_connection_attempt_id(obj)?,
             machine_id: obj.get("machine_id").cloned(),
@@ -1788,12 +1799,24 @@ mod tests {
         );
         assert_eq!(
             parse_header(
-                br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":15000,"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","ledger_epoch":""}"#
-            ),
-            Err(HeaderError::FieldRange {
-                field: "ledger_epoch",
-            })
+                br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":15000,"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","ledger_epoch":"x"}"#
+            )
+            .map(|_| ()),
+            Ok(()),
+            "control: a non-empty epoch parses"
         );
+        // An empty epoch parses as a header and is refused as a RANGE, so the
+        // peer is answered with fed_limits_unsupported (fed-wire section 6).
+        let FedHeader::Hello(empty) = parse_header(
+            br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":15000,"incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42","ledger_epoch":""}"#,
+        )
+        .expect("an empty epoch is a range failure, not a malformed header") else {
+            panic!("expected hello");
+        };
+        assert!(matches!(
+            empty.validate_ranges(),
+            Err(HelloRangeError::EmptyLedgerEpoch)
+        ));
         // Duplicate keys in a header are a §5.0 violation.
         assert!(matches!(
             parse_header(br#"{"type":"keepalive","type":"call"}"#),

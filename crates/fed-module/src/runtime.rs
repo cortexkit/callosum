@@ -34668,6 +34668,31 @@ mod n1_identity_tests {
         node.stop();
     }
 
+    /// An empty `ledger_epoch` is one of fed-wire section 6's range checks, so
+    /// it is refused with `bye {code:"fed_limits_unsupported"}` like the others,
+    /// rather than closing as a malformed header with no reason.
+    #[tokio::test]
+    async fn hello_with_an_empty_ledger_epoch_is_refused_with_a_limits_bye() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-empty-epoch", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let mut header: serde_json::Value = serde_json::from_slice(
+            &fed_core::session::encode_hello(&remote_params(), &announce(None, None, None)),
+        )
+        .unwrap();
+        header["ledger_epoch"] = serde_json::json!("");
+        let (prepared, headers) = frames_after_hello(
+            &manager,
+            &node.keypair,
+            &remote,
+            serde_json::to_vec(&header).unwrap(),
+        )
+        .await;
+        assert!(!prepared);
+        assert_single_bye(&headers, "fed_limits_unsupported");
+        node.stop();
+    }
+
     /// A first frame that is not a hello is a protocol violation: the session
     /// closes with no bye, because `bye_code()` names none for it.
     #[tokio::test]
