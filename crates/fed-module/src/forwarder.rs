@@ -2158,7 +2158,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         code: &str,
         message: &str,
     ) -> OutboundCallFrame {
-        self.audit(effect, &call.module, "", code, Some(code), None);
+        self.audit(effect, &call.module, "", code, Some(code), None)
+            .await;
         cap_compliant_terminal(
             OutboundCallFrame::error(effect, code, message),
             "fed_internal",
@@ -2174,7 +2175,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         kind: &'static str,
         body: Vec<u8>,
     ) -> OutboundCallFrame {
-        self.audit(effect, &call.module, "", "replayed", Some(kind), None);
+        self.audit(effect, &call.module, "", "replayed", Some(kind), None)
+            .await;
         let body_omitted = body.len() as u64 > self.peer_max_body_bytes;
         OutboundCallFrame {
             effect: effect.clone(),
@@ -2185,7 +2187,14 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
-    fn audit(
+    /// Appends one audit row for a refusal or a replay, and returns once it is
+    /// written, so the row exists before the frame reaches the wire.
+    ///
+    /// The append runs on a blocking thread, like the per-call audit in the
+    /// dispatch path. The store has one connection behind a mutex, and an
+    /// admission or settlement transaction (fsync included) may hold it: a
+    /// direct call here would park an async worker thread for that whole time.
+    async fn audit(
         &self,
         effect: &EffectRef,
         module: &str,
@@ -2206,10 +2215,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             duration_ms,
             detail: None,
         };
-        if let Err(e) = self.store.append_audit(&event) {
-            // Audit failure must not take down the data plane, but it must
-            // scream: it means the tamper-evident record has a gap.
-            tracing::error!(target: "forwarder", "audit append failed: {e}");
+        let store = Arc::clone(&self.store);
+        // Audit failure must not take down the data plane, but it must scream:
+        // it means the tamper-evident record has a gap.
+        match tokio::task::spawn_blocking(move || store.append_audit(&event)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!(target: "forwarder", "audit append failed: {e}"),
+            Err(e) => tracing::error!(target: "forwarder", "audit append task failed: {e}"),
         }
     }
 }
