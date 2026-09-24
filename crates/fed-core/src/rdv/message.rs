@@ -247,6 +247,9 @@ impl RegistryRow {
             candidate.validate()?;
         }
         if let Some(generation) = &self.supersession_generation {
+            // Cannot fail on decoded input: `deserialize_optional_u64_decimal`
+            // already refused, while decoding, any value that does not fit a
+            // u64. Kept as a second check in case that deserializer changes.
             generation.parse_u64()?;
             if self.enrollment_id.is_empty() {
                 return Err(MessageError::Validation(
@@ -771,6 +774,9 @@ pub struct Tombstone {
 impl Tombstone {
     fn validate(&self) -> Result<(), MessageError> {
         if let Some(generation) = &self.supersession_generation {
+            // Cannot fail on decoded input: `deserialize_optional_u64_decimal`
+            // already refused, while decoding, any value that does not fit a
+            // u64. Kept as a second check in case that deserializer changes.
             generation.parse_u64()?;
             if self.enrollment_id.is_empty() {
                 return Err(MessageError::Validation(
@@ -1792,5 +1798,449 @@ mod tests {
             Err(MessageError::Validation(message))
                 if message.contains(&format!("at most {MAX_LAN_CANDIDATES} lan"))
         ));
+    }
+
+    /// Assert a refusal from `serde` decoding whose message contains `needle`.
+    #[track_caller]
+    fn assert_decode_refusal<T: fmt::Debug>(result: Result<T, MessageError>, needle: &str) {
+        match result {
+            Err(MessageError::Serde(message)) => assert!(
+                message.contains(needle),
+                "expected a decode refusal naming {needle:?}, got {message:?}"
+            ),
+            other => panic!("expected a decode refusal naming {needle:?}, got {other:?}"),
+        }
+    }
+
+    /// Assert a refusal from post-decode validation whose message contains
+    /// `needle`.
+    #[track_caller]
+    fn assert_validation_refusal<T: fmt::Debug>(result: Result<T, MessageError>, needle: &str) {
+        match result {
+            Err(MessageError::Validation(message)) => assert!(
+                message.contains(needle),
+                "expected a validation refusal naming {needle:?}, got {message:?}"
+            ),
+            other => panic!("expected a validation refusal naming {needle:?}, got {other:?}"),
+        }
+    }
+
+    /// `raw` with one extra top-level field appended.
+    fn with_smuggled_field(raw: &str) -> String {
+        format!("{},\"smuggled\":\"x\"}}", &raw[..raw.len() - 1])
+    }
+
+    fn to_payload_value(payload: SignedPayload) -> Value {
+        serde_json::to_value(payload).unwrap()
+    }
+
+    fn snapshot_value(devices: Vec<RegistryRow>) -> Value {
+        to_payload_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices,
+        }))
+    }
+
+    fn tombstone(enrollment_id: &str, supersession_generation: Option<u64>) -> Tombstone {
+        Tombstone {
+            server_seq: DecimalString::from(1),
+            x25519_pubkey_hex: "11".repeat(32),
+            enrollment_id: enrollment_id.to_string(),
+            generation: DecimalString::from(1),
+            supersession_generation: supersession_generation.map(DecimalString::from),
+            issued_at_ms: DecimalString::from(1),
+        }
+    }
+
+    fn lan(addr: &str) -> Candidate {
+        candidate(
+            CandidateKind::Lan,
+            CandidateProvenance::SelfReported,
+            Some(addr),
+        )
+    }
+
+    fn public_candidates(count: usize) -> Vec<Candidate> {
+        (1..=count)
+            .map(|octet| {
+                candidate(
+                    CandidateKind::Public,
+                    CandidateProvenance::Observed,
+                    Some(&format!("203.0.113.{octet}:7841")),
+                )
+            })
+            .collect()
+    }
+
+    /// Device-to-server messages refuse fields their schema does not name
+    /// (rdv-wire §1.2: "Unknown top-level fields → reject for device→server
+    /// messages (anti-smuggling)"). Each message struct opts in separately
+    /// with `deny_unknown_fields`, so every type is checked on its own.
+    #[test]
+    fn device_to_server_messages_refuse_unknown_fields() {
+        let client_messages = [
+            r#"{"type":"hello","seq":"1","challenge_id":"c","ed25519_sig_hex":"00","x25519_proof_hex":"00"}"#,
+            r#"{"type":"relay_hello","challenge_id":"c","ed25519_sig_hex":"00","x25519_proof_hex":"00"}"#,
+            r#"{"type":"candidate_update","seq":"2","listen_port":"7841"}"#,
+            r#"{"type":"connect_request","seq":"2","to":"peer","offer_nonce":"n"}"#,
+            r#"{"type":"connect_accept","seq":"2","offer_nonce":"n","candidates":[]}"#,
+            r#"{"type":"relay_open","seq":"2","to":"peer","nonce":"n"}"#,
+            r#"{"type":"tombstone_ack","seq":"2","x25519_pubkey_hex":"11","generation":"1"}"#,
+        ];
+        for raw in client_messages {
+            if let Err(error) = parse_client_message(raw.as_bytes()) {
+                panic!("{raw} must parse: {error}");
+            }
+            assert_decode_refusal(
+                parse_client_message(with_smuggled_field(raw).as_bytes()),
+                "unknown field `smuggled`",
+            );
+        }
+
+        let challenge_request = r#"{"x25519_pubkey_hex":"11","ed25519_pubkey_hex":"22","device_name":"d","platform":"p"}"#;
+        assert!(parse_enroll_challenge_request(challenge_request.as_bytes()).is_ok());
+        assert_decode_refusal(
+            parse_enroll_challenge_request(with_smuggled_field(challenge_request).as_bytes()),
+            "unknown field `smuggled`",
+        );
+
+        let enroll_request =
+            r#"{"challenge_id":"c","ed25519_sig_hex":"00","x25519_proof_hex":"00"}"#;
+        assert!(parse_enroll_request(enroll_request.as_bytes()).is_ok());
+        assert_decode_refusal(
+            parse_enroll_request(with_smuggled_field(enroll_request).as_bytes()),
+            "unknown field `smuggled`",
+        );
+    }
+
+    /// A registry row inside a signed payload refuses unknown fields. Server
+    /// messages tolerate unknown fields in general, but rdv-wire §1.2 carves
+    /// out the payload of a signature envelope.
+    #[test]
+    fn signed_registry_row_refuses_unknown_fields() {
+        let mut payload = snapshot_value(vec![registry_row(Vec::new())]);
+        assert!(parse_signed_payload_value(payload.clone()).is_ok());
+
+        payload["devices"][0]["smuggled"] = Value::String("x".into());
+        assert_decode_refusal(
+            parse_signed_payload_value(payload),
+            "unknown field `smuggled`",
+        );
+    }
+
+    /// The first control-WS message is `hello` with `seq` exactly "1"
+    /// (rdv-wire §13 message table: `hello {type, seq:"1", ...}`).
+    #[test]
+    fn hello_refuses_any_seq_other_than_one() {
+        let hello = |seq: &str| {
+            format!(
+                r#"{{"type":"hello","seq":"{seq}","challenge_id":"c","ed25519_sig_hex":"00","x25519_proof_hex":"00"}}"#
+            )
+        };
+        assert!(parse_client_message(hello("1").as_bytes()).is_ok());
+
+        assert_validation_refusal(
+            parse_client_message(hello("2").as_bytes()),
+            "hello seq must be the decimal string '1'",
+        );
+    }
+
+    /// `candidate_update` bounds each candidate list and requires every
+    /// entry to be a socket address. Without these refusals an update could
+    /// carry any number of entries, or entries that are not addresses.
+    #[test]
+    fn candidate_update_bounds_and_address_checks_refuse_bad_lists() {
+        let update = |lan: &[String], public: &[String]| {
+            serde_json::to_vec(&serde_json::json!({
+                "type": "candidate_update",
+                "seq": "2",
+                "listen_port": "7841",
+                "lan_candidates": lan.iter().map(|addr| serde_json::json!({"addr": addr})).collect::<Vec<_>>(),
+                "public_candidates": public.iter().map(|addr| serde_json::json!({"addr": addr})).collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let addrs = |prefix: &str, count: usize| {
+            (1..=count)
+                .map(|octet| format!("{prefix}.{octet}:7841"))
+                .collect::<Vec<_>>()
+        };
+        let full_lan = addrs("192.168.1", MAX_LAN_CANDIDATES);
+        let full_public = addrs("203.0.113", MAX_PUBLIC_CANDIDATES);
+        assert!(parse_client_message(&update(&full_lan, &full_public)).is_ok());
+
+        assert_validation_refusal(
+            parse_client_message(&update(&addrs("192.168.1", MAX_LAN_CANDIDATES + 1), &[])),
+            &format!("candidate_update allows at most {MAX_LAN_CANDIDATES} lan_candidates"),
+        );
+        assert_validation_refusal(
+            parse_client_message(&update(&[], &addrs("203.0.113", MAX_PUBLIC_CANDIDATES + 1))),
+            &format!("candidate_update allows at most {MAX_PUBLIC_CANDIDATES} public_candidates"),
+        );
+        assert_validation_refusal(
+            parse_client_message(&update(&["lan-not-an-address".to_string()], &[])),
+            "invalid socket address 'lan-not-an-address'",
+        );
+        assert_validation_refusal(
+            parse_client_message(&update(&[], &["public-not-an-address".to_string()])),
+            "invalid socket address 'public-not-an-address'",
+        );
+    }
+
+    /// Candidate records follow rdv-wire §13: `addr` stays absent for
+    /// `kind:"relay"`, and lan/public candidates carry a socket address.
+    /// `connect_accept` is checked here because its candidates reach
+    /// validation only through the candidate-list check.
+    #[test]
+    fn connect_accept_refuses_malformed_candidates() {
+        let accept = |candidates: Vec<Candidate>| {
+            serde_json::to_vec(&ClientMessage::ConnectAccept(ConnectAccept {
+                seq: DecimalString::from(2),
+                offer_nonce: "n".to_string(),
+                candidates,
+            }))
+            .unwrap()
+        };
+        let relay = candidate(CandidateKind::Relay, CandidateProvenance::Observed, None);
+        assert!(parse_client_message(&accept(vec![
+            lan("192.168.1.2:7841"),
+            candidate(
+                CandidateKind::Public,
+                CandidateProvenance::Observed,
+                Some("203.0.113.2:7841"),
+            ),
+            relay.clone(),
+        ]))
+        .is_ok());
+
+        assert_validation_refusal(
+            parse_client_message(&accept(vec![Candidate {
+                addr: Some("203.0.113.9:7841".to_string()),
+                ..relay
+            }])),
+            "relay candidates must not carry an addr",
+        );
+        assert_validation_refusal(
+            parse_client_message(&accept(vec![candidate(
+                CandidateKind::Lan,
+                CandidateProvenance::SelfReported,
+                None,
+            )])),
+            "lan/public candidates must carry an addr",
+        );
+        assert_validation_refusal(
+            parse_client_message(&accept(vec![lan("not-an-address")])),
+            "invalid socket address 'not-an-address'",
+        );
+    }
+
+    /// Every signed payload type that carries candidates or a registry row
+    /// validates them after decoding. Each type reaches validation through
+    /// its own match arm, so each is checked with a malformed address.
+    #[test]
+    fn signed_payload_types_validate_their_rows_and_candidates() {
+        let bad = || vec![lan("not-an-address")];
+        let good = || vec![lan("192.168.1.2:7841")];
+        let delta = |candidates| {
+            SignedPayload::RegistryDelta(RegistryDelta {
+                server_seq: DecimalString::from(1),
+                device: registry_row(candidates),
+                change: RegistryChange::Updated,
+            })
+        };
+        let offer = |candidates| {
+            SignedPayload::ConnectOffer(ConnectOffer {
+                server_seq: DecimalString::from(1),
+                from: "peer".to_string(),
+                candidates,
+                offer_nonce: "n".to_string(),
+                snapshot_hash: "h".to_string(),
+                issued_at_ms: DecimalString::from(1),
+                expires_at_ms: DecimalString::from(2),
+            })
+        };
+        let accepted = |candidates| {
+            SignedPayload::ConnectAccepted(ConnectAccepted {
+                server_seq: DecimalString::from(1),
+                from: "peer".to_string(),
+                candidates,
+                offer_nonce: "n".to_string(),
+                issued_at_ms: DecimalString::from(1),
+            })
+        };
+        let joined = |candidates| {
+            SignedPayload::DeviceJoined(DeviceJoined {
+                server_seq: DecimalString::from(1),
+                device: registry_row(candidates),
+                issued_at_ms: DecimalString::from(1),
+            })
+        };
+        type Build = fn(Vec<Candidate>) -> SignedPayload;
+        let builders: [(&str, Build); 4] = [
+            ("registry_delta", delta),
+            ("connect_offer", offer),
+            ("connect_accepted", accepted),
+            ("device_joined", joined),
+        ];
+        for (name, build) in builders {
+            if let Err(error) = parse_signed_payload_value(to_payload_value(build(good()))) {
+                panic!("valid {name} must parse: {error}");
+            }
+            assert_validation_refusal(
+                parse_signed_payload_value(to_payload_value(build(bad()))),
+                "invalid socket address 'not-an-address'",
+            );
+        }
+    }
+
+    /// A supersession watermark only means something for a named enrollment
+    /// lineage, so `supersession_generation` and `enrollment_id` travel
+    /// together on a registry row, and a tombstone carrying a watermark names
+    /// its lineage (docs/design/t1-tombstone-supersession.md).
+    #[test]
+    fn lineage_fields_are_refused_when_only_half_present() {
+        let row = |enrollment_id: &str, supersession_generation: Option<u64>| RegistryRow {
+            enrollment_id: enrollment_id.to_string(),
+            supersession_generation: supersession_generation.map(DecimalString::from),
+            ..registry_row(Vec::new())
+        };
+        assert!(parse_signed_payload_value(snapshot_value(vec![row("e1", Some(3))])).is_ok());
+        assert_validation_refusal(
+            parse_signed_payload_value(snapshot_value(vec![row("", Some(3))])),
+            "registry row with supersession_generation must carry enrollment_id",
+        );
+        assert_validation_refusal(
+            parse_signed_payload_value(snapshot_value(vec![row("e1", None)])),
+            "registry row with enrollment_id must carry supersession_generation",
+        );
+
+        let tombstone_value = |enrollment_id, generation| {
+            to_payload_value(SignedPayload::Tombstone(tombstone(
+                enrollment_id,
+                generation,
+            )))
+        };
+        assert!(parse_signed_payload_value(tombstone_value("e1", Some(3))).is_ok());
+        assert_validation_refusal(
+            parse_signed_payload_value(tombstone_value("", Some(3))),
+            "tombstone with supersession_generation must carry enrollment_id",
+        );
+    }
+
+    /// `supersession_generation` is a canonical decimal string that fits a
+    /// u64 (rdv-wire §1.2: numeric quantities are decimal strings). The
+    /// refusal comes from decoding, which is why these assert `Serde`: the
+    /// validation pass repeats the u64 check, and a `Validation` error here
+    /// would mean the decode-time check had been lost.
+    #[test]
+    fn supersession_generation_must_be_a_canonical_u64_decimal_string() {
+        let with_generation = |raw: Value| {
+            let mut row = serde_json::to_value(RegistryRow {
+                enrollment_id: "e1".to_string(),
+                supersession_generation: Some(DecimalString::from(3)),
+                ..registry_row(Vec::new())
+            })
+            .unwrap();
+            row["supersession_generation"] = raw;
+            let mut payload = snapshot_value(Vec::new());
+            payload["devices"] = Value::Array(vec![row]);
+            payload
+        };
+        assert!(parse_signed_payload_value(with_generation("18446744073709551615".into())).is_ok());
+
+        assert_decode_refusal(
+            parse_signed_payload_value(with_generation("007".into())),
+            "decimal-string field must be '0' or a non-zero digit",
+        );
+        assert_decode_refusal(
+            parse_signed_payload_value(with_generation("18446744073709551616".into())),
+            "decimal-string out of range",
+        );
+        assert_decode_refusal(
+            parse_signed_payload_value(with_generation(Value::Bool(true))),
+            "supersession_generation must be a decimal string, got true",
+        );
+
+        let mut tombstone = to_payload_value(SignedPayload::Tombstone(tombstone("e1", Some(3))));
+        tombstone["supersession_generation"] = "18446744073709551616".into();
+        assert_decode_refusal(
+            parse_signed_payload_value(tombstone),
+            "decimal-string out of range",
+        );
+    }
+
+    /// An `epoch_push` must carry a JWS (rdv-wire §6.4.1); an empty one is
+    /// refused before anything tries to parse it.
+    #[test]
+    fn epoch_push_payload_refuses_an_empty_jws() {
+        let push = |jws: &str| {
+            to_payload_value(SignedPayload::EpochPush(EpochPush {
+                jws: jws.to_string(),
+            }))
+        };
+        assert!(parse_signed_payload_value(push("a.b.c")).is_ok());
+
+        assert_validation_refusal(
+            parse_signed_payload_value(push("")),
+            "epoch_push jws must be non-empty",
+        );
+    }
+
+    /// The tolerant snapshot parser drops a row only for having too many
+    /// candidates. Everything else stays fail-closed: a malformed candidate
+    /// or half-present lineage in an oversized row still refuses the whole
+    /// payload, the device cap still applies, and payloads other than a
+    /// snapshot are validated in full.
+    #[test]
+    fn tolerant_snapshot_parser_keeps_every_other_refusal() {
+        let parse = parse_signed_payload_value_tolerating_oversized_snapshot_rows;
+        let oversized = || registry_row(public_candidates(MAX_PUBLIC_CANDIDATES + 1));
+        let (_, dropped) = parse(snapshot_value(vec![oversized()])).unwrap();
+        assert_eq!(dropped.len(), 1);
+
+        let mut bad_address = oversized();
+        bad_address.candidates[0].addr = Some("not-an-address".to_string());
+        assert_validation_refusal(
+            parse(snapshot_value(vec![bad_address])),
+            "invalid socket address 'not-an-address'",
+        );
+        let half_lineage = RegistryRow {
+            enrollment_id: "e1".to_string(),
+            ..oversized()
+        };
+        assert_validation_refusal(
+            parse(snapshot_value(vec![half_lineage])),
+            "registry row with enrollment_id must carry supersession_generation",
+        );
+
+        assert!(parse(snapshot_value(vec![
+            registry_row(Vec::new());
+            MAX_REGISTRY_DEVICES
+        ]))
+        .is_ok());
+        assert_validation_refusal(
+            parse(snapshot_value(vec![
+                registry_row(Vec::new());
+                MAX_REGISTRY_DEVICES + 1
+            ])),
+            &format!("registry_snapshot allows at most {MAX_REGISTRY_DEVICES} devices"),
+        );
+
+        let offer = |addr: &str| {
+            to_payload_value(SignedPayload::ConnectOffer(ConnectOffer {
+                server_seq: DecimalString::from(1),
+                from: "peer".to_string(),
+                candidates: vec![lan(addr)],
+                offer_nonce: "n".to_string(),
+                snapshot_hash: "h".to_string(),
+                issued_at_ms: DecimalString::from(1),
+                expires_at_ms: DecimalString::from(2),
+            }))
+        };
+        assert!(parse(offer("192.168.1.2:7841")).is_ok());
+        assert_validation_refusal(
+            parse(offer("not-an-address")),
+            "invalid socket address 'not-an-address'",
+        );
     }
 }
