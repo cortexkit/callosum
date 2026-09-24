@@ -1976,4 +1976,339 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert!(!assembler.in_progress());
     }
+
+    const TEST_INCARNATION: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+
+    fn object(value: Value) -> serde_json::Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            other => panic!("expected a JSON object, got {other}"),
+        }
+    }
+
+    fn parse_object_header(map: &serde_json::Map<String, Value>) -> Result<FedHeader, HeaderError> {
+        parse_header(&serde_json::to_vec(map).unwrap())
+    }
+
+    /// Parse `base` with `field` removed.
+    fn parse_without(
+        base: &serde_json::Map<String, Value>,
+        field: &str,
+    ) -> Result<FedHeader, HeaderError> {
+        let mut map = base.clone();
+        assert!(
+            map.remove(field).is_some(),
+            "base header has no field {field}"
+        );
+        parse_object_header(&map)
+    }
+
+    /// Parse `base` with `field` set to `value`.
+    fn parse_with(
+        base: &serde_json::Map<String, Value>,
+        field: &str,
+        value: Value,
+    ) -> Result<FedHeader, HeaderError> {
+        let mut map = base.clone();
+        map.insert(field.to_string(), value);
+        parse_object_header(&map)
+    }
+
+    fn valid_hello_object() -> serde_json::Map<String, Value> {
+        object(serde_json::json!({
+            "type": "hello",
+            "versions": [1],
+            "features": [],
+            "max_body_bytes": 16_777_216,
+            "max_in_flight": 64,
+            "keepalive_interval_ms": 15_000,
+            "incarnation": TEST_INCARNATION,
+            "ledger_epoch": "epoch-a",
+            "device_name": "alex-laptop",
+        }))
+    }
+
+    fn valid_hello() -> HelloHeader {
+        let Ok(FedHeader::Hello(hello)) = parse_object_header(&valid_hello_object()) else {
+            panic!("the base hello must parse");
+        };
+        hello.validate_ranges().expect("the base hello is in range");
+        hello
+    }
+
+    /// Every pre-r6.5 hello field is required with its stated type
+    /// (fed-wire §5.0: "Header schemas are binding ... never a guess, never a
+    /// default"). Each field is read by its own call, so each is removed and
+    /// mistyped on its own.
+    #[test]
+    fn hello_refuses_a_missing_or_mistyped_field_by_name() {
+        let base = valid_hello_object();
+        assert!(matches!(
+            parse_object_header(&base),
+            Ok(FedHeader::Hello(_))
+        ));
+
+        for field in [
+            "versions",
+            "features",
+            "max_body_bytes",
+            "max_in_flight",
+            "keepalive_interval_ms",
+            "incarnation",
+        ] {
+            assert_eq!(
+                parse_without(&base, field),
+                Err(HeaderError::MissingField { field }),
+                "missing {field}"
+            );
+        }
+
+        for (field, wrong) in [
+            ("versions", serde_json::json!("1")),
+            ("versions", serde_json::json!(["1"])),
+            // One above the safe-integer range (fed-wire §5.0: integers < 2^53).
+            ("versions", serde_json::json!([9_007_199_254_740_992_u64])),
+            ("features", serde_json::json!("ledger")),
+            ("features", serde_json::json!([1])),
+            ("max_body_bytes", serde_json::json!("16777216")),
+            ("max_in_flight", serde_json::json!("64")),
+            ("keepalive_interval_ms", serde_json::json!("15000")),
+            ("incarnation", serde_json::json!(7)),
+            ("device_name", serde_json::json!(false)),
+            ("connection_attempt_id", serde_json::json!(7)),
+        ] {
+            assert_eq!(
+                parse_with(&base, field, wrong.clone()),
+                Err(HeaderError::FieldType { field }),
+                "{field} = {wrong}"
+            );
+        }
+    }
+
+    /// `connection_attempt_id` is 16 bytes as 32 hex characters (fed-wire §6
+    /// r5). Its length and its alphabet are checked separately, so a value
+    /// failing only one of them is refused.
+    #[test]
+    fn hello_refuses_a_connection_attempt_id_of_the_wrong_length_or_alphabet() {
+        let base = valid_hello_object();
+        let valid = "0123456789abcdef0123456789abcdef";
+        assert!(parse_with(&base, "connection_attempt_id", valid.into()).is_ok());
+
+        for bad in [&valid[..31], "0123456789abcdef0123456789abcdeg"] {
+            assert_eq!(
+                parse_with(&base, "connection_attempt_id", bad.into()),
+                Err(HeaderError::FieldRange {
+                    field: "connection_attempt_id"
+                }),
+                "{bad}"
+            );
+        }
+    }
+
+    /// Every header must carry a string `type` (fed-wire §5).
+    #[test]
+    fn header_refuses_a_missing_or_mistyped_type() {
+        assert!(parse_header(br#"{"type":"keepalive"}"#).is_ok());
+
+        assert_eq!(
+            parse_header(br#"{"generation":1}"#),
+            Err(HeaderError::MissingField { field: "type" })
+        );
+        assert_eq!(
+            parse_header(br#"{"type":7}"#),
+            Err(HeaderError::FieldType { field: "type" })
+        );
+    }
+
+    /// The required fields of the non-hello types (fed-wire §5.1, bound by
+    /// §5.0), each removed or mistyped on its own.
+    #[test]
+    fn non_hello_headers_refuse_missing_or_mistyped_fields_by_name() {
+        let effect = serde_json::json!({ "incarnation": TEST_INCARNATION, "seq": 1 });
+        let bye = object(serde_json::json!({ "type": "bye", "code": "fed_shutdown" }));
+        let call = object(serde_json::json!({
+            "type": "call",
+            "effect": effect,
+            "module": "m",
+            "mutating": true,
+            "deadline_ms": 1000,
+        }));
+        let call_frame = object(serde_json::json!({
+            "type": "call_frame",
+            "effect": effect,
+            "k": "response",
+            "binary": false,
+            "last": true,
+        }));
+        let status_result = object(serde_json::json!({
+            "type": "effect_status_result",
+            "effect": effect,
+            "status": "recorded",
+            "k": "response",
+            "ledger_complete": true,
+            "ledger_epoch": "epoch-a",
+        }));
+        // The `status` checks use a result without `k`. Only a `recorded`
+        // result may carry `k`, so if the parser ever stopped refusing a bad
+        // status and read it as some other status instead, a base carrying `k`
+        // would still be refused (for the `k`), hiding the lost status check.
+        let not_found_result = object(serde_json::json!({
+            "type": "effect_status_result",
+            "effect": effect,
+            "status": "not_found",
+            "ledger_complete": true,
+            "ledger_epoch": "epoch-a",
+        }));
+        for base in [&bye, &call, &call_frame, &status_result, &not_found_result] {
+            assert!(parse_object_header(base).is_ok(), "{base:?} must parse");
+        }
+
+        let missing = [
+            (&bye, "code"),
+            (&call, "module"),
+            (&call, "deadline_ms"),
+            (&call_frame, "binary"),
+            (&call_frame, "last"),
+            (&not_found_result, "status"),
+            (&status_result, "ledger_complete"),
+        ];
+        for (base, field) in missing {
+            assert_eq!(
+                parse_without(base, field),
+                Err(HeaderError::MissingField { field }),
+                "missing {field}"
+            );
+        }
+
+        let mistyped = [
+            (&call, "effect", serde_json::json!("not-an-object")),
+            (&call, "mutating", serde_json::json!("yes")),
+            (&call_frame, "binary", serde_json::json!("no")),
+        ];
+        for (base, field, wrong) in mistyped {
+            assert_eq!(
+                parse_with(base, field, wrong),
+                Err(HeaderError::FieldType { field }),
+                "mistyped {field}"
+            );
+        }
+
+        assert_eq!(
+            parse_with(
+                &call,
+                "effect",
+                serde_json::json!({ "incarnation": TEST_INCARNATION })
+            ),
+            Err(HeaderError::MissingField { field: "seq" })
+        );
+
+        let out_of_range = [
+            (&not_found_result, "status", serde_json::json!("pending")),
+            (&status_result, "k", serde_json::json!("telepathy")),
+            (&status_result, "ledger_epoch", serde_json::json!("")),
+        ];
+        for (base, field, wrong) in out_of_range {
+            assert_eq!(
+                parse_with(base, field, wrong),
+                Err(HeaderError::FieldRange { field }),
+                "out-of-range {field}"
+            );
+        }
+    }
+
+    /// `incarnation` must be a lowercase hyphenated 8-4-4-4-12 UUID (fed-wire
+    /// §6). Length and hyphen positions are checked separately from the hex
+    /// alphabet, so each is broken on its own.
+    #[test]
+    fn hello_refuses_an_incarnation_of_the_wrong_length_or_hyphenation() {
+        let mut hello = valid_hello();
+        for bad in [
+            "1c56cf6c",
+            "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b420",
+            "1c56cf6c06d3d04a9e09d3a02f6e9a1d4b42",
+        ] {
+            hello.incarnation = bad.to_string();
+            assert_eq!(
+                hello.validate_ranges(),
+                Err(HelloRangeError::BadIncarnation),
+                "{bad}"
+            );
+        }
+    }
+
+    /// The fed-wire §6 valid ranges for the hello limits, pinned at each
+    /// edge: the bound itself is accepted and one step past it is refused.
+    #[test]
+    fn hello_limits_are_refused_one_step_outside_each_bound() {
+        use crate::profile::{
+            MAX_MAX_BODY_BYTES, MAX_MAX_IN_FLIGHT, MIN_MAX_BODY_BYTES, MIN_MAX_IN_FLIGHT,
+        };
+        type Setter = fn(&mut HelloHeader, u64);
+        let limits: [(&str, Setter, u64, u64); 2] = [
+            (
+                "max_body_bytes",
+                |hello, value| hello.max_body_bytes = value,
+                MIN_MAX_BODY_BYTES,
+                MAX_MAX_BODY_BYTES,
+            ),
+            (
+                "max_in_flight",
+                |hello, value| hello.max_in_flight = value,
+                MIN_MAX_IN_FLIGHT,
+                MAX_MAX_IN_FLIGHT,
+            ),
+        ];
+        for (field, set, min, max) in limits {
+            for inside in [min, max] {
+                let mut hello = valid_hello();
+                set(&mut hello, inside);
+                assert_eq!(hello.validate_ranges(), Ok(()), "{field} = {inside}");
+            }
+            for outside in [min - 1, max + 1] {
+                let mut hello = valid_hello();
+                set(&mut hello, outside);
+                assert_eq!(
+                    hello.validate_ranges(),
+                    Err(HelloRangeError::OutOfRange {
+                        field,
+                        value: outside
+                    }),
+                    "{field} = {outside}"
+                );
+            }
+        }
+    }
+
+    /// The fed-wire §6 caps on hello list and string sizes: `versions` ≤ 16
+    /// entries, `features` ≤ 64 entries, `device_name` ≤ 256 bytes. Each is
+    /// accepted at the cap and refused one past it.
+    #[test]
+    fn hello_list_and_name_caps_are_refused_one_past_the_cap() {
+        let mut hello = valid_hello();
+        hello.versions = (1..=16).collect();
+        hello.features = (0..64).map(|i| format!("f{i}")).collect();
+        hello.device_name = Some("n".repeat(256));
+        assert_eq!(hello.validate_ranges(), Ok(()));
+
+        let mut versions = hello.clone();
+        versions.versions.push(17);
+        assert_eq!(
+            versions.validate_ranges(),
+            Err(HelloRangeError::BadVersions)
+        );
+
+        let mut features = hello.clone();
+        features.features.push("f64".to_string());
+        assert_eq!(
+            features.validate_ranges(),
+            Err(HelloRangeError::TooManyFeatures)
+        );
+
+        let mut name = hello;
+        name.device_name = Some("n".repeat(257));
+        assert_eq!(
+            name.validate_ranges(),
+            Err(HelloRangeError::DeviceNameTooLong)
+        );
+    }
 }

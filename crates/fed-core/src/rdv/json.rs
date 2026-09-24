@@ -151,6 +151,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<Value, JsonError> {
+        // Cannot fail today: the only caller, `parse_value`, dispatches here
+        // only after `peek()` returned '{'. Kept so this function stays
+        // correct on its own if another caller is added.
         self.expect_byte(b'{')?;
         self.skip_ws();
         let mut map = Map::new();
@@ -177,6 +180,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Value, JsonError> {
+        // Cannot fail today: the only caller, `parse_value`, dispatches here
+        // only after `peek()` returned '['. Kept so this function stays
+        // correct on its own if another caller is added.
         self.expect_byte(b'[')?;
         self.skip_ws();
         let mut items = Vec::new();
@@ -219,6 +225,12 @@ impl<'a> Parser<'a> {
                         b'\\' => out.push('\\'),
                         b'/' => return Err(JsonError::NonMinimalEscape("solidus must be literal")),
                         b'u' => {
+                            // When the input ends inside the escape, every
+                            // read after the first missing byte also hits the
+                            // end, so the fourth read refuses any truncation
+                            // the first three would, with the same error. The
+                            // first three refusals are kept because each read
+                            // must yield a byte to go on.
                             let a = self
                                 .next()
                                 .ok_or_else(|| JsonError::Syntax("short unicode escape".into()))?;
@@ -532,5 +544,164 @@ mod tests {
             parse("{\"name\":\"e\u{0301}\"}".as_bytes()),
             Err(JsonError::NonNfcString)
         ));
+    }
+
+    /// Assert that `raw` is refused with a `Syntax` error whose message
+    /// contains `needle`. The strict parser reports most structural failures as
+    /// `Syntax`, so matching only the variant would let one refusal stand in
+    /// for another; the message names which rule fired.
+    #[track_caller]
+    fn assert_syntax_refusal(raw: &[u8], needle: &str) {
+        match parse(raw) {
+            Err(JsonError::Syntax(message)) => assert!(
+                message.contains(needle),
+                "expected a syntax refusal naming {needle:?}, got {message:?}"
+            ),
+            other => panic!("expected a syntax refusal naming {needle:?}, got {other:?}"),
+        }
+    }
+
+    /// A value must be a string, object, array, or one of the three literals
+    /// (rdv-wire §1.2). Any other leading byte is refused by name; without
+    /// that refusal a stray byte in value position would be skipped over and
+    /// read as a value.
+    #[test]
+    fn parse_refuses_a_value_that_starts_with_an_unknown_byte() {
+        assert_eq!(parse(br#"{"a":"x"}"#).unwrap()["a"], "x");
+
+        assert_syntax_refusal(br#"{"a":x}"#, "unexpected byte 0x78");
+    }
+
+    /// `true`, `false`, and `null` must be spelled out in full (rdv-wire §1.2).
+    /// A value that merely starts with the right letter is refused, rather
+    /// than having as many bytes as the literal is long consumed unchecked.
+    #[test]
+    fn parse_refuses_misspelled_literals() {
+        let valid = parse(br#"{"t":true,"f":false,"n":null}"#).unwrap();
+        assert_eq!(valid["t"], Value::Bool(true));
+        assert_eq!(valid["f"], Value::Bool(false));
+        assert_eq!(valid["n"], Value::Null);
+
+        // Each misspelling is exactly as long as the literal it imitates, so
+        // skipping that many bytes would land on the closing brace and accept.
+        assert_syntax_refusal(br#"{"t":txyz}"#, "expected token 'true'");
+        assert_syntax_refusal(br#"{"f":fwxyz}"#, "expected token 'false'");
+        assert_syntax_refusal(br#"{"n":nxyz}"#, "expected token 'null'");
+    }
+
+    /// Object members need a `:` between key and value and a `,` between
+    /// members; array items need a `,` between them. Without these refusals
+    /// `{"a""b"}` would parse as `{"a":"b"}` and two adjacent items would
+    /// parse as a list.
+    #[test]
+    fn parse_refuses_missing_separators() {
+        let valid = parse(br#"{"a":"b","c":["d","e"]}"#).unwrap();
+        assert_eq!(valid["c"], serde_json::json!(["d", "e"]));
+
+        assert_syntax_refusal(br#"{"a""b"}"#, "expected ':'");
+        assert_syntax_refusal(br#"{"a":"b" "c":"d"}"#, "expected ','");
+        assert_syntax_refusal(br#"{"a":["b" "c"]}"#, "expected ','");
+    }
+
+    /// Object keys must be quoted strings. Without the opening-quote check a
+    /// bare key would be read up to the next quote and accepted.
+    #[test]
+    fn parse_refuses_an_unquoted_key() {
+        assert!(parse(br#"{"a":"b"}"#).is_ok());
+
+        assert_syntax_refusal(br#"{a":"b"}"#, "expected '\"'");
+    }
+
+    /// A truncated document is refused by the check nearest to where the
+    /// input ran out, so the error says what was cut short. Each of these
+    /// inputs is also refused later on (an object must end with `}`), so these
+    /// assertions pin the error each truncation reports rather than acceptance.
+    #[test]
+    fn parse_names_the_construct_a_truncated_document_cut_short() {
+        assert!(parse(br#"{"a":"b\"\u001f"}"#).is_ok());
+
+        assert_syntax_refusal(b"", "unexpected end of input");
+        assert_syntax_refusal(br#"{"a":"#, "unexpected end of input");
+        assert_syntax_refusal(br#"{"a":"b"#, "unterminated string");
+        assert_syntax_refusal(br#"{"a":"b\"#, "unterminated escape");
+        for cut in [
+            &br#"{"a":"\u"#[..],
+            br#"{"a":"\u0"#,
+            br#"{"a":"\u00"#,
+            br#"{"a":"\u001"#,
+        ] {
+            assert_syntax_refusal(cut, "short unicode escape");
+        }
+    }
+
+    /// A UTF-8 byte-order mark is refused by name (rdv-wire §1.2: "UTF-8, no
+    /// BOM"). The BOM's first byte would also be refused as an unexpected
+    /// byte, so this pins the error that names the rule.
+    #[test]
+    fn parse_refuses_a_byte_order_mark_by_name() {
+        assert!(parse(br#"{"a":"b"}"#).is_ok());
+
+        assert_syntax_refusal(b"\xef\xbb\xbf{\"a\":\"b\"}", "UTF-8 BOM is not allowed");
+    }
+
+    /// The only escapes rdv-wire allows are `\"`, `\\`, and `\u00XX` with
+    /// lowercase hex for U+0000..U+001F (rdv-wire §1.2). Each refusal below
+    /// guards a different part of that rule; without it the escape would be
+    /// decoded and the string accepted.
+    #[test]
+    fn parse_refuses_every_escape_outside_the_minimal_set() {
+        let valid = parse(br#"{"a":"\u000a\u001f\"\\"}"#).unwrap();
+        assert_eq!(valid["a"], "\n\u{1f}\"\\");
+
+        // A short escape such as `\n` must be written as `\u000a`.
+        assert_eq!(
+            parse(br#"{"a":"x\ny"}"#),
+            Err(JsonError::NonMinimalEscape(
+                "only \\\" , \\\\ , and lowercase control \\u00xx escapes are allowed"
+            ))
+        );
+        // The first two hex digits must be `00`. `\u0100` would otherwise be
+        // read from its last two digits as U+0000.
+        assert_eq!(
+            parse(br#"{"a":"\u0100"}"#),
+            Err(JsonError::NonMinimalEscape(
+                "printable character must be literal, not \\u escaped"
+            ))
+        );
+        // The third hex digit must be lowercase hex.
+        assert_eq!(
+            parse(br#"{"a":"\u00Ab"}"#),
+            Err(JsonError::NonMinimalEscape(
+                "control escape hex must be lowercase"
+            ))
+        );
+        assert_syntax_refusal(br#"{"a":"\u00g1"}"#, "invalid unicode escape");
+    }
+
+    /// Control characters inside a string must be escaped (rdv-wire §1.2);
+    /// a raw newline in a string is refused rather than copied through.
+    #[test]
+    fn parse_refuses_a_raw_control_character_in_a_string() {
+        assert!(parse(b"{\"a\":\"x\\u000ay\"}").is_ok());
+
+        assert_syntax_refusal(b"{\"a\":\"x\ny\"}", "control characters must be escaped");
+    }
+
+    /// Strings must be valid UTF-8 (rdv-wire §1.2). Each refusal below covers
+    /// a different malformation: a byte that cannot start a sequence, a
+    /// sequence cut off by the end of input, and a sequence whose continuation
+    /// bytes are wrong.
+    #[test]
+    fn parse_refuses_malformed_utf8_in_a_string() {
+        assert_eq!(
+            parse("{\"a\":\"\u{e9}\u{20ac}\"}".as_bytes()).unwrap()["a"],
+            "\u{e9}\u{20ac}"
+        );
+
+        assert_syntax_refusal(b"{\"a\":\"\x80\"}", "invalid UTF-8 leading byte");
+        // The input ends inside a three-byte sequence. Reading the sequence
+        // without this check would slice past the end of the buffer.
+        assert_syntax_refusal(b"{\"a\":\"\xe2\x82", "truncated UTF-8 sequence");
+        assert_syntax_refusal(b"{\"a\":\"\xe2\x28\xa1\"}", "invalid utf-8");
     }
 }
