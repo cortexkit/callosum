@@ -399,6 +399,10 @@ impl std::fmt::Display for SessionClosed {
 
 impl std::error::Error for SessionClosed {}
 
+/// Wall-clock budget for the whole hello exchange: sending ours and reading
+/// theirs.
+const HELLO_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Hello exchange (fed-wire §6): send ours, read exactly one inbound frame
 /// which MUST be a range-valid hello, negotiate.
 ///
@@ -419,16 +423,22 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
     announce: &HelloAnnouncement,
 ) -> Result<NegotiatedSession, HelloError> {
+    // One deadline bounds the whole exchange: sending our hello as well as
+    // reading theirs, so a peer that never reads cannot stall the send.
+    let deadline = Instant::now() + HELLO_DEADLINE;
+
     // Send our hello as one fed-frame.
     let hello_frame = encode_frame(&encode_hello(ours, announce), &[]);
-    send_plaintext(stream, noise, &hello_frame).await?;
+    match tokio::time::timeout_at(deadline, send_plaintext(stream, noise, &hello_frame)).await {
+        Ok(sent) => sent?,
+        Err(_) => return Err(HelloError::Timeout),
+    }
 
     // Read frames until one full frame assembles. Pre-negotiation cap: the
     // peer's first frame must be a bodyless hello, so cap body at zero-ish
     // (we use our own advertised cap; a huge declared body fails fast below
     // via the must-be-hello rule anyway).
     let mut assembler = FrameAssembler::new(ours.max_body_bytes as usize);
-    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mut plaintext = Vec::new();
         let n = tokio::select! {
@@ -522,34 +532,61 @@ impl std::fmt::Display for HelloError {
 
 impl std::error::Error for HelloError {}
 
-/// How long the typed `bye` for a refused hello may take to write. The
+/// How long a `bye` sent outside the session driver may take to write. The
 /// session closes either way; a peer that stops reading must not hold the
-/// refusal (and the caller's connection setup) open longer than this.
-pub const HELLO_REFUSAL_BYE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// close (and the caller's connection setup) open longer than this.
+pub const BYE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Longest `message` a hello refusal `bye` carries. The error text can quote
-/// a value the peer sent (a key-record kind, for one), so it is cut to a
-/// fixed size rather than echoing arbitrary peer input back.
-const HELLO_REFUSAL_BYE_MESSAGE_MAX_BYTES: usize = 256;
+/// Longest `message` a bounded `bye` carries. The text can quote a value the
+/// peer sent (a key-record kind, for one), so it is cut to a fixed size
+/// rather than echoing arbitrary peer input back.
+const BYE_MESSAGE_MAX_BYTES: usize = 256;
 
-/// Why the typed `bye` for a refused hello was not delivered.
+/// Why a bounded `bye` was not delivered.
 #[derive(Debug)]
-pub enum HelloByeError {
+pub enum ByeSendError {
     Transport(TransportError),
-    /// The write did not finish within [`HELLO_REFUSAL_BYE_WRITE_TIMEOUT`].
+    /// The write did not finish within [`BYE_WRITE_TIMEOUT`].
     Timeout,
 }
 
-impl std::fmt::Display for HelloByeError {
+impl std::fmt::Display for ByeSendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport(e) => write!(f, "transport while sending the refusal bye: {e}"),
-            Self::Timeout => f.write_str("the refusal bye was not written in time"),
+            Self::Transport(e) => write!(f, "transport while sending the bye: {e}"),
+            Self::Timeout => f.write_str("the bye was not written in time"),
         }
     }
 }
 
-impl std::error::Error for HelloByeError {}
+impl std::error::Error for ByeSendError {}
+
+/// Write one `bye {code, message}` frame directly on a Noise session that no
+/// [`SessionDriver`] owns yet, as the last frame before the caller closes it.
+///
+/// `message` is cut to 256 bytes on a character boundary. The write is cut
+/// off after [`BYE_WRITE_TIMEOUT`]; after an error or a timeout the stream is
+/// unusable and the caller must drop it.
+pub async fn send_bye_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    code: &str,
+    message: &str,
+) -> Result<(), ByeSendError> {
+    let mut end = message.len().min(BYE_MESSAGE_MAX_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let header = bye_header(code, &message[..end]);
+    #[cfg(debug_assertions)]
+    debug_assert_header_valid(&header);
+    let frame = encode_frame(&header, &[]);
+    match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ByeSendError::Transport(e)),
+        Err(_) => Err(ByeSendError::Timeout),
+    }
+}
 
 /// Tell the peer why its hello was refused (fed-wire §6) before the caller
 /// closes the session.
@@ -558,39 +595,18 @@ impl std::error::Error for HelloByeError {}
 /// (`fed_limits_unsupported`, `fed_version_unsupported`) and returns whether it
 /// did; transport errors, timeouts and protocol violations get no bye. The
 /// Noise handshake has completed by the time a hello fails, so the reason goes
-/// only to an authenticated peer. The write is cut off after
-/// [`HELLO_REFUSAL_BYE_WRITE_TIMEOUT`]; after an error or a timeout the
-/// stream is unusable and the caller must drop it.
+/// only to an authenticated peer. The write is bounded as in
+/// [`send_bye_bounded`].
 pub async fn send_hello_refusal_bye<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     noise: &mut NoiseSession,
     error: &HelloError,
-) -> Result<bool, HelloByeError> {
+) -> Result<bool, ByeSendError> {
     let Some(code) = error.bye_code() else {
         return Ok(false);
     };
-    let mut message = error.to_string();
-    if message.len() > HELLO_REFUSAL_BYE_MESSAGE_MAX_BYTES {
-        let mut end = HELLO_REFUSAL_BYE_MESSAGE_MAX_BYTES;
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
-    }
-    let header = bye_header(code, &message);
-    #[cfg(debug_assertions)]
-    debug_assert_header_valid(&header);
-    let frame = encode_frame(&header, &[]);
-    match tokio::time::timeout(
-        HELLO_REFUSAL_BYE_WRITE_TIMEOUT,
-        send_plaintext(stream, noise, &frame),
-    )
-    .await
-    {
-        Ok(Ok(())) => Ok(true),
-        Ok(Err(e)) => Err(HelloByeError::Transport(e)),
-        Err(_) => Err(HelloByeError::Timeout),
-    }
+    send_bye_bounded(stream, noise, code, &error.to_string()).await?;
+    Ok(true)
 }
 
 /// Run the post-hello session loop until close. Owns the stream and Noise
@@ -1403,61 +1419,156 @@ mod tests {
     use tokio::io::{AsyncWriteExt, ReadBuf};
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
-    /// Keep every raw record write in the primitive that races it with the
-    /// session fence and staleness deadline. An unbounded `.await` in a
-    /// `select!` arm's body suspends that select and disables its other arms,
-    /// including those deadlines.
-    #[test]
-    fn every_raw_session_write_is_bounded() {
-        let source = include_str!("session.rs");
-        let boundary = source
-            .rfind("\n#[cfg(test)]\nmod tests {")
-            .expect("last test module boundary");
-        let production = &source[..boundary];
+    /// Raw network writes: calls that put bytes on the wire with no deadline
+    /// of their own. Each production call must sit in a function that bounds
+    /// it.
+    const RAW_WRITE_CALLS: &[&str] = &[
+        "write_preframed_outer_record(",
+        "send_plaintext(",
+        ".send_all(",
+    ];
 
-        let raw_write = "write_preframed_outer_record(";
-        let mut sites: Vec<String> = Vec::new();
-        for (offset, _) in production.match_indices(raw_write) {
-            let fn_offset = production[..offset]
-                .rfind("fn ")
-                .expect("every raw session write sits inside a named function");
-            let name: String = production[fn_offset + 3..]
-                .chars()
-                .take_while(|character| character.is_alphanumeric() || *character == '_')
-                .collect();
-            assert!(
-                !name.is_empty(),
-                "could not name the function containing a raw session write"
-            );
+    /// Byte ranges of the top-level items gated by `#[cfg(test)]` (a test
+    /// module, a test-only helper or import). They never run in a production
+    /// build. A top-level item ends at its first line ending in `;` or `}`
+    /// when that is its own first line, else at the next line opening with
+    /// `}` in column 0.
+    fn top_level_test_gated_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
+        let mut lines = source.split_inclusive('\n').scan(0usize, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start, line))
+        });
+        let mut ranges = Vec::new();
+        while let Some((start, line)) = lines.next() {
+            if line.trim_end() != "#[cfg(test)]" {
+                continue;
+            }
+            let mut end = start + line.len();
+            let mut item = None;
+            for (line_start, line) in lines.by_ref() {
+                end = line_start + line.len();
+                let trimmed = line.trim();
+                if !(trimmed.starts_with('#') || trimmed.starts_with("//")) {
+                    item = Some(trimmed);
+                    break;
+                }
+            }
+            let Some(item) = item else {
+                break;
+            };
+            if !(item.ends_with(';') || item.ends_with('}')) {
+                for (line_start, line) in lines.by_ref() {
+                    end = line_start + line.len();
+                    if line.starts_with('}') {
+                        break;
+                    }
+                }
+            }
+            ranges.push(start..end);
+        }
+        ranges
+    }
 
-            // A test-gated helper can precede the test module. Its raw write
-            // cannot execute in a production build, so omit it from this set.
-            let fn_line_start = production[..fn_offset]
-                .rfind('\n')
-                .map_or(0, |line| line + 1);
-            let test_gated = production[..fn_line_start]
-                .lines()
-                .rev()
-                .take_while(|line| {
-                    let line = line.trim();
-                    line.starts_with('#') || line.starts_with("///") || line.starts_with("//")
-                })
-                .any(|line| line.trim() == "#[cfg(test)]");
-            if !test_gated {
-                sites.push(name);
+    /// Every production call of a [`RAW_WRITE_CALLS`] entry in `source`, as
+    /// `"function: call"`, sorted. Top-level test-gated items are skipped by
+    /// extent, and a nested function by its own `#[cfg(test)]` attribute.
+    fn production_raw_write_sites(source: &str) -> Vec<String> {
+        let gated = top_level_test_gated_ranges(source);
+        let mut sites = Vec::new();
+        for call in RAW_WRITE_CALLS {
+            for (offset, _) in source.match_indices(call) {
+                if gated.iter().any(|range| range.contains(&offset)) {
+                    continue;
+                }
+                let fn_offset = source[..offset]
+                    .rfind("fn ")
+                    .expect("every raw write sits inside a named function");
+                let name: String = source[fn_offset + 3..]
+                    .chars()
+                    .take_while(|character| character.is_alphanumeric() || *character == '_')
+                    .collect();
+                assert!(
+                    !name.is_empty(),
+                    "could not name the function containing a raw write"
+                );
+                let fn_line_start = source[..fn_offset].rfind('\n').map_or(0, |line| line + 1);
+                let fn_gated = source[..fn_line_start]
+                    .lines()
+                    .rev()
+                    .take_while(|line| {
+                        let line = line.trim();
+                        line.starts_with('#') || line.starts_with("//")
+                    })
+                    .any(|line| line.trim() == "#[cfg(test)]");
+                if !fn_gated {
+                    sites.push(format!("{name}: {call}"));
+                }
             }
         }
         sites.sort();
+        sites
+    }
 
-        let expected = vec!["write_outbound_record".to_string()];
+    /// Keep every raw network write in a function that bounds it. An unbounded
+    /// write lets a peer that stops reading hold its caller forever; inside a
+    /// `select!` arm's body it also suspends that select and disables its
+    /// other arms, including their deadlines.
+    ///
+    /// - `write_outbound_record` races the write with the session fence and
+    ///   staleness deadline.
+    /// - `exchange_hello_announcing` sends our hello under the hello deadline.
+    /// - `send_bye_bounded` sends a bye under `BYE_WRITE_TIMEOUT`.
+    #[test]
+    fn every_raw_session_write_is_bounded() {
+        let sites = production_raw_write_sites(include_str!("session.rs"));
+        let expected = vec![
+            "exchange_hello_announcing: send_plaintext(".to_string(),
+            "send_bye_bounded: send_plaintext(".to_string(),
+            "write_outbound_record: write_preframed_outer_record(".to_string(),
+        ];
         assert_eq!(
             sites, expected,
-            "the raw session write set changed: found {sites:?}. Route each new \
-             `write_preframed_outer_record(..)` through `write_outbound_record` so its fence \
-             and staleness deadline remain selectable. Extending this list only to make this \
+            "the raw session write set changed: found {sites:?}. Route each new raw write \
+             through a bounded writer: `write_outbound_record` for a driven session, \
+             `send_bye_bounded` for a closing bye. Extending this list only to make this \
              test pass is the WRONG response by default. If a write genuinely cannot be bounded, \
              explain why at its call site and deliberately extend this list."
         );
+    }
+
+    /// A peer that never reads our hello cannot hold the exchange open: the
+    /// send runs under the same deadline as the read and fails with `Timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn hello_send_to_a_peer_that_never_reads_times_out_within_the_deadline() {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        // A pipe too small for our hello, so its write blocks until bob reads,
+        // which he never does.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let pinned = [alice.public()];
+        let (na, nb) = tokio::join!(
+            initiate(&mut a, &alice, bob.public()),
+            respond(&mut b, &bob, &pinned),
+        );
+        let (mut na, _nb) = (na.unwrap(), nb.unwrap());
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            HELLO_DEADLINE + Duration::from_secs(5),
+            exchange_hello(&mut a, &mut na, &params("alice", INC_A)),
+        )
+        .await
+        .expect("a peer that never reads held the hello send past its deadline");
+        assert!(
+            matches!(result, Err(HelloError::Timeout)),
+            "expected a hello timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() <= HELLO_DEADLINE,
+            "the hello send outlived its deadline: {:?}",
+            started.elapsed()
+        );
+        drop(b);
     }
 
     trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}

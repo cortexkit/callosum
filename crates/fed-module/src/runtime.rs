@@ -41,6 +41,8 @@ use std::{
 use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
+use fed_core::frame::encode_frame;
+#[cfg(test)]
 use fed_core::session::effect_status_header;
 
 use cortexkit_store::StoreError;
@@ -50,7 +52,7 @@ use fed_core::{
         WireOpKind,
     },
     frame::{
-        encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
+        CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
         HelloAnnouncement, KeyRecord, MAX_CATALOG_BODY_BYTES,
     },
     identity::{DeviceKeypair, PublicKey},
@@ -68,10 +70,11 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello_announcing, send_hello_refusal_bye,
-        CatalogCredit, CatalogCreditPool, CatalogCreditReacquirer, CloseReason, HelloParams,
-        NegotiatedSession, OutboundFrame, SessionClosed, SessionDriver, SessionEvent,
-        SessionHandle, RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
+        effect_status_result_header, exchange_hello_announcing, send_bye_bounded,
+        send_hello_refusal_bye, ByeSendError, CatalogCredit, CatalogCreditPool,
+        CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
+        SessionClosed, SessionDriver, SessionEvent, SessionHandle, RECIPIENT_TOMBSTONED_BYE,
+        SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -10793,14 +10796,12 @@ impl ConnectionManager {
                 // A refusal the peer can act on (limits or version) is told to
                 // it before the close, so it reads as a build mismatch rather
                 // than an unreachable peer. The session closes either way.
-                if let Err(bye_error) =
-                    send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &e).await
-                {
-                    tracing::debug!(target: "runtime",
-                        "hello refusal bye to {} not delivered: {bye_error}",
-                        peer.name
-                    );
-                }
+                log_undelivered_bye(
+                    &peer.name,
+                    send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &e)
+                        .await
+                        .map(|_| ()),
+                );
                 return None;
             }
         };
@@ -10826,13 +10827,16 @@ impl ConnectionManager {
                     "org-member session with {} lacks admission-facts relay capability: {error}",
                     peer.name
                 );
-                send_bye_frame(
-                    &mut raw.stream,
-                    &mut raw.noise,
-                    INCOMPATIBLE_DAEMON_BYE,
-                    "admission-facts relay capability is required",
-                )
-                .await;
+                log_undelivered_bye(
+                    &peer.name,
+                    send_bye_bounded(
+                        &mut raw.stream,
+                        &mut raw.noise,
+                        INCOMPATIBLE_DAEMON_BYE,
+                        "admission-facts relay capability is required",
+                    )
+                    .await,
+                );
                 return None;
             }
         }
@@ -10848,13 +10852,16 @@ impl ConnectionManager {
                     "peer {} omitted effects-v1 while unsettled mutating effects exist",
                     peer.name
                 );
-                send_bye_frame(
-                    &mut raw.stream,
-                    &mut raw.noise,
-                    "fed_feature_downgrade",
-                    "effects-v1 is required while mutating effects are unsettled",
-                )
-                .await;
+                log_undelivered_bye(
+                    &peer.name,
+                    send_bye_bounded(
+                        &mut raw.stream,
+                        &mut raw.noise,
+                        "fed_feature_downgrade",
+                        "effects-v1 is required while mutating effects are unsettled",
+                    )
+                    .await,
+                );
                 return None;
             }
             Ok(_) => {}
@@ -10927,13 +10934,16 @@ impl ConnectionManager {
         // Redemption is a second authority boundary: a relay ticket can have
         // been minted before suspension, so preparation alone is insufficient.
         if !self.runtime.admission.new_session_allowed() {
-            send_bye_frame(
-                &mut prepared.stream,
-                &mut prepared.noise,
-                FED_SUSPENDED_BYE,
-                "membership or assertion freshness refused session",
-            )
-            .await;
+            log_undelivered_bye(
+                &self.peer().name,
+                send_bye_bounded(
+                    &mut prepared.stream,
+                    &mut prepared.noise,
+                    FED_SUSPENDED_BYE,
+                    "membership or assertion freshness refused session",
+                )
+                .await,
+            );
             return;
         }
         let Some(active_session) = active.as_ref() else {
@@ -10947,13 +10957,16 @@ impl ConnectionManager {
             .unwrap_or(SessionWinner::First);
         match winner {
             SessionWinner::First => {
-                send_bye_frame(
-                    &mut prepared.stream,
-                    &mut prepared.noise,
-                    DUPLICATE_SESSION_BYE,
-                    "duplicate session lost deterministic arbitration",
-                )
-                .await;
+                log_undelivered_bye(
+                    &self.peer().name,
+                    send_bye_bounded(
+                        &mut prepared.stream,
+                        &mut prepared.noise,
+                        DUPLICATE_SESSION_BYE,
+                        "duplicate session lost deterministic arbitration",
+                    )
+                    .await,
+                );
             }
             SessionWinner::Second => {
                 let active_session = self
@@ -11877,20 +11890,12 @@ fn dormant_reconnect_recovery_mode(
     }
 }
 
-async fn send_bye_frame(
-    stream: &mut BoxedSessionStream,
-    noise: &mut NoiseSession,
-    code: &str,
-    message: &str,
-) {
-    let header = serde_json::to_vec(&serde_json::json!({
-        "type": "bye",
-        "code": code,
-        "message": message,
-    }))
-    .expect("bye serialization cannot fail");
-    let frame = encode_frame(&header, &[]);
-    let _ = noise.send_all(stream, &frame).await;
+/// Record a closing `bye` that did not reach the peer. The session is closing
+/// regardless, so the failure changes nothing but the log.
+fn log_undelivered_bye(peer_name: &str, sent: Result<(), ByeSendError>) {
+    if let Err(error) = sent {
+        tracing::debug!(target: "runtime", "bye to {peer_name} not delivered: {error}");
+    }
 }
 
 pub struct StartupBufferBudget {
@@ -20998,13 +21003,14 @@ mod tests {
             "the lower attempt id must keep the tcp winner even when the challenger is ws"
         );
 
-        send_bye_frame(
+        send_bye_bounded(
             &mut ws_stream,
             &mut ws_noise,
             DUPLICATE_SESSION_BYE,
             "duplicate session lost deterministic arbitration",
         )
-        .await;
+        .await
+        .expect("the losing session's bye is delivered");
         let ws_close = ws_peer.await.unwrap();
         assert!(
             matches!(ws_close, CloseReason::PeerBye { ref code } if code == DUPLICATE_SESSION_BYE),
@@ -26009,6 +26015,115 @@ mod tests {
             "the refused call must remain safe to retry because it never executed"
         );
         harness.cleanup();
+    }
+
+    /// Raw network writes: calls that put bytes on the wire with no deadline
+    /// of their own. Each production call must sit in a function that bounds
+    /// it. The same rule, with its own list, guards `fed_core::session`.
+    const RAW_WRITE_CALLS: &[&str] = &[
+        "write_preframed_outer_record(",
+        "send_plaintext(",
+        ".send_all(",
+    ];
+
+    /// Byte ranges of the top-level items gated by `#[cfg(test)]` (a test
+    /// module, a test-only helper or import). They never run in a production
+    /// build. A top-level item ends at its first line ending in `;` or `}`
+    /// when that is its own first line, else at the next line opening with
+    /// `}` in column 0.
+    fn top_level_test_gated_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
+        let mut lines = source.split_inclusive('\n').scan(0usize, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start, line))
+        });
+        let mut ranges = Vec::new();
+        while let Some((start, line)) = lines.next() {
+            if line.trim_end() != "#[cfg(test)]" {
+                continue;
+            }
+            let mut end = start + line.len();
+            let mut item = None;
+            for (line_start, line) in lines.by_ref() {
+                end = line_start + line.len();
+                let trimmed = line.trim();
+                if !(trimmed.starts_with('#') || trimmed.starts_with("//")) {
+                    item = Some(trimmed);
+                    break;
+                }
+            }
+            let Some(item) = item else {
+                break;
+            };
+            if !(item.ends_with(';') || item.ends_with('}')) {
+                for (line_start, line) in lines.by_ref() {
+                    end = line_start + line.len();
+                    if line.starts_with('}') {
+                        break;
+                    }
+                }
+            }
+            ranges.push(start..end);
+        }
+        ranges
+    }
+
+    /// Every production call of a [`RAW_WRITE_CALLS`] entry in `source`, as
+    /// `"function: call"`, sorted. Top-level test-gated items are skipped by
+    /// extent, and a nested function by its own `#[cfg(test)]` attribute.
+    fn production_raw_write_sites(source: &str) -> Vec<String> {
+        let gated = top_level_test_gated_ranges(source);
+        let mut sites = Vec::new();
+        for call in RAW_WRITE_CALLS {
+            for (offset, _) in source.match_indices(call) {
+                if gated.iter().any(|range| range.contains(&offset)) {
+                    continue;
+                }
+                let fn_offset = source[..offset]
+                    .rfind("fn ")
+                    .expect("every raw write sits inside a named function");
+                let name: String = source[fn_offset + 3..]
+                    .chars()
+                    .take_while(|character| character.is_alphanumeric() || *character == '_')
+                    .collect();
+                assert!(
+                    !name.is_empty(),
+                    "could not name the function containing a raw write"
+                );
+                let fn_line_start = source[..fn_offset].rfind('\n').map_or(0, |line| line + 1);
+                let fn_gated = source[..fn_line_start]
+                    .lines()
+                    .rev()
+                    .take_while(|line| {
+                        let line = line.trim();
+                        line.starts_with('#') || line.starts_with("//")
+                    })
+                    .any(|line| line.trim() == "#[cfg(test)]");
+                if !fn_gated {
+                    sites.push(format!("{name}: {call}"));
+                }
+            }
+        }
+        sites.sort();
+        sites
+    }
+
+    /// The runtime writes to a peer only through bounded writers in
+    /// `fed_core::session`: a driven session's outbound queue, the deadlined
+    /// hello exchange, and `send_bye_bounded` for a closing bye. A raw write
+    /// here lets a peer that stops reading hold its caller forever.
+    #[test]
+    fn runtime_makes_no_raw_network_write() {
+        let sites = production_raw_write_sites(include_str!("runtime.rs"));
+        let expected: Vec<String> = Vec::new();
+        assert_eq!(
+            sites, expected,
+            "the runtime's raw network write set changed: found {sites:?}. Use a bounded \
+             writer from `fed_core::session` instead (`send_bye_bounded` for a closing bye). \
+             Extending this list only to make this test pass is the WRONG response by default. \
+             If a write genuinely cannot be bounded, explain why at its call site and \
+             deliberately extend this list."
+        );
     }
 
     #[test]
@@ -34607,7 +34722,7 @@ mod n1_identity_tests {
         };
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(
-            fed_core::session::HELLO_REFUSAL_BYE_WRITE_TIMEOUT + Duration::from_secs(5),
+            fed_core::session::BYE_WRITE_TIMEOUT + Duration::from_secs(5),
             async { tokio::join!(manager.prepare_session(raw), remote_side) },
         )
         .await;
@@ -34618,7 +34733,7 @@ mod n1_identity_tests {
         // The write really blocked: returning sooner would mean the bye fit
         // in the pipe and the bound was never exercised.
         assert!(
-            elapsed >= fed_core::session::HELLO_REFUSAL_BYE_WRITE_TIMEOUT,
+            elapsed >= fed_core::session::BYE_WRITE_TIMEOUT,
             "the refusal returned after {elapsed:?}, before the write bound"
         );
         node.stop();
