@@ -1617,12 +1617,17 @@ impl HealthState {
     }
 
     /// Record a peer's `key_record_seen` echo (N1 design §3.3), kind by kind.
-    /// A kind echoed above the version this machine serves for it (any
-    /// version at all, when it serves none of that kind) alarms and withholds
-    /// that kind from that peer only. A kind echoed at or below what this
-    /// machine serves, or absent from a present echo (the peer holds none of
-    /// it), clears that peer's entry for the kind. An absent echo changes
-    /// nothing.
+    ///
+    /// An echo for a kind is compared only while this machine serves that
+    /// kind. A kind echoed above the served version alarms and is withheld
+    /// from that peer only; one echoed at or below it, or absent from a
+    /// present echo (the peer holds none of it), clears that peer's entry for
+    /// the kind. A kind this machine serves nothing of (the vault is down, or
+    /// does not hold it) is neither above nor an alarm: it is not being
+    /// announced, so there is nothing to withhold, and the failed vault read
+    /// already logs why. Rotating above the echo would not help there, so the
+    /// alarm's advice would be wrong. Any entry already held for such a kind
+    /// is left as it was. An absent echo changes nothing.
     fn observe_key_record_echo(
         &self,
         fingerprint: &str,
@@ -1633,22 +1638,33 @@ impl HealthState {
         let Some(echoed) = echoed else {
             return;
         };
-        let above: BTreeMap<String, u64> = echoed
-            .versions()
-            .iter()
-            .filter(|(kind, version)| {
-                own.and_then(|own| own.get(kind))
-                    .is_none_or(|served| **version > served.version)
-            })
-            .map(|(kind, version)| (kind.clone(), *version))
-            .collect();
         let mut alerts = self.identity_alerts();
-        if above.is_empty() {
+        let previous = alerts
+            .key_record_echoes
+            .get(fingerprint)
+            .map(|(_, kinds)| kinds.clone())
+            .unwrap_or_default();
+        let mut next: BTreeMap<String, u64> = BTreeMap::new();
+        for (kind, version) in echoed.versions() {
+            match own.and_then(|own| own.get(kind)) {
+                Some(served) => {
+                    if *version > served.version {
+                        next.insert(kind.clone(), *version);
+                    }
+                }
+                None => {
+                    if let Some(held) = previous.get(kind) {
+                        next.insert(kind.clone(), *held);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
             alerts.key_record_echoes.remove(fingerprint);
         } else {
             alerts
                 .key_record_echoes
-                .insert(fingerprint.to_string(), (peer_name.to_string(), above));
+                .insert(fingerprint.to_string(), (peer_name.to_string(), next));
         }
     }
 
@@ -10809,14 +10825,16 @@ impl ConnectionManager {
             let own = shared.health.own_key_record();
             if let Some(echoed) = &announced.key_record_seen {
                 for (kind, version) in echoed.versions() {
+                    // A kind this machine serves nothing of is not compared:
+                    // see `observe_key_record_echo`.
                     let served = own
                         .as_ref()
                         .and_then(|own| own.get(kind))
                         .map(|key| key.version);
-                    if served.is_none_or(|served| *version > served) {
+                    if let Some(served) = served.filter(|served| *version > *served) {
                         tracing::warn!(target: "runtime",
                             "peer {} ({fingerprint}) holds version {version} of this machine's \
-                             {kind} key, above the version this machine serves ({served:?}); \
+                             {kind} key, above the version this machine serves ({served}); \
                              withholding {kind} from that peer from its next session",
                             peer.name
                         );
@@ -35177,6 +35195,41 @@ mod n1_identity_tests {
                 "5"
             )])
         );
+        node.stop();
+    }
+
+    /// While this machine serves nothing of a kind (the vault is down, or it
+    /// serves only other kinds), a peer's echo of that kind is not compared:
+    /// health stays healthy and lists no echo, because rotating above it is
+    /// not the fix and nothing is being announced to withhold.
+    #[tokio::test]
+    async fn echo_of_a_kind_this_machine_serves_nothing_of_raises_no_alarm() {
+        let peer = DeviceKeypair::generate().unwrap();
+        let mut node = node("echo-unserved", Some(ID_LOCAL), &[(peer.public(), None)]);
+        let manager = node.manager_for(peer.public());
+        let echo = seen(&[("msgsig_ed25519", 5)]);
+        let seal_only =
+            KeyRecord::new([("seal_x25519".to_string(), VersionedKey::new("a1a1", 2))]).unwrap();
+        for (case, own) in [("vault down", None), ("msgsig not served", Some(seal_only))] {
+            node.set_own_record(own);
+            let (prepared, _) = session(
+                &manager,
+                &node.keypair,
+                &peer,
+                RemoteHello::Announce(announce(None, None, Some(echo.clone()))),
+            )
+            .await;
+            assert!(prepared, "{case}");
+            assert!(
+                !node.shared.health.status().1,
+                "{case}: an echo of an unserved kind degraded health"
+            );
+            assert_eq!(
+                node.identity_health()["key_record_echoes"],
+                serde_json::json!([]),
+                "{case}"
+            );
+        }
         node.stop();
     }
 
