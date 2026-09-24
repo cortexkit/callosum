@@ -749,8 +749,13 @@ fn optional_connection_attempt_id(obj: &Obj) -> Result<Option<String>, HeaderErr
     let Some(raw) = optional_str(obj, "connection_attempt_id")? else {
         return Ok(None);
     };
-    if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(Some(raw.to_ascii_lowercase()))
+    // Checked, not normalized: fed-wire §6 says lowercase hex, every producer
+    // mints lowercase, and the Swift receiver refuses uppercase. Lowercasing
+    // here would also make the two sides of duplicate-session arbitration
+    // compare different strings for a peer that minted uppercase, because
+    // uppercase and lowercase letters sort differently against digits.
+    if raw.len() == 32 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(Some(raw.to_string()))
     } else {
         Err(HeaderError::FieldRange {
             field: "connection_attempt_id",
@@ -1877,7 +1882,7 @@ mod tests {
             "keepalive_interval_ms":15000,
             "incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
             "ledger_epoch":"epoch-a",
-            "connection_attempt_id":"ABCDEF0123456789ABCDEF0123456789"
+            "connection_attempt_id":"abcdef0123456789abcdef0123456789"
         }"#;
         let FedHeader::Hello(hello) = parse_header(bytes).expect("hello parses") else {
             panic!("expected hello");
@@ -1885,6 +1890,31 @@ mod tests {
         assert_eq!(
             hello.connection_attempt_id.as_deref(),
             Some("abcdef0123456789abcdef0123456789")
+        );
+
+        // Uppercase is refused, not lowercased: the spec says lowercase, and a
+        // receiver that normalizes compares a different string in arbitration
+        // than the peer that minted it.
+        let upper = br#"{
+            "type":"hello",
+            "versions":[1],
+            "features":[],
+            "max_body_bytes":16777216,
+            "max_in_flight":64,
+            "keepalive_interval_ms":15000,
+            "incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+            "ledger_epoch":"epoch-a",
+            "connection_attempt_id":"ABCDEF0123456789ABCDEF0123456789"
+        }"#;
+        assert!(
+            matches!(
+                parse_header(upper),
+                Err(HeaderError::FieldRange {
+                    field: "connection_attempt_id",
+                    ..
+                })
+            ),
+            "an uppercase connection_attempt_id must be refused, not normalized"
         );
 
         let bad = br#"{

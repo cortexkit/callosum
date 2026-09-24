@@ -659,8 +659,8 @@ worth minutes rather than the 24 h this section grants a stationary one.
   "type": "candidate_update",
   "seq": "…",
   "listen_port": "7841",              // decimal string; "0" = not listening
-  "lan_candidates": [ {"addr": "192.168.1.34:7841"} ],  // ≤ 4 entries
-  "public_candidates": [ {"addr": "203.0.113.7:7841"} ] // ≤ 4 entries, self-reported
+  "lan_candidates": [ {"addr": "192.168.1.34:7841"} ],  // ≤ 16 entries
+  "public_candidates": [ {"addr": "203.0.113.7:7841"} ] // ≤ 16 entries, self-reported
 }
 ```
 
