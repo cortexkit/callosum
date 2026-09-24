@@ -34289,6 +34289,7 @@ mod n1_identity_tests {
         rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_machine,
         RdvPairingConfirmationOutcome,
     };
+    use fed_core::frame::VersionedKey;
     use fed_core::session::HelloError;
     use std::path::Path;
     use subc_protocol::MachineId;
@@ -34308,13 +34309,20 @@ mod n1_identity_tests {
         }
     }
 
-    fn record(generation: u64, seal: &str) -> KeyRecord {
-        KeyRecord::new(
-            generation,
-            [
-                ("seal_x25519".to_string(), seal.to_string()),
-                ("msgsig_ed25519".to_string(), "5151".to_string()),
-            ],
+    /// Two kinds, both at `version`.
+    fn record(version: u64, seal: &str) -> KeyRecord {
+        KeyRecord::new([
+            ("seal_x25519".to_string(), VersionedKey::new(seal, version)),
+            ("msgsig_ed25519".to_string(), VersionedKey::new("5151", version)),
+        ])
+        .unwrap()
+    }
+
+    fn seen(versions: &[(&str, u64)]) -> KeyRecordSeen {
+        KeyRecordSeen::new(
+            versions
+                .iter()
+                .map(|(kind, version)| (kind.to_string(), *version)),
         )
         .unwrap()
     }
@@ -34579,7 +34587,7 @@ mod n1_identity_tests {
     fn announce(
         machine_id: Option<&str>,
         key_record: Option<KeyRecord>,
-        seen: Option<u64>,
+        seen: Option<KeyRecordSeen>,
     ) -> HelloAnnouncement {
         HelloAnnouncement {
             machine_id: machine_id.map(str::to_string),
@@ -34637,6 +34645,14 @@ mod n1_identity_tests {
         node.stop();
     }
 
+    /// An r6.6 record with five kinds, one more than a record may carry.
+    fn five_kind_record() -> serde_json::Value {
+        let entry = serde_json::json!({"pub": "00", "version": "1"});
+        serde_json::json!({
+            "keys": { "a": entry, "b": entry, "c": entry, "d": entry, "e": entry },
+        })
+    }
+
     /// A record over its bound fails the hello with `fed_limits_unsupported`
     /// and stores nothing, not even the in-bounds part of the hello.
     #[tokio::test]
@@ -34648,10 +34664,7 @@ mod n1_identity_tests {
             &fed_core::session::encode_hello(&remote_params(), &announce(Some(ID_Y), None, None)),
         )
         .unwrap();
-        header["key_record"] = serde_json::json!({
-            "generation": "1",
-            "keys": { "a": "00", "b": "00", "c": "00", "d": "00", "e": "00" },
-        });
+        header["key_record"] = five_kind_record();
         let (prepared, _) = session(
             &manager,
             &node.keypair,
@@ -34684,10 +34697,7 @@ mod n1_identity_tests {
             &fed_core::session::encode_hello(&remote_params(), &announce(None, None, None)),
         )
         .unwrap();
-        header["key_record"] = serde_json::json!({
-            "generation": "1",
-            "keys": { "a": "00", "b": "00", "c": "00", "d": "00", "e": "00" },
-        });
+        header["key_record"] = five_kind_record();
         serde_json::to_vec(&header).unwrap()
     }
 
@@ -35014,8 +35024,12 @@ mod n1_identity_tests {
     }
 
     // -----------------------------------------------------------------------
-    // T11: the echo is scoped to the echoing peer
+    // T11: the echo is scoped to the echoing peer and to the echoed kind
     // -----------------------------------------------------------------------
+
+    fn echo_entry(fingerprint: String, peer: &str, kind: &str, n: &str) -> serde_json::Value {
+        serde_json::json!({"peer": peer, "fingerprint": fingerprint, "kind": kind, "n": n})
+    }
 
     #[tokio::test]
     async fn t11_echo_withholds_from_that_peer_only_and_lists_each_n() {
@@ -35032,40 +35046,44 @@ mod n1_identity_tests {
         let second_manager = node.manager_for(second.public());
         assert!(!node.shared.health.status().1, "healthy before any echo");
 
-        // The first peer echoes 5, above the 2 this machine can open. Its
-        // current hello already carried the record.
-        let (_, seen) = session(
+        // The first peer echoes 5 for both kinds, above the 2 this machine
+        // serves. Its current hello already carried the record.
+        let both_at_five = seen(&[("seal_x25519", 5), ("msgsig_ed25519", 5)]);
+        let (_, heard) = session(
             &first_manager,
             &node.keypair,
             &first,
-            RemoteHello::Announce(announce(None, None, Some(5))),
+            RemoteHello::Announce(announce(None, None, Some(both_at_five.clone()))),
         )
         .await;
         assert_eq!(
-            seen.unwrap().unwrap().peer_announcement.key_record,
+            heard.unwrap().unwrap().peer_announcement.key_record,
             Some(own.clone())
         );
         assert!(
             node.shared.health.status().1,
             "the first echo degrades health"
         );
-        let entry = |fingerprint: String, peer: &str, n: &str| serde_json::json!({"peer": peer, "fingerprint": fingerprint, "n": n});
+        let first_fp = first.public().fingerprint();
         assert_eq!(
             node.identity_health()["key_record_echoes"],
-            serde_json::json!([entry(first.public().fingerprint(), "p0", "5")])
+            serde_json::json!([
+                echo_entry(first_fp.clone(), "p0", "msgsig_ed25519", "5"),
+                echo_entry(first_fp.clone(), "p0", "seal_x25519", "5"),
+            ])
         );
 
-        // From its next session, the first peer no longer receives the record;
-        // the second peer still does.
-        let (_, seen) = session(
+        // From its next session, the first peer no longer receives either
+        // kind; the second peer still receives the whole record.
+        let (_, heard) = session(
             &first_manager,
             &node.keypair,
             &first,
-            RemoteHello::Announce(announce(None, None, Some(5))),
+            RemoteHello::Announce(announce(None, None, Some(both_at_five))),
         )
         .await;
-        assert_eq!(seen.unwrap().unwrap().peer_announcement.key_record, None);
-        let (_, seen) = session(
+        assert_eq!(heard.unwrap().unwrap().peer_announcement.key_record, None);
+        let (_, heard) = session(
             &second_manager,
             &node.keypair,
             &second,
@@ -35073,29 +35091,247 @@ mod n1_identity_tests {
         )
         .await;
         assert_eq!(
-            seen.unwrap().unwrap().peer_announcement.key_record,
+            heard.unwrap().unwrap().peer_announcement.key_record,
             Some(own.clone())
         );
 
         // A second peer echoing a larger n is listed with its own n, and the
-        // first peer's entry is unchanged.
+        // first peer's entries are unchanged.
         session(
             &second_manager,
             &node.keypair,
             &second,
-            RemoteHello::Announce(announce(None, None, Some(9))),
+            RemoteHello::Announce(announce(None, None, Some(seen(&[("seal_x25519", 9)])))),
         )
         .await;
         let mut expected = vec![
-            entry(first.public().fingerprint(), "p0", "5"),
-            entry(second.public().fingerprint(), "p1", "9"),
+            echo_entry(first_fp.clone(), "p0", "msgsig_ed25519", "5"),
+            echo_entry(first_fp.clone(), "p0", "seal_x25519", "5"),
+            echo_entry(second.public().fingerprint(), "p1", "seal_x25519", "9"),
         ];
-        expected.sort_by_key(|value| value["fingerprint"].as_str().unwrap().to_string());
+        expected.sort_by_key(|value| {
+            (
+                value["fingerprint"].as_str().unwrap().to_string(),
+                value["kind"].as_str().unwrap().to_string(),
+            )
+        });
         assert_eq!(
             node.identity_health()["key_record_echoes"],
             serde_json::Value::Array(expected)
         );
         node.stop();
+    }
+
+    /// An echo above the served version for ONE kind withholds that kind
+    /// only: the other kind, echoed at the version served, is still
+    /// announced to the same peer, and health lists only the echoed kind.
+    #[tokio::test]
+    async fn echo_above_one_kind_withholds_that_kind_only() {
+        let peer = DeviceKeypair::generate().unwrap();
+        let mut node = node("echo-per-kind", Some(ID_LOCAL), &[(peer.public(), None)]);
+        let own = record(2, "a1a1");
+        node.set_own_record(Some(own.clone()));
+        let manager = node.manager_for(peer.public());
+        let echo = seen(&[("seal_x25519", 5), ("msgsig_ed25519", 2)]);
+        let (_, heard) = session(
+            &manager,
+            &node.keypair,
+            &peer,
+            RemoteHello::Announce(announce(None, None, Some(echo.clone()))),
+        )
+        .await;
+        assert_eq!(
+            heard.unwrap().unwrap().peer_announcement.key_record,
+            Some(own.clone()),
+            "the echo takes effect from the next session"
+        );
+        let (prepared, heard) = session(
+            &manager,
+            &node.keypair,
+            &peer,
+            RemoteHello::Announce(announce(None, None, Some(echo))),
+        )
+        .await;
+        assert!(prepared);
+        let announced = heard.unwrap().unwrap().peer_announcement.key_record;
+        assert_eq!(
+            announced,
+            Some(
+                KeyRecord::new([(
+                    "msgsig_ed25519".to_string(),
+                    VersionedKey::new("5151", 2)
+                )])
+                .unwrap()
+            ),
+            "only seal_x25519 is withheld; msgsig_ed25519 is still announced"
+        );
+        assert_eq!(
+            node.identity_health()["key_record_echoes"],
+            serde_json::json!([echo_entry(
+                peer.public().fingerprint(),
+                "p0",
+                "seal_x25519",
+                "5"
+            )])
+        );
+        node.stop();
+    }
+
+    // -----------------------------------------------------------------------
+    // This machine's own record, read from the vault
+    // -----------------------------------------------------------------------
+
+    /// A stand-in for claustrum's management surface: it answers
+    /// `credential.status` and `credential.public_key` for `signing:msgsig`
+    /// in the vault's reply shapes while `key` is set, and fails every call
+    /// while it is not, as an absent vault does.
+    struct FakeVault {
+        key: std::sync::Mutex<Option<(String, serde_json::Value)>>,
+    }
+
+    impl FakeVault {
+        fn serving(public: &str, version: serde_json::Value) -> Self {
+            Self {
+                key: std::sync::Mutex::new(Some((public.to_string(), version))),
+            }
+        }
+
+        fn set(&self, key: Option<(&str, serde_json::Value)>) {
+            *self.key.lock().unwrap() = key.map(|(public, version)| (public.to_string(), version));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::subc::LocalManagementCall for FakeVault {
+        async fn call_management(
+            &self,
+            module_id: &str,
+            body: Vec<u8>,
+            _deadline: Duration,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(module_id, "claustrum");
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                request["params"],
+                serde_json::json!({"credential_id": "signing:msgsig"})
+            );
+            let Some((public, version)) = self.key.lock().unwrap().clone() else {
+                return Err("target module claustrum is not available".to_string());
+            };
+            let result = match request["method"].as_str().unwrap() {
+                "credential.status" => serde_json::json!({
+                    "ready": true,
+                    "last_error_code": null,
+                    "lease_held": false,
+                    "credential_id": "signing:msgsig",
+                    "record_version": version,
+                    "stale_pending": false,
+                }),
+                "credential.public_key" => serde_json::json!({
+                    "public_key_hex": public,
+                    "key_id": "k1",
+                    "algorithm": "ed25519",
+                }),
+                other => panic!("unexpected vault method {other}"),
+            };
+            Ok(serde_json::to_vec(&serde_json::json!({ "result": result })).unwrap())
+        }
+    }
+
+    fn msgsig_only(public: &str, version: u64) -> KeyRecord {
+        KeyRecord::new([(
+            "msgsig_ed25519".to_string(),
+            VersionedKey::new(public, version),
+        )])
+        .unwrap()
+    }
+
+    /// With the vault answering, the hello announces `msgsig_ed25519` at the
+    /// vault's `record_version`, and follows a rotation on the next read.
+    /// With the vault failing, the hello announces no record at all, never
+    /// the value read before the failure, and the session still establishes.
+    #[tokio::test]
+    async fn own_record_follows_the_vault_and_announces_nothing_after_a_failed_read() {
+        let peer = DeviceKeypair::generate().unwrap();
+        let mut node = node("own-vault", Some(ID_LOCAL), &[(peer.public(), None)]);
+        let source = Arc::new(VaultOwnKeyRecord::default());
+        node.shared
+            .health
+            .set_own_key_record_source(Arc::clone(&source) as Arc<dyn OwnKeyRecordSource>);
+        let manager = node.manager_for(peer.public());
+        let announced = |heard: Option<Result<NegotiatedSession, HelloError>>| {
+            heard
+                .unwrap()
+                .expect("the peer accepts our hello")
+                .peer_announcement
+                .key_record
+        };
+
+        let vault = FakeVault::serving("abcd", serde_json::json!(7));
+        source.refresh(&vault).await;
+        let (prepared, heard) = session(
+            &manager,
+            &node.keypair,
+            &peer,
+            RemoteHello::Announce(HelloAnnouncement::default()),
+        )
+        .await;
+        assert!(prepared);
+        assert_eq!(announced(heard), Some(msgsig_only("abcd", 7)));
+
+        // A rotation is announced from the next read, without a restart.
+        vault.set(Some(("beef", serde_json::json!(8))));
+        source.refresh(&vault).await;
+        let (_, heard) = session(
+            &manager,
+            &node.keypair,
+            &peer,
+            RemoteHello::Announce(HelloAnnouncement::default()),
+        )
+        .await;
+        assert_eq!(announced(heard), Some(msgsig_only("beef", 8)));
+
+        // The vault goes away: nothing is announced, and federation goes on.
+        vault.set(None);
+        source.refresh(&vault).await;
+        let (prepared, heard) = session(
+            &manager,
+            &node.keypair,
+            &peer,
+            RemoteHello::Announce(HelloAnnouncement::default()),
+        )
+        .await;
+        assert!(prepared, "a vault failure never refuses a session");
+        assert_eq!(announced(heard), None, "a cached key was announced after a failed read");
+        node.stop();
+    }
+
+    /// A `record_version` that is not an unsigned integer within 2^63-1 is
+    /// refused: nothing is announced for it.
+    #[tokio::test]
+    async fn a_vault_version_that_is_not_an_unsigned_integer_is_not_announced() {
+        let source = VaultOwnKeyRecord::default();
+        let vault = FakeVault::serving("abcd", serde_json::json!(7));
+        source.refresh(&vault).await;
+        assert_eq!(source.current(), Some(msgsig_only("abcd", 7)));
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("7"),
+            serde_json::json!(null),
+            serde_json::json!(9_223_372_036_854_775_808u64),
+        ] {
+            vault.set(Some(("abcd", bad.clone())));
+            source.refresh(&vault).await;
+            assert_eq!(source.current(), None, "record_version {bad} was announced");
+        }
+        vault.set(Some(("abcd", serde_json::json!(9_223_372_036_854_775_807u64))));
+        source.refresh(&vault).await;
+        assert_eq!(source.current(), Some(msgsig_only("abcd", i64::MAX as u64)));
+        // A public half the wire could not carry is refused the same way.
+        vault.set(Some(("ABCD", serde_json::json!(7))));
+        source.refresh(&vault).await;
+        assert_eq!(source.current(), None);
     }
 
     // -----------------------------------------------------------------------

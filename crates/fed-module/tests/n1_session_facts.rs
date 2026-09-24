@@ -1,25 +1,25 @@
-//! What a session may record about a peer from its hello: the key-record
-//! generation table, the fences on the session writer, and who may have facts
+//! What a session may record about a peer from its hello: the per-kind
+//! receive table, the fences on the session writer, and who may have facts
 //! stored at all (N1 design §3.3, §4.1, §4.3, T6, T12, T13).
 //!
 //! These tests drive the store's session writer directly and read the
-//! `peer_facts` table itself, not the accessor: the accessor's read-time gate
-//! would hide a wrongly stored row, so only the table can show that the writer
-//! refused to write it.
+//! `peer_facts` and `peer_keys` tables themselves, not the accessor: the
+//! accessor's read-time gate would hide a wrongly stored row, so only the
+//! tables can show that the writer refused to write it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
-use fed_core::frame::{HelloAnnouncement, KeyRecord};
+use fed_core::frame::{HelloAnnouncement, KeyRecord, VersionedKey};
 use fed_core::identity::{DeviceKeypair, PublicKey};
 use fed_module::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
 use fed_module::store::{
     rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_machine,
-    FedStore, KeyRecordOutcome, MachineIdConflict, RdvPairingConfirmationOutcome,
-    SessionFactsOutcome, SessionFactsSkip,
+    FedStore, KeyOutcome, MachineIdConflict, RdvPairingConfirmationOutcome, SessionFactsOutcome,
+    SessionFactsSkip,
 };
 use subc_protocol::MachineId;
-
 struct TempDir {
     path: PathBuf,
 }
@@ -84,11 +84,11 @@ fn pair(store: &Path, key: PublicKey) {
     );
 }
 
-fn record(generation: u64, keys: &[(&str, &str)]) -> KeyRecord {
+/// A record from `(kind, pub, version)` triples, each kind at its own version.
+fn record(keys: &[(&str, &str, u64)]) -> KeyRecord {
     KeyRecord::new(
-        generation,
         keys.iter()
-            .map(|(kind, value)| (kind.to_string(), value.to_string())),
+            .map(|(kind, public, version)| (kind.to_string(), VersionedKey::new(*public, *version))),
     )
     .unwrap()
 }
@@ -101,17 +101,14 @@ fn announcing(record: Option<KeyRecord>) -> HelloAnnouncement {
     }
 }
 
-/// The raw `peer_facts` row: (key_record, key_record_generation,
-/// name_withheld, updated_at_ms), or `None` without one.
-type FactsRow = (Option<String>, Option<i64>, i64, i64);
-
-fn facts_row(store: &Path, key: PublicKey) -> Option<FactsRow> {
+/// The raw `peer_facts` row: (name_withheld, updated_at_ms), or `None`
+/// without one.
+fn facts_row(store: &Path, key: PublicKey) -> Option<(i64, i64)> {
     let conn = rusqlite::Connection::open(store).unwrap();
     conn.query_row(
-        "SELECT key_record, key_record_generation, name_withheld, updated_at_ms
-           FROM peer_facts WHERE peer_pubkey_hex = ?1",
+        "SELECT name_withheld, updated_at_ms FROM peer_facts WHERE peer_pubkey_hex = ?1",
         [key.to_hex()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .map(Some)
     .or_else(|error| match error {
@@ -119,6 +116,26 @@ fn facts_row(store: &Path, key: PublicKey) -> Option<FactsRow> {
         other => Err(other),
     })
     .unwrap()
+}
+
+/// The raw `peer_keys` rows of one peer: (kind, pub, version, updated_at_ms),
+/// sorted by kind.
+fn key_rows(store: &Path, key: PublicKey) -> Vec<(String, String, i64, i64)> {
+    let conn = rusqlite::Connection::open(store).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT kind, pub, version, updated_at_ms FROM peer_keys
+              WHERE peer_pubkey_hex = ?1 ORDER BY kind",
+        )
+        .unwrap();
+    let rows = statement
+        .query_map([key.to_hex()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
 }
 
 /// A verified row whose facts the session writer may record, with the
@@ -162,144 +179,232 @@ impl VerifiedPeer {
     }
 }
 
-fn applied(key_record: KeyRecordOutcome) -> SessionFactsOutcome {
+fn applied(outcomes: &[(&str, KeyOutcome)]) -> SessionFactsOutcome {
     SessionFactsOutcome::Applied {
         name_conflict: None,
-        key_record,
+        keys: outcomes
+            .iter()
+            .map(|(kind, outcome)| (kind.to_string(), *outcome))
+            .collect::<BTreeMap<_, _>>(),
     }
 }
 
+const SEAL: &str = "seal_x25519";
+const SIG: &str = "msgsig_ed25519";
 const SEAL_A: &str = "aa01";
 const SEAL_B: &str = "bb02";
 const SIG_A: &str = "cc03";
+const SIG_B: &str = "dd04";
 
 // ---------------------------------------------------------------------------
-// T6: the generation table, one test per row
+// T6: the per-kind receive table, one test per row
 // ---------------------------------------------------------------------------
 
-/// Stored none, announced g: store it.
+/// Stored none, announced v: store it, one `peer_keys` row per kind, each
+/// with its own version.
 #[test]
-fn t6_nothing_stored_stores_the_announced_record() {
+fn t6_nothing_stored_stores_each_announced_kind() {
     let peer = verified_peer("t6-store");
-    let announced = record(3, &[("seal_x25519", SEAL_A)]);
+    let announced = record(&[(SEAL, SEAL_A, 3), (SIG, SIG_A, 7)]);
     assert_eq!(
         peer.announce(Some(announced.clone())),
-        applied(KeyRecordOutcome::Stored)
+        applied(&[(SEAL, KeyOutcome::Stored), (SIG, KeyOutcome::Stored)])
     );
     assert_eq!(peer.stored_record(), Some(announced));
-    let (json, generation, withheld, _) = facts_row(&peer.path, peer.key).unwrap();
-    assert_eq!(json.as_deref(), Some(r#"{"seal_x25519":"aa01"}"#));
-    assert_eq!(generation, Some(3));
-    assert_eq!(withheld, 0);
+    let rows: Vec<(String, String, i64)> = key_rows(&peer.path, peer.key)
+        .into_iter()
+        .map(|(kind, public, version, _)| (kind, public, version))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (SIG.to_string(), SIG_A.to_string(), 7),
+            (SEAL.to_string(), SEAL_A.to_string(), 3),
+        ]
+    );
+    assert_eq!(facts_row(&peer.path, peer.key).map(|(withheld, _)| withheld), Some(0));
 }
 
-/// Stored s, announced g > s: replace.
+/// Stored s, announced v > s: replace.
 #[test]
-fn t6_higher_generation_replaces() {
+fn t6_higher_version_replaces() {
     let peer = verified_peer("t6-replace");
-    peer.announce(Some(record(3, &[("seal_x25519", SEAL_A)])));
-    let newer = record(4, &[("seal_x25519", SEAL_B)]);
+    peer.announce(Some(record(&[(SEAL, SEAL_A, 3)])));
+    let newer = record(&[(SEAL, SEAL_B, 4)]);
     assert_eq!(
         peer.announce(Some(newer.clone())),
-        applied(KeyRecordOutcome::Replaced)
+        applied(&[(SEAL, KeyOutcome::Replaced)])
     );
     assert_eq!(peer.stored_record(), Some(newer));
 }
 
-/// Stored s, announced g = s with the same canonical keys: nothing, not even
-/// a rewrite of the row.
+/// Stored s, announced v = s with the same key: nothing, not even a rewrite
+/// of either row.
 #[test]
-fn t6_same_generation_same_keys_changes_nothing() {
+fn t6_same_version_same_key_changes_nothing() {
     let peer = verified_peer("t6-same");
-    let stored = record(3, &[("seal_x25519", SEAL_A), ("msgsig_ed25519", SIG_A)]);
+    let stored = record(&[(SEAL, SEAL_A, 3), (SIG, SIG_A, 3)]);
     peer.announce(Some(stored.clone()));
-    let before = facts_row(&peer.path, peer.key);
+    let before = (facts_row(&peer.path, peer.key), key_rows(&peer.path, peer.key));
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert_eq!(
         peer.announce(Some(stored.clone())),
-        applied(KeyRecordOutcome::Unchanged)
+        applied(&[(SEAL, KeyOutcome::Unchanged), (SIG, KeyOutcome::Unchanged)])
     );
-    assert_eq!(facts_row(&peer.path, peer.key), before);
+    assert_eq!(
+        (facts_row(&peer.path, peer.key), key_rows(&peer.path, peer.key)),
+        before
+    );
     assert_eq!(peer.stored_record(), Some(stored));
 }
 
-/// The same keys in a different map order are the same record: comparison
-/// is by canonical content, not by the order a peer happened to send.
+/// Two kinds in one hello, one at a higher version and one at a lower one:
+/// each is judged on its own, so one is replaced and the other kept.
 #[test]
-fn t6_same_keys_in_a_different_order_count_as_the_same() {
-    let peer = verified_peer("t6-order");
-    peer.announce(Some(record(
-        3,
-        &[("msgsig_ed25519", SIG_A), ("seal_x25519", SEAL_A)],
-    )));
-    let reordered = record(3, &[("seal_x25519", SEAL_A), ("msgsig_ed25519", SIG_A)]);
+fn t6_each_kind_is_applied_on_its_own() {
+    let peer = verified_peer("t6-per-kind");
+    peer.announce(Some(record(&[(SEAL, SEAL_A, 3), (SIG, SIG_A, 5)])));
+    let outcome = peer.announce(Some(record(&[(SEAL, SEAL_B, 4), (SIG, SIG_B, 2)])));
     assert_eq!(
-        peer.announce(Some(reordered)),
-        applied(KeyRecordOutcome::Unchanged)
+        outcome,
+        applied(&[
+            (SEAL, KeyOutcome::Replaced),
+            (SIG, KeyOutcome::KeptStored { keys_differ: true }),
+        ])
     );
-    assert!(peer.stored_record().is_some(), "reordering must not drop");
+    assert_eq!(
+        peer.stored_record(),
+        Some(record(&[(SEAL, SEAL_B, 4), (SIG, SIG_A, 5)])),
+        "the higher seal key replaced the stored one, and the stored msgsig key was kept"
+    );
 }
 
-/// Stored s, announced g = s with different keys: drop the stored record,
-/// and warn.
+/// Stored s, announced v = s with a different key: that kind is dropped and
+/// warned about; the other kind is kept.
 #[test]
-fn t6_same_generation_different_keys_drops_the_record() {
+fn t6_same_version_different_key_drops_that_kind_only() {
     let peer = verified_peer("t6-drop");
-    peer.announce(Some(record(3, &[("seal_x25519", SEAL_A)])));
-    let outcome = peer.announce(Some(record(3, &[("seal_x25519", SEAL_B)])));
-    assert_eq!(outcome, applied(KeyRecordOutcome::DroppedConflict));
-    assert!(KeyRecordOutcome::DroppedConflict.warns());
-    assert_eq!(peer.stored_record(), None);
-    // Nothing else is held for the row, so the row itself goes.
-    assert_eq!(facts_row(&peer.path, peer.key), None);
+    peer.announce(Some(record(&[(SEAL, SEAL_A, 3), (SIG, SIG_A, 3)])));
+    let outcome = peer.announce(Some(record(&[(SEAL, SEAL_B, 3), (SIG, SIG_A, 3)])));
+    assert_eq!(
+        outcome,
+        applied(&[(SEAL, KeyOutcome::DroppedConflict), (SIG, KeyOutcome::Unchanged)])
+    );
+    assert!(KeyOutcome::DroppedConflict.warns());
+    assert_eq!(peer.stored_record(), Some(record(&[(SIG, SIG_A, 3)])));
+    assert_eq!(
+        key_rows(&peer.path, peer.key)
+            .into_iter()
+            .map(|(kind, ..)| kind)
+            .collect::<Vec<_>>(),
+        vec![SIG.to_string()]
+    );
 }
 
-/// Stored s, announced g < s: keep the stored record; warn only when the
-/// keys differ.
+/// Dropping the only kind held leaves nothing, so the facts row goes too.
 #[test]
-fn t6_lower_generation_keeps_the_stored_record() {
+fn t6_dropping_the_last_kind_deletes_the_row() {
+    let peer = verified_peer("t6-drop-last");
+    peer.announce(Some(record(&[(SEAL, SEAL_A, 3)])));
+    assert_eq!(
+        peer.announce(Some(record(&[(SEAL, SEAL_B, 3)]))),
+        applied(&[(SEAL, KeyOutcome::DroppedConflict)])
+    );
+    assert_eq!(peer.stored_record(), None);
+    assert_eq!(facts_row(&peer.path, peer.key), None);
+    assert!(key_rows(&peer.path, peer.key).is_empty());
+}
+
+/// Stored s, announced v < s: keep the stored key; warn only when the keys
+/// differ.
+#[test]
+fn t6_lower_version_keeps_the_stored_key() {
     let peer = verified_peer("t6-lower");
-    let stored = record(5, &[("seal_x25519", SEAL_A)]);
+    let stored = record(&[(SEAL, SEAL_A, 5)]);
     peer.announce(Some(stored.clone()));
 
-    let differing = peer.announce(Some(record(4, &[("seal_x25519", SEAL_B)])));
+    let differing = peer.announce(Some(record(&[(SEAL, SEAL_B, 4)])));
     assert_eq!(
         differing,
-        applied(KeyRecordOutcome::KeptStored { keys_differ: true })
+        applied(&[(SEAL, KeyOutcome::KeptStored { keys_differ: true })])
     );
-    assert!(KeyRecordOutcome::KeptStored { keys_differ: true }.warns());
+    assert!(KeyOutcome::KeptStored { keys_differ: true }.warns());
 
-    let same_keys = peer.announce(Some(record(4, &[("seal_x25519", SEAL_A)])));
+    let same_key = peer.announce(Some(record(&[(SEAL, SEAL_A, 4)])));
     assert_eq!(
-        same_keys,
-        applied(KeyRecordOutcome::KeptStored { keys_differ: false })
+        same_key,
+        applied(&[(SEAL, KeyOutcome::KeptStored { keys_differ: false })])
     );
-    assert!(!KeyRecordOutcome::KeptStored { keys_differ: false }.warns());
+    assert!(!KeyOutcome::KeptStored { keys_differ: false }.warns());
     assert_eq!(peer.stored_record(), Some(stored));
 }
 
-/// Stored anything, announced nothing: nothing, and never a clear.
+/// A hello naming only kind A leaves stored kind B exactly as it was: a kind
+/// absent from a hello is never cleared.
+#[test]
+fn t6_a_kind_absent_from_the_hello_is_left_intact() {
+    let peer = verified_peer("t6-absent-kind");
+    peer.announce(Some(record(&[(SEAL, SEAL_A, 3), (SIG, SIG_A, 3)])));
+    let before_sig: Vec<_> = key_rows(&peer.path, peer.key)
+        .into_iter()
+        .filter(|(kind, ..)| kind == SIG)
+        .collect();
+    assert_eq!(
+        peer.announce(Some(record(&[(SEAL, SEAL_B, 4)]))),
+        applied(&[(SEAL, KeyOutcome::Replaced)])
+    );
+    assert_eq!(
+        peer.stored_record(),
+        Some(record(&[(SEAL, SEAL_B, 4), (SIG, SIG_A, 3)]))
+    );
+    let after_sig: Vec<_> = key_rows(&peer.path, peer.key)
+        .into_iter()
+        .filter(|(kind, ..)| kind == SIG)
+        .collect();
+    assert_eq!(after_sig, before_sig, "the absent kind's row was rewritten");
+}
+
+/// Stored anything, announced no record at all: nothing, and never a clear.
 #[test]
 fn t6_absent_record_never_clears() {
     let peer = verified_peer("t6-absent");
-    let stored = record(3, &[("seal_x25519", SEAL_A)]);
+    let stored = record(&[(SEAL, SEAL_A, 3)]);
     peer.announce(Some(stored.clone()));
-    assert_eq!(peer.announce(None), applied(KeyRecordOutcome::NotAnnounced));
+    assert_eq!(peer.announce(None), applied(&[]));
     assert_eq!(peer.stored_record(), Some(stored));
 
     let empty = verified_peer("t6-absent-empty");
-    assert_eq!(
-        empty.announce(None),
-        applied(KeyRecordOutcome::NotAnnounced)
-    );
+    assert_eq!(empty.announce(None), applied(&[]));
     assert_eq!(facts_row(&empty.path, empty.key), None);
 }
 
-/// A withheld name survives a dropped record: the row keeps
-/// `name_withheld` with no record and no generation, which is exactly the
-/// state v35 made representable.
+/// A peer never holds more kinds than a record may carry: a new kind
+/// announced while four are held is refused and warned about, and a held
+/// kind is still updated in the same hello.
 #[test]
-fn withheld_name_survives_a_dropped_record() {
+fn t6_a_new_kind_past_the_kind_limit_is_not_stored() {
+    let peer = verified_peer("t6-kind-limit");
+    let four = record(&[("a", "01", 1), ("b", "02", 1), ("c", "03", 1), ("d", "04", 1)]);
+    peer.announce(Some(four));
+    let outcome = peer.announce(Some(record(&[("a", "0a", 2), ("e", "05", 1)])));
+    assert_eq!(
+        outcome,
+        applied(&[
+            ("a", KeyOutcome::Replaced),
+            ("e", KeyOutcome::RefusedOverKindLimit)
+        ])
+    );
+    assert!(KeyOutcome::RefusedOverKindLimit.warns());
+    assert_eq!(
+        peer.stored_record(),
+        Some(record(&[("a", "0a", 2), ("b", "02", 1), ("c", "03", 1), ("d", "04", 1)]))
+    );
+}
+
+/// A withheld name survives a dropped key: the facts row keeps
+/// `name_withheld` with no `peer_keys` row under it.
+#[test]
+fn withheld_name_survives_a_dropped_key() {
     let temp = TempDir::new("withheld-drop");
     let (store, path) = open_store(&temp.path);
     store
@@ -321,7 +426,7 @@ fn withheld_name_survives_a_dropped_record() {
     let captured = store.roster_ceremony_counter(key).unwrap().unwrap();
     let contradicting = HelloAnnouncement {
         machine_id: Some("11111111111111111111111111111111".to_string()),
-        key_record: Some(record(3, &[("seal_x25519", SEAL_A)])),
+        key_record: Some(record(&[(SEAL, SEAL_A, 3)])),
         key_record_seen: None,
     };
     assert_eq!(
@@ -333,52 +438,99 @@ fn withheld_name_survives_a_dropped_record() {
                 bound: bound.as_str().to_string(),
                 announced: "11111111111111111111111111111111".to_string(),
             }),
-            key_record: KeyRecordOutcome::Stored,
+            keys: [(SEAL.to_string(), KeyOutcome::Stored)].into_iter().collect(),
         }
     );
     let dropped = store
         .record_session_facts(
             key,
             captured,
-            &announcing(Some(record(3, &[("seal_x25519", SEAL_B)]))),
+            &announcing(Some(record(&[(SEAL, SEAL_B, 3)]))),
             now_ms(),
         )
         .unwrap();
-    assert_eq!(dropped, applied(KeyRecordOutcome::DroppedConflict));
-    let (json, generation, withheld, _) = facts_row(&path, key).expect("the row stays");
-    assert_eq!((json, generation, withheld), (None, None, 1));
+    assert_eq!(dropped, applied(&[(SEAL, KeyOutcome::DroppedConflict)]));
+    let (withheld, _) = facts_row(&path, key).expect("the row stays");
+    assert_eq!(withheld, 1);
+    assert!(key_rows(&path, key).is_empty());
     let read = store.learned_facts_read(key).unwrap().unwrap();
     assert!(read.name_withheld);
+    assert_eq!(read.key_record, None);
     assert_eq!(read.bound_machine_id.as_deref(), Some(bound.as_str()));
 }
 
 // ---------------------------------------------------------------------------
-// v35: a record and its generation are held together or not at all
+// v36: the record lives in a per-kind child table
 // ---------------------------------------------------------------------------
 
-/// The CHECK refuses a row holding a record without its generation, or a
-/// generation without its record. Both-NULL (a withheld name with no record)
-/// and both-set are accepted.
+/// Every column of a table as (name, declared type, not null, primary-key
+/// position), in declaration order.
+fn columns(conn: &rusqlite::Connection, table: &str) -> Vec<(String, String, bool, i64)> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+/// The migrated schema is v36's: `peer_facts` holds only the withheld name,
+/// and `peer_keys` holds one row per (peer, kind) with its own version,
+/// referencing `peer_facts` with a cascading delete.
 #[test]
-fn v35_refuses_a_half_set_key_record_pair() {
-    let peer = verified_peer("v35-check");
-    let conn = rusqlite::Connection::open(&peer.path).unwrap();
-    let insert = |record: Option<&str>, generation: Option<i64>| {
-        conn.execute(
-            "INSERT OR REPLACE INTO peer_facts
-                 (peer_pubkey_hex, key_record, key_record_generation, name_withheld, updated_at_ms)
-             VALUES (?1, ?2, ?3, 1, 0)",
-            rusqlite::params![peer.key.to_hex(), record, generation],
-        )
+fn v36_schema_has_a_per_kind_peer_keys_table() {
+    let temp = TempDir::new("v36-schema");
+    let (_store, path) = open_store(&temp.path);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let owned = |rows: &[(&str, &str, bool, i64)]| -> Vec<(String, String, bool, i64)> {
+        rows.iter()
+            .map(|(name, ty, not_null, pk)| (name.to_string(), ty.to_string(), *not_null, *pk))
+            .collect()
     };
-    for (record, generation) in [(Some("{}"), None), (None, Some(1))] {
-        let error = insert(record, generation)
-            .expect_err("a half-set record pair must be refused")
-            .to_string();
-        assert!(error.contains("CHECK constraint failed"), "{error}");
-    }
-    insert(None, None).expect("no record, name withheld");
-    insert(Some("{}"), Some(1)).expect("record and generation");
+    assert_eq!(
+        columns(&conn, "peer_facts"),
+        owned(&[
+            ("peer_pubkey_hex", "TEXT", false, 1),
+            ("name_withheld", "INTEGER", true, 0),
+            ("updated_at_ms", "INTEGER", true, 0),
+        ])
+    );
+    assert_eq!(
+        columns(&conn, "peer_keys"),
+        owned(&[
+            ("peer_pubkey_hex", "TEXT", true, 1),
+            ("kind", "TEXT", true, 2),
+            ("pub", "TEXT", true, 0),
+            ("version", "INTEGER", true, 0),
+            ("updated_at_ms", "INTEGER", true, 0),
+        ])
+    );
+    let foreign_keys: Vec<(String, String, String, String)> = conn
+        .prepare("PRAGMA foreign_key_list(peer_keys)")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(2)?, row.get(3)?, row.get(4)?, row.get(6)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        foreign_keys,
+        vec![(
+            "peer_facts".to_string(),
+            "peer_pubkey_hex".to_string(),
+            "peer_pubkey_hex".to_string(),
+            "CASCADE".to_string()
+        )]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +550,7 @@ fn t12_downgrade_while_the_writer_is_held_stores_nothing() {
         .record_session_facts_with_barrier(
             peer.key,
             peer.captured,
-            &announcing(Some(record(1, &[("seal_x25519", SEAL_A)]))),
+            &announcing(Some(record(&[(SEAL, SEAL_A, 1)]))),
             now_ms(),
             || {
                 peer.store
@@ -426,7 +578,7 @@ fn t12_repair_while_the_writer_is_held_stores_nothing() {
         .record_session_facts_with_barrier(
             peer.key,
             peer.captured,
-            &announcing(Some(record(1, &[("seal_x25519", SEAL_A)]))),
+            &announcing(Some(record(&[(SEAL, SEAL_A, 1)]))),
             now_ms(),
             || pair(&peer.path, peer.key),
         )
@@ -484,7 +636,7 @@ fn t13_non_verified_peers_get_nothing_stored_or_served() {
                 captured,
                 &HelloAnnouncement {
                     machine_id: Some("0123456789abcdef0123456789abcdef".to_string()),
-                    key_record: Some(record(1, &[("seal_x25519", SEAL_A)])),
+                    key_record: Some(record(&[(SEAL, SEAL_A, 1)])),
                     key_record_seen: None,
                 },
                 now_ms(),

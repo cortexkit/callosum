@@ -1157,7 +1157,10 @@ const MIGRATIONS: &[Migration] = &[
             -- dropped; nothing ever announced that shape, and the peer's next
             -- session announces the record again. A row left with no record
             -- and no withheld name is not kept, as the session writer would
-            -- delete it.
+            -- delete it. Neither is a row whose roster row is gone (left
+            -- behind by a connection that did not enforce the cascade): it
+            -- names no peer, and copying it would fail this migration on the
+            -- new table's foreign key.
             CREATE TABLE peer_facts_v36 (
                 peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
                 name_withheld INTEGER NOT NULL,
@@ -1165,7 +1168,9 @@ const MIGRATIONS: &[Migration] = &[
             );
             INSERT INTO peer_facts_v36 (peer_pubkey_hex, name_withheld, updated_at_ms)
                 SELECT peer_pubkey_hex, name_withheld, updated_at_ms
-                  FROM peer_facts WHERE name_withheld != 0;
+                  FROM peer_facts
+                 WHERE name_withheld != 0
+                   AND peer_pubkey_hex IN (SELECT peer_pubkey_hex FROM roster);
             DROP TABLE peer_facts;
             ALTER TABLE peer_facts_v36 RENAME TO peer_facts;
             CREATE TABLE peer_keys (
@@ -17836,6 +17841,61 @@ mod tests {
             std::fs::remove_dir_all(dir).ok();
         }
     }
+
+    /// v36 keeps a withheld name and drops a record in the replaced
+    /// single-generation shape, which cannot be split into per-kind versions
+    /// without inventing them; a row left with nothing to hold goes.
+    #[test]
+    fn v36_keeps_withheld_names_and_drops_single_generation_records() {
+        let dir = temp_dir("v36-migration");
+        let legacy = open_sqlite(&descriptor(&dir)).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..35]).unwrap();
+        let (withheld, recorded, orphan) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        legacy
+            .with_conn(|conn| {
+                for peer in [&withheld, &recorded] {
+                    conn.execute(
+                        "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch)
+                         VALUES (?1, 'local_verified', 1, 0)",
+                        [peer],
+                    )?;
+                }
+                // An orphan, as a connection not enforcing the cascade could
+                // have left one: its roster row is gone.
+                conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+                conn.execute(
+                    "INSERT INTO peer_facts VALUES (?1, NULL, NULL, 1, 30)",
+                    [&orphan],
+                )?;
+                conn.execute(
+                    "INSERT INTO peer_facts VALUES (?1, NULL, NULL, 1, 10)",
+                    [&withheld],
+                )?;
+                conn.execute(
+                    "INSERT INTO peer_facts VALUES (?1, '{\"seal_x25519\":\"00\"}', 3, 0, 20)",
+                    [&recorded],
+                )?;
+                conn.execute_batch("PRAGMA foreign_keys = ON")
+            })
+            .unwrap();
+        legacy.migrate("fed", &MIGRATIONS[35..]).unwrap();
+        let (facts, keys): (Vec<(String, i64, i64)>, i64) = legacy
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT peer_pubkey_hex, name_withheld, updated_at_ms FROM peer_facts",
+                )?;
+                let facts = statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let keys = conn.query_row("SELECT COUNT(*) FROM peer_keys", [], |row| row.get(0))?;
+                Ok((facts, keys))
+            })
+            .unwrap();
+        assert_eq!(facts, vec![(withheld, 1, 10)]);
+        assert_eq!(keys, 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn record_rejects_oversize_and_counter_underflow_without_mutation() {
         let dir = temp_dir("ledger-counter-invariants");
