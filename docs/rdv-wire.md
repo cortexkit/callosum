@@ -81,9 +81,27 @@ All rdv-wire JSON (HTTP bodies, WS text messages, signed payloads):
 
 - UTF-8, no BOM. Duplicate keys anywhere → reject the whole message.
 - Unknown top-level fields → reject for device→server messages
-  (anti-smuggling); server→device messages tolerate unknown fields
-  (forward compatibility) EXCEPT inside a signature envelope's payload,
-  which is verified against the canonical re-serialization (§5.1).
+  (anti-smuggling: the server is the receiver, and a device is not
+  trusted). server→device messages tolerate unknown fields (forward
+  compatibility), and so does a signed payload: the signature is
+  verified over the canonical re-serialization of the RAW payload
+  (§5.1), so an unknown field is already authenticated by the DO's key,
+  and a receiver then ignores it. A device cannot be fed a field
+  without that key, so refusing one would protect only against the
+  signer, which is already trusted, while locking out every deployed
+  client whenever the worker adds a field.
+- **Two signed shapes refuse unknown fields: `<row>` (a registry row,
+  wherever it appears) and `tombstone`.** These carry the lineage and
+  revocation state that decides admission (§13a "Lineage fields travel
+  together", and `docs/design/t1-tombstone-supersession.md` §9), so a change to them
+  must never be silently ignored by an older client. It goes through an
+  explicit capability gate and a worker-first rollout instead.
+- **Producer rule for every other signed payload type:** a field added
+  to an existing type MUST be one an older client can safely ignore, so
+  its absence means exactly what an older client does. Anything that
+  changes admission, trust or revocation arrives as a new payload type,
+  a new version, or a field of one of the two strict shapes above, never
+  as an optional field an older client would drop.
 - **Canonical form** (for signing/MAC only), chosen for byte-identical
   implementability in both JS and Rust:
   - Object keys sorted byte-lexicographically at every depth; no
