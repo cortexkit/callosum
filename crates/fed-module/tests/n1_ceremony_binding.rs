@@ -241,7 +241,10 @@ fn ceremony_deletes_the_rows_peer_facts() {
     pair(&store, repaired, None);
 
     assert!(!has_peer_facts(&store, repaired));
-    assert!(!has_peer_keys(&store, repaired), "the re-pair left peer_keys rows");
+    assert!(
+        !has_peer_keys(&store, repaired),
+        "the re-pair left peer_keys rows"
+    );
     assert!(has_peer_facts(&store, untouched));
     assert!(has_peer_keys(&store, untouched));
 }
@@ -303,7 +306,10 @@ fn retire_deletes_the_rows_peer_facts() {
     retire(&store, retired);
 
     assert!(!has_peer_facts(&store, retired));
-    assert!(!has_peer_keys(&store, retired), "retire left peer_keys rows");
+    assert!(
+        !has_peer_keys(&store, retired),
+        "retire left peer_keys rows"
+    );
     assert!(has_peer_facts(&store, kept));
     assert!(has_peer_keys(&store, kept));
 }

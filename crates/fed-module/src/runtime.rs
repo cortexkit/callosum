@@ -10863,9 +10863,12 @@ impl ConnectionManager {
                          one: {detail}",
                         peer.name
                     );
-                    shared
-                        .health
-                        .observe_key_record_warning(&fingerprint, &peer.name, kind, detail);
+                    shared.health.observe_key_record_warning(
+                        &fingerprint,
+                        &peer.name,
+                        kind,
+                        detail,
+                    );
                 }
             }
             Ok(SessionFactsOutcome::Skipped(reason)) => {
@@ -34313,7 +34316,10 @@ mod n1_identity_tests {
     fn record(version: u64, seal: &str) -> KeyRecord {
         KeyRecord::new([
             ("seal_x25519".to_string(), VersionedKey::new(seal, version)),
-            ("msgsig_ed25519".to_string(), VersionedKey::new("5151", version)),
+            (
+                "msgsig_ed25519".to_string(),
+                VersionedKey::new("5151", version),
+            ),
         ])
         .unwrap()
     }
@@ -35157,11 +35163,8 @@ mod n1_identity_tests {
         assert_eq!(
             announced,
             Some(
-                KeyRecord::new([(
-                    "msgsig_ed25519".to_string(),
-                    VersionedKey::new("5151", 2)
-                )])
-                .unwrap()
+                KeyRecord::new([("msgsig_ed25519".to_string(), VersionedKey::new("5151", 2))])
+                    .unwrap()
             ),
             "only seal_x25519 is withheld; msgsig_ed25519 is still announced"
         );
@@ -35302,7 +35305,11 @@ mod n1_identity_tests {
         )
         .await;
         assert!(prepared, "a vault failure never refuses a session");
-        assert_eq!(announced(heard), None, "a cached key was announced after a failed read");
+        assert_eq!(
+            announced(heard),
+            None,
+            "a cached key was announced after a failed read"
+        );
         node.stop();
     }
 
@@ -35325,7 +35332,10 @@ mod n1_identity_tests {
             source.refresh(&vault).await;
             assert_eq!(source.current(), None, "record_version {bad} was announced");
         }
-        vault.set(Some(("abcd", serde_json::json!(9_223_372_036_854_775_807u64))));
+        vault.set(Some((
+            "abcd",
+            serde_json::json!(9_223_372_036_854_775_807u64),
+        )));
         source.refresh(&vault).await;
         assert_eq!(source.current(), Some(msgsig_only("abcd", i64::MAX as u64)));
         // A public half the wire could not carry is refused the same way.

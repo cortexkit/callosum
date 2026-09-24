@@ -3336,8 +3336,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     use crate::frame::{
-        parse_header, KeyRecord, KeyRecordError, KeyRecordSeen, VersionedKey,
-        KEY_RECORD_MAX_KINDS, KEY_RECORD_MAX_KIND_BYTES, KEY_RECORD_MAX_VALUE_HEX,
+        parse_header, KeyRecord, KeyRecordError, KeyRecordSeen, VersionedKey, KEY_RECORD_MAX_KINDS,
+        KEY_RECORD_MAX_KIND_BYTES, KEY_RECORD_MAX_VALUE_HEX,
     };
 
     /// The largest version the wire allows, 2^63-1, and one past it.
@@ -3477,7 +3477,12 @@ mod tests {
             let announced = accepted("key_record_seen", serde_json::json!({ &kind: "1" })).await;
             assert_eq!(announced.key_record_seen.unwrap().get(&kind), Some(1));
         }
-        for kind in [String::new(), "k".repeat(33), "Seal".into(), "seal-x".into()] {
+        for kind in [
+            String::new(),
+            "k".repeat(33),
+            "Seal".into(),
+            "seal-x".into(),
+        ] {
             assert_refused("key_record", record_with_kind(&kind)).await;
             assert_refused("key_record_seen", serde_json::json!({ &kind: "1" })).await;
         }
@@ -3507,11 +3512,19 @@ mod tests {
     #[tokio::test]
     async fn hello_key_versions_are_canonical_decimals_within_i64() {
         for (text, value) in [("0", 0), ("10", 10), (MAX_VERSION, i64::MAX as u64)] {
-            let announced = accepted("key_record", record_with_version(serde_json::json!(text))).await;
+            let announced =
+                accepted("key_record", record_with_version(serde_json::json!(text))).await;
             let record = announced.key_record.unwrap();
             assert_eq!(record.get("msgsig_ed25519").unwrap().version, value);
-            let seen = accepted("key_record_seen", serde_json::json!({"msgsig_ed25519": text})).await;
-            assert_eq!(seen.key_record_seen.unwrap().get("msgsig_ed25519"), Some(value));
+            let seen = accepted(
+                "key_record_seen",
+                serde_json::json!({"msgsig_ed25519": text}),
+            )
+            .await;
+            assert_eq!(
+                seen.key_record_seen.unwrap().get("msgsig_ed25519"),
+                Some(value)
+            );
         }
         for bad in [
             serde_json::json!("00"),
@@ -3526,7 +3539,11 @@ mod tests {
             serde_json::json!(null),
         ] {
             assert_refused("key_record", record_with_version(bad.clone())).await;
-            assert_refused("key_record_seen", serde_json::json!({"msgsig_ed25519": bad})).await;
+            assert_refused(
+                "key_record_seen",
+                serde_json::json!({"msgsig_ed25519": bad}),
+            )
+            .await;
         }
     }
 
@@ -3552,7 +3569,11 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!(["0a", "3"]),
         ] {
-            assert_refused("key_record", record_of(serde_json::json!({"seal_x25519": bad}))).await;
+            assert_refused(
+                "key_record",
+                record_of(serde_json::json!({"seal_x25519": bad})),
+            )
+            .await;
         }
         // The record itself is exactly `{keys}`: no keys, keys that are not
         // an object, an extra field, or not an object at all are refused.
@@ -3758,7 +3779,8 @@ mod tests {
     /// replaced by a value outside exactly one bound.
     fn refused_vector_inputs() -> Vec<(&'static str, &'static str, &'static str, serde_json::Value)>
     {
-        let msgsig = |value: serde_json::Value| record_of(serde_json::json!({"msgsig_ed25519": value}));
+        let msgsig =
+            |value: serde_json::Value| record_of(serde_json::json!({"msgsig_ed25519": value}));
         vec![
             (
                 "refuse_machine_id_uppercase",

@@ -11823,9 +11823,7 @@ fn read_stored_keys(
 
 /// The stored keys as a record, or `None` when none is held. Rows that could
 /// not have been written from a bounded hello are store corruption.
-fn stored_key_record(
-    keys: BTreeMap<String, VersionedKey>,
-) -> rusqlite::Result<Option<KeyRecord>> {
+fn stored_key_record(keys: BTreeMap<String, VersionedKey>) -> rusqlite::Result<Option<KeyRecord>> {
     if keys.is_empty() {
         return Ok(None);
     }
@@ -17887,7 +17885,8 @@ mod tests {
                 let facts = statement
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let keys = conn.query_row("SELECT COUNT(*) FROM peer_keys", [], |row| row.get(0))?;
+                let keys =
+                    conn.query_row("SELECT COUNT(*) FROM peer_keys", [], |row| row.get(0))?;
                 Ok((facts, keys))
             })
             .unwrap();

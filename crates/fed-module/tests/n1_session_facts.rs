@@ -87,8 +87,9 @@ fn pair(store: &Path, key: PublicKey) {
 /// A record from `(kind, pub, version)` triples, each kind at its own version.
 fn record(keys: &[(&str, &str, u64)]) -> KeyRecord {
     KeyRecord::new(
-        keys.iter()
-            .map(|(kind, public, version)| (kind.to_string(), VersionedKey::new(*public, *version))),
+        keys.iter().map(|(kind, public, version)| {
+            (kind.to_string(), VersionedKey::new(*public, *version))
+        }),
     )
     .unwrap()
 }
@@ -222,7 +223,10 @@ fn t6_nothing_stored_stores_each_announced_kind() {
             (SEAL.to_string(), SEAL_A.to_string(), 3),
         ]
     );
-    assert_eq!(facts_row(&peer.path, peer.key).map(|(withheld, _)| withheld), Some(0));
+    assert_eq!(
+        facts_row(&peer.path, peer.key).map(|(withheld, _)| withheld),
+        Some(0)
+    );
 }
 
 /// Stored s, announced v > s: replace.
@@ -245,14 +249,20 @@ fn t6_same_version_same_key_changes_nothing() {
     let peer = verified_peer("t6-same");
     let stored = record(&[(SEAL, SEAL_A, 3), (SIG, SIG_A, 3)]);
     peer.announce(Some(stored.clone()));
-    let before = (facts_row(&peer.path, peer.key), key_rows(&peer.path, peer.key));
+    let before = (
+        facts_row(&peer.path, peer.key),
+        key_rows(&peer.path, peer.key),
+    );
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert_eq!(
         peer.announce(Some(stored.clone())),
         applied(&[(SEAL, KeyOutcome::Unchanged), (SIG, KeyOutcome::Unchanged)])
     );
     assert_eq!(
-        (facts_row(&peer.path, peer.key), key_rows(&peer.path, peer.key)),
+        (
+            facts_row(&peer.path, peer.key),
+            key_rows(&peer.path, peer.key)
+        ),
         before
     );
     assert_eq!(peer.stored_record(), Some(stored));
@@ -288,7 +298,10 @@ fn t6_same_version_different_key_drops_that_kind_only() {
     let outcome = peer.announce(Some(record(&[(SEAL, SEAL_B, 3), (SIG, SIG_A, 3)])));
     assert_eq!(
         outcome,
-        applied(&[(SEAL, KeyOutcome::DroppedConflict), (SIG, KeyOutcome::Unchanged)])
+        applied(&[
+            (SEAL, KeyOutcome::DroppedConflict),
+            (SIG, KeyOutcome::Unchanged)
+        ])
     );
     assert!(KeyOutcome::DroppedConflict.warns());
     assert_eq!(peer.stored_record(), Some(record(&[(SIG, SIG_A, 3)])));
@@ -384,7 +397,12 @@ fn t6_absent_record_never_clears() {
 #[test]
 fn t6_a_new_kind_past_the_kind_limit_is_not_stored() {
     let peer = verified_peer("t6-kind-limit");
-    let four = record(&[("a", "01", 1), ("b", "02", 1), ("c", "03", 1), ("d", "04", 1)]);
+    let four = record(&[
+        ("a", "01", 1),
+        ("b", "02", 1),
+        ("c", "03", 1),
+        ("d", "04", 1),
+    ]);
     peer.announce(Some(four));
     let outcome = peer.announce(Some(record(&[("a", "0a", 2), ("e", "05", 1)])));
     assert_eq!(
@@ -397,7 +415,12 @@ fn t6_a_new_kind_past_the_kind_limit_is_not_stored() {
     assert!(KeyOutcome::RefusedOverKindLimit.warns());
     assert_eq!(
         peer.stored_record(),
-        Some(record(&[("a", "0a", 2), ("b", "02", 1), ("c", "03", 1), ("d", "04", 1)]))
+        Some(record(&[
+            ("a", "0a", 2),
+            ("b", "02", 1),
+            ("c", "03", 1),
+            ("d", "04", 1)
+        ]))
     );
 }
 
@@ -438,7 +461,9 @@ fn withheld_name_survives_a_dropped_key() {
                 bound: bound.as_str().to_string(),
                 announced: "11111111111111111111111111111111".to_string(),
             }),
-            keys: [(SEAL.to_string(), KeyOutcome::Stored)].into_iter().collect(),
+            keys: [(SEAL.to_string(), KeyOutcome::Stored)]
+                .into_iter()
+                .collect(),
         }
     );
     let dropped = store
@@ -518,7 +543,9 @@ fn v36_schema_has_a_per_kind_peer_keys_table() {
     let foreign_keys: Vec<(String, String, String, String)> = conn
         .prepare("PRAGMA foreign_key_list(peer_keys)")
         .unwrap()
-        .query_map([], |row| Ok((row.get(2)?, row.get(3)?, row.get(4)?, row.get(6)?)))
+        .query_map([], |row| {
+            Ok((row.get(2)?, row.get(3)?, row.get(4)?, row.get(6)?))
+        })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();

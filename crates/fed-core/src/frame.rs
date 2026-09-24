@@ -302,9 +302,9 @@ impl fmt::Display for KeyRecordError {
             Self::TooManyKinds(count) => {
                 write!(f, "{count} kinds, more than {KEY_RECORD_MAX_KINDS}")
             }
-            Self::NoKinds => f.write_str(
-                "no kinds; a sender with nothing to announce omits the field instead",
-            ),
+            Self::NoKinds => {
+                f.write_str("no kinds; a sender with nothing to announce omits the field instead")
+            }
             Self::BadKind(kind) => write!(
                 f,
                 "kind {kind:?} is not 1 to {KEY_RECORD_MAX_KIND_BYTES} bytes of [a-z0-9_]"
@@ -466,10 +466,8 @@ impl KeyRecord {
                 .and_then(Value::as_str)
                 .ok_or_else(bad_entry)?;
             let version = fields.get("version").ok_or_else(bad_entry)?;
-            let version =
-                parse_decimal_version(version).ok_or_else(|| KeyRecordError::BadVersion {
-                    kind: kind.clone(),
-                })?;
+            let version = parse_decimal_version(version)
+                .ok_or_else(|| KeyRecordError::BadVersion { kind: kind.clone() })?;
             entries.push((kind.clone(), VersionedKey::new(public, version)));
         }
         Self::new(entries)
@@ -510,10 +508,8 @@ impl KeyRecordSeen {
         let map = value.as_object().ok_or(KeyRecordError::NotAnObject)?;
         let mut entries = Vec::with_capacity(map.len());
         for (kind, version) in map {
-            let version =
-                parse_decimal_version(version).ok_or_else(|| KeyRecordError::BadVersion {
-                    kind: kind.clone(),
-                })?;
+            let version = parse_decimal_version(version)
+                .ok_or_else(|| KeyRecordError::BadVersion { kind: kind.clone() })?;
             entries.push((kind.clone(), version));
         }
         Self::new(entries)

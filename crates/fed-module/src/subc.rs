@@ -791,9 +791,7 @@ pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
 /// when both reads agree, so a key rotated between the two calls is never
 /// announced under the other key's version. A disagreement is retried once;
 /// a second one fails the read, and the next refresh tries again.
-pub async fn read_own_msgsig_key(
-    vault: &dyn LocalManagementCall,
-) -> Result<(String, u64), String> {
+pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(String, u64), String> {
     for _ in 0..2 {
         let before = vault_record_version(vault).await?;
         let public = vault_public_key(vault).await?;
