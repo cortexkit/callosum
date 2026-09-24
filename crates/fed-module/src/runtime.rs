@@ -53,7 +53,7 @@ use fed_core::{
     },
     frame::{
         CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
-        HelloAnnouncement, KeyRecord, MAX_CATALOG_BODY_BYTES,
+        HelloAnnouncement, KeyRecord, KeyRecordSeen, MAX_CATALOG_BODY_BYTES,
     },
     identity::{DeviceKeypair, PublicKey},
     profile::{
@@ -1098,15 +1098,17 @@ pub struct HealthState {
 
 /// The source of this machine's own key record (N1 design §3.2).
 ///
-/// Claustrum owns the keys and their generation. Until callosum can read
-/// them from it, the only implementation is [`NoOwnKeyRecord`], and a machine
-/// with no record announces none: a record is never invented here.
+/// Claustrum owns the keys and their versions; production reads them through
+/// [`VaultOwnKeyRecord`]. A kind the source cannot serve is not announced,
+/// and a machine with no kind announces no record: a record is never invented
+/// here.
 pub trait OwnKeyRecordSource: Send + Sync {
-    /// The highest-generation record this machine can open, if any.
+    /// The keys this machine can announce now, each at its vault version.
     fn current(&self) -> Option<KeyRecord>;
 }
 
-/// The production source today: this machine has no record to announce.
+/// A source with nothing to announce: the default until the vault reader is
+/// installed, and what a process with no vault reader keeps.
 pub struct NoOwnKeyRecord;
 
 impl OwnKeyRecordSource for NoOwnKeyRecord {
@@ -1115,18 +1117,114 @@ impl OwnKeyRecordSource for NoOwnKeyRecord {
     }
 }
 
+/// The kind this machine announces from the vault today. `seal_x25519` is not
+/// served by the vault yet, so it is never announced.
+pub const MSGSIG_KIND: &str = "msgsig_ed25519";
+
+/// How often this machine re-reads its own keys from the vault.
+///
+/// A rotation reaches a peer only in its next session, because the record
+/// rides the hello, so a refresh faster than sessions are established buys
+/// nothing; slower would leave new sessions announcing a rotated-out key for
+/// longer than an operator waiting on a rotation expects. One minute bounds
+/// that window, and each refresh costs three small local calls that read
+/// metadata and a public key, never a secret.
+pub const OWN_KEY_RECORD_REFRESH: Duration = Duration::from_secs(60);
+
+/// This machine's own record as last read from the vault (N1 design §3.2).
+///
+/// It holds the result of the LAST read only. A failed read clears it, so a
+/// failure is never answered with a value read earlier: announcing nothing
+/// leaves what peers hold untouched, while a stale key announced after a
+/// rotation would be one peers keep sealing to.
+#[derive(Default)]
+pub struct VaultOwnKeyRecord {
+    current: std::sync::RwLock<Option<KeyRecord>>,
+    /// The reason of the last failed read, so a failure that repeats on every
+    /// refresh is logged once, and its end is logged too.
+    last_failure: std::sync::Mutex<Option<String>>,
+}
+
+impl OwnKeyRecordSource for VaultOwnKeyRecord {
+    fn current(&self) -> Option<KeyRecord> {
+        self.current
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl VaultOwnKeyRecord {
+    /// Read the vault once and replace the held record with the result. The
+    /// vault is optional: any failure means `msgsig_ed25519` is not announced
+    /// until a later read succeeds, logged once at WARN with its reason.
+    pub async fn refresh(&self, vault: &dyn crate::subc::LocalManagementCall) {
+        let read = crate::subc::read_own_msgsig_key(vault)
+            .await
+            .and_then(|(public, version)| {
+                KeyRecord::new([(
+                    MSGSIG_KIND.to_string(),
+                    fed_core::frame::VersionedKey::new(public, version),
+                )])
+                .map_err(|error| format!("the vault's {MSGSIG_KIND} key is out of bounds: {error}"))
+            });
+        let mut last_failure = self.last_failure.lock().unwrap_or_else(|p| p.into_inner());
+        match read {
+            Ok(record) => {
+                *self.current.write().unwrap_or_else(|p| p.into_inner()) = Some(record);
+                if last_failure.take().is_some() {
+                    tracing::info!(target: "runtime",
+                        "this machine's {MSGSIG_KIND} key is readable from the vault again; \
+                         announcing it"
+                    );
+                }
+            }
+            Err(reason) => {
+                *self.current.write().unwrap_or_else(|p| p.into_inner()) = None;
+                if last_failure.as_deref() != Some(reason.as_str()) {
+                    tracing::warn!(target: "runtime",
+                        "not announcing this machine's {MSGSIG_KIND} key: {reason}; federation \
+                         continues without it"
+                    );
+                    *last_failure = Some(reason);
+                }
+            }
+        }
+    }
+}
+
+/// Install a vault-backed source of this machine's own record, read it now,
+/// and re-read it every [`OWN_KEY_RECORD_REFRESH`] until shutdown, so the
+/// announced record follows a rotation without a restart.
+pub fn spawn_own_key_record_refresh(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    let source = Arc::new(VaultOwnKeyRecord::default());
+    shared
+        .health
+        .set_own_key_record_source(Arc::clone(&source) as Arc<dyn OwnKeyRecordSource>);
+    tokio::spawn(async move {
+        loop {
+            source.refresh(shared.dispatch.as_ref()).await;
+            tokio::select! {
+                () = shared.shutdown.cancelled() => return,
+                () = tokio::time::sleep(OWN_KEY_RECORD_REFRESH) => {}
+            }
+        }
+    })
+}
+
 /// Operator-facing identity alerts, each keyed by the peer's fingerprint.
 #[derive(Default)]
 struct IdentityAlerts {
-    /// Peers that echoed a generation above the highest this machine can
-    /// open: (peer name, the generation that peer echoed).
-    key_record_echoes: BTreeMap<String, (String, u64)>,
+    /// Per peer, the kinds it echoed at a version above the one this machine
+    /// serves: (peer name, kind -> the version that peer echoed). Each kind
+    /// is withheld from that peer alone, from its next session.
+    key_record_echoes: BTreeMap<String, (String, BTreeMap<String, u64>)>,
     /// Peers announcing a machine id other than the one bound at pairing:
     /// (peer name, bound id, announced id).
     machine_id_conflicts: BTreeMap<String, (String, String, String)>,
-    /// Peers whose announced record contradicted the stored one:
-    /// (peer name, what happened).
-    key_record_warnings: BTreeMap<String, (String, String)>,
+    /// Per (peer fingerprint, kind), an announced key that contradicted the
+    /// stored one: (peer name, what happened).
+    key_record_warnings: BTreeMap<(String, String), (String, String)>,
 }
 
 impl Default for HealthState {
@@ -1518,38 +1616,51 @@ impl HealthState {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Record a peer's `key_record_seen` echo (N1 design §3.3). An echo above
-    /// the highest generation this machine can open (any echo at all, when
-    /// it can open none) alarms and withholds this machine's record from
-    /// that peer only. An echo this machine can open clears that peer's
-    /// entry; an absent echo changes nothing.
+    /// Record a peer's `key_record_seen` echo (N1 design §3.3), kind by kind.
+    /// A kind echoed above the version this machine serves for it (any
+    /// version at all, when it serves none of that kind) alarms and withholds
+    /// that kind from that peer only. A kind echoed at or below what this
+    /// machine serves, or absent from a present echo (the peer holds none of
+    /// it), clears that peer's entry for the kind. An absent echo changes
+    /// nothing.
     fn observe_key_record_echo(
         &self,
         fingerprint: &str,
         peer_name: &str,
-        echoed: Option<u64>,
-        own_generation: Option<u64>,
+        echoed: Option<&KeyRecordSeen>,
+        own: Option<&KeyRecord>,
     ) {
         let Some(echoed) = echoed else {
             return;
         };
+        let above: BTreeMap<String, u64> = echoed
+            .versions()
+            .iter()
+            .filter(|(kind, version)| {
+                own.and_then(|own| own.get(kind))
+                    .is_none_or(|served| **version > served.version)
+            })
+            .map(|(kind, version)| (kind.clone(), *version))
+            .collect();
         let mut alerts = self.identity_alerts();
-        if own_generation.is_none_or(|own| echoed > own) {
+        if above.is_empty() {
+            alerts.key_record_echoes.remove(fingerprint);
+        } else {
             alerts
                 .key_record_echoes
-                .insert(fingerprint.to_string(), (peer_name.to_string(), echoed));
-        } else {
-            alerts.key_record_echoes.remove(fingerprint);
+                .insert(fingerprint.to_string(), (peer_name.to_string(), above));
         }
     }
 
-    /// Whether this machine's record at `own_generation` is withheld from the
-    /// peer with this fingerprint, because that peer echoed a higher one.
-    fn withholds_key_record_from(&self, fingerprint: &str, own_generation: u64) -> bool {
+    /// Whether this machine's `kind` key at `own_version` is withheld from the
+    /// peer with this fingerprint, because that peer echoed a higher version
+    /// of that kind.
+    fn withholds_key_from(&self, fingerprint: &str, kind: &str, own_version: u64) -> bool {
         self.identity_alerts()
             .key_record_echoes
             .get(fingerprint)
-            .is_some_and(|(_, echoed)| *echoed > own_generation)
+            .and_then(|(_, kinds)| kinds.get(kind))
+            .is_some_and(|echoed| *echoed > own_version)
     }
 
     fn observe_machine_id_conflict(
@@ -1569,22 +1680,35 @@ impl HealthState {
         );
     }
 
-    fn observe_key_record_warning(&self, fingerprint: &str, peer_name: &str, detail: String) {
-        self.identity_alerts()
-            .key_record_warnings
-            .insert(fingerprint.to_string(), (peer_name.to_string(), detail));
+    fn observe_key_record_warning(
+        &self,
+        fingerprint: &str,
+        peer_name: &str,
+        kind: &str,
+        detail: String,
+    ) {
+        self.identity_alerts().key_record_warnings.insert(
+            (fingerprint.to_string(), kind.to_string()),
+            (peer_name.to_string(), detail),
+        );
     }
 
     fn identity_alerts_snapshot(&self) -> serde_json::Value {
         let alerts = self.identity_alerts();
+        // One entry per (peer, kind) with that peer's own echoed version, not
+        // a maximum: one hostile inflated echo must not set the remediation
+        // target for the honest ones.
         let echoes: Vec<serde_json::Value> = alerts
             .key_record_echoes
             .iter()
-            .map(|(fingerprint, (peer, echoed))| {
-                serde_json::json!({
-                    "peer": peer,
-                    "fingerprint": fingerprint,
-                    "n": echoed.to_string(),
+            .flat_map(|(fingerprint, (peer, kinds))| {
+                kinds.iter().map(move |(kind, echoed)| {
+                    serde_json::json!({
+                        "peer": peer,
+                        "fingerprint": fingerprint,
+                        "kind": kind,
+                        "n": echoed.to_string(),
+                    })
                 })
             })
             .collect();
@@ -1603,10 +1727,11 @@ impl HealthState {
         let warnings: Vec<serde_json::Value> = alerts
             .key_record_warnings
             .iter()
-            .map(|(fingerprint, (peer, detail))| {
+            .map(|((fingerprint, kind), (peer, detail))| {
                 serde_json::json!({
                     "peer": peer,
                     "fingerprint": fingerprint,
+                    "kind": kind,
                     "detail": detail,
                 })
             })
@@ -10620,10 +10745,11 @@ impl ConnectionManager {
         }
     }
 
-    /// This machine's r6.5 hello fields toward this peer: its machine id when
-    /// the daemon supplied one, the generation it holds for the peer's record
-    /// (read through the one accessor), and its own record unless this peer
-    /// has echoed a generation above it (N1 design §3.3).
+    /// This machine's hello identity fields toward this peer: its machine id
+    /// when the daemon supplied one, the version it holds of each of the
+    /// peer's kinds (read through the one accessor), and its own keys, less
+    /// each kind this peer has echoed at a version above the one served (N1
+    /// design §3.3).
     fn local_announcement(&self) -> HelloAnnouncement {
         let shared = &self.runtime.shared;
         let peer = self.peer();
@@ -10637,15 +10763,27 @@ impl ConnectionManager {
                 None
             }
         };
+        // The stored record is bounded exactly as a hello's is, so its kinds
+        // and versions always fit a `key_record_seen`.
         let key_record_seen =
             serve_peer_keys(&shared.store, peer.public_key, &self.runtime.admission)
                 .and_then(|keys| keys.key_record)
-                .map(|record| record.generation());
+                .and_then(|record| {
+                    KeyRecordSeen::new(
+                        record
+                            .keys()
+                            .iter()
+                            .map(|(kind, key)| (kind.clone(), key.version)),
+                    )
+                    .ok()
+                });
         let fingerprint = peer.public_key.fingerprint();
-        let key_record = shared.health.own_key_record().filter(|record| {
-            !shared
-                .health
-                .withholds_key_record_from(&fingerprint, record.generation())
+        let key_record = shared.health.own_key_record().and_then(|record| {
+            record.retain(|kind, key| {
+                !shared
+                    .health
+                    .withholds_key_from(&fingerprint, kind, key.version)
+            })
         });
         HelloAnnouncement {
             machine_id,
@@ -10654,8 +10792,8 @@ impl ConnectionManager {
         }
     }
 
-    /// Act on the peer's r6.5 hello fields: its echo, then its machine id and
-    /// key record through the session writer. Nothing here can refuse the
+    /// Act on the peer's hello identity fields: its echo, then its machine id
+    /// and keys through the session writer. Nothing here can refuse the
     /// session; a contradiction is reported on health and the session goes on.
     fn record_peer_announcement(
         &self,
@@ -10668,22 +10806,28 @@ impl ConnectionManager {
         // Only a verified peer's echo counts: anything else could raise the
         // alarm without ever having been sent a record.
         if self.runtime.admission.effective_verified() {
-            let own_generation = shared.health.own_key_record().map(|r| r.generation());
-            if let Some(echoed) = announced.key_record_seen {
-                if own_generation.is_none_or(|own| echoed > own) {
-                    tracing::warn!(target: "runtime",
-                        "peer {} holds generation {echoed} of this machine's key record, above \
-                         the highest this machine can open ({own_generation:?}); withholding \
-                         this machine's record from that peer from its next session",
-                        peer.name
-                    );
+            let own = shared.health.own_key_record();
+            if let Some(echoed) = &announced.key_record_seen {
+                for (kind, version) in echoed.versions() {
+                    let served = own
+                        .as_ref()
+                        .and_then(|own| own.get(kind))
+                        .map(|key| key.version);
+                    if served.is_none_or(|served| *version > served) {
+                        tracing::warn!(target: "runtime",
+                            "peer {} ({fingerprint}) holds version {version} of this machine's \
+                             {kind} key, above the version this machine serves ({served:?}); \
+                             withholding {kind} from that peer from its next session",
+                            peer.name
+                        );
+                    }
                 }
             }
             shared.health.observe_key_record_echo(
                 &fingerprint,
                 &peer.name,
-                announced.key_record_seen,
-                own_generation,
+                announced.key_record_seen.as_ref(),
+                own.as_ref(),
             );
         }
         let Some(captured) = captured_ceremony_counter else {
@@ -10695,7 +10839,7 @@ impl ConnectionManager {
         {
             Ok(SessionFactsOutcome::Applied {
                 name_conflict,
-                key_record,
+                keys,
             }) => {
                 if let Some(conflict) = name_conflict {
                     tracing::warn!(target: "runtime",
@@ -10712,16 +10856,16 @@ impl ConnectionManager {
                         &conflict.announced,
                     );
                 }
-                if key_record.warns() {
-                    let detail = format!("{key_record:?}");
+                for (kind, outcome) in keys.iter().filter(|(_, outcome)| outcome.warns()) {
+                    let detail = format!("{outcome:?}");
                     tracing::warn!(target: "runtime",
-                        "peer {} ({fingerprint}) announced a key record contradicting the stored \
+                        "peer {} ({fingerprint}) announced a {kind} key contradicting the stored \
                          one: {detail}",
                         peer.name
                     );
                     shared
                         .health
-                        .observe_key_record_warning(&fingerprint, &peer.name, detail);
+                        .observe_key_record_warning(&fingerprint, &peer.name, kind, detail);
                 }
             }
             Ok(SessionFactsOutcome::Skipped(reason)) => {

@@ -36,7 +36,7 @@ use fed_core::{
     authority_digest::{
         digest_authority_payload, digest_exposure_set, AuthorityPayload, Digest, ExposureSetDigest,
     },
-    frame::{EffectRef, HelloAnnouncement, KeyRecord},
+    frame::{EffectRef, HelloAnnouncement, KeyRecord, VersionedKey, KEY_RECORD_MAX_KINDS},
     identity::PublicKey,
     profile::{parse_federation_exposure, ExposeEntry, DEFAULT_MAX_BODY_BYTES},
     rdv::{Candidate, DecimalString, LocalTombstoneRecord, A4_TTL_MS, ASSERTION_TTL_MS},
@@ -1144,6 +1144,38 @@ const MIGRATIONS: &[Migration] = &[
                   FROM peer_facts;
             DROP TABLE peer_facts;
             ALTER TABLE peer_facts_v35 RENAME TO peer_facts;
+        ",
+    },
+    Migration {
+        version: 36,
+        statements: "
+            -- fed-wire r6.6: each announced key carries its own version, so
+            -- the record moves to a child table with one row per kind and its
+            -- own version column. peer_facts keeps only the withheld name.
+            -- A record stored in the replaced single-generation shape cannot
+            -- be split into per-kind versions without inventing them, so it is
+            -- dropped; nothing ever announced that shape, and the peer's next
+            -- session announces the record again. A row left with no record
+            -- and no withheld name is not kept, as the session writer would
+            -- delete it.
+            CREATE TABLE peer_facts_v36 (
+                peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
+                name_withheld INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO peer_facts_v36 (peer_pubkey_hex, name_withheld, updated_at_ms)
+                SELECT peer_pubkey_hex, name_withheld, updated_at_ms
+                  FROM peer_facts WHERE name_withheld != 0;
+            DROP TABLE peer_facts;
+            ALTER TABLE peer_facts_v36 RENAME TO peer_facts;
+            CREATE TABLE peer_keys (
+                peer_pubkey_hex TEXT NOT NULL REFERENCES peer_facts(peer_pubkey_hex) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                pub TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (peer_pubkey_hex, kind)
+            );
         ",
     },
 ];
@@ -3607,7 +3639,21 @@ pub fn rdv_cli_retire_roster_entry(
                 // foreign keys (a property of how SQLite was built or
                 // configured, not of this code). A store older than the table
                 // has no facts to leave behind, and retire must keep working
-                // on it.
+                // on it. The per-kind key rows go first, by their own explicit
+                // DELETE for the same reason; a store migrated before they had
+                // a table of their own has none.
+                if table_exists(&transaction, "peer_keys").map_err(|error| {
+                    StoreError::Backend(format!("inspect peer keys table: {error}"))
+                })? {
+                    transaction
+                        .execute(
+                            "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1",
+                            rusqlite::params![peer_pubkey_hex],
+                        )
+                        .map_err(|error| {
+                            StoreError::Backend(format!("delete retired peer keys: {error}"))
+                        })?;
+                }
                 if table_exists(&transaction, "peer_facts").map_err(|error| {
                     StoreError::Backend(format!("inspect peer facts table: {error}"))
                 })? {
@@ -3836,7 +3882,22 @@ fn roster_cli_compare_and_grant_tx(
         // A re-pair starts from a clean slate: facts learned from earlier
         // sessions (a key record, a withheld name) are not carried into the
         // new trust. The row is updated, not deleted, so no cascade applies;
-        // only this explicit DELETE clears them.
+        // only these explicit DELETEs clear them. The per-kind key rows are
+        // deleted by their own statement rather than through their cascade
+        // from peer_facts, which runs only where foreign keys are enforced; a
+        // store migrated before they had a table of their own has none.
+        if table_exists(transaction, "peer_keys")
+            .map_err(|error| StoreError::Backend(format!("inspect peer keys table: {error}")))?
+        {
+            transaction
+                .execute(
+                    "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer_pubkey_hex],
+                )
+                .map_err(|error| {
+                    StoreError::Backend(format!("clear re-paired peer keys: {error}"))
+                })?;
+        }
         transaction
             .execute(
                 "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
@@ -4948,9 +5009,14 @@ impl FedStore {
     pub fn roster_delete(&self, peer: PublicKey) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
             // The row's learned facts go in the same transaction, by explicit
-            // DELETE rather than relying on the foreign-key cascade.
+            // DELETE rather than relying on the foreign-key cascade: the
+            // per-kind key rows first, then the facts row they hang from.
             let transaction =
                 rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer.to_hex()],
+            )?;
             transaction.execute(
                 "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
@@ -4995,19 +5061,18 @@ impl FedStore {
                 rusqlite::params![peer_hex],
                 |row| row.get(0),
             )?;
-            let facts = transaction
+            let name_withheld = transaction
                 .query_row(
-                    "SELECT key_record, key_record_generation, name_withheld
-                       FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                    "SELECT name_withheld FROM peer_facts WHERE peer_pubkey_hex = ?1",
                     rusqlite::params![peer_hex],
-                    decode_stored_facts,
+                    |row| row.get::<_, i64>(0),
                 )
-                .optional()?;
+                .optional()?
+                .is_some_and(|withheld| withheld != 0);
+            let keys = read_stored_keys(&transaction, &peer_hex)?;
             let row_tombstoned = rdv_is_tombstoned_conn(&transaction, &peer_hex)?;
             transaction.commit()?;
-            let (name_withheld, key_record) = facts
-                .map(|facts| (facts.name_withheld, facts.key_record))
-                .unwrap_or((false, None));
+            let key_record = stored_key_record(keys)?;
             Ok(Some(LearnedFacts {
                 bound_machine_id,
                 name_withheld,
@@ -5080,18 +5145,15 @@ impl FedStore {
                     SessionFactsSkip::CeremonySinceCapture,
                 ));
             }
-            let stored = tx
+            let stored_withheld = tx
                 .query_row(
-                    "SELECT key_record, key_record_generation, name_withheld
-                       FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                    "SELECT name_withheld FROM peer_facts WHERE peer_pubkey_hex = ?1",
                     rusqlite::params![peer_hex],
-                    decode_stored_facts,
+                    |row| row.get::<_, i64>(0),
                 )
-                .optional()?;
-            let (stored_withheld, stored_record) = stored
-                .clone()
-                .map(|facts| (facts.name_withheld, facts.key_record))
-                .unwrap_or((false, None));
+                .optional()?
+                .is_some_and(|withheld| withheld != 0);
+            let stored_keys = read_stored_keys(tx, &peer_hex)?;
 
             // An unbound row has no name to protect, and an absent or matching
             // announcement changes nothing; withholding is sticky until a
@@ -5105,52 +5167,84 @@ impl FedStore {
             };
             let name_withheld = stored_withheld || name_conflict.is_some();
 
-            let (key_record, key_record_outcome) =
-                apply_key_record_generation(stored_record, announced.key_record.as_ref());
+            // Each announced kind is applied on its own; a kind the hello does
+            // not name is left exactly as stored.
+            let mut next_keys = stored_keys.clone();
+            let mut outcomes = BTreeMap::new();
+            if let Some(record) = &announced.key_record {
+                for (kind, key) in record.keys() {
+                    let outcome = apply_announced_key(next_keys.get(kind), key, next_keys.len());
+                    match outcome {
+                        KeyOutcome::Stored | KeyOutcome::Replaced => {
+                            next_keys.insert(kind.clone(), key.clone());
+                        }
+                        KeyOutcome::DroppedConflict => {
+                            next_keys.remove(kind);
+                        }
+                        KeyOutcome::Unchanged
+                        | KeyOutcome::KeptStored { .. }
+                        | KeyOutcome::RefusedOverKindLimit => {}
+                    }
+                    outcomes.insert(kind.clone(), outcome);
+                }
+            }
 
-            let next = StoredFacts {
-                name_withheld,
-                key_record,
-            };
-            if stored.as_ref() != Some(&next) {
-                if next.key_record.is_none() && !next.name_withheld {
+            if name_withheld != stored_withheld || next_keys != stored_keys {
+                if next_keys.is_empty() && !name_withheld {
+                    // Nothing left to hold: the row goes, and its key rows
+                    // with it by explicit DELETE, not by cascade.
+                    tx.execute(
+                        "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1",
+                        rusqlite::params![peer_hex],
+                    )?;
                     tx.execute(
                         "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
                         rusqlite::params![peer_hex],
                     )?;
                 } else {
-                    let (record_json, generation) = match &next.key_record {
-                        Some(record) => (
-                            Some(record.canonical_keys_json()),
-                            Some(i64::try_from(record.generation()).map_err(|_| {
-                                counter_error("key record generation exceeds SQLite INTEGER")
-                            })?),
-                        ),
-                        None => (None, None),
-                    };
+                    // The facts row first: each key row references it.
                     tx.execute(
-                        "INSERT INTO peer_facts
-                            (peer_pubkey_hex, key_record, key_record_generation,
-                             name_withheld, updated_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
+                        "INSERT INTO peer_facts (peer_pubkey_hex, name_withheld, updated_at_ms)
+                         VALUES (?1, ?2, ?3)
                          ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
-                            key_record = excluded.key_record,
-                            key_record_generation = excluded.key_record_generation,
                             name_withheld = excluded.name_withheld,
                             updated_at_ms = excluded.updated_at_ms",
-                        rusqlite::params![
-                            peer_hex,
-                            record_json,
-                            generation,
-                            i64::from(next.name_withheld),
-                            now_ms,
-                        ],
+                        rusqlite::params![peer_hex, i64::from(name_withheld), now_ms],
                     )?;
+                    for (kind, outcome) in &outcomes {
+                        match outcome {
+                            KeyOutcome::Stored | KeyOutcome::Replaced => {
+                                let key = &next_keys[kind];
+                                let version = i64::try_from(key.version).map_err(|_| {
+                                    counter_error("key version exceeds SQLite INTEGER")
+                                })?;
+                                tx.execute(
+                                    "INSERT INTO peer_keys
+                                        (peer_pubkey_hex, kind, pub, version, updated_at_ms)
+                                     VALUES (?1, ?2, ?3, ?4, ?5)
+                                     ON CONFLICT(peer_pubkey_hex, kind) DO UPDATE SET
+                                        pub = excluded.pub,
+                                        version = excluded.version,
+                                        updated_at_ms = excluded.updated_at_ms",
+                                    rusqlite::params![peer_hex, kind, key.public, version, now_ms],
+                                )?;
+                            }
+                            KeyOutcome::DroppedConflict => {
+                                tx.execute(
+                                    "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1 AND kind = ?2",
+                                    rusqlite::params![peer_hex, kind],
+                                )?;
+                            }
+                            KeyOutcome::Unchanged
+                            | KeyOutcome::KeptStored { .. }
+                            | KeyOutcome::RefusedOverKindLimit => {}
+                        }
+                    }
                 }
             }
             Ok(SessionFactsOutcome::Applied {
                 name_conflict,
-                key_record: key_record_outcome,
+                keys: outcomes,
             })
         })
     }
@@ -11620,7 +11714,9 @@ pub enum SessionFactsOutcome {
     Applied {
         /// The announced id contradicts the bound one; the name is withheld.
         name_conflict: Option<MachineIdConflict>,
-        key_record: KeyRecordOutcome,
+        /// What happened to each kind the hello announced. A kind the hello
+        /// did not name is absent here and was left as stored.
+        keys: BTreeMap<String, KeyOutcome>,
     },
 }
 
@@ -11640,85 +11736,98 @@ pub struct MachineIdConflict {
     pub announced: String,
 }
 
-/// One row of the key-record generation table (N1 design §3.3).
+/// One row of the per-kind receive table (N1 design §3.3), for one kind a
+/// hello announced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyRecordOutcome {
-    /// Nothing announced: the stored record, if any, is kept, never cleared.
-    NotAnnounced,
-    /// Nothing was stored; the announced record now is.
+pub enum KeyOutcome {
+    /// Nothing was stored for the kind; the announced key now is.
     Stored,
-    /// A higher generation replaced the stored record.
+    /// A higher version replaced the stored key.
     Replaced,
-    /// Same generation, same canonical keys.
+    /// Same version, same key.
     Unchanged,
-    /// Same generation, different keys: the stored record is dropped.
+    /// Same version, different key: the sender's counter went backwards, and
+    /// the stored key of that kind is dropped.
     DroppedConflict,
-    /// A lower generation than the stored one: the stored record is kept.
+    /// A lower version than the stored one: the stored key is kept.
     KeptStored { keys_differ: bool },
+    /// A kind not held yet, while the peer already has the most kinds a
+    /// record may carry stored: it is not stored. Without this a peer could
+    /// grow its stored record without bound, four new kinds per session,
+    /// because a stored kind is never cleared by omission.
+    RefusedOverKindLimit,
 }
 
-impl KeyRecordOutcome {
+impl KeyOutcome {
     /// Whether this outcome is one an operator should be warned about.
     pub fn warns(self) -> bool {
         matches!(
             self,
-            Self::DroppedConflict | Self::KeptStored { keys_differ: true }
+            Self::DroppedConflict
+                | Self::KeptStored { keys_differ: true }
+                | Self::RefusedOverKindLimit
         )
     }
 }
 
-/// A learned-facts row as the session writer compares it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StoredFacts {
-    name_withheld: bool,
-    key_record: Option<KeyRecord>,
-}
-
-fn decode_stored_facts(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFacts> {
-    let record: Option<String> = row.get(0)?;
-    let generation: Option<i64> = row.get(1)?;
-    let key_record = match (record, generation) {
-        (Some(json), Some(generation)) => {
-            let generation = nonnegative_i64(generation, "key_record_generation")?;
-            Some(
-                KeyRecord::from_canonical_keys_json(generation, &json)
-                    .map_err(|error| counter_error(&format!("stored key record: {error}")))?,
-            )
-        }
-        _ => None,
-    };
-    Ok(StoredFacts {
-        name_withheld: row.get::<_, i64>(2)? != 0,
-        key_record,
-    })
-}
-
-/// The key-record generation table (N1 design §3.3): what to hold after a
-/// hello announced `announced` while `stored` was held.
-fn apply_key_record_generation(
-    stored: Option<KeyRecord>,
-    announced: Option<&KeyRecord>,
-) -> (Option<KeyRecord>, KeyRecordOutcome) {
-    let Some(announced) = announced else {
-        return (stored, KeyRecordOutcome::NotAnnounced);
-    };
+/// The per-kind receive table: what happens to one kind announced as
+/// `announced` while `stored` is held for it and `held_kinds` kinds are held
+/// in all. Keys are compared by content; the version only orders two
+/// different keys.
+fn apply_announced_key(
+    stored: Option<&VersionedKey>,
+    announced: &VersionedKey,
+    held_kinds: usize,
+) -> KeyOutcome {
     let Some(stored) = stored else {
-        return (Some(announced.clone()), KeyRecordOutcome::Stored);
+        if held_kinds >= KEY_RECORD_MAX_KINDS {
+            return KeyOutcome::RefusedOverKindLimit;
+        }
+        return KeyOutcome::Stored;
     };
-    if announced.generation() > stored.generation() {
-        (Some(announced.clone()), KeyRecordOutcome::Replaced)
-    } else if announced.generation() == stored.generation() {
-        if announced.same_keys(&stored) {
-            (Some(stored), KeyRecordOutcome::Unchanged)
+    let keys_differ = stored.public != announced.public;
+    if announced.version > stored.version {
+        KeyOutcome::Replaced
+    } else if announced.version == stored.version {
+        if keys_differ {
+            KeyOutcome::DroppedConflict
         } else {
-            (None, KeyRecordOutcome::DroppedConflict)
+            KeyOutcome::Unchanged
         }
     } else {
-        let keys_differ = !announced.same_keys(&stored);
-        (Some(stored), KeyRecordOutcome::KeptStored { keys_differ })
+        KeyOutcome::KeptStored { keys_differ }
     }
 }
 
+/// A peer's stored keys, one row per kind, read on the caller's connection.
+fn read_stored_keys(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<BTreeMap<String, VersionedKey>> {
+    let mut statement =
+        conn.prepare("SELECT kind, pub, version FROM peer_keys WHERE peer_pubkey_hex = ?1")?;
+    let rows = statement.query_map(rusqlite::params![peer_hex], |row| {
+        let version = nonnegative_i64(row.get(2)?, "peer_keys.version")?;
+        Ok((
+            row.get::<_, String>(0)?,
+            VersionedKey::new(row.get::<_, String>(1)?, version),
+        ))
+    })?;
+    rows.collect()
+}
+
+/// The stored keys as a record, or `None` when none is held. Rows that could
+/// not have been written from a bounded hello are store corruption.
+fn stored_key_record(
+    keys: BTreeMap<String, VersionedKey>,
+) -> rusqlite::Result<Option<KeyRecord>> {
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    KeyRecord::new(keys)
+        .map(Some)
+        .map_err(|error| counter_error(&format!("stored peer keys: {error}")))
+}
 /// [`FedStore::rdv_is_tombstoned`] on a caller's connection, so a transaction
 /// can evaluate it alongside the rows it re-reads.
 fn rdv_is_tombstoned_conn(conn: &rusqlite::Connection, pubkey_hex: &str) -> rusqlite::Result<bool> {

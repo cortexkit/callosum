@@ -509,6 +509,12 @@ async fn run_module() -> Result<Stop, String> {
     // which leaves a shutdown or reload announced in the log without saying
     // what was announced.
     shared.dispatch.spawn_control_push_logger();
+    // This machine's own key record comes from the vault. The read runs in
+    // the background and never blocks startup: the vault is optional, and
+    // until a read succeeds the hello simply announces no record. It stops
+    // on the shutdown token.
+    let _own_key_record_refresh =
+        fed_module::runtime::spawn_own_key_record_refresh(Arc::clone(&shared));
 
     let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
@@ -890,8 +896,10 @@ fn handle_local_peer_keys_read(runtime: Option<&RendezvousRuntime>) -> HandlerOu
     )
 }
 
-/// `{"peers": [{fingerprint, machine_id?, key_record?}]}`: a field is omitted
-/// when the accessor serves none for that peer, never sent empty.
+/// `{"peers": [{fingerprint, machine_id?, key_record?}]}`, where `key_record`
+/// is `{"keys": {kind: {"pub": hex, "version": "<decimal>"}}}`, each kind with
+/// its own version, as fed-wire r6.6 carries it. A field is omitted when the
+/// accessor serves none for that peer, never sent empty.
 fn peer_keys_response(peers: &[PeerKeys]) -> Value {
     let peers: Vec<Value> = peers
         .iter()
