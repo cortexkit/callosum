@@ -73,7 +73,7 @@ pub struct NegotiatedSession {
     pub peer_features: Vec<String>,
     /// Optional fed-wire r5 attempt id advertised by the peer's hello.
     pub peer_connection_attempt_id: Option<String>,
-    /// The peer's validated r6.5 identity fields (`machine_id`, `key_record`,
+    /// The peer's validated identity fields (`machine_id`, `key_record`,
     /// `key_record_seen`). Each is a claim to check, never an authority.
     pub peer_announcement: HelloAnnouncement,
 }
@@ -105,8 +105,8 @@ pub struct HelloParams {
     pub connection_attempt_id: Option<String>,
 }
 
-/// Build our hello header: the negotiation parameters plus the optional r6.5
-/// identity fields. A field that is `None` is omitted entirely, never sent
+/// Build our hello header: the negotiation parameters plus the optional
+/// identity fields (r6.5 `machine_id`, r6.6 `key_record` and `key_record_seen`). A field that is `None` is omitted entirely, never sent
 /// empty, because absence is what a peer that predates the field sends and
 /// an empty value would be a protocol violation.
 pub fn encode_hello(params: &HelloParams, announce: &HelloAnnouncement) -> Vec<u8> {
@@ -141,8 +141,8 @@ impl HelloParams {
         if let Some(record) = &announce.key_record {
             hello["key_record"] = record.to_wire();
         }
-        if let Some(seen) = announce.key_record_seen {
-            hello["key_record_seen"] = serde_json::Value::String(seen.to_string());
+        if let Some(seen) = &announce.key_record_seen {
+            hello["key_record_seen"] = seen.to_wire();
         }
         serde_json::to_vec(&hello).expect("hello serialization cannot fail")
     }
@@ -3331,13 +3331,18 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // r6.5 hello identity fields: bounds, emission and vectors
+    // Hello identity fields (r6.5 machine_id, r6.6 key records): bounds,
+    // emission and vectors
     // -----------------------------------------------------------------------
 
     use crate::frame::{
-        parse_header, KeyRecord, KEY_RECORD_MAX_KINDS, KEY_RECORD_MAX_KIND_BYTES,
-        KEY_RECORD_MAX_VALUE_HEX,
+        parse_header, KeyRecord, KeyRecordError, KeyRecordSeen, VersionedKey,
+        KEY_RECORD_MAX_KINDS, KEY_RECORD_MAX_KIND_BYTES, KEY_RECORD_MAX_VALUE_HEX,
     };
+
+    /// The largest version the wire allows, 2^63-1, and one past it.
+    const MAX_VERSION: &str = "9223372036854775807";
+    const PAST_MAX_VERSION: &str = "9223372036854775808";
 
     /// Our side's production hello, as a JSON object, with `edit` applied.
     fn crafted_hello(
@@ -3374,24 +3379,39 @@ mod tests {
         "ab".repeat(chars / 2) + if chars % 2 == 1 { "a" } else { "" }
     }
 
-    fn record_with_kinds(kinds: usize) -> serde_json::Value {
-        let keys: serde_json::Map<String, serde_json::Value> = (0..kinds)
-            .map(|i| {
-                (
-                    format!("kind_{i}"),
-                    serde_json::Value::String("00".to_string()),
-                )
-            })
-            .collect();
-        serde_json::json!({"generation": "1", "keys": keys})
+    /// One r6.6 entry: `{"pub": ..., "version": ...}`.
+    fn entry(public: &str, version: &str) -> serde_json::Value {
+        serde_json::json!({"pub": public, "version": version})
     }
 
-    fn record_with_value(value: &str) -> serde_json::Value {
-        serde_json::json!({"generation": "1", "keys": {"seal_x25519": value}})
+    fn record_of(keys: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "keys": keys })
+    }
+
+    fn record_with_kinds(kinds: usize) -> serde_json::Value {
+        let keys: serde_json::Map<String, serde_json::Value> = (0..kinds)
+            .map(|i| (format!("kind_{i}"), entry("00", "1")))
+            .collect();
+        record_of(serde_json::Value::Object(keys))
+    }
+
+    fn record_with_pub(public: &str) -> serde_json::Value {
+        record_of(serde_json::json!({ "seal_x25519": entry(public, "1") }))
     }
 
     fn record_with_kind(kind: &str) -> serde_json::Value {
-        serde_json::json!({"generation": "1", "keys": {kind: "00"}})
+        record_of(serde_json::json!({ kind: entry("00", "1") }))
+    }
+
+    fn record_with_version(version: serde_json::Value) -> serde_json::Value {
+        record_of(serde_json::json!({ "msgsig_ed25519": {"pub": "00", "version": version} }))
+    }
+
+    fn seen_with_kinds(kinds: usize) -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = (0..kinds)
+            .map(|i| (format!("kind_{i}"), serde_json::json!("1")))
+            .collect();
+        serde_json::Value::Object(map)
     }
 
     async fn accepted(field: &str, value: serde_json::Value) -> HelloAnnouncement {
@@ -3419,113 +3439,210 @@ mod tests {
         );
     }
 
-    /// fed-wire r6.5: at most 4 kinds. 3 and 4 pass, 5 is refused.
+    /// fed-wire r6.6: at most 4 kinds, in both maps. 3 and 4 pass, 5 is
+    /// refused.
     #[tokio::test]
     async fn hello_key_record_kind_count_is_bounded_at_four() {
         assert_eq!(KEY_RECORD_MAX_KINDS, 4);
         for kinds in [3, 4] {
             let announced = accepted("key_record", record_with_kinds(kinds)).await;
             assert_eq!(announced.key_record.unwrap().keys().len(), kinds);
+            let announced = accepted("key_record_seen", seen_with_kinds(kinds)).await;
+            assert_eq!(announced.key_record_seen.unwrap().versions().len(), kinds);
         }
         assert_refused("key_record", record_with_kinds(5)).await;
+        assert_refused("key_record_seen", seen_with_kinds(5)).await;
     }
 
-    /// fed-wire r6.5: each value at most 256 hex characters and of even
-    /// length. 254 and 256 pass; 255 and 257 (odd), and 258 (even but over the
-    /// bound, so the length bound is seen on its own) are refused.
+    /// Both maps carry at least one kind: one passes, an empty map is refused,
+    /// because a sender with nothing to say omits the field instead.
     #[tokio::test]
-    async fn hello_key_record_value_is_bounded_at_256_even_hex() {
-        assert_eq!(KEY_RECORD_MAX_VALUE_HEX, 256);
-        for chars in [254, 256] {
-            let announced = accepted("key_record", record_with_value(&hex_value(chars))).await;
-            assert_eq!(announced.key_record.unwrap().keys()[0].1.len(), chars);
-        }
-        for chars in [255, 257, 258] {
-            assert_refused("key_record", record_with_value(&hex_value(chars))).await;
-        }
-        assert_refused("key_record", record_with_value("abc")).await;
-        assert_refused("key_record", record_with_value("ABCD")).await;
-        assert_refused("key_record", record_with_value("zz")).await;
+    async fn hello_key_record_maps_must_carry_at_least_one_kind() {
+        let announced = accepted("key_record", record_with_kinds(1)).await;
+        assert_eq!(announced.key_record.unwrap().keys().len(), 1);
+        let announced = accepted("key_record_seen", seen_with_kinds(1)).await;
+        assert_eq!(announced.key_record_seen.unwrap().versions().len(), 1);
+        assert_refused("key_record", record_with_kinds(0)).await;
+        assert_refused("key_record_seen", seen_with_kinds(0)).await;
     }
 
-    /// fed-wire r6.5: a kind is at most 32 bytes of `[a-z0-9_]`.
+    /// fed-wire r6.6: a kind is 1 to 32 bytes of `[a-z0-9_]`, in both maps.
     #[tokio::test]
     async fn hello_key_record_kind_names_are_bounded() {
         assert_eq!(KEY_RECORD_MAX_KIND_BYTES, 32);
-        for len in [31, 32] {
-            accepted("key_record", record_with_kind(&"k".repeat(len))).await;
+        for len in [1, 32] {
+            let kind = "k".repeat(len);
+            let announced = accepted("key_record", record_with_kind(&kind)).await;
+            assert!(announced.key_record.unwrap().get(&kind).is_some());
+            let announced = accepted("key_record_seen", serde_json::json!({ &kind: "1" })).await;
+            assert_eq!(announced.key_record_seen.unwrap().get(&kind), Some(1));
         }
-        assert_refused("key_record", record_with_kind(&"k".repeat(33))).await;
-        assert_refused("key_record", record_with_kind("Seal")).await;
-        assert_refused("key_record", record_with_kind("seal-x25519")).await;
-    }
-
-    /// A kind is 1 to 32 bytes: a 1-byte kind passes, an empty kind names
-    /// nothing and is refused.
-    #[tokio::test]
-    async fn hello_key_record_kind_name_must_not_be_empty() {
-        let announced = accepted("key_record", record_with_kind("k")).await;
-        assert_eq!(announced.key_record.unwrap().keys()[0].0, "k");
-        assert_refused("key_record", record_with_kind("")).await;
-    }
-
-    /// A record carries at least one kind: one passes, an empty map is
-    /// refused, because a sender with no keys omits `key_record` instead.
-    #[tokio::test]
-    async fn hello_key_record_must_carry_at_least_one_kind() {
-        for kinds in [1, 2] {
-            let announced = accepted("key_record", record_with_kinds(kinds)).await;
-            assert_eq!(announced.key_record.unwrap().keys().len(), kinds);
-        }
-        assert_refused("key_record", record_with_kinds(0)).await;
-    }
-
-    /// One number, one spelling: `0` and `10` pass, `00`, `007` and `010` are
-    /// refused, in both the record's generation and `key_record_seen`.
-    #[tokio::test]
-    async fn hello_generations_refuse_leading_zeros() {
-        for (text, value) in [("0", 0), ("10", 10)] {
-            let seen = accepted("key_record_seen", serde_json::json!(text)).await;
-            assert_eq!(seen.key_record_seen, Some(value));
-            let announced = accepted(
-                "key_record",
-                serde_json::json!({"generation": text, "keys": {"seal_x25519": "00"}}),
-            )
-            .await;
-            assert_eq!(announced.key_record.unwrap().generation(), value);
-        }
-        for text in ["00", "007", "010"] {
-            assert_refused("key_record_seen", serde_json::json!(text)).await;
-            assert_refused(
-                "key_record",
-                serde_json::json!({"generation": text, "keys": {"seal_x25519": "00"}}),
-            )
-            .await;
+        for kind in [String::new(), "k".repeat(33), "Seal".into(), "seal-x".into()] {
+            assert_refused("key_record", record_with_kind(&kind)).await;
+            assert_refused("key_record_seen", serde_json::json!({ &kind: "1" })).await;
         }
     }
 
-    /// The generation and `key_record_seen` are non-negative decimal strings.
+    /// fed-wire r6.6: each `pub` is 1 to 256 hex characters, of even length
+    /// and lowercase. 2 and 256 pass; empty, 255 and 257 (odd), and 258 (even
+    /// but over, so the length bound is seen on its own) are refused.
     #[tokio::test]
-    async fn hello_generations_must_be_decimal_strings() {
-        let seen = accepted("key_record_seen", serde_json::json!("7")).await;
-        assert_eq!(seen.key_record_seen, Some(7));
+    async fn hello_key_record_pub_is_bounded_at_1_to_256_even_hex() {
+        assert_eq!(KEY_RECORD_MAX_VALUE_HEX, 256);
+        for chars in [2, 256] {
+            let announced = accepted("key_record", record_with_pub(&hex_value(chars))).await;
+            let record = announced.key_record.unwrap();
+            assert_eq!(record.get("seal_x25519").unwrap().public.len(), chars);
+        }
+        for chars in [0, 1, 255, 257, 258] {
+            assert_refused("key_record", record_with_pub(&hex_value(chars))).await;
+        }
+        assert_refused("key_record", record_with_pub("ABCD")).await;
+        assert_refused("key_record", record_with_pub("zz")).await;
+    }
+
+    /// A version is a canonical decimal string at most 2^63-1, in both maps:
+    /// `0`, `10` and 2^63-1 pass; leading zeros, 2^63, a JSON number, a sign,
+    /// a fraction and the empty string are refused.
+    #[tokio::test]
+    async fn hello_key_versions_are_canonical_decimals_within_i64() {
+        for (text, value) in [("0", 0), ("10", 10), (MAX_VERSION, i64::MAX as u64)] {
+            let announced = accepted("key_record", record_with_version(serde_json::json!(text))).await;
+            let record = announced.key_record.unwrap();
+            assert_eq!(record.get("msgsig_ed25519").unwrap().version, value);
+            let seen = accepted("key_record_seen", serde_json::json!({"msgsig_ed25519": text})).await;
+            assert_eq!(seen.key_record_seen.unwrap().get("msgsig_ed25519"), Some(value));
+        }
         for bad in [
+            serde_json::json!("00"),
+            serde_json::json!("007"),
+            serde_json::json!(PAST_MAX_VERSION),
+            serde_json::json!("99999999999999999999"),
             serde_json::json!(7),
             serde_json::json!("-1"),
-            serde_json::json!(""),
+            serde_json::json!("+1"),
             serde_json::json!("1.0"),
-            serde_json::json!("99999999999999999999"),
+            serde_json::json!(""),
+            serde_json::json!(null),
         ] {
-            assert_refused("key_record_seen", bad.clone()).await;
-            assert_refused(
-                "key_record",
-                serde_json::json!({"generation": bad, "keys": {}}),
-            )
-            .await;
+            assert_refused("key_record", record_with_version(bad.clone())).await;
+            assert_refused("key_record_seen", serde_json::json!({"msgsig_ed25519": bad})).await;
         }
-        assert_refused("key_record", serde_json::json!({"keys": {}})).await;
-        assert_refused("key_record", serde_json::json!({"generation": "1"})).await;
+    }
+
+    /// An entry is exactly `{pub, version}`: both fields pass, and an entry
+    /// with an extra field, with either field missing, with a non-string
+    /// `pub`, or that is not an object at all is refused.
+    #[tokio::test]
+    async fn hello_key_record_entry_has_exactly_pub_and_version() {
+        let announced = accepted(
+            "key_record",
+            record_of(serde_json::json!({"seal_x25519": entry("0a", "3")})),
+        )
+        .await;
+        assert_eq!(
+            announced.key_record.unwrap().get("seal_x25519"),
+            Some(&VersionedKey::new("0a", 3))
+        );
+        for bad in [
+            serde_json::json!({"pub": "0a", "version": "3", "alg": "x"}),
+            serde_json::json!({"pub": "0a"}),
+            serde_json::json!({"version": "3"}),
+            serde_json::json!({"pub": 10, "version": "3"}),
+            serde_json::json!({}),
+            serde_json::json!(["0a", "3"]),
+        ] {
+            assert_refused("key_record", record_of(serde_json::json!({"seal_x25519": bad}))).await;
+        }
+        // The record itself is exactly `{keys}`: no keys, keys that are not
+        // an object, an extra field, or not an object at all are refused.
+        assert_refused("key_record", serde_json::json!({})).await;
+        assert_refused("key_record", serde_json::json!({"keys": ["seal_x25519"]})).await;
+        assert_refused(
+            "key_record",
+            serde_json::json!({"keys": {"seal_x25519": entry("0a", "3")}, "note": "x"}),
+        )
+        .await;
         assert_refused("key_record", serde_json::json!("not an object")).await;
+        assert_refused("key_record_seen", serde_json::json!(["msgsig_ed25519"])).await;
+    }
+
+    /// r6.6 replaces the r6.5 shapes with no transition: a record-wide
+    /// `generation`, bare string values under `keys`, and a scalar
+    /// `key_record_seen` are all refused, including a `generation` sent beside
+    /// otherwise valid r6.6 entries.
+    #[tokio::test]
+    async fn hello_refuses_the_r6_5_key_record_shapes() {
+        assert_refused(
+            "key_record",
+            serde_json::json!({"generation": "3", "keys": {"seal_x25519": "00"}}),
+        )
+        .await;
+        assert_refused(
+            "key_record",
+            serde_json::json!({"generation": "3", "keys": {"seal_x25519": entry("00", "3")}}),
+        )
+        .await;
+        assert_refused(
+            "key_record",
+            record_of(serde_json::json!({"seal_x25519": "00"})),
+        )
+        .await;
+        assert_refused("key_record_seen", serde_json::json!("2")).await;
+    }
+
+    /// A kind named twice is refused whole. On the wire a repeated kind is a
+    /// duplicate JSON key, which the strict header parser refuses before any
+    /// bound is checked (fed-wire §5), so the hello fails as a protocol
+    /// violation; the builder refuses it by name.
+    #[tokio::test]
+    async fn a_repeated_kind_is_refused() {
+        let doubled = |key: &str| {
+            let one = serde_json::to_string(&entry("00", "1")).unwrap();
+            let header = String::from_utf8(crafted_hello(|doc| {
+                doc.insert(key.to_string(), serde_json::json!({}));
+            }))
+            .unwrap();
+            let (field, pair) = if key == "key_record" {
+                (
+                    format!("\"{key}\":{{}}"),
+                    format!("\"{key}\":{{\"keys\":{{\"k\":{one},\"k\":{one}}}}}"),
+                )
+            } else {
+                (
+                    format!("\"{key}\":{{}}"),
+                    format!("\"{key}\":{{\"k\":\"1\",\"k\":\"1\"}}"),
+                )
+            };
+            assert!(header.contains(&field));
+            header.replace(&field, &pair).into_bytes()
+        };
+        for key in ["key_record", "key_record_seen"] {
+            let error = receive_hello(doubled(key))
+                .await
+                .expect_err("a repeated kind must be refused");
+            assert!(matches!(error, HelloError::Protocol(_)), "{key}: {error:?}");
+        }
+        assert_eq!(
+            KeyRecord::new([
+                ("k".to_string(), VersionedKey::new("00", 1)),
+                ("k".to_string(), VersionedKey::new("00", 2)),
+            ]),
+            Err(KeyRecordError::DuplicateKind("k".to_string()))
+        );
+        assert_eq!(
+            KeyRecordSeen::new([("k".to_string(), 1), ("k".to_string(), 2)]),
+            Err(KeyRecordError::DuplicateKind("k".to_string()))
+        );
+    }
+
+    /// The builder refuses what the parser refuses: a version over 2^63-1.
+    #[test]
+    fn the_builder_refuses_a_version_over_i64() {
+        let at = |version| KeyRecord::new([("k".to_string(), VersionedKey::new("00", version))]);
+        assert!(at(i64::MAX as u64).is_ok());
+        assert!(at(i64::MAX as u64 + 1).is_err());
+        assert!(KeyRecordSeen::new([("k".to_string(), i64::MAX as u64 + 1)]).is_err());
     }
 
     /// fed-wire r6.5: `machine_id` is exactly 32 lowercase hex characters.
@@ -3554,8 +3671,8 @@ mod tests {
         assert_eq!(negotiated.peer_announcement, HelloAnnouncement::default());
     }
 
-    /// The emitter omits a field that is `None`: an empty string would be a
-    /// protocol violation on every r6.5 receiver.
+    /// The emitter omits a field that is `None`: an empty value would be a
+    /// protocol violation on every receiver.
     #[test]
     fn encode_hello_omits_absent_identity_fields() {
         let doc: serde_json::Value = serde_json::from_slice(&encode_hello(
@@ -3584,14 +3701,26 @@ mod tests {
         }
     }
 
+    /// Two kinds at different versions: each key is versioned on its own.
     fn vector_record() -> KeyRecord {
-        KeyRecord::new(
-            3,
-            [
-                ("seal_x25519".to_string(), "11".repeat(32)),
-                ("msgsig_ed25519".to_string(), "22".repeat(32)),
-            ],
-        )
+        KeyRecord::new([
+            (
+                "seal_x25519".to_string(),
+                VersionedKey::new("11".repeat(32), 2),
+            ),
+            (
+                "msgsig_ed25519".to_string(),
+                VersionedKey::new("22".repeat(32), 3),
+            ),
+        ])
+        .unwrap()
+    }
+
+    fn vector_seen() -> KeyRecordSeen {
+        KeyRecordSeen::new([
+            ("msgsig_ed25519".to_string(), 5),
+            ("seal_x25519".to_string(), 1),
+        ])
         .unwrap()
     }
 
@@ -3614,23 +3743,22 @@ mod tests {
             ),
             (
                 "hello_all_identity_fields",
-                "id, record (generation as a decimal string) and the generation held for the receiver",
+                "id, a record whose kinds carry their own versions as decimal strings, and the \
+                 version held of each of the receiver's kinds",
                 HelloAnnouncement {
                     machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
                     key_record: Some(vector_record()),
-                    key_record_seen: Some(2),
+                    key_record_seen: Some(vector_seen()),
                 },
             ),
         ]
     }
 
     /// Refused vectors: the all-fields production hello with one field
-    /// replaced by an out-of-bounds value.
+    /// replaced by a value outside exactly one bound.
     fn refused_vector_inputs() -> Vec<(&'static str, &'static str, &'static str, serde_json::Value)>
     {
-        let five_kinds: serde_json::Map<String, serde_json::Value> = (0..5)
-            .map(|i| (format!("kind_{i}"), serde_json::json!("00")))
-            .collect();
+        let msgsig = |value: serde_json::Value| record_of(serde_json::json!({"msgsig_ed25519": value}));
         vec![
             (
                 "refuse_machine_id_uppercase",
@@ -3642,49 +3770,139 @@ mod tests {
                 "refuse_key_record_five_kinds",
                 "at most 4 kinds",
                 "key_record",
-                serde_json::json!({"generation": "3", "keys": five_kinds}),
-            ),
-            (
-                "refuse_key_record_value_257_hex",
-                "a value is at most 256 hex characters and of even length",
-                "key_record",
-                serde_json::json!({"generation": "3", "keys": {"seal_x25519": hex_value(257)}}),
-            ),
-            (
-                "refuse_key_record_numeric_generation",
-                "the generation is a decimal string, never a JSON number",
-                "key_record",
-                serde_json::json!({"generation": 3, "keys": {"seal_x25519": "00"}}),
-            ),
-            (
-                "refuse_key_record_generation_leading_zero",
-                "a generation has one spelling: \"0\" is valid, \"03\" is not",
-                "key_record",
-                serde_json::json!({"generation": "03", "keys": {"seal_x25519": "00"}}),
+                record_with_kinds(5),
             ),
             (
                 "refuse_key_record_empty_keys",
                 "a record carries at least one kind; a sender with no keys omits key_record",
                 "key_record",
-                serde_json::json!({"generation": "3", "keys": {}}),
+                record_with_kinds(0),
             ),
             (
                 "refuse_key_record_empty_kind",
                 "a kind is 1 to 32 bytes of [a-z0-9_]",
                 "key_record",
-                serde_json::json!({"generation": "3", "keys": {"": "00"}}),
+                record_with_kind(""),
+            ),
+            (
+                "refuse_key_record_kind_33_bytes",
+                "a kind is at most 32 bytes",
+                "key_record",
+                record_with_kind(&"k".repeat(33)),
+            ),
+            (
+                "refuse_key_record_kind_uppercase",
+                "a kind is [a-z0-9_] only",
+                "key_record",
+                record_with_kind("Seal"),
+            ),
+            (
+                "refuse_key_record_empty_pub",
+                "a pub is 1 to 256 hex characters",
+                "key_record",
+                record_with_pub(""),
+            ),
+            (
+                "refuse_key_record_pub_odd_length",
+                "a pub is of even length",
+                "key_record",
+                record_with_pub(&hex_value(255)),
+            ),
+            (
+                "refuse_key_record_pub_258_hex",
+                "a pub is at most 256 hex characters",
+                "key_record",
+                record_with_pub(&hex_value(258)),
+            ),
+            (
+                "refuse_key_record_pub_uppercase",
+                "a pub is lowercase hex",
+                "key_record",
+                record_with_pub("ABCD"),
+            ),
+            (
+                "refuse_key_record_version_leading_zero",
+                "a version has one spelling: \"0\" is valid, \"03\" is not",
+                "key_record",
+                msgsig(entry("00", "03")),
+            ),
+            (
+                "refuse_key_record_version_over_2_63_minus_1",
+                "a version is at most 2^63-1",
+                "key_record",
+                msgsig(entry("00", PAST_MAX_VERSION)),
+            ),
+            (
+                "refuse_key_record_version_numeric",
+                "a version is a decimal string, never a JSON number",
+                "key_record",
+                msgsig(serde_json::json!({"pub": "00", "version": 3})),
+            ),
+            (
+                "refuse_key_record_entry_extra_field",
+                "an entry is exactly {pub, version}",
+                "key_record",
+                msgsig(serde_json::json!({"pub": "00", "version": "3", "alg": "ed25519"})),
+            ),
+            (
+                "refuse_key_record_entry_missing_version",
+                "an entry is exactly {pub, version}",
+                "key_record",
+                msgsig(serde_json::json!({"pub": "00"})),
+            ),
+            (
+                "refuse_key_record_r6_5_shape",
+                "r6.6 replaces r6.5: a record-wide generation with bare string values is refused",
+                "key_record",
+                serde_json::json!({"generation": "3", "keys": {"msgsig_ed25519": "00"}}),
+            ),
+            (
+                "refuse_key_record_generation_beside_r6_6_entries",
+                "a record-wide generation is refused even beside valid r6.6 entries",
+                "key_record",
+                serde_json::json!({"generation": "3", "keys": {"msgsig_ed25519": entry("00", "3")}}),
+            ),
+            (
+                "refuse_key_record_seen_five_kinds",
+                "key_record_seen has at most 4 kinds",
+                "key_record_seen",
+                seen_with_kinds(5),
+            ),
+            (
+                "refuse_key_record_seen_empty",
+                "key_record_seen carries at least one kind; a sender holding nothing omits it",
+                "key_record_seen",
+                seen_with_kinds(0),
+            ),
+            (
+                "refuse_key_record_seen_bad_kind",
+                "a key_record_seen kind is 1 to 32 bytes of [a-z0-9_]",
+                "key_record_seen",
+                serde_json::json!({"Seal": "1"}),
             ),
             (
                 "refuse_key_record_seen_leading_zero",
-                "key_record_seen has one spelling: \"0\" is valid, \"02\" is not",
+                "a key_record_seen version has one spelling: \"0\" is valid, \"02\" is not",
                 "key_record_seen",
-                serde_json::json!("02"),
+                serde_json::json!({"msgsig_ed25519": "02"}),
             ),
             (
                 "refuse_key_record_seen_numeric",
-                "key_record_seen is a decimal string, never a JSON number",
+                "a key_record_seen version is a decimal string, never a JSON number",
                 "key_record_seen",
-                serde_json::json!(2),
+                serde_json::json!({"msgsig_ed25519": 2}),
+            ),
+            (
+                "refuse_key_record_seen_over_2_63_minus_1",
+                "a key_record_seen version is at most 2^63-1",
+                "key_record_seen",
+                serde_json::json!({"msgsig_ed25519": PAST_MAX_VERSION}),
+            ),
+            (
+                "refuse_key_record_seen_r6_5_shape",
+                "r6.6 replaces r6.5: a single decimal string is refused",
+                "key_record_seen",
+                serde_json::json!("2"),
             ),
         ]
     }
@@ -3718,7 +3936,7 @@ mod tests {
     #[test]
     #[ignore = "prints the hello identity vectors for regeneration"]
     fn print_generated_hello_identity_vectors() {
-        println!("// fed-wire r6.5 hello identity-field vectors (fed-wire §6), generated by");
+        println!("// fed-wire r6.6 hello identity-field vectors (fed-wire §6), generated by");
         println!(
             "// fed_core::session::tests::print_generated_hello_identity_vectors from encode_hello."
         );
@@ -3727,6 +3945,9 @@ mod tests {
         );
         println!(
             "// Rows with \"refusal\" must fail the hello with bye code fed_limits_unsupported, never partially accepted."
+        );
+        println!(
+            "// A kind named twice cannot be written as a row: it is a duplicate JSON key, refused by the strict header parser."
         );
         for row in generated_vector_rows() {
             println!("{}", serde_json::to_string(&row).unwrap());
@@ -3750,11 +3971,12 @@ mod tests {
         let committed = committed_hello_identity_vectors();
         assert_eq!(
             committed.len(),
-            12,
+            27,
             "a truncated vector file must fail loudly"
         );
         assert_eq!(committed, generated_vector_rows());
         let accepted_inputs = accepted_vector_inputs();
+        let mut consumed = 0;
         for row in &committed {
             let header = serde_json::to_vec(&row["header"]).unwrap();
             assert!(matches!(parse_header(&header), Ok(FedHeader::Hello(_))));
@@ -3774,6 +3996,8 @@ mod tests {
                     assert_eq!(&result.unwrap().peer_announcement, expected);
                 }
             }
+            consumed += 1;
         }
+        assert_eq!(consumed, committed.len(), "every row is consumed");
     }
 }
