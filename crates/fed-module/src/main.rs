@@ -351,9 +351,18 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             identity_scope: vec![],
             concurrency: Concurrency::ModuleManaged,
     }])
-    .consumes(vec![subc_protocol::manifest::ConsumerRole::ToolClient {
-        of: vec![],
-    }])
+    // `consumes` is descriptive: the daemon reads it nowhere. It names
+    // claustrum because callosum reads this machine's public key record from
+    // claustrum's management surface. That dependency is deliberately not a
+    // `capabilities.requires` entry: a required capability with no provider
+    // holds the module not-ready, and a vault that is down must cost callosum
+    // only its key record, never federation.
+    .consumes(vec![
+        subc_protocol::manifest::ConsumerRole::ToolClient { of: vec![] },
+        subc_protocol::manifest::ConsumerRole::ServiceClient {
+            of: vec!["claustrum".to_string()],
+        },
+    ])
     .build()
 }
 
@@ -1172,6 +1181,38 @@ mod tests {
         assert!(
             wire.get("bindings").is_none_or(|v| v.is_null()),
             "bindings must be absent on the wire: {wire}"
+        );
+    }
+
+    /// The manifest names claustrum as a service it consumes and declares no
+    /// required capability. A required one would hold callosum not-ready
+    /// whenever the vault is down, and federation must survive a vault outage.
+    #[test]
+    fn local_manifest_consumes_claustrum_without_requiring_it() {
+        let manifest = local_manifest("callosum");
+        assert!(
+            manifest.consumes.iter().any(|role| matches!(
+                role,
+                subc_protocol::manifest::ConsumerRole::ServiceClient { of }
+                    if of.iter().any(|module| module == "claustrum")
+            )),
+            "callosum must declare claustrum as a consumed service: {:?}",
+            manifest.consumes
+        );
+        let required: Vec<_> = manifest
+            .capabilities
+            .iter()
+            .flat_map(|capabilities| capabilities.requires.iter())
+            .filter(|requirement| {
+                matches!(
+                    requirement.need,
+                    subc_protocol::manifest::CapabilityNeed::Required
+                )
+            })
+            .collect();
+        assert!(
+            required.is_empty(),
+            "no capability may be required: a vault outage must not hold callosum not-ready: {required:?}"
         );
     }
 
