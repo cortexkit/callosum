@@ -36,7 +36,7 @@ use fed_core::{
     authority_digest::{
         digest_authority_payload, digest_exposure_set, AuthorityPayload, Digest, ExposureSetDigest,
     },
-    frame::EffectRef,
+    frame::{EffectRef, HelloAnnouncement, KeyRecord},
     identity::PublicKey,
     profile::{parse_federation_exposure, ExposeEntry, DEFAULT_MAX_BODY_BYTES},
     rdv::{Candidate, DecimalString, LocalTombstoneRecord, A4_TTL_MS, ASSERTION_TTL_MS},
@@ -1118,6 +1118,32 @@ const MIGRATIONS: &[Migration] = &[
                 expected_roster_version INTEGER NOT NULL CHECK (expected_roster_version >= 0),
                 expected_machine_id TEXT NULL
             );
+        ",
+    },
+    Migration {
+        version: 35,
+        statements: "
+            -- A peer's learned facts may hold a withheld name and no key
+            -- record: a bound peer can contradict its id without announcing
+            -- keys, and a same-generation record with different keys is
+            -- dropped while the withheld name stays. The record and its
+            -- generation are therefore nullable, together: both NULL means
+            -- no record is held, and the CHECK refuses a half-set pair.
+            -- Everything else, the foreign key included, is as v33 made it.
+            CREATE TABLE peer_facts_v35 (
+                peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
+                key_record TEXT NULL,
+                key_record_generation INTEGER NULL,
+                name_withheld INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                CHECK ((key_record IS NULL) = (key_record_generation IS NULL))
+            );
+            INSERT INTO peer_facts_v35
+                (peer_pubkey_hex, key_record, key_record_generation, name_withheld, updated_at_ms)
+                SELECT peer_pubkey_hex, key_record, key_record_generation, name_withheld, updated_at_ms
+                  FROM peer_facts;
+            DROP TABLE peer_facts;
+            ALTER TABLE peer_facts_v35 RENAME TO peer_facts;
         ",
     },
 ];
@@ -4937,6 +4963,198 @@ impl FedStore {
         })
     }
 
+    /// The row's `ceremony_counter`, which the session path captures before it
+    /// reads the peer's hello, or `None` without a row. A later session write
+    /// is skipped if a pairing ceremony has stamped the row since.
+    pub fn roster_ceremony_counter(&self, peer: PublicKey) -> Result<Option<i64>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer.to_hex()],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
+
+    /// The durable half of the one accessor for a peer's name and key record:
+    /// the bound machine id, the learned facts and the durable trust state of
+    /// the row, read in one snapshot. `None` without a roster row. Nothing
+    /// here is gated yet; the runtime's accessor applies the in-memory gate
+    /// after this read and is the only caller.
+    pub fn learned_facts_read(&self, peer: PublicKey) -> Result<Option<LearnedFacts>, StoreError> {
+        let peer_hex = peer.to_hex();
+        self.store.with_conn(|conn| {
+            let transaction =
+                rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let Some(entry) = roster_entry_conn(&transaction, &peer_hex)? else {
+                return Ok(None);
+            };
+            let bound_machine_id: Option<String> = transaction.query_row(
+                "SELECT peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_hex],
+                |row| row.get(0),
+            )?;
+            let facts = transaction
+                .query_row(
+                    "SELECT key_record, key_record_generation, name_withheld
+                       FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer_hex],
+                    decode_stored_facts,
+                )
+                .optional()?;
+            let row_tombstoned = rdv_is_tombstoned_conn(&transaction, &peer_hex)?;
+            transaction.commit()?;
+            let (name_withheld, key_record) = facts
+                .map(|facts| (facts.name_withheld, facts.key_record))
+                .unwrap_or((false, None));
+            Ok(Some(LearnedFacts {
+                bound_machine_id,
+                name_withheld,
+                key_record,
+                row_verified: entry.effective_verified(),
+                row_tombstoned,
+            }))
+        })
+    }
+
+    /// The session writer: record what a peer's hello announced, in one
+    /// `BEGIN IMMEDIATE` transaction that re-reads the roster row and writes
+    /// nothing unless the row is present, verified, not tombstoned, and still
+    /// carries the `ceremony_counter` the session captured before reading the
+    /// hello. A ceremony since then (a re-pair) has already cleared the facts,
+    /// and this session's are older than it, so they are not written back.
+    ///
+    /// The machine id is only CHECKED against the bound one: a contradiction
+    /// withholds the row's name, and nothing here ever binds an id. The key
+    /// record follows the generation table of the N1 design (§3.3).
+    pub fn record_session_facts(
+        &self,
+        peer: PublicKey,
+        captured_ceremony_counter: i64,
+        announced: &HelloAnnouncement,
+        now_ms: u64,
+    ) -> Result<SessionFactsOutcome, StoreError> {
+        self.record_session_facts_with_barrier(
+            peer,
+            captured_ceremony_counter,
+            announced,
+            now_ms,
+            || {},
+        )
+    }
+
+    /// [`Self::record_session_facts`] with `before_transaction` run after the
+    /// session has decided to write and before the transaction begins. Tests
+    /// use it to change the row at exactly that point; production passes a
+    /// no-op.
+    #[doc(hidden)]
+    pub fn record_session_facts_with_barrier<F: FnOnce()>(
+        &self,
+        peer: PublicKey,
+        captured_ceremony_counter: i64,
+        announced: &HelloAnnouncement,
+        now_ms: u64,
+        before_transaction: F,
+    ) -> Result<SessionFactsOutcome, StoreError> {
+        before_transaction();
+        let peer_hex = peer.to_hex();
+        let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        with_write_transaction(self, |tx| {
+            let Some(entry) = roster_entry_conn(tx, &peer_hex)? else {
+                return Ok(SessionFactsOutcome::Skipped(SessionFactsSkip::RowAbsent));
+            };
+            if !entry.effective_verified() {
+                return Ok(SessionFactsOutcome::Skipped(SessionFactsSkip::NotVerified));
+            }
+            if rdv_is_tombstoned_conn(tx, &peer_hex)? {
+                return Ok(SessionFactsOutcome::Skipped(SessionFactsSkip::Tombstoned));
+            }
+            let (ceremony_counter, bound_machine_id): (i64, Option<String>) = tx.query_row(
+                "SELECT ceremony_counter, peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_hex],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if ceremony_counter != captured_ceremony_counter {
+                return Ok(SessionFactsOutcome::Skipped(
+                    SessionFactsSkip::CeremonySinceCapture,
+                ));
+            }
+            let stored = tx
+                .query_row(
+                    "SELECT key_record, key_record_generation, name_withheld
+                       FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer_hex],
+                    decode_stored_facts,
+                )
+                .optional()?;
+            let (stored_withheld, stored_record) = stored
+                .clone()
+                .map(|facts| (facts.name_withheld, facts.key_record))
+                .unwrap_or((false, None));
+
+            // An unbound row has no name to protect, and an absent or matching
+            // announcement changes nothing; withholding is sticky until a
+            // re-pair clears the facts.
+            let name_conflict = match (&bound_machine_id, &announced.machine_id) {
+                (Some(bound), Some(claimed)) if bound != claimed => Some(MachineIdConflict {
+                    bound: bound.clone(),
+                    announced: claimed.clone(),
+                }),
+                _ => None,
+            };
+            let name_withheld = stored_withheld || name_conflict.is_some();
+
+            let (key_record, key_record_outcome) =
+                apply_key_record_generation(stored_record, announced.key_record.as_ref());
+
+            let next = StoredFacts {
+                name_withheld,
+                key_record,
+            };
+            if stored.as_ref() != Some(&next) {
+                if next.key_record.is_none() && !next.name_withheld {
+                    tx.execute(
+                        "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                        rusqlite::params![peer_hex],
+                    )?;
+                } else {
+                    let (record_json, generation) = match &next.key_record {
+                        Some(record) => (
+                            Some(record.canonical_keys_json()),
+                            Some(i64::try_from(record.generation()).map_err(|_| {
+                                counter_error("key record generation exceeds SQLite INTEGER")
+                            })?),
+                        ),
+                        None => (None, None),
+                    };
+                    tx.execute(
+                        "INSERT INTO peer_facts
+                            (peer_pubkey_hex, key_record, key_record_generation,
+                             name_withheld, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                            key_record = excluded.key_record,
+                            key_record_generation = excluded.key_record_generation,
+                            name_withheld = excluded.name_withheld,
+                            updated_at_ms = excluded.updated_at_ms",
+                        rusqlite::params![
+                            peer_hex,
+                            record_json,
+                            generation,
+                            i64::from(next.name_withheld),
+                            now_ms,
+                        ],
+                    )?;
+                }
+            }
+            Ok(SessionFactsOutcome::Applied {
+                name_conflict,
+                key_record: key_record_outcome,
+            })
+        })
+    }
+
     /// Load the durable exposure projection for one peer. The absence of a row
     /// is the initial D0 state; a row with NULL exposure is an explicit Local
     /// fallback record and is still returned with its generation counters.
@@ -6433,36 +6651,8 @@ impl FedStore {
     /// stale summary opens admission only when the append-only history and its
     /// durable revision are also absent; every other inconsistency remains banned.
     pub fn rdv_is_tombstoned(&self, pubkey: PublicKey) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| {
-            let row = conn.query_row(
-                RDV_TOMBSTONE_PREDICATE_QUERY,
-                rusqlite::params![pubkey.to_hex()],
-                row_to_tombstone_predicate,
-            )?;
-            if !row.history_exists && !row.summary_exists && !row.revision_exists {
-                return Ok(false);
-            }
-            if !row.history_exists
-                || !row.summary_exists
-                || !row.revision_exists
-                || row.summary_revision != row.history_revision
-            {
-                return Ok(true);
-            }
-            if row.permanent != Some(0) {
-                return Ok(true);
-            }
-            let Some(maximum) = row.maximum.and_then(|value| value.parse::<u64>().ok()) else {
-                return Ok(true);
-            };
-            let Some(superseded_through) = row.superseded_through else {
-                return Ok(true);
-            };
-            let superseded_through = superseded_through.parse::<u64>().map_err(|error| {
-                counter_error(&format!("supersession generation is invalid: {error}"))
-            })?;
-            Ok(maximum >= superseded_through)
-        })
+        self.store
+            .with_conn(|conn| rdv_is_tombstoned_conn(conn, &pubkey.to_hex()))
     }
 
     /// Persist a supersession watermark from a verified authoritative registry
@@ -11406,6 +11596,160 @@ fn authority_retention_sweep_tx(
     })
     .map_err(|_| authority_corruption("exposure collection count overflow"))?;
     Ok(result)
+}
+
+/// The durable half of what the one accessor may serve for a peer, before any
+/// gate: see [`FedStore::learned_facts_read`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnedFacts {
+    /// The id the pairing ceremony bound, the only source of a peer's name.
+    pub bound_machine_id: Option<String>,
+    /// The peer has announced an id other than the bound one.
+    pub name_withheld: bool,
+    pub key_record: Option<KeyRecord>,
+    /// The durable row is `effective_verified()`.
+    pub row_verified: bool,
+    pub row_tombstoned: bool,
+}
+
+/// What the session writer did with one hello's announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionFactsOutcome {
+    /// The in-transaction re-read refused the write; nothing was written.
+    Skipped(SessionFactsSkip),
+    Applied {
+        /// The announced id contradicts the bound one; the name is withheld.
+        name_conflict: Option<MachineIdConflict>,
+        key_record: KeyRecordOutcome,
+    },
+}
+
+/// Why the session writer wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionFactsSkip {
+    RowAbsent,
+    NotVerified,
+    Tombstoned,
+    /// A pairing ceremony stamped the row after the session captured it.
+    CeremonySinceCapture,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineIdConflict {
+    pub bound: String,
+    pub announced: String,
+}
+
+/// One row of the key-record generation table (N1 design §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRecordOutcome {
+    /// Nothing announced: the stored record, if any, is kept, never cleared.
+    NotAnnounced,
+    /// Nothing was stored; the announced record now is.
+    Stored,
+    /// A higher generation replaced the stored record.
+    Replaced,
+    /// Same generation, same canonical keys.
+    Unchanged,
+    /// Same generation, different keys: the stored record is dropped.
+    DroppedConflict,
+    /// A lower generation than the stored one: the stored record is kept.
+    KeptStored { keys_differ: bool },
+}
+
+impl KeyRecordOutcome {
+    /// Whether this outcome is one an operator should be warned about.
+    pub fn warns(self) -> bool {
+        matches!(
+            self,
+            Self::DroppedConflict | Self::KeptStored { keys_differ: true }
+        )
+    }
+}
+
+/// A learned-facts row as the session writer compares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredFacts {
+    name_withheld: bool,
+    key_record: Option<KeyRecord>,
+}
+
+fn decode_stored_facts(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFacts> {
+    let record: Option<String> = row.get(0)?;
+    let generation: Option<i64> = row.get(1)?;
+    let key_record = match (record, generation) {
+        (Some(json), Some(generation)) => {
+            let generation = nonnegative_i64(generation, "key_record_generation")?;
+            Some(
+                KeyRecord::from_canonical_keys_json(generation, &json)
+                    .map_err(|error| counter_error(&format!("stored key record: {error}")))?,
+            )
+        }
+        _ => None,
+    };
+    Ok(StoredFacts {
+        name_withheld: row.get::<_, i64>(2)? != 0,
+        key_record,
+    })
+}
+
+/// The key-record generation table (N1 design §3.3): what to hold after a
+/// hello announced `announced` while `stored` was held.
+fn apply_key_record_generation(
+    stored: Option<KeyRecord>,
+    announced: Option<&KeyRecord>,
+) -> (Option<KeyRecord>, KeyRecordOutcome) {
+    let Some(announced) = announced else {
+        return (stored, KeyRecordOutcome::NotAnnounced);
+    };
+    let Some(stored) = stored else {
+        return (Some(announced.clone()), KeyRecordOutcome::Stored);
+    };
+    if announced.generation() > stored.generation() {
+        (Some(announced.clone()), KeyRecordOutcome::Replaced)
+    } else if announced.generation() == stored.generation() {
+        if announced.same_keys(&stored) {
+            (Some(stored), KeyRecordOutcome::Unchanged)
+        } else {
+            (None, KeyRecordOutcome::DroppedConflict)
+        }
+    } else {
+        let keys_differ = !announced.same_keys(&stored);
+        (Some(stored), KeyRecordOutcome::KeptStored { keys_differ })
+    }
+}
+
+/// [`FedStore::rdv_is_tombstoned`] on a caller's connection, so a transaction
+/// can evaluate it alongside the rows it re-reads.
+fn rdv_is_tombstoned_conn(conn: &rusqlite::Connection, pubkey_hex: &str) -> rusqlite::Result<bool> {
+    let row = conn.query_row(
+        RDV_TOMBSTONE_PREDICATE_QUERY,
+        rusqlite::params![pubkey_hex],
+        row_to_tombstone_predicate,
+    )?;
+    if !row.history_exists && !row.summary_exists && !row.revision_exists {
+        return Ok(false);
+    }
+    if !row.history_exists
+        || !row.summary_exists
+        || !row.revision_exists
+        || row.summary_revision != row.history_revision
+    {
+        return Ok(true);
+    }
+    if row.permanent != Some(0) {
+        return Ok(true);
+    }
+    let Some(maximum) = row.maximum.and_then(|value| value.parse::<u64>().ok()) else {
+        return Ok(true);
+    };
+    let Some(superseded_through) = row.superseded_through else {
+        return Ok(true);
+    };
+    let superseded_through = superseded_through
+        .parse::<u64>()
+        .map_err(|error| counter_error(&format!("supersession generation is invalid: {error}")))?;
+    Ok(maximum >= superseded_through)
 }
 
 fn with_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>

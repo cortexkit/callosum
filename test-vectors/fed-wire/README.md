@@ -28,6 +28,17 @@ same code from either side. Its header comment states the exact byte encoding.
 row; regenerate with the ignored `print_generated_verification_code_vectors`
 test and commit its output.
 
+`hello-identity.jsonl` pins the three optional r6.5 hello fields (fed-wire
+§6): `machine_id`, `key_record` (its generation a decimal string, its keys a
+map from kind to lowercase hex) and `key_record_seen`. Rows without `refusal`
+are hellos the production builder emits and a receiver must accept, reading
+the three fields back as written; rows with `refusal` replace one field with an
+out-of-bounds value and must fail the hello with `fed_limits_unsupported`.
+`crates/fed-core/src/session.rs`
+(`hello_identity_vectors_match_the_production_builder`) rebuilds every row and
+runs each through the real hello exchange; regenerate with the ignored
+`print_generated_hello_identity_vectors` test and commit its output.
+
 `headers.jsonl` is consumed by `crates/fed-core/tests/rdv_wire.rs`
 (`fed_wire_header_vectors_pin_every_field_name`), which rebuilds each header
 through the production path and asserts byte-equality, so drift in either

@@ -30,7 +30,7 @@ use tokio::{
 use crate::{
     frame::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
-        FrameAssembler, FrameError, MAX_CATALOG_BODY_BYTES,
+        FrameAssembler, FrameError, HelloAnnouncement, MAX_CATALOG_BODY_BYTES,
     },
     transport::{
         read_outer_record, write_outer_record, write_preframed_outer_record, NoiseSession,
@@ -73,6 +73,9 @@ pub struct NegotiatedSession {
     pub peer_features: Vec<String>,
     /// Optional fed-wire r5 attempt id advertised by the peer's hello.
     pub peer_connection_attempt_id: Option<String>,
+    /// The peer's validated r6.5 identity fields (`machine_id`, `key_record`,
+    /// `key_record_seen`). Each is a claim to check, never an authority.
+    pub peer_announcement: HelloAnnouncement,
 }
 
 impl NegotiatedSession {
@@ -102,8 +105,16 @@ pub struct HelloParams {
     pub connection_attempt_id: Option<String>,
 }
 
+/// Build our hello header: the negotiation parameters plus the optional r6.5
+/// identity fields. A field that is `None` is omitted entirely, never sent
+/// empty, because absence is what a peer that predates the field sends and
+/// an empty value would be a protocol violation.
+pub fn encode_hello(params: &HelloParams, announce: &HelloAnnouncement) -> Vec<u8> {
+    params.encode_with(announce)
+}
+
 impl HelloParams {
-    fn encode(&self) -> Vec<u8> {
+    fn encode_with(&self, announce: &HelloAnnouncement) -> Vec<u8> {
         assert!(
             !self.ledger_epoch.is_empty(),
             "ledger_epoch must not be empty"
@@ -123,6 +134,15 @@ impl HelloParams {
         });
         if let Some(attempt_id) = &self.connection_attempt_id {
             hello["connection_attempt_id"] = serde_json::Value::String(attempt_id.clone());
+        }
+        if let Some(machine_id) = &announce.machine_id {
+            hello["machine_id"] = serde_json::Value::String(machine_id.clone());
+        }
+        if let Some(record) = &announce.key_record {
+            hello["key_record"] = record.to_wire();
+        }
+        if let Some(seen) = announce.key_record_seen {
+            hello["key_record_seen"] = serde_json::Value::String(seen.to_string());
         }
         serde_json::to_vec(&hello).expect("hello serialization cannot fail")
     }
@@ -379,6 +399,10 @@ impl std::fmt::Display for SessionClosed {
 
 impl std::error::Error for SessionClosed {}
 
+/// Wall-clock budget for the whole hello exchange: sending ours and reading
+/// theirs.
+const HELLO_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Hello exchange (fed-wire §6): send ours, read exactly one inbound frame
 /// which MUST be a range-valid hello, negotiate.
 ///
@@ -389,16 +413,32 @@ pub async fn exchange_hello<S: AsyncRead + AsyncWrite + Unpin>(
     noise: &mut NoiseSession,
     ours: &HelloParams,
 ) -> Result<NegotiatedSession, HelloError> {
+    exchange_hello_announcing(stream, noise, ours, &HelloAnnouncement::default()).await
+}
+
+/// [`exchange_hello`], also announcing this side's r6.5 identity fields.
+pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+    announce: &HelloAnnouncement,
+) -> Result<NegotiatedSession, HelloError> {
+    // One deadline bounds the whole exchange: sending our hello as well as
+    // reading theirs, so a peer that never reads cannot stall the send.
+    let deadline = Instant::now() + HELLO_DEADLINE;
+
     // Send our hello as one fed-frame.
-    let hello_frame = encode_frame(&ours.encode(), &[]);
-    send_plaintext(stream, noise, &hello_frame).await?;
+    let hello_frame = encode_frame(&encode_hello(ours, announce), &[]);
+    match tokio::time::timeout_at(deadline, send_plaintext(stream, noise, &hello_frame)).await {
+        Ok(sent) => sent?,
+        Err(_) => return Err(HelloError::Timeout),
+    }
 
     // Read frames until one full frame assembles. Pre-negotiation cap: the
     // peer's first frame must be a bodyless hello, so cap body at zero-ish
     // (we use our own advertised cap; a huge declared body fails fast below
     // via the must-be-hello rule anyway).
     let mut assembler = FrameAssembler::new(ours.max_body_bytes as usize);
-    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let mut plaintext = Vec::new();
         let n = tokio::select! {
@@ -430,6 +470,9 @@ pub async fn exchange_hello<S: AsyncRead + AsyncWrite + Unpin>(
         theirs
             .validate_ranges()
             .map_err(|e| HelloError::LimitsUnsupported(e.to_string()))?;
+        let peer_announcement = theirs
+            .announcement()
+            .map_err(|e| HelloError::LimitsUnsupported(e.to_string()))?;
         let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
             return Err(HelloError::VersionUnsupported);
         };
@@ -442,6 +485,7 @@ pub async fn exchange_hello<S: AsyncRead + AsyncWrite + Unpin>(
             peer_ledger_epoch: theirs.ledger_epoch,
             peer_features: theirs.features,
             peer_connection_attempt_id: theirs.connection_attempt_id,
+            peer_announcement,
         });
     }
 }
@@ -455,6 +499,17 @@ pub enum HelloError {
     Protocol(String),
     LimitsUnsupported(String),
     VersionUnsupported,
+}
+
+impl HelloError {
+    /// The typed `bye` code this failure warrants (fed-wire §6), if any.
+    pub fn bye_code(&self) -> Option<&'static str> {
+        match self {
+            Self::LimitsUnsupported(_) => Some("fed_limits_unsupported"),
+            Self::VersionUnsupported => Some("fed_version_unsupported"),
+            Self::Transport(_) | Self::Timeout | Self::Protocol(_) => None,
+        }
+    }
 }
 
 impl From<TransportError> for HelloError {
@@ -476,6 +531,83 @@ impl std::fmt::Display for HelloError {
 }
 
 impl std::error::Error for HelloError {}
+
+/// How long a `bye` sent outside the session driver may take to write. The
+/// session closes either way; a peer that stops reading must not hold the
+/// close (and the caller's connection setup) open longer than this.
+pub const BYE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longest `message` a bounded `bye` carries. The text can quote a value the
+/// peer sent (a key-record kind, for one), so it is cut to a fixed size
+/// rather than echoing arbitrary peer input back.
+const BYE_MESSAGE_MAX_BYTES: usize = 256;
+
+/// Why a bounded `bye` was not delivered.
+#[derive(Debug)]
+pub enum ByeSendError {
+    Transport(TransportError),
+    /// The write did not finish within [`BYE_WRITE_TIMEOUT`].
+    Timeout,
+}
+
+impl std::fmt::Display for ByeSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "transport while sending the bye: {e}"),
+            Self::Timeout => f.write_str("the bye was not written in time"),
+        }
+    }
+}
+
+impl std::error::Error for ByeSendError {}
+
+/// Write one `bye {code, message}` frame directly on a Noise session that no
+/// [`SessionDriver`] owns yet, as the last frame before the caller closes it.
+///
+/// `message` is cut to 256 bytes on a character boundary. The write is cut
+/// off after [`BYE_WRITE_TIMEOUT`]; after an error or a timeout the stream is
+/// unusable and the caller must drop it.
+pub async fn send_bye_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    code: &str,
+    message: &str,
+) -> Result<(), ByeSendError> {
+    let mut end = message.len().min(BYE_MESSAGE_MAX_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let header = bye_header(code, &message[..end]);
+    #[cfg(debug_assertions)]
+    debug_assert_header_valid(&header);
+    let frame = encode_frame(&header, &[]);
+    match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ByeSendError::Transport(e)),
+        Err(_) => Err(ByeSendError::Timeout),
+    }
+}
+
+/// Tell the peer why its hello was refused (fed-wire §6) before the caller
+/// closes the session.
+///
+/// Writes `bye {code}` only when [`HelloError::bye_code`] names one
+/// (`fed_limits_unsupported`, `fed_version_unsupported`) and returns whether it
+/// did; transport errors, timeouts and protocol violations get no bye. The
+/// Noise handshake has completed by the time a hello fails, so the reason goes
+/// only to an authenticated peer. The write is bounded as in
+/// [`send_bye_bounded`].
+pub async fn send_hello_refusal_bye<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    error: &HelloError,
+) -> Result<bool, ByeSendError> {
+    let Some(code) = error.bye_code() else {
+        return Ok(false);
+    };
+    send_bye_bounded(stream, noise, code, &error.to_string()).await?;
+    Ok(true)
+}
 
 /// Run the post-hello session loop until close. Owns the stream and Noise
 /// state; communicates through the returned channels.
@@ -1287,61 +1419,156 @@ mod tests {
     use tokio::io::{AsyncWriteExt, ReadBuf};
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
-    /// Keep every raw record write in the primitive that races it with the
-    /// session fence and staleness deadline. An unbounded `.await` in a
-    /// `select!` arm's body suspends that select and disables its other arms,
-    /// including those deadlines.
-    #[test]
-    fn every_raw_session_write_is_bounded() {
-        let source = include_str!("session.rs");
-        let boundary = source
-            .rfind("\n#[cfg(test)]\nmod tests {")
-            .expect("last test module boundary");
-        let production = &source[..boundary];
+    /// Raw network writes: calls that put bytes on the wire with no deadline
+    /// of their own. Each production call must sit in a function that bounds
+    /// it.
+    const RAW_WRITE_CALLS: &[&str] = &[
+        "write_preframed_outer_record(",
+        "send_plaintext(",
+        ".send_all(",
+    ];
 
-        let raw_write = "write_preframed_outer_record(";
-        let mut sites: Vec<String> = Vec::new();
-        for (offset, _) in production.match_indices(raw_write) {
-            let fn_offset = production[..offset]
-                .rfind("fn ")
-                .expect("every raw session write sits inside a named function");
-            let name: String = production[fn_offset + 3..]
-                .chars()
-                .take_while(|character| character.is_alphanumeric() || *character == '_')
-                .collect();
-            assert!(
-                !name.is_empty(),
-                "could not name the function containing a raw session write"
-            );
+    /// Byte ranges of the top-level items gated by `#[cfg(test)]` (a test
+    /// module, a test-only helper or import). They never run in a production
+    /// build. A top-level item ends at its first line ending in `;` or `}`
+    /// when that is its own first line, else at the next line opening with
+    /// `}` in column 0.
+    fn top_level_test_gated_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
+        let mut lines = source.split_inclusive('\n').scan(0usize, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start, line))
+        });
+        let mut ranges = Vec::new();
+        while let Some((start, line)) = lines.next() {
+            if line.trim_end() != "#[cfg(test)]" {
+                continue;
+            }
+            let mut end = start + line.len();
+            let mut item = None;
+            for (line_start, line) in lines.by_ref() {
+                end = line_start + line.len();
+                let trimmed = line.trim();
+                if !(trimmed.starts_with('#') || trimmed.starts_with("//")) {
+                    item = Some(trimmed);
+                    break;
+                }
+            }
+            let Some(item) = item else {
+                break;
+            };
+            if !(item.ends_with(';') || item.ends_with('}')) {
+                for (line_start, line) in lines.by_ref() {
+                    end = line_start + line.len();
+                    if line.starts_with('}') {
+                        break;
+                    }
+                }
+            }
+            ranges.push(start..end);
+        }
+        ranges
+    }
 
-            // A test-gated helper can precede the test module. Its raw write
-            // cannot execute in a production build, so omit it from this set.
-            let fn_line_start = production[..fn_offset]
-                .rfind('\n')
-                .map_or(0, |line| line + 1);
-            let test_gated = production[..fn_line_start]
-                .lines()
-                .rev()
-                .take_while(|line| {
-                    let line = line.trim();
-                    line.starts_with('#') || line.starts_with("///") || line.starts_with("//")
-                })
-                .any(|line| line.trim() == "#[cfg(test)]");
-            if !test_gated {
-                sites.push(name);
+    /// Every production call of a [`RAW_WRITE_CALLS`] entry in `source`, as
+    /// `"function: call"`, sorted. Top-level test-gated items are skipped by
+    /// extent, and a nested function by its own `#[cfg(test)]` attribute.
+    fn production_raw_write_sites(source: &str) -> Vec<String> {
+        let gated = top_level_test_gated_ranges(source);
+        let mut sites = Vec::new();
+        for call in RAW_WRITE_CALLS {
+            for (offset, _) in source.match_indices(call) {
+                if gated.iter().any(|range| range.contains(&offset)) {
+                    continue;
+                }
+                let fn_offset = source[..offset]
+                    .rfind("fn ")
+                    .expect("every raw write sits inside a named function");
+                let name: String = source[fn_offset + 3..]
+                    .chars()
+                    .take_while(|character| character.is_alphanumeric() || *character == '_')
+                    .collect();
+                assert!(
+                    !name.is_empty(),
+                    "could not name the function containing a raw write"
+                );
+                let fn_line_start = source[..fn_offset].rfind('\n').map_or(0, |line| line + 1);
+                let fn_gated = source[..fn_line_start]
+                    .lines()
+                    .rev()
+                    .take_while(|line| {
+                        let line = line.trim();
+                        line.starts_with('#') || line.starts_with("//")
+                    })
+                    .any(|line| line.trim() == "#[cfg(test)]");
+                if !fn_gated {
+                    sites.push(format!("{name}: {call}"));
+                }
             }
         }
         sites.sort();
+        sites
+    }
 
-        let expected = vec!["write_outbound_record".to_string()];
+    /// Keep every raw network write in a function that bounds it. An unbounded
+    /// write lets a peer that stops reading hold its caller forever; inside a
+    /// `select!` arm's body it also suspends that select and disables its
+    /// other arms, including their deadlines.
+    ///
+    /// - `write_outbound_record` races the write with the session fence and
+    ///   staleness deadline.
+    /// - `exchange_hello_announcing` sends our hello under the hello deadline.
+    /// - `send_bye_bounded` sends a bye under `BYE_WRITE_TIMEOUT`.
+    #[test]
+    fn every_raw_session_write_is_bounded() {
+        let sites = production_raw_write_sites(include_str!("session.rs"));
+        let expected = vec![
+            "exchange_hello_announcing: send_plaintext(".to_string(),
+            "send_bye_bounded: send_plaintext(".to_string(),
+            "write_outbound_record: write_preframed_outer_record(".to_string(),
+        ];
         assert_eq!(
             sites, expected,
-            "the raw session write set changed: found {sites:?}. Route each new \
-             `write_preframed_outer_record(..)` through `write_outbound_record` so its fence \
-             and staleness deadline remain selectable. Extending this list only to make this \
+            "the raw session write set changed: found {sites:?}. Route each new raw write \
+             through a bounded writer: `write_outbound_record` for a driven session, \
+             `send_bye_bounded` for a closing bye. Extending this list only to make this \
              test pass is the WRONG response by default. If a write genuinely cannot be bounded, \
              explain why at its call site and deliberately extend this list."
         );
+    }
+
+    /// A peer that never reads our hello cannot hold the exchange open: the
+    /// send runs under the same deadline as the read and fails with `Timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn hello_send_to_a_peer_that_never_reads_times_out_within_the_deadline() {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        // A pipe too small for our hello, so its write blocks until bob reads,
+        // which he never does.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        let pinned = [alice.public()];
+        let (na, nb) = tokio::join!(
+            initiate(&mut a, &alice, bob.public()),
+            respond(&mut b, &bob, &pinned),
+        );
+        let (mut na, _nb) = (na.unwrap(), nb.unwrap());
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            HELLO_DEADLINE + Duration::from_secs(5),
+            exchange_hello(&mut a, &mut na, &params("alice", INC_A)),
+        )
+        .await
+        .expect("a peer that never reads held the hello send past its deadline");
+        assert!(
+            matches!(result, Err(HelloError::Timeout)),
+            "expected a hello timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() <= HELLO_DEADLINE,
+            "the hello send outlived its deadline: {:?}",
+            started.elapsed()
+        );
+        drop(b);
     }
 
     trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -2731,7 +2958,10 @@ mod tests {
 
             // Alice bypasses the engine and sends a hello post-negotiation (§6
             // violation) — bob must bye + close with Violation.
-            let hello_again = encode_frame(&params("alice", INC_A).encode(), &[]);
+            let hello_again = encode_frame(
+                &encode_hello(&params("alice", INC_A), &HelloAnnouncement::default()),
+                &[],
+            );
             send_plaintext(&mut sa, &mut na, &hello_again)
                 .await
                 .unwrap();
@@ -3098,5 +3328,452 @@ mod tests {
         }
         assert_eq!(received, (1..=count).collect::<Vec<_>>());
         driver_task.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // r6.5 hello identity fields: bounds, emission and vectors
+    // -----------------------------------------------------------------------
+
+    use crate::frame::{
+        parse_header, KeyRecord, KEY_RECORD_MAX_KINDS, KEY_RECORD_MAX_KIND_BYTES,
+        KEY_RECORD_MAX_VALUE_HEX,
+    };
+
+    /// Our side's production hello, as a JSON object, with `edit` applied.
+    fn crafted_hello(
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Vec<u8> {
+        let mut doc: serde_json::Value = serde_json::from_slice(&encode_hello(
+            &params("bob", INC_B),
+            &HelloAnnouncement::default(),
+        ))
+        .unwrap();
+        edit(doc.as_object_mut().unwrap());
+        serde_json::to_vec(&doc).unwrap()
+    }
+
+    /// Run the real `exchange_hello` on one side against a peer that sends
+    /// `header` as its hello, and return what the local side concluded.
+    async fn receive_hello(header: Vec<u8>) -> Result<NegotiatedSession, HelloError> {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let pinned = [alice.public()];
+        let (na, nb) = tokio::join!(
+            initiate(&mut a, &alice, bob.public()),
+            respond(&mut b, &bob, &pinned),
+        );
+        let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
+        send_plaintext(&mut b, &mut nb, &encode_frame(&header, &[]))
+            .await
+            .unwrap();
+        exchange_hello(&mut a, &mut na, &params("alice", INC_A)).await
+    }
+
+    fn hex_value(chars: usize) -> String {
+        "ab".repeat(chars / 2) + if chars % 2 == 1 { "a" } else { "" }
+    }
+
+    fn record_with_kinds(kinds: usize) -> serde_json::Value {
+        let keys: serde_json::Map<String, serde_json::Value> = (0..kinds)
+            .map(|i| {
+                (
+                    format!("kind_{i}"),
+                    serde_json::Value::String("00".to_string()),
+                )
+            })
+            .collect();
+        serde_json::json!({"generation": "1", "keys": keys})
+    }
+
+    fn record_with_value(value: &str) -> serde_json::Value {
+        serde_json::json!({"generation": "1", "keys": {"seal_x25519": value}})
+    }
+
+    fn record_with_kind(kind: &str) -> serde_json::Value {
+        serde_json::json!({"generation": "1", "keys": {kind: "00"}})
+    }
+
+    async fn accepted(field: &str, value: serde_json::Value) -> HelloAnnouncement {
+        let field = field.to_string();
+        receive_hello(crafted_hello(|doc| {
+            doc.insert(field, value);
+        }))
+        .await
+        .unwrap_or_else(|error| panic!("hello refused: {error}"))
+        .peer_announcement
+    }
+
+    async fn assert_refused(field: &str, value: serde_json::Value) {
+        let shown = value.to_string();
+        let field_name = field.to_string();
+        let error = receive_hello(crafted_hello(|doc| {
+            doc.insert(field_name, value);
+        }))
+        .await
+        .expect_err(&format!("hello with {field} = {shown} must be refused"));
+        assert_eq!(
+            error.bye_code(),
+            Some("fed_limits_unsupported"),
+            "{field} = {shown} was refused as {error}, not as a limits violation"
+        );
+    }
+
+    /// fed-wire r6.5: at most 4 kinds. 3 and 4 pass, 5 is refused.
+    #[tokio::test]
+    async fn hello_key_record_kind_count_is_bounded_at_four() {
+        assert_eq!(KEY_RECORD_MAX_KINDS, 4);
+        for kinds in [3, 4] {
+            let announced = accepted("key_record", record_with_kinds(kinds)).await;
+            assert_eq!(announced.key_record.unwrap().keys().len(), kinds);
+        }
+        assert_refused("key_record", record_with_kinds(5)).await;
+    }
+
+    /// fed-wire r6.5: each value at most 256 hex characters and of even
+    /// length. 254 and 256 pass; 255 and 257 (odd), and 258 (even but over the
+    /// bound, so the length bound is seen on its own) are refused.
+    #[tokio::test]
+    async fn hello_key_record_value_is_bounded_at_256_even_hex() {
+        assert_eq!(KEY_RECORD_MAX_VALUE_HEX, 256);
+        for chars in [254, 256] {
+            let announced = accepted("key_record", record_with_value(&hex_value(chars))).await;
+            assert_eq!(announced.key_record.unwrap().keys()[0].1.len(), chars);
+        }
+        for chars in [255, 257, 258] {
+            assert_refused("key_record", record_with_value(&hex_value(chars))).await;
+        }
+        assert_refused("key_record", record_with_value("abc")).await;
+        assert_refused("key_record", record_with_value("ABCD")).await;
+        assert_refused("key_record", record_with_value("zz")).await;
+    }
+
+    /// fed-wire r6.5: a kind is at most 32 bytes of `[a-z0-9_]`.
+    #[tokio::test]
+    async fn hello_key_record_kind_names_are_bounded() {
+        assert_eq!(KEY_RECORD_MAX_KIND_BYTES, 32);
+        for len in [31, 32] {
+            accepted("key_record", record_with_kind(&"k".repeat(len))).await;
+        }
+        assert_refused("key_record", record_with_kind(&"k".repeat(33))).await;
+        assert_refused("key_record", record_with_kind("Seal")).await;
+        assert_refused("key_record", record_with_kind("seal-x25519")).await;
+    }
+
+    /// A kind is 1 to 32 bytes: a 1-byte kind passes, an empty kind names
+    /// nothing and is refused.
+    #[tokio::test]
+    async fn hello_key_record_kind_name_must_not_be_empty() {
+        let announced = accepted("key_record", record_with_kind("k")).await;
+        assert_eq!(announced.key_record.unwrap().keys()[0].0, "k");
+        assert_refused("key_record", record_with_kind("")).await;
+    }
+
+    /// A record carries at least one kind: one passes, an empty map is
+    /// refused, because a sender with no keys omits `key_record` instead.
+    #[tokio::test]
+    async fn hello_key_record_must_carry_at_least_one_kind() {
+        for kinds in [1, 2] {
+            let announced = accepted("key_record", record_with_kinds(kinds)).await;
+            assert_eq!(announced.key_record.unwrap().keys().len(), kinds);
+        }
+        assert_refused("key_record", record_with_kinds(0)).await;
+    }
+
+    /// One number, one spelling: `0` and `10` pass, `00`, `007` and `010` are
+    /// refused, in both the record's generation and `key_record_seen`.
+    #[tokio::test]
+    async fn hello_generations_refuse_leading_zeros() {
+        for (text, value) in [("0", 0), ("10", 10)] {
+            let seen = accepted("key_record_seen", serde_json::json!(text)).await;
+            assert_eq!(seen.key_record_seen, Some(value));
+            let announced = accepted(
+                "key_record",
+                serde_json::json!({"generation": text, "keys": {"seal_x25519": "00"}}),
+            )
+            .await;
+            assert_eq!(announced.key_record.unwrap().generation(), value);
+        }
+        for text in ["00", "007", "010"] {
+            assert_refused("key_record_seen", serde_json::json!(text)).await;
+            assert_refused(
+                "key_record",
+                serde_json::json!({"generation": text, "keys": {"seal_x25519": "00"}}),
+            )
+            .await;
+        }
+    }
+
+    /// The generation and `key_record_seen` are non-negative decimal strings.
+    #[tokio::test]
+    async fn hello_generations_must_be_decimal_strings() {
+        let seen = accepted("key_record_seen", serde_json::json!("7")).await;
+        assert_eq!(seen.key_record_seen, Some(7));
+        for bad in [
+            serde_json::json!(7),
+            serde_json::json!("-1"),
+            serde_json::json!(""),
+            serde_json::json!("1.0"),
+            serde_json::json!("99999999999999999999"),
+        ] {
+            assert_refused("key_record_seen", bad.clone()).await;
+            assert_refused(
+                "key_record",
+                serde_json::json!({"generation": bad, "keys": {}}),
+            )
+            .await;
+        }
+        assert_refused("key_record", serde_json::json!({"keys": {}})).await;
+        assert_refused("key_record", serde_json::json!({"generation": "1"})).await;
+        assert_refused("key_record", serde_json::json!("not an object")).await;
+    }
+
+    /// fed-wire r6.5: `machine_id` is exactly 32 lowercase hex characters.
+    #[tokio::test]
+    async fn hello_machine_id_must_be_32_lowercase_hex() {
+        let id = "853ecdb6e1681c3dc8c1c578d14c23a2";
+        let announced = accepted("machine_id", serde_json::json!(id)).await;
+        assert_eq!(announced.machine_id.as_deref(), Some(id));
+        for bad in [
+            serde_json::json!(&id[..31]),
+            serde_json::json!(format!("{id}0")),
+            serde_json::json!(id.to_ascii_uppercase()),
+            serde_json::json!("g53ecdb6e1681c3dc8c1c578d14c23a2"),
+            serde_json::json!(""),
+            serde_json::json!(12),
+        ] {
+            assert_refused("machine_id", bad).await;
+        }
+    }
+
+    /// A hello with none of the three fields negotiates exactly as before, and
+    /// they are absent from the negotiated view.
+    #[tokio::test]
+    async fn hello_without_identity_fields_announces_nothing() {
+        let negotiated = receive_hello(crafted_hello(|_| {})).await.unwrap();
+        assert_eq!(negotiated.peer_announcement, HelloAnnouncement::default());
+    }
+
+    /// The emitter omits a field that is `None`: an empty string would be a
+    /// protocol violation on every r6.5 receiver.
+    #[test]
+    fn encode_hello_omits_absent_identity_fields() {
+        let doc: serde_json::Value = serde_json::from_slice(&encode_hello(
+            &params("bob", INC_B),
+            &HelloAnnouncement::default(),
+        ))
+        .unwrap();
+        for field in ["machine_id", "key_record", "key_record_seen"] {
+            assert!(doc.get(field).is_none(), "{field} emitted while absent");
+        }
+    }
+
+    const HELLO_IDENTITY_VECTORS: &str = "../../test-vectors/fed-wire/hello-identity.jsonl";
+
+    /// The fixed hello parameters every vector is built on.
+    fn vector_params() -> HelloParams {
+        HelloParams {
+            max_body_bytes: 16_777_216,
+            max_in_flight: 64,
+            keepalive_interval_ms: 15_000,
+            incarnation: INC_A.to_string(),
+            ledger_epoch: "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f".to_string(),
+            device_name: "vector-host".to_string(),
+            features: vec![FEATURE_MGMT_V1.to_string(), FEATURE_EFFECTS_V1.to_string()],
+            connection_attempt_id: None,
+        }
+    }
+
+    fn vector_record() -> KeyRecord {
+        KeyRecord::new(
+            3,
+            [
+                ("seal_x25519".to_string(), "11".repeat(32)),
+                ("msgsig_ed25519".to_string(), "22".repeat(32)),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Accepted vectors: a name and the announcement the production builder
+    /// turns into the header.
+    fn accepted_vector_inputs() -> Vec<(&'static str, &'static str, HelloAnnouncement)> {
+        vec![
+            (
+                "hello_without_identity_fields",
+                "a peer that predates r6.5, or a phone: all three absent",
+                HelloAnnouncement::default(),
+            ),
+            (
+                "hello_machine_id_only",
+                "a machine with an id and no key record to announce",
+                HelloAnnouncement {
+                    machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
+                    ..HelloAnnouncement::default()
+                },
+            ),
+            (
+                "hello_all_identity_fields",
+                "id, record (generation as a decimal string) and the generation held for the receiver",
+                HelloAnnouncement {
+                    machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
+                    key_record: Some(vector_record()),
+                    key_record_seen: Some(2),
+                },
+            ),
+        ]
+    }
+
+    /// Refused vectors: the all-fields production hello with one field
+    /// replaced by an out-of-bounds value.
+    fn refused_vector_inputs() -> Vec<(&'static str, &'static str, &'static str, serde_json::Value)>
+    {
+        let five_kinds: serde_json::Map<String, serde_json::Value> = (0..5)
+            .map(|i| (format!("kind_{i}"), serde_json::json!("00")))
+            .collect();
+        vec![
+            (
+                "refuse_machine_id_uppercase",
+                "machine_id must be lowercase hex",
+                "machine_id",
+                serde_json::json!("853ECDB6E1681C3DC8C1C578D14C23A2"),
+            ),
+            (
+                "refuse_key_record_five_kinds",
+                "at most 4 kinds",
+                "key_record",
+                serde_json::json!({"generation": "3", "keys": five_kinds}),
+            ),
+            (
+                "refuse_key_record_value_257_hex",
+                "a value is at most 256 hex characters and of even length",
+                "key_record",
+                serde_json::json!({"generation": "3", "keys": {"seal_x25519": hex_value(257)}}),
+            ),
+            (
+                "refuse_key_record_numeric_generation",
+                "the generation is a decimal string, never a JSON number",
+                "key_record",
+                serde_json::json!({"generation": 3, "keys": {"seal_x25519": "00"}}),
+            ),
+            (
+                "refuse_key_record_generation_leading_zero",
+                "a generation has one spelling: \"0\" is valid, \"03\" is not",
+                "key_record",
+                serde_json::json!({"generation": "03", "keys": {"seal_x25519": "00"}}),
+            ),
+            (
+                "refuse_key_record_empty_keys",
+                "a record carries at least one kind; a sender with no keys omits key_record",
+                "key_record",
+                serde_json::json!({"generation": "3", "keys": {}}),
+            ),
+            (
+                "refuse_key_record_empty_kind",
+                "a kind is 1 to 32 bytes of [a-z0-9_]",
+                "key_record",
+                serde_json::json!({"generation": "3", "keys": {"": "00"}}),
+            ),
+            (
+                "refuse_key_record_seen_leading_zero",
+                "key_record_seen has one spelling: \"0\" is valid, \"02\" is not",
+                "key_record_seen",
+                serde_json::json!("02"),
+            ),
+            (
+                "refuse_key_record_seen_numeric",
+                "key_record_seen is a decimal string, never a JSON number",
+                "key_record_seen",
+                serde_json::json!(2),
+            ),
+        ]
+    }
+
+    fn generated_vector_rows() -> Vec<serde_json::Value> {
+        let mut rows = Vec::new();
+        for (name, note, announce) in accepted_vector_inputs() {
+            let header: serde_json::Value =
+                serde_json::from_slice(&encode_hello(&vector_params(), &announce)).unwrap();
+            rows.push(serde_json::json!({"name": name, "note": note, "header": header}));
+        }
+        let (_, _, all) = accepted_vector_inputs().pop().unwrap();
+        for (name, note, field, value) in refused_vector_inputs() {
+            let mut header: serde_json::Value =
+                serde_json::from_slice(&encode_hello(&vector_params(), &all)).unwrap();
+            header[field] = value;
+            rows.push(serde_json::json!({
+                "name": name,
+                "note": note,
+                "header": header,
+                "refusal": "fed_limits_unsupported",
+            }));
+        }
+        rows
+    }
+
+    /// Regenerate `test-vectors/fed-wire/hello-identity.jsonl` from the
+    /// production hello builder: `cargo test -p fed-core --lib
+    /// print_generated_hello_identity_vectors -- --ignored --nocapture`, then
+    /// commit the printed lines. The file is never written by hand.
+    #[test]
+    #[ignore = "prints the hello identity vectors for regeneration"]
+    fn print_generated_hello_identity_vectors() {
+        println!("// fed-wire r6.5 hello identity-field vectors (fed-wire §6), generated by");
+        println!(
+            "// fed_core::session::tests::print_generated_hello_identity_vectors from encode_hello."
+        );
+        println!(
+            "// Rows without \"refusal\" must parse, and their three optional fields must read back as written."
+        );
+        println!(
+            "// Rows with \"refusal\" must fail the hello with bye code fed_limits_unsupported, never partially accepted."
+        );
+        for row in generated_vector_rows() {
+            println!("{}", serde_json::to_string(&row).unwrap());
+        }
+    }
+
+    fn committed_hello_identity_vectors() -> Vec<serde_json::Value> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(HELLO_IDENTITY_VECTORS);
+        let raw = std::fs::read_to_string(&path).expect("hello identity vectors are readable");
+        raw.lines()
+            .filter(|line| !line.trim().is_empty() && !line.starts_with("//"))
+            .map(|line| serde_json::from_str(line).expect("vector line is JSON"))
+            .collect()
+    }
+
+    /// The committed vectors equal what the production builder emits today,
+    /// accepted rows read back through the real hello exchange, and refused
+    /// rows fail it with `fed_limits_unsupported`.
+    #[tokio::test]
+    async fn hello_identity_vectors_match_the_production_builder() {
+        let committed = committed_hello_identity_vectors();
+        assert_eq!(
+            committed.len(),
+            12,
+            "a truncated vector file must fail loudly"
+        );
+        assert_eq!(committed, generated_vector_rows());
+        let accepted_inputs = accepted_vector_inputs();
+        for row in &committed {
+            let header = serde_json::to_vec(&row["header"]).unwrap();
+            assert!(matches!(parse_header(&header), Ok(FedHeader::Hello(_))));
+            let result = receive_hello(header).await;
+            match row.get("refusal") {
+                Some(code) => assert_eq!(
+                    result.expect_err("refusal vector accepted").bye_code(),
+                    code.as_str(),
+                    "{}",
+                    row["name"]
+                ),
+                None => {
+                    let (_, _, expected) = accepted_inputs
+                        .iter()
+                        .find(|(name, _, _)| *name == row["name"])
+                        .unwrap();
+                    assert_eq!(&result.unwrap().peer_announcement, expected);
+                }
+            }
+        }
     }
 }

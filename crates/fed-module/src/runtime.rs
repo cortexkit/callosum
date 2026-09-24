@@ -41,6 +41,8 @@ use std::{
 use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
+use fed_core::frame::encode_frame;
+#[cfg(test)]
 use fed_core::session::effect_status_header;
 
 use cortexkit_store::StoreError;
@@ -50,8 +52,8 @@ use fed_core::{
         WireOpKind,
     },
     frame::{
-        encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
-        MAX_CATALOG_BODY_BYTES,
+        CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
+        HelloAnnouncement, KeyRecord, MAX_CATALOG_BODY_BYTES,
     },
     identity::{DeviceKeypair, PublicKey},
     profile::{
@@ -68,7 +70,8 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello, CatalogCredit, CatalogCreditPool,
+        effect_status_result_header, exchange_hello_announcing, send_bye_bounded,
+        send_hello_refusal_bye, ByeSendError, CatalogCredit, CatalogCreditPool,
         CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
         SessionClosed, SessionDriver, SessionEvent, SessionHandle, RECIPIENT_TOMBSTONED_BYE,
         SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
@@ -123,7 +126,7 @@ use crate::{
         AuditPruneContinuation, AuthorityBootSnapshot, AuthorityRegressionLatch, AuthoritySeverity,
         CappedLedgerAnswer, CappedLedgerBody, DurableExposureRecord, FedStore,
         RdvReenrollmentResetRequirement, RdvSupersessionDisposition, RdvSupersessionReconciliation,
-        RelayAttemptOutcome, SettlementTransition,
+        RelayAttemptOutcome, SessionFactsOutcome, SettlementTransition,
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
@@ -1083,8 +1086,47 @@ pub struct HealthState {
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,
+    /// Where this machine's own key record comes from. It lives here, beside
+    /// the alerts it feeds, because every peer runtime already shares this
+    /// value and no other shared value can be extended without touching every
+    /// place that builds one.
+    own_key_record: std::sync::RwLock<Arc<dyn OwnKeyRecordSource>>,
+    identity_alerts: std::sync::Mutex<IdentityAlerts>,
     #[cfg(test)]
     sender_catalog_suppression_log_events: AtomicU64,
+}
+
+/// The source of this machine's own key record (N1 design §3.2).
+///
+/// Claustrum owns the keys and their generation. Until callosum can read
+/// them from it, the only implementation is [`NoOwnKeyRecord`], and a machine
+/// with no record announces none: a record is never invented here.
+pub trait OwnKeyRecordSource: Send + Sync {
+    /// The highest-generation record this machine can open, if any.
+    fn current(&self) -> Option<KeyRecord>;
+}
+
+/// The production source today: this machine has no record to announce.
+pub struct NoOwnKeyRecord;
+
+impl OwnKeyRecordSource for NoOwnKeyRecord {
+    fn current(&self) -> Option<KeyRecord> {
+        None
+    }
+}
+
+/// Operator-facing identity alerts, each keyed by the peer's fingerprint.
+#[derive(Default)]
+struct IdentityAlerts {
+    /// Peers that echoed a generation above the highest this machine can
+    /// open: (peer name, the generation that peer echoed).
+    key_record_echoes: BTreeMap<String, (String, u64)>,
+    /// Peers announcing a machine id other than the one bound at pairing:
+    /// (peer name, bound id, announced id).
+    machine_id_conflicts: BTreeMap<String, (String, String, String)>,
+    /// Peers whose announced record contradicted the stored one:
+    /// (peer name, what happened).
+    key_record_warnings: BTreeMap<String, (String, String)>,
 }
 
 impl Default for HealthState {
@@ -1098,6 +1140,8 @@ impl Default for HealthState {
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
+            own_key_record: std::sync::RwLock::new(Arc::new(NoOwnKeyRecord)),
+            identity_alerts: std::sync::Mutex::new(IdentityAlerts::default()),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
         }
@@ -1453,6 +1497,127 @@ impl HealthState {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Replace the source of this machine's own key record.
+    pub fn set_own_key_record_source(&self, source: Arc<dyn OwnKeyRecordSource>) {
+        *self
+            .own_key_record
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = source;
+    }
+
+    fn own_key_record(&self) -> Option<KeyRecord> {
+        self.own_key_record
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .current()
+    }
+
+    fn identity_alerts(&self) -> std::sync::MutexGuard<'_, IdentityAlerts> {
+        self.identity_alerts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Record a peer's `key_record_seen` echo (N1 design §3.3). An echo above
+    /// the highest generation this machine can open (any echo at all, when
+    /// it can open none) alarms and withholds this machine's record from
+    /// that peer only. An echo this machine can open clears that peer's
+    /// entry; an absent echo changes nothing.
+    fn observe_key_record_echo(
+        &self,
+        fingerprint: &str,
+        peer_name: &str,
+        echoed: Option<u64>,
+        own_generation: Option<u64>,
+    ) {
+        let Some(echoed) = echoed else {
+            return;
+        };
+        let mut alerts = self.identity_alerts();
+        if own_generation.is_none_or(|own| echoed > own) {
+            alerts
+                .key_record_echoes
+                .insert(fingerprint.to_string(), (peer_name.to_string(), echoed));
+        } else {
+            alerts.key_record_echoes.remove(fingerprint);
+        }
+    }
+
+    /// Whether this machine's record at `own_generation` is withheld from the
+    /// peer with this fingerprint, because that peer echoed a higher one.
+    fn withholds_key_record_from(&self, fingerprint: &str, own_generation: u64) -> bool {
+        self.identity_alerts()
+            .key_record_echoes
+            .get(fingerprint)
+            .is_some_and(|(_, echoed)| *echoed > own_generation)
+    }
+
+    fn observe_machine_id_conflict(
+        &self,
+        fingerprint: &str,
+        peer_name: &str,
+        bound: &str,
+        announced: &str,
+    ) {
+        self.identity_alerts().machine_id_conflicts.insert(
+            fingerprint.to_string(),
+            (
+                peer_name.to_string(),
+                bound.to_string(),
+                announced.to_string(),
+            ),
+        );
+    }
+
+    fn observe_key_record_warning(&self, fingerprint: &str, peer_name: &str, detail: String) {
+        self.identity_alerts()
+            .key_record_warnings
+            .insert(fingerprint.to_string(), (peer_name.to_string(), detail));
+    }
+
+    fn identity_alerts_snapshot(&self) -> serde_json::Value {
+        let alerts = self.identity_alerts();
+        let echoes: Vec<serde_json::Value> = alerts
+            .key_record_echoes
+            .iter()
+            .map(|(fingerprint, (peer, echoed))| {
+                serde_json::json!({
+                    "peer": peer,
+                    "fingerprint": fingerprint,
+                    "n": echoed.to_string(),
+                })
+            })
+            .collect();
+        let conflicts: Vec<serde_json::Value> = alerts
+            .machine_id_conflicts
+            .iter()
+            .map(|(fingerprint, (peer, bound, announced))| {
+                serde_json::json!({
+                    "peer": peer,
+                    "fingerprint": fingerprint,
+                    "bound": bound,
+                    "announced": announced,
+                })
+            })
+            .collect();
+        let warnings: Vec<serde_json::Value> = alerts
+            .key_record_warnings
+            .iter()
+            .map(|(fingerprint, (peer, detail))| {
+                serde_json::json!({
+                    "peer": peer,
+                    "fingerprint": fingerprint,
+                    "detail": detail,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "key_record_echoes": echoes,
+            "machine_id_conflicts": conflicts,
+            "key_record_warnings": warnings,
+        })
+    }
+
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let profile = self.profile_snapshot();
@@ -1477,6 +1642,7 @@ impl HealthState {
             "wan_port_mapping": wan_port_mapping,
             "last_successful_poll_ms": last_successful_poll_ms,
             "unverified_offers_dropped": unverified_offers_dropped,
+            "identity": self.identity_alerts_snapshot(),
         })
     }
 
@@ -1539,13 +1705,17 @@ impl HealthState {
             })
             .count();
         let dormant = peers.values().any(|p| p.tunnel == "dormant");
+        // The first echo above what this machine can open is enough: it is
+        // how a machine restored from an old backup learns it.
+        let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
         let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
         let degraded = down > 0
             || dormant
             || rendezvous_down
             || candidate_publication_down
             || wan_port_mapping_down
-            || profile_down;
+            || profile_down
+            || key_record_echoed;
         (all_down, degraded)
     }
 }
@@ -1627,6 +1797,55 @@ pub(crate) fn capture_relay_attempt_receipt(store: &FedStore, ticket: &mut Relay
             ticket.grant.pipe_id
         ),
     }
+}
+
+/// A peer's name and sealing keys, as the one accessor serves them to local
+/// consumers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerKeys {
+    pub public_key: PublicKey,
+    /// The machine id bound at pairing, unless the peer has contradicted it.
+    pub machine_id: Option<String>,
+    pub key_record: Option<KeyRecord>,
+}
+
+/// The one accessor for a peer's name and key record (N1 design §4.2).
+///
+/// The durable facts are read FIRST and the in-memory gate is evaluated
+/// SECOND. The admission lock is never held across I/O, so evaluating the
+/// gate first would leave a window in which a downgrade lands after the gate
+/// passed and stale facts are served once. Returns `None` unless the durable
+/// row is verified and not tombstoned and the peer passes the gate, and when
+/// there is nothing to serve. The name is served only from the id bound at
+/// pairing, and only while the peer has not contradicted it.
+fn serve_peer_keys(
+    store: &FedStore,
+    peer: PublicKey,
+    admission: &PeerAdmission,
+) -> Option<PeerKeys> {
+    let facts = match store.learned_facts_read(peer) {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(target: "runtime",
+                "reading the learned facts of {} failed; serving none: {error}",
+                peer.fingerprint()
+            );
+            return None;
+        }
+    };
+    if !facts.row_verified || facts.row_tombstoned || !admission.serves_learned_facts() {
+        return None;
+    }
+    let machine_id = facts.bound_machine_id.filter(|_| !facts.name_withheld);
+    if machine_id.is_none() && facts.key_record.is_none() {
+        return None;
+    }
+    Some(PeerKeys {
+        public_key: peer,
+        machine_id,
+        key_record: facts.key_record,
+    })
 }
 
 /// Per-peer state machine handle.
@@ -2686,6 +2905,35 @@ impl RendezvousRuntime {
                 record.enrollment_id
             );
         }
+    }
+
+    /// Every peer the one accessor serves right now, in fingerprint order.
+    pub fn peer_keys_read(&self) -> Vec<PeerKeys> {
+        let mut admissions: Vec<(PublicKey, Arc<PeerAdmission>)> = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(pubkey, entry)| (*pubkey, Arc::clone(&entry.admission)))
+            .collect();
+        admissions.sort_by_key(|(pubkey, _)| pubkey.fingerprint());
+        admissions
+            .into_iter()
+            .filter_map(|(pubkey, admission)| {
+                serve_peer_keys(&self.shared.store, pubkey, &admission)
+            })
+            .collect()
+    }
+
+    /// One peer through the one accessor.
+    pub fn peer_keys(&self, pubkey: PublicKey) -> Option<PeerKeys> {
+        let admission = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&pubkey)
+            .map(|entry| Arc::clone(&entry.admission))?;
+        serve_peer_keys(&self.shared.store, pubkey, &admission)
     }
 
     pub fn effective_verified(&self, pubkey: PublicKey) -> Option<bool> {
@@ -6925,6 +7173,20 @@ impl PeerAdmission {
         }
     }
 
+    /// The in-memory half of the one accessor's gate (N1 design §4.2): the
+    /// conjunction `new_session_allowed` uses, plus the peer being effectively
+    /// verified and not tombstoned. A peer that could not open a new session
+    /// right now is not named and not sealed to either.
+    fn serves_learned_facts(&self) -> bool {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.gate();
+        let state = self.state.lock().expect("peer admission lock poisoned");
+        local.allows_new
+            && self.new_session_allowed_locked(&state, unix_now_ms())
+            && Self::effective_verified_locked(&state)
+            && !state.tombstoned
+    }
+
     fn new_session_allowed(&self) -> bool {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
@@ -10358,6 +10620,125 @@ impl ConnectionManager {
         }
     }
 
+    /// This machine's r6.5 hello fields toward this peer: its machine id when
+    /// the daemon supplied one, the generation it holds for the peer's record
+    /// (read through the one accessor), and its own record unless this peer
+    /// has echoed a generation above it (N1 design §3.3).
+    fn local_announcement(&self) -> HelloAnnouncement {
+        let shared = &self.runtime.shared;
+        let peer = self.peer();
+        let machine_id = match shared.store.machine_id() {
+            Ok(id) => id.map(|id| id.as_str().to_string()),
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "could not read this machine's id; the hello to {} omits it: {error}",
+                    peer.name
+                );
+                None
+            }
+        };
+        let key_record_seen =
+            serve_peer_keys(&shared.store, peer.public_key, &self.runtime.admission)
+                .and_then(|keys| keys.key_record)
+                .map(|record| record.generation());
+        let fingerprint = peer.public_key.fingerprint();
+        let key_record = shared.health.own_key_record().filter(|record| {
+            !shared
+                .health
+                .withholds_key_record_from(&fingerprint, record.generation())
+        });
+        HelloAnnouncement {
+            machine_id,
+            key_record,
+            key_record_seen,
+        }
+    }
+
+    /// Act on the peer's r6.5 hello fields: its echo, then its machine id and
+    /// key record through the session writer. Nothing here can refuse the
+    /// session; a contradiction is reported on health and the session goes on.
+    fn record_peer_announcement(
+        &self,
+        captured_ceremony_counter: Option<i64>,
+        announced: &HelloAnnouncement,
+    ) {
+        let shared = &self.runtime.shared;
+        let peer = self.peer();
+        let fingerprint = peer.public_key.fingerprint();
+        // Only a verified peer's echo counts: anything else could raise the
+        // alarm without ever having been sent a record.
+        if self.runtime.admission.effective_verified() {
+            let own_generation = shared.health.own_key_record().map(|r| r.generation());
+            if let Some(echoed) = announced.key_record_seen {
+                if own_generation.is_none_or(|own| echoed > own) {
+                    tracing::warn!(target: "runtime",
+                        "peer {} holds generation {echoed} of this machine's key record, above \
+                         the highest this machine can open ({own_generation:?}); withholding \
+                         this machine's record from that peer from its next session",
+                        peer.name
+                    );
+                }
+            }
+            shared.health.observe_key_record_echo(
+                &fingerprint,
+                &peer.name,
+                announced.key_record_seen,
+                own_generation,
+            );
+        }
+        let Some(captured) = captured_ceremony_counter else {
+            return;
+        };
+        match shared
+            .store
+            .record_session_facts(peer.public_key, captured, announced, unix_now_ms())
+        {
+            Ok(SessionFactsOutcome::Applied {
+                name_conflict,
+                key_record,
+            }) => {
+                if let Some(conflict) = name_conflict {
+                    tracing::warn!(target: "runtime",
+                        "peer {} ({fingerprint}) announced machine id {} but was paired as {}; \
+                         its name is withheld until it is re-paired",
+                        peer.name,
+                        conflict.announced,
+                        conflict.bound
+                    );
+                    shared.health.observe_machine_id_conflict(
+                        &fingerprint,
+                        &peer.name,
+                        &conflict.bound,
+                        &conflict.announced,
+                    );
+                }
+                if key_record.warns() {
+                    let detail = format!("{key_record:?}");
+                    tracing::warn!(target: "runtime",
+                        "peer {} ({fingerprint}) announced a key record contradicting the stored \
+                         one: {detail}",
+                        peer.name
+                    );
+                    shared
+                        .health
+                        .observe_key_record_warning(&fingerprint, &peer.name, detail);
+                }
+            }
+            Ok(SessionFactsOutcome::Skipped(reason)) => {
+                tracing::debug!(target: "runtime",
+                    "facts announced by {} were not recorded: {reason:?}",
+                    peer.name
+                );
+            }
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "recording the facts announced by {} failed: {error}",
+                    peer.name
+                );
+            }
+        }
+    }
+
     async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let peer = self.peer();
         if !self.runtime.admission.new_session_allowed() {
@@ -10379,13 +10760,48 @@ impl ConnectionManager {
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),
         };
+        // Captured BEFORE the peer's hello is read, so every fact this session
+        // writes was announced after the capture. A pairing ceremony between
+        // here and the write moves the counter, and the write is skipped.
+        let captured_ceremony_counter = match self
+            .runtime
+            .shared
+            .store
+            .roster_ceremony_counter(peer.public_key)
+        {
+            Ok(counter) => counter,
+            Err(error) => {
+                tracing::warn!(target: "runtime",
+                    "could not capture the ceremony counter of {}; this session records no facts: {error}",
+                    peer.name
+                );
+                None
+            }
+        };
+        let announce = self.local_announcement();
 
         #[cfg(test)]
         self.wait_before_hello().await;
-        let negotiated = match exchange_hello(&mut raw.stream, &mut raw.noise, &ours).await {
+        let negotiated = match exchange_hello_announcing(
+            &mut raw.stream,
+            &mut raw.noise,
+            &ours,
+            &announce,
+        )
+        .await
+        {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!(target: "runtime", "hello with {} failed: {e}", peer.name);
+                // A refusal the peer can act on (limits or version) is told to
+                // it before the close, so it reads as a build mismatch rather
+                // than an unreachable peer. The session closes either way.
+                log_undelivered_bye(
+                    &peer.name,
+                    send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &e)
+                        .await
+                        .map(|_| ()),
+                );
                 return None;
             }
         };
@@ -10411,13 +10827,16 @@ impl ConnectionManager {
                     "org-member session with {} lacks admission-facts relay capability: {error}",
                     peer.name
                 );
-                send_bye_frame(
-                    &mut raw.stream,
-                    &mut raw.noise,
-                    INCOMPATIBLE_DAEMON_BYE,
-                    "admission-facts relay capability is required",
-                )
-                .await;
+                log_undelivered_bye(
+                    &peer.name,
+                    send_bye_bounded(
+                        &mut raw.stream,
+                        &mut raw.noise,
+                        INCOMPATIBLE_DAEMON_BYE,
+                        "admission-facts relay capability is required",
+                    )
+                    .await,
+                );
                 return None;
             }
         }
@@ -10433,13 +10852,16 @@ impl ConnectionManager {
                     "peer {} omitted effects-v1 while unsettled mutating effects exist",
                     peer.name
                 );
-                send_bye_frame(
-                    &mut raw.stream,
-                    &mut raw.noise,
-                    "fed_feature_downgrade",
-                    "effects-v1 is required while mutating effects are unsettled",
-                )
-                .await;
+                log_undelivered_bye(
+                    &peer.name,
+                    send_bye_bounded(
+                        &mut raw.stream,
+                        &mut raw.noise,
+                        "fed_feature_downgrade",
+                        "effects-v1 is required while mutating effects are unsettled",
+                    )
+                    .await,
+                );
                 return None;
             }
             Ok(_) => {}
@@ -10448,6 +10870,7 @@ impl ConnectionManager {
                 return None;
             }
         }
+        self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement);
 
         let local_is_initiator = raw.noise.is_initiator();
         let candidate = SessionCandidate {
@@ -10511,13 +10934,16 @@ impl ConnectionManager {
         // Redemption is a second authority boundary: a relay ticket can have
         // been minted before suspension, so preparation alone is insufficient.
         if !self.runtime.admission.new_session_allowed() {
-            send_bye_frame(
-                &mut prepared.stream,
-                &mut prepared.noise,
-                FED_SUSPENDED_BYE,
-                "membership or assertion freshness refused session",
-            )
-            .await;
+            log_undelivered_bye(
+                &self.peer().name,
+                send_bye_bounded(
+                    &mut prepared.stream,
+                    &mut prepared.noise,
+                    FED_SUSPENDED_BYE,
+                    "membership or assertion freshness refused session",
+                )
+                .await,
+            );
             return;
         }
         let Some(active_session) = active.as_ref() else {
@@ -10531,13 +10957,16 @@ impl ConnectionManager {
             .unwrap_or(SessionWinner::First);
         match winner {
             SessionWinner::First => {
-                send_bye_frame(
-                    &mut prepared.stream,
-                    &mut prepared.noise,
-                    DUPLICATE_SESSION_BYE,
-                    "duplicate session lost deterministic arbitration",
-                )
-                .await;
+                log_undelivered_bye(
+                    &self.peer().name,
+                    send_bye_bounded(
+                        &mut prepared.stream,
+                        &mut prepared.noise,
+                        DUPLICATE_SESSION_BYE,
+                        "duplicate session lost deterministic arbitration",
+                    )
+                    .await,
+                );
             }
             SessionWinner::Second => {
                 let active_session = self
@@ -11461,20 +11890,12 @@ fn dormant_reconnect_recovery_mode(
     }
 }
 
-async fn send_bye_frame(
-    stream: &mut BoxedSessionStream,
-    noise: &mut NoiseSession,
-    code: &str,
-    message: &str,
-) {
-    let header = serde_json::to_vec(&serde_json::json!({
-        "type": "bye",
-        "code": code,
-        "message": message,
-    }))
-    .expect("bye serialization cannot fail");
-    let frame = encode_frame(&header, &[]);
-    let _ = noise.send_all(stream, &frame).await;
+/// Record a closing `bye` that did not reach the peer. The session is closing
+/// regardless, so the failure changes nothing but the log.
+fn log_undelivered_bye(peer_name: &str, sent: Result<(), ByeSendError>) {
+    if let Err(error) = sent {
+        tracing::debug!(target: "runtime", "bye to {peer_name} not delivered: {error}");
+    }
 }
 
 pub struct StartupBufferBudget {
@@ -20582,13 +21003,14 @@ mod tests {
             "the lower attempt id must keep the tcp winner even when the challenger is ws"
         );
 
-        send_bye_frame(
+        send_bye_bounded(
             &mut ws_stream,
             &mut ws_noise,
             DUPLICATE_SESSION_BYE,
             "duplicate session lost deterministic arbitration",
         )
-        .await;
+        .await
+        .expect("the losing session's bye is delivered");
         let ws_close = ws_peer.await.unwrap();
         assert!(
             matches!(ws_close, CloseReason::PeerBye { ref code } if code == DUPLICATE_SESSION_BYE),
@@ -21053,6 +21475,7 @@ mod tests {
             peer_ledger_epoch: "peer-ledger-epoch".to_string(),
             peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
             peer_connection_attempt_id: None,
+            peer_announcement: HelloAnnouncement::default(),
         }
     }
 
@@ -22691,6 +23114,7 @@ mod tests {
                 peer_ledger_epoch: "peer-ledger-epoch".to_string(),
                 peer_features: vec![FEATURE_EFFECTS_V1.to_string()],
                 peer_connection_attempt_id: None,
+                peer_announcement: HelloAnnouncement::default(),
             },
             demand_gate: manager.link.enter_dormant(deadline, 1),
         };
@@ -25591,6 +26015,115 @@ mod tests {
             "the refused call must remain safe to retry because it never executed"
         );
         harness.cleanup();
+    }
+
+    /// Raw network writes: calls that put bytes on the wire with no deadline
+    /// of their own. Each production call must sit in a function that bounds
+    /// it. The same rule, with its own list, guards `fed_core::session`.
+    const RAW_WRITE_CALLS: &[&str] = &[
+        "write_preframed_outer_record(",
+        "send_plaintext(",
+        ".send_all(",
+    ];
+
+    /// Byte ranges of the top-level items gated by `#[cfg(test)]` (a test
+    /// module, a test-only helper or import). They never run in a production
+    /// build. A top-level item ends at its first line ending in `;` or `}`
+    /// when that is its own first line, else at the next line opening with
+    /// `}` in column 0.
+    fn top_level_test_gated_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
+        let mut lines = source.split_inclusive('\n').scan(0usize, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start, line))
+        });
+        let mut ranges = Vec::new();
+        while let Some((start, line)) = lines.next() {
+            if line.trim_end() != "#[cfg(test)]" {
+                continue;
+            }
+            let mut end = start + line.len();
+            let mut item = None;
+            for (line_start, line) in lines.by_ref() {
+                end = line_start + line.len();
+                let trimmed = line.trim();
+                if !(trimmed.starts_with('#') || trimmed.starts_with("//")) {
+                    item = Some(trimmed);
+                    break;
+                }
+            }
+            let Some(item) = item else {
+                break;
+            };
+            if !(item.ends_with(';') || item.ends_with('}')) {
+                for (line_start, line) in lines.by_ref() {
+                    end = line_start + line.len();
+                    if line.starts_with('}') {
+                        break;
+                    }
+                }
+            }
+            ranges.push(start..end);
+        }
+        ranges
+    }
+
+    /// Every production call of a [`RAW_WRITE_CALLS`] entry in `source`, as
+    /// `"function: call"`, sorted. Top-level test-gated items are skipped by
+    /// extent, and a nested function by its own `#[cfg(test)]` attribute.
+    fn production_raw_write_sites(source: &str) -> Vec<String> {
+        let gated = top_level_test_gated_ranges(source);
+        let mut sites = Vec::new();
+        for call in RAW_WRITE_CALLS {
+            for (offset, _) in source.match_indices(call) {
+                if gated.iter().any(|range| range.contains(&offset)) {
+                    continue;
+                }
+                let fn_offset = source[..offset]
+                    .rfind("fn ")
+                    .expect("every raw write sits inside a named function");
+                let name: String = source[fn_offset + 3..]
+                    .chars()
+                    .take_while(|character| character.is_alphanumeric() || *character == '_')
+                    .collect();
+                assert!(
+                    !name.is_empty(),
+                    "could not name the function containing a raw write"
+                );
+                let fn_line_start = source[..fn_offset].rfind('\n').map_or(0, |line| line + 1);
+                let fn_gated = source[..fn_line_start]
+                    .lines()
+                    .rev()
+                    .take_while(|line| {
+                        let line = line.trim();
+                        line.starts_with('#') || line.starts_with("//")
+                    })
+                    .any(|line| line.trim() == "#[cfg(test)]");
+                if !fn_gated {
+                    sites.push(format!("{name}: {call}"));
+                }
+            }
+        }
+        sites.sort();
+        sites
+    }
+
+    /// The runtime writes to a peer only through bounded writers in
+    /// `fed_core::session`: a driven session's outbound queue, the deadlined
+    /// hello exchange, and `send_bye_bounded` for a closing bye. A raw write
+    /// here lets a peer that stops reading hold its caller forever.
+    #[test]
+    fn runtime_makes_no_raw_network_write() {
+        let sites = production_raw_write_sites(include_str!("runtime.rs"));
+        let expected: Vec<String> = Vec::new();
+        assert_eq!(
+            sites, expected,
+            "the runtime's raw network write set changed: found {sites:?}. Use a bounded \
+             writer from `fed_core::session` instead (`send_bye_bounded` for a closing bye). \
+             Extending this list only to make this test pass is the WRONG response by default. \
+             If a write genuinely cannot be bounded, explain why at its call site and \
+             deliberately extend this list."
+        );
     }
 
     #[test]
@@ -29448,6 +29981,7 @@ mod tests {
                 peer_ledger_epoch: "1".into(),
                 peer_features: vec![FEATURE_EFFECTS_V1.into()],
                 peer_connection_attempt_id: None,
+                peer_announcement: HelloAnnouncement::default(),
             },
             demand_gate,
         };
@@ -33596,5 +34130,997 @@ mod tests {
             "NULLing a body releases logical capacity without a SQLite VACUUM"
         );
         harness.cleanup();
+    }
+}
+
+/// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
+/// hello announces, what a peer's hello may change, and what the one accessor
+/// serves. Sessions here run the real `prepare_session` against a hand-driven
+/// remote over a Noise-connected pipe, on stores paired through the real
+/// ceremony.
+#[cfg(test)]
+mod n1_identity_tests {
+    use super::*;
+    use crate::store::{
+        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_machine,
+        RdvPairingConfirmationOutcome,
+    };
+    use fed_core::session::HelloError;
+    use std::path::Path;
+    use subc_protocol::MachineId;
+
+    const ID_LOCAL: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+    const ID_X: &str = "11111111111111111111111111111111";
+    const ID_Y: &str = "22222222222222222222222222222222";
+    const ID_Z: &str = "33333333333333333333333333333333";
+    const ID_W: &str = "44444444444444444444444444444444";
+    const REMOTE_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    struct FixedRecord(Option<KeyRecord>);
+
+    impl OwnKeyRecordSource for FixedRecord {
+        fn current(&self) -> Option<KeyRecord> {
+            self.0.clone()
+        }
+    }
+
+    fn record(generation: u64, seal: &str) -> KeyRecord {
+        KeyRecord::new(
+            generation,
+            [
+                ("seal_x25519".to_string(), seal.to_string()),
+                ("msgsig_ed25519".to_string(), "5151".to_string()),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "fed-n1-identity-{tag}-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn store_path(root: &Path) -> PathBuf {
+        root.join("store.db")
+    }
+
+    fn open_store(root: &Path) -> Arc<FedStore> {
+        Arc::new(
+            FedStore::open(&cortexkit_store::StorageDescriptor {
+                module_id: "callosum".to_string(),
+                storage_namespace: "default".to_string(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: store_path(root).to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
+        )
+    }
+
+    /// Pair `peer` through the real ceremony, binding `bound` when given.
+    fn pair(root: &Path, peer: PublicKey, bound: Option<&str>) {
+        let bound = bound.map(|id| MachineId::parse(id).unwrap());
+        rdv_cli_begin_pairing_ceremony_for_machine(
+            &store_path(root),
+            &peer.to_hex(),
+            unix_now_ms() + 600_000,
+            bound.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_machine(
+                &store_path(root),
+                &peer.to_hex(),
+                bound.as_ref()
+            )
+            .unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    }
+
+    /// One fed-module process: its store, its peer runtimes and the runtime
+    /// that owns the one accessor.
+    struct Node {
+        root: PathBuf,
+        keypair: Arc<DeviceKeypair>,
+        shared: Arc<Shared>,
+        runtime: Arc<RendezvousRuntime>,
+        peers: Vec<PeerRuntime>,
+    }
+
+    impl Node {
+        /// Build the process over `root`, whose store already holds its rows.
+        fn start(root: &Path, keypair: Arc<DeviceKeypair>, peers: &[PublicKey]) -> Self {
+            let store = open_store(root);
+            let peer_entries: Vec<String> = peers
+                .iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    format!(
+                        r#"{{
+                          "name": "p{index}",
+                          "public_key_hex": "{}",
+                          "expose": [{{ "module": "remote", "tool": "t" }}],
+                          "bind_identity": {{ "project_root": ".", "harness": "h", "session": "s" }}
+                        }}"#,
+                        key.to_hex()
+                    )
+                })
+                .collect();
+            let profile = Profile::parse(
+                &format!(
+                    r#"{{ "device_key_path": "/tmp/fed-n1-identity.key", "peers": [{}] }}"#,
+                    peer_entries.join(",")
+                ),
+                keypair.public(),
+            )
+            .unwrap();
+            let shared = Arc::new(Shared {
+                keypair: Arc::clone(&keypair),
+                profile,
+                store,
+                roster: RosterAuthority::new(),
+                local_membership: LocalMembershipAuthority::new(),
+                authority_domains: AuthorityDomains::ready_for_test(),
+                catalog: CatalogClient::scripted(Vec::new()),
+                catalog_tx: new_catalog_watch(),
+                active_peers: Default::default(),
+                catalog_hub_wake: Default::default(),
+                dispatch: ConsumerDispatchShared::disconnected(),
+                relay_control: None,
+                connection_file: root.join("unused-connection.json"),
+                own_module_id: "fed-n1-identity".to_string(),
+                health: Arc::new(HealthState::default()),
+                probe_watch: ProbeWatch::default(),
+                shutdown: CancellationToken::new(),
+                catalog_credit_pool: new_catalog_credit_pool(),
+                catalog_parse_permits: new_catalog_parse_permits(),
+                startup_buffer_budget: new_startup_buffer_budget(),
+            });
+            let (peers, _router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+            Self {
+                root: root.to_path_buf(),
+                keypair,
+                shared,
+                runtime,
+                peers,
+            }
+        }
+
+        fn manager_for(&mut self, peer: PublicKey) -> ConnectionManager {
+            let index = self
+                .peers
+                .iter()
+                .position(|runtime| runtime.peer.public_key == peer)
+                .expect("peer runtime");
+            ConnectionManager::new(self.peers.remove(index))
+        }
+
+        fn admission(&self, peer: PublicKey) -> Arc<PeerAdmission> {
+            Arc::clone(
+                &self
+                    .runtime
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&peer)
+                    .expect("peer admission")
+                    .admission,
+            )
+        }
+
+        fn set_own_record(&self, own: Option<KeyRecord>) {
+            self.shared
+                .health
+                .set_own_key_record_source(Arc::new(FixedRecord(own)));
+        }
+
+        /// Whether the `peer_facts` row exists, read from the table itself.
+        fn has_facts_row(&self, peer: PublicKey) -> bool {
+            rusqlite::Connection::open(store_path(&self.root))
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM peer_facts WHERE peer_pubkey_hex = ?1)",
+                    [peer.to_hex()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn identity_health(&self) -> serde_json::Value {
+            self.shared.health.snapshot()["identity"].clone()
+        }
+
+        fn stop(self) {
+            self.shared.shutdown.cancel();
+        }
+    }
+
+    /// A node whose store records `own_id` and pairs each peer with its bound
+    /// id, if any.
+    fn node(tag: &str, own_id: Option<&str>, peers: &[(PublicKey, Option<&str>)]) -> Node {
+        let root = temp_root(tag);
+        let store = open_store(&root);
+        if let Some(own_id) = own_id {
+            store
+                .record_machine_id(&MachineId::parse(own_id).unwrap())
+                .unwrap();
+        }
+        drop(store);
+        for (peer, bound) in peers {
+            pair(&root, *peer, *bound);
+        }
+        let keys: Vec<PublicKey> = peers.iter().map(|(peer, _)| *peer).collect();
+        Node::start(&root, Arc::new(DeviceKeypair::generate().unwrap()), &keys)
+    }
+
+    fn remote_params() -> HelloParams {
+        HelloParams {
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            keepalive_interval_ms: 15_000,
+            incarnation: REMOTE_INCARNATION.to_string(),
+            ledger_epoch: "remote-ledger-epoch".to_string(),
+            device_name: "remote".to_string(),
+            features: SUPPORTED_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
+            connection_attempt_id: None,
+        }
+    }
+
+    /// What the hand-driven remote sends as its hello.
+    enum RemoteHello {
+        Announce(HelloAnnouncement),
+        /// A raw header, sent as is: how an out-of-bounds value reaches us.
+        Raw(Vec<u8>),
+    }
+
+    /// Run one real `prepare_session` on `manager` against `remote`. Returns
+    /// whether the local side prepared the session, and what the remote read
+    /// from our hello (when it ran a hello exchange at all).
+    async fn session(
+        manager: &ConnectionManager,
+        local: &DeviceKeypair,
+        remote: &DeviceKeypair,
+        remote_hello: RemoteHello,
+    ) -> (bool, Option<Result<NegotiatedSession, HelloError>>) {
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let pinned = [local.public()];
+        let (local_noise, remote_noise) = tokio::join!(
+            initiate(&mut a, local, remote.public()),
+            respond(&mut b, remote, &pinned),
+        );
+        let raw = RawConnection {
+            stream: Box::new(a),
+            noise: local_noise.unwrap(),
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        let mut remote_noise = remote_noise.unwrap();
+        let remote_side = async move {
+            match remote_hello {
+                RemoteHello::Announce(announce) => Some(
+                    exchange_hello_announcing(
+                        &mut b,
+                        &mut remote_noise,
+                        &remote_params(),
+                        &announce,
+                    )
+                    .await,
+                ),
+                RemoteHello::Raw(header) => {
+                    remote_noise
+                        .send_all(&mut b, &encode_frame(&header, &[]))
+                        .await
+                        .unwrap();
+                    // Hold the pipe open until the local side has decided.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    None
+                }
+            }
+        };
+        let (prepared, remote_view) = tokio::join!(manager.prepare_session(raw), remote_side);
+        (prepared.is_some(), remote_view)
+    }
+
+    fn announce(
+        machine_id: Option<&str>,
+        key_record: Option<KeyRecord>,
+        seen: Option<u64>,
+    ) -> HelloAnnouncement {
+        HelloAnnouncement {
+            machine_id: machine_id.map(str::to_string),
+            key_record,
+            key_record_seen: seen,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Emission
+    // -----------------------------------------------------------------------
+
+    /// The hello carries `machine_id` exactly when `fed_identity.machine_id`
+    /// is recorded, and omits it otherwise: never an empty or invented value.
+    #[tokio::test]
+    async fn emitted_hello_carries_machine_id_exactly_when_recorded() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("emit-id", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let (prepared, seen) = session(
+            &manager,
+            &node.keypair,
+            &remote,
+            RemoteHello::Announce(HelloAnnouncement::default()),
+        )
+        .await;
+        assert!(prepared);
+        let seen = seen.unwrap().expect("the remote accepts our hello");
+        assert_eq!(seen.peer_announcement.machine_id, None);
+        assert_eq!(
+            seen.peer_announcement.key_record, None,
+            "no record is invented"
+        );
+
+        node.shared
+            .store
+            .record_machine_id(&MachineId::parse(ID_LOCAL).unwrap())
+            .unwrap();
+        let (prepared, seen) = session(
+            &manager,
+            &node.keypair,
+            &remote,
+            RemoteHello::Announce(HelloAnnouncement::default()),
+        )
+        .await;
+        assert!(prepared);
+        assert_eq!(
+            seen.unwrap()
+                .unwrap()
+                .peer_announcement
+                .machine_id
+                .as_deref(),
+            Some(ID_LOCAL)
+        );
+        node.stop();
+    }
+
+    /// A record over its bound fails the hello with `fed_limits_unsupported`
+    /// and stores nothing, not even the in-bounds part of the hello.
+    #[tokio::test]
+    async fn out_of_bounds_record_fails_the_hello_and_stores_nothing() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("oob", Some(ID_LOCAL), &[(remote.public(), Some(ID_X))]);
+        let manager = node.manager_for(remote.public());
+        let mut header: serde_json::Value = serde_json::from_slice(
+            &fed_core::session::encode_hello(&remote_params(), &announce(Some(ID_Y), None, None)),
+        )
+        .unwrap();
+        header["key_record"] = serde_json::json!({
+            "generation": "1",
+            "keys": { "a": "00", "b": "00", "c": "00", "d": "00", "e": "00" },
+        });
+        let (prepared, _) = session(
+            &manager,
+            &node.keypair,
+            &remote,
+            RemoteHello::Raw(serde_json::to_vec(&header).unwrap()),
+        )
+        .await;
+        assert!(!prepared);
+        assert!(!node.has_facts_row(remote.public()));
+        assert_eq!(
+            node.runtime.peer_keys(remote.public()),
+            Some(PeerKeys {
+                public_key: remote.public(),
+                machine_id: Some(ID_X.to_string()),
+                key_record: None,
+            }),
+            "the contradicting id in the refused hello withheld nothing"
+        );
+        node.stop();
+    }
+
+    // -----------------------------------------------------------------------
+    // Typed bye on a refused hello (fed-wire §6)
+    // -----------------------------------------------------------------------
+
+    /// A remote whose hello carries a key record with five kinds, one more
+    /// than the record allows.
+    fn over_bound_hello() -> Vec<u8> {
+        let mut header: serde_json::Value = serde_json::from_slice(
+            &fed_core::session::encode_hello(&remote_params(), &announce(None, None, None)),
+        )
+        .unwrap();
+        header["key_record"] = serde_json::json!({
+            "generation": "1",
+            "keys": { "a": "00", "b": "00", "c": "00", "d": "00", "e": "00" },
+        });
+        serde_json::to_vec(&header).unwrap()
+    }
+
+    /// Noise-connect a pipe of `capacity` bytes per direction: the local end
+    /// as a `RawConnection`, the remote end as a stream and its session.
+    async fn connect(
+        local: &DeviceKeypair,
+        remote: &DeviceKeypair,
+        capacity: usize,
+    ) -> (RawConnection, tokio::io::DuplexStream, NoiseSession) {
+        let (mut a, mut b) = tokio::io::duplex(capacity);
+        let pinned = [local.public()];
+        let (local_noise, remote_noise) = tokio::join!(
+            initiate(&mut a, local, remote.public()),
+            respond(&mut b, remote, &pinned),
+        );
+        let raw = RawConnection {
+            stream: Box::new(a),
+            noise: local_noise.unwrap(),
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        (raw, b, remote_noise.unwrap())
+    }
+
+    /// Read frames from the local side until it closes the pipe, returning
+    /// their headers in order. A read error ends the list: it is the close.
+    async fn headers_until_close(
+        stream: &mut tokio::io::DuplexStream,
+        noise: &mut NoiseSession,
+    ) -> Vec<fed_core::frame::FedHeader> {
+        let mut assembler = fed_core::frame::FrameAssembler::new(DEFAULT_MAX_BODY_BYTES as usize);
+        let mut headers = Vec::new();
+        loop {
+            let mut plaintext = Vec::new();
+            if noise.recv_chunk(stream, &mut plaintext).await.is_err() {
+                return headers;
+            }
+            let frames = assembler
+                .feed(&plaintext)
+                .expect("the local side sends well-formed frames");
+            headers.extend(frames.into_iter().map(|frame| frame.header));
+        }
+    }
+
+    /// Run the real `prepare_session` against a remote whose first frame is
+    /// `first_frame_header`, and return whether the session was prepared and
+    /// every frame header the remote read after our hello until the close.
+    async fn frames_after_hello(
+        manager: &ConnectionManager,
+        local: &DeviceKeypair,
+        remote: &DeviceKeypair,
+        first_frame_header: Vec<u8>,
+    ) -> (bool, Vec<fed_core::frame::FedHeader>) {
+        let (raw, mut b, mut remote_noise) = connect(local, remote, 1 << 20).await;
+        let remote_side = async move {
+            remote_noise
+                .send_all(&mut b, &encode_frame(&first_frame_header, &[]))
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                headers_until_close(&mut b, &mut remote_noise),
+            )
+            .await
+            .expect("the local side did not close the refused session")
+        };
+        let (prepared, mut headers) = tokio::join!(manager.prepare_session(raw), remote_side);
+        assert!(
+            matches!(headers.first(), Some(fed_core::frame::FedHeader::Hello(_))),
+            "the local side's first frame is its hello: {headers:?}"
+        );
+        headers.remove(0);
+        (prepared.is_some(), headers)
+    }
+
+    fn assert_single_bye(headers: &[fed_core::frame::FedHeader], expected_code: &str) {
+        match headers {
+            [fed_core::frame::FedHeader::Bye { code, .. }] => assert_eq!(code, expected_code),
+            other => {
+                panic!("expected exactly one bye {expected_code:?} before the close, got {other:?}")
+            }
+        }
+    }
+
+    /// A hello over a bound is refused with `bye {code:"fed_limits_unsupported"}`
+    /// before the close, so the remote learns why rather than seeing a drop.
+    #[tokio::test]
+    async fn over_bound_hello_is_refused_with_a_limits_bye() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-limits", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let (prepared, headers) =
+            frames_after_hello(&manager, &node.keypair, &remote, over_bound_hello()).await;
+        assert!(!prepared);
+        assert_single_bye(&headers, "fed_limits_unsupported");
+        node.stop();
+    }
+
+    /// A hello sharing no version with us is refused with
+    /// `bye {code:"fed_version_unsupported"}` before the close.
+    #[tokio::test]
+    async fn hello_without_a_common_version_is_refused_with_a_version_bye() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-version", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let mut header: serde_json::Value = serde_json::from_slice(
+            &fed_core::session::encode_hello(&remote_params(), &announce(None, None, None)),
+        )
+        .unwrap();
+        header["versions"] = serde_json::json!([99]);
+        let (prepared, headers) = frames_after_hello(
+            &manager,
+            &node.keypair,
+            &remote,
+            serde_json::to_vec(&header).unwrap(),
+        )
+        .await;
+        assert!(!prepared);
+        assert_single_bye(&headers, "fed_version_unsupported");
+        node.stop();
+    }
+
+    /// A first frame that is not a hello is a protocol violation: the session
+    /// closes with no bye, because `bye_code()` names none for it.
+    #[tokio::test]
+    async fn non_hello_first_frame_closes_without_a_bye() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-protocol", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let (prepared, headers) = frames_after_hello(
+            &manager,
+            &node.keypair,
+            &remote,
+            fed_core::session::keepalive_header(None),
+        )
+        .await;
+        assert!(!prepared);
+        assert!(
+            headers.is_empty(),
+            "a protocol violation must close with no frame after our hello: {headers:?}"
+        );
+        node.stop();
+    }
+
+    /// A remote that stops reading cannot hold a refusal open: the bye write
+    /// is cut off at its bound and `prepare_session` returns.
+    #[tokio::test]
+    async fn refusal_bye_to_a_peer_that_never_reads_is_bounded() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-bounded", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        // A pipe too small to hold the bye record, so its write blocks until
+        // the remote reads, which it never does after taking our hello.
+        let (raw, mut b, mut remote_noise) = connect(&node.keypair, &remote, 64).await;
+        let remote_side = async move {
+            let mut assembler =
+                fed_core::frame::FrameAssembler::new(DEFAULT_MAX_BODY_BYTES as usize);
+            loop {
+                let mut plaintext = Vec::new();
+                remote_noise
+                    .recv_chunk(&mut b, &mut plaintext)
+                    .await
+                    .unwrap();
+                if !assembler.feed(&plaintext).unwrap().is_empty() {
+                    break;
+                }
+            }
+            remote_noise
+                .send_all(&mut b, &encode_frame(&over_bound_hello(), &[]))
+                .await
+                .unwrap();
+            // Hand the open, unread pipe back so it outlives the refusal.
+            (b, remote_noise)
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            fed_core::session::BYE_WRITE_TIMEOUT + Duration::from_secs(5),
+            async { tokio::join!(manager.prepare_session(raw), remote_side) },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let (prepared, _held_open) =
+            outcome.expect("a peer that never reads held the hello refusal open");
+        assert!(prepared.is_none());
+        // The write really blocked: returning sooner would mean the bye fit
+        // in the pipe and the bound was never exercised.
+        assert!(
+            elapsed >= fed_core::session::BYE_WRITE_TIMEOUT,
+            "the refusal returned after {elapsed:?}, before the write bound"
+        );
+        node.stop();
+    }
+
+    // -----------------------------------------------------------------------
+    // T4: a session never binds
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn t4_session_never_binds_a_machine_id() {
+        let unbound = DeviceKeypair::generate().unwrap();
+        let bound = DeviceKeypair::generate().unwrap();
+        let owner = DeviceKeypair::generate().unwrap();
+        let squatter = DeviceKeypair::generate().unwrap();
+        let mut node = node(
+            "t4",
+            Some(ID_LOCAL),
+            &[
+                (unbound.public(), None),
+                (bound.public(), Some(ID_X)),
+                (owner.public(), Some(ID_Z)),
+                (squatter.public(), Some(ID_Y)),
+            ],
+        );
+
+        // An unbound row announcing an id no row holds: nothing is stored, no
+        // name is served, and the row stays unbound. (An id another row holds
+        // would be refused by the unique index even if a session tried to
+        // bind it, which would hide the binding this checks for.)
+        let manager = node.manager_for(unbound.public());
+        let (prepared, _) = session(
+            &manager,
+            &node.keypair,
+            &unbound,
+            RemoteHello::Announce(announce(Some(ID_W), None, None)),
+        )
+        .await;
+        assert!(prepared, "the session goes on");
+        assert!(!node.has_facts_row(unbound.public()));
+        assert_eq!(node.runtime.peer_keys(unbound.public()), None);
+        let read = node
+            .shared
+            .store
+            .learned_facts_read(unbound.public())
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.bound_machine_id, None, "a session bound an id");
+
+        // A row bound to X announcing Y: the name is withheld, health warns
+        // naming the row and both ids, and the session goes on.
+        let manager = node.manager_for(bound.public());
+        assert_eq!(
+            node.runtime
+                .peer_keys(bound.public())
+                .unwrap()
+                .machine_id
+                .as_deref(),
+            Some(ID_X)
+        );
+        let (prepared, _) = session(
+            &manager,
+            &node.keypair,
+            &bound,
+            RemoteHello::Announce(announce(Some(ID_Y), None, None)),
+        )
+        .await;
+        assert!(prepared, "a contradiction does not refuse the session");
+        assert_eq!(node.runtime.peer_keys(bound.public()), None);
+        let conflicts = node.identity_health()["machine_id_conflicts"].clone();
+        assert_eq!(
+            conflicts,
+            serde_json::json!([{
+                "peer": "p1",
+                "fingerprint": bound.public().fingerprint(),
+                "bound": ID_X,
+                "announced": ID_Y,
+            }])
+        );
+
+        // A squatter announcing the owner's Z: only the squatter's name is
+        // withheld, and the owner's row still serves Z.
+        let manager = node.manager_for(squatter.public());
+        let (prepared, _) = session(
+            &manager,
+            &node.keypair,
+            &squatter,
+            RemoteHello::Announce(announce(Some(ID_Z), None, None)),
+        )
+        .await;
+        assert!(prepared);
+        assert_eq!(node.runtime.peer_keys(squatter.public()), None);
+        assert_eq!(
+            node.runtime
+                .peer_keys(owner.public())
+                .unwrap()
+                .machine_id
+                .as_deref(),
+            Some(ID_Z)
+        );
+        let served: Vec<PublicKey> = node
+            .runtime
+            .peer_keys_read()
+            .into_iter()
+            .map(|keys| keys.public_key)
+            .collect();
+        assert_eq!(served, vec![owner.public()]);
+        node.stop();
+    }
+
+    // -----------------------------------------------------------------------
+    // T11: the echo is scoped to the echoing peer
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn t11_echo_withholds_from_that_peer_only_and_lists_each_n() {
+        let first = DeviceKeypair::generate().unwrap();
+        let second = DeviceKeypair::generate().unwrap();
+        let mut node = node(
+            "t11",
+            Some(ID_LOCAL),
+            &[(first.public(), None), (second.public(), None)],
+        );
+        let own = record(2, "a1a1");
+        node.set_own_record(Some(own.clone()));
+        let first_manager = node.manager_for(first.public());
+        let second_manager = node.manager_for(second.public());
+        assert!(!node.shared.health.status().1, "healthy before any echo");
+
+        // The first peer echoes 5, above the 2 this machine can open. Its
+        // current hello already carried the record.
+        let (_, seen) = session(
+            &first_manager,
+            &node.keypair,
+            &first,
+            RemoteHello::Announce(announce(None, None, Some(5))),
+        )
+        .await;
+        assert_eq!(
+            seen.unwrap().unwrap().peer_announcement.key_record,
+            Some(own.clone())
+        );
+        assert!(
+            node.shared.health.status().1,
+            "the first echo degrades health"
+        );
+        let entry = |fingerprint: String, peer: &str, n: &str| serde_json::json!({"peer": peer, "fingerprint": fingerprint, "n": n});
+        assert_eq!(
+            node.identity_health()["key_record_echoes"],
+            serde_json::json!([entry(first.public().fingerprint(), "p0", "5")])
+        );
+
+        // From its next session, the first peer no longer receives the record;
+        // the second peer still does.
+        let (_, seen) = session(
+            &first_manager,
+            &node.keypair,
+            &first,
+            RemoteHello::Announce(announce(None, None, Some(5))),
+        )
+        .await;
+        assert_eq!(seen.unwrap().unwrap().peer_announcement.key_record, None);
+        let (_, seen) = session(
+            &second_manager,
+            &node.keypair,
+            &second,
+            RemoteHello::Announce(HelloAnnouncement::default()),
+        )
+        .await;
+        assert_eq!(
+            seen.unwrap().unwrap().peer_announcement.key_record,
+            Some(own.clone())
+        );
+
+        // A second peer echoing a larger n is listed with its own n, and the
+        // first peer's entry is unchanged.
+        session(
+            &second_manager,
+            &node.keypair,
+            &second,
+            RemoteHello::Announce(announce(None, None, Some(9))),
+        )
+        .await;
+        let mut expected = vec![
+            entry(first.public().fingerprint(), "p0", "5"),
+            entry(second.public().fingerprint(), "p1", "9"),
+        ];
+        expected.sort_by_key(|value| value["fingerprint"].as_str().unwrap().to_string());
+        assert_eq!(
+            node.identity_health()["key_record_echoes"],
+            serde_json::Value::Array(expected)
+        );
+        node.stop();
+    }
+
+    // -----------------------------------------------------------------------
+    // T8: the read-time gate hides stale facts across every transition
+    // -----------------------------------------------------------------------
+
+    /// A node with one verified peer bound to X whose record is stored, and
+    /// the accessor serving both before any transition.
+    fn node_with_served_facts(tag: &str) -> (Node, PublicKey) {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let node = node(tag, Some(ID_LOCAL), &[(peer, Some(ID_X))]);
+        let captured = node
+            .shared
+            .store
+            .roster_ceremony_counter(peer)
+            .unwrap()
+            .unwrap();
+        node.shared
+            .store
+            .record_session_facts(
+                peer,
+                captured,
+                &announce(Some(ID_X), Some(record(1, "b2b2")), None),
+                unix_now_ms(),
+            )
+            .unwrap();
+        assert_eq!(
+            node.runtime.peer_keys(peer),
+            Some(PeerKeys {
+                public_key: peer,
+                machine_id: Some(ID_X.to_string()),
+                key_record: Some(record(1, "b2b2")),
+            }),
+            "{tag}: served before the transition"
+        );
+        (node, peer)
+    }
+
+    fn org_entry(membership: OrgMembership, anchor_ms: Option<u64>) -> RosterEntry {
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 0);
+        entry.provenance = Provenance::OrgGrant(membership);
+        entry.org = Some("org-n1".to_string());
+        entry.account = Some("account-n1".to_string());
+        entry.membership_epoch = Some(1);
+        entry.grant_ref = Some("grant-n1".to_string());
+        entry.session_assertion_anchor_ms = anchor_ms;
+        entry
+    }
+
+    /// Commit `entry` durably and publish it to the running admission, as a
+    /// roster transition does.
+    fn transition(node: &Node, peer: PublicKey, entry: RosterEntry) {
+        let committed = node.shared.store.roster_commit(peer, entry).unwrap();
+        node.runtime.publish_roster_entry_startup(peer, committed);
+    }
+
+    #[tokio::test]
+    async fn t8_gate_hides_facts_across_every_transition_and_keeps_the_row() {
+        type Transition = (&'static str, fn(&Node, PublicKey));
+        let transitions: [Transition; 8] = [
+            ("pending reset", |node, peer| {
+                transition(node, peer, RosterEntry::local(LocalTrust::Pending, 0))
+            }),
+            ("org suspension", |node, peer| {
+                transition(
+                    node,
+                    peer,
+                    org_entry(OrgMembership::Suspended, Some(unix_now_ms())),
+                )
+            }),
+            ("tombstone", |node, peer| {
+                node.admission(peer).publish_tombstone()
+            }),
+            ("roster_commit upsert", |node, peer| {
+                node.shared
+                    .store
+                    .roster_commit(peer, RosterEntry::local(LocalTrust::Revoked, 0))
+                    .unwrap();
+            }),
+            ("roster_commit_with_exposure upsert", |node, peer| {
+                node.shared
+                    .store
+                    .roster_commit_with_exposure(peer, RosterEntry::local(LocalTrust::Pending, 0))
+                    .unwrap();
+            }),
+            ("local membership fence", |node, _| {
+                node.runtime.publish_roster_entry_startup(
+                    node.keypair.public(),
+                    org_entry(OrgMembership::Suspended, Some(unix_now_ms())),
+                );
+                assert!(!node.shared.local_membership.allows_new());
+            }),
+            ("membership latched", |node, peer| {
+                node.admission(peer)
+                    .state
+                    .lock()
+                    .unwrap()
+                    .membership_latched = true;
+            }),
+            ("stale org grant", |node, peer| {
+                transition(node, peer, org_entry(OrgMembership::Member, Some(1)))
+            }),
+        ];
+        // Every transition is checked before failing, so a failure names each
+        // transition whose stale facts were served, not just the first.
+        let mut served = Vec::new();
+        for (name, apply) in transitions {
+            let tag = name.replace(' ', "-");
+            let (node, peer) = node_with_served_facts(&tag);
+            apply(&node, peer);
+            if node.runtime.peer_keys(peer).is_some() || !node.runtime.peer_keys_read().is_empty() {
+                served.push(name);
+            }
+            assert!(
+                node.has_facts_row(peer),
+                "{name}: the row must still exist, so the gate is what hid it"
+            );
+            node.stop();
+        }
+        assert!(served.is_empty(), "stale facts served after: {served:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // T10: two nodes exchange ids and records over a real session
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn t10_ids_and_records_survive_a_restart_with_the_peer_offline() {
+        const ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const ID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let key_a = Arc::new(DeviceKeypair::generate().unwrap());
+        let key_b = Arc::new(DeviceKeypair::generate().unwrap());
+        let (root_a, root_b) = (temp_root("t10-a"), temp_root("t10-b"));
+        for (root, own, peer, peer_id) in [
+            (&root_a, ID_A, key_b.public(), ID_B),
+            (&root_b, ID_B, key_a.public(), ID_A),
+        ] {
+            open_store(root)
+                .record_machine_id(&MachineId::parse(own).unwrap())
+                .unwrap();
+            pair(root, peer, Some(peer_id));
+        }
+        let mut node_a = Node::start(&root_a, Arc::clone(&key_a), &[key_b.public()]);
+        let mut node_b = Node::start(&root_b, Arc::clone(&key_b), &[key_a.public()]);
+        let (record_a, record_b) = (record(1, "a0a0"), record(4, "b0b0"));
+        node_a.set_own_record(Some(record_a.clone()));
+        node_b.set_own_record(Some(record_b.clone()));
+        let manager_a = node_a.manager_for(key_b.public());
+        let manager_b = node_b.manager_for(key_a.public());
+
+        let (mut stream_a, mut stream_b) = tokio::io::duplex(1 << 20);
+        let pinned = [key_a.public()];
+        let (noise_a, noise_b) = tokio::join!(
+            initiate(&mut stream_a, &key_a, key_b.public()),
+            respond(&mut stream_b, &key_b, &pinned),
+        );
+        let raw = |stream: tokio::io::DuplexStream, noise: NoiseSession| RawConnection {
+            stream: Box::new(stream),
+            noise,
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        let (prepared_a, prepared_b) = tokio::join!(
+            manager_a.prepare_session(raw(stream_a, noise_a.unwrap())),
+            manager_b.prepare_session(raw(stream_b, noise_b.unwrap())),
+        );
+        assert!(prepared_a.is_some() && prepared_b.is_some());
+        drop((prepared_a, prepared_b, manager_a, manager_b));
+
+        let expect_b = PeerKeys {
+            public_key: key_b.public(),
+            machine_id: Some(ID_B.to_string()),
+            key_record: Some(record_b),
+        };
+        let expect_a = PeerKeys {
+            public_key: key_a.public(),
+            machine_id: Some(ID_A.to_string()),
+            key_record: Some(record_a),
+        };
+        assert_eq!(node_a.runtime.peer_keys_read(), vec![expect_b.clone()]);
+        assert_eq!(node_b.runtime.peer_keys_read(), vec![expect_a.clone()]);
+
+        // Restart each process in turn, with the other one never contacted.
+        node_a.stop();
+        node_b.stop();
+        let (public_a, public_b) = (key_a.public(), key_b.public());
+        let node_a = Node::start(&root_a, key_a, &[public_b]);
+        assert_eq!(node_a.runtime.peer_keys_read(), vec![expect_b]);
+        let node_b = Node::start(&root_b, key_b, &[public_a]);
+        assert_eq!(node_b.runtime.peer_keys_read(), vec![expect_a]);
+        node_a.stop();
+        node_b.stop();
+        std::fs::remove_dir_all(root_a).ok();
+        std::fs::remove_dir_all(root_b).ok();
     }
 }
