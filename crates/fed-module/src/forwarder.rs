@@ -3238,6 +3238,131 @@ mod tests {
         }
     }
 
+    /// Where `SteppedLedgerAdmission` parks the blocking admission thread.
+    #[derive(Clone, Copy)]
+    enum AdmissionPark {
+        /// Before the ledger transaction starts, so the forwarder's precommit
+        /// state is still `Classifying` while parked.
+        BeforeTransaction,
+        /// After the ledger transaction has committed the admitted row and
+        /// released the store connection, but before the result reaches the
+        /// forwarder, so the precommit state is still `Acquired` while parked.
+        /// Parking inside the transaction instead would deadlock the test: the
+        /// forwarder's `fed_deadline` refusal appends an audit row, which waits
+        /// for the store connection the parked transaction holds.
+        AfterCommit,
+    }
+
+    /// Ledger admission that parks at one chosen point and reports each later
+    /// step on its own channel, so a test can order the forwarder's deadline
+    /// against the admission transaction without sleeping.
+    struct SteppedLedgerAdmission {
+        inner: LedgerAdmission,
+        park: AdmissionPark,
+        parked: std::sync::mpsc::Sender<()>,
+        release: StdMutex<std::sync::mpsc::Receiver<()>>,
+        /// Carries `committed` from the inner admission result.
+        returned: std::sync::mpsc::Sender<bool>,
+        abandoned: std::sync::mpsc::Sender<()>,
+    }
+
+    struct SteppedLedgerAdmissionHandles {
+        parked: std::sync::mpsc::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+        returned: std::sync::mpsc::Receiver<bool>,
+        abandoned: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl SteppedLedgerAdmission {
+        fn new(store: Arc<FedStore>, park: AdmissionPark) -> (Self, SteppedLedgerAdmissionHandles) {
+            let (parked, parked_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let (returned, returned_rx) = std::sync::mpsc::channel();
+            let (abandoned, abandoned_rx) = std::sync::mpsc::channel();
+            (
+                Self {
+                    inner: LedgerAdmission::new(store, 64, u64::MAX, PureDedupTracker::new()),
+                    park,
+                    parked,
+                    release: StdMutex::new(release_rx),
+                    returned,
+                    abandoned,
+                },
+                SteppedLedgerAdmissionHandles {
+                    parked: parked_rx,
+                    release,
+                    returned: returned_rx,
+                    abandoned: abandoned_rx,
+                },
+            )
+        }
+
+        fn park_here(&self) {
+            self.parked
+                .send(())
+                .expect("test must observe the parked ledger admission");
+            self.release
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test must release the parked ledger admission");
+        }
+    }
+
+    impl EffectAdmission for SteppedLedgerAdmission {
+        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
+            self.inner.pure_dedup()
+        }
+
+        fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
+            self.inner.admit(peer_fp, call)
+        }
+
+        fn pure_is_settled(&self, effect: &EffectRef) -> bool {
+            self.inner.pure_is_settled(effect)
+        }
+
+        fn settle_pure(&self, effect: &EffectRef) {
+            self.inner.settle_pure(effect);
+        }
+
+        fn admit_ledgered(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            reservation_bytes: u64,
+            try_acquire: &mut dyn FnMut() -> bool,
+        ) -> Result<TypedAdmissionResult, String> {
+            if matches!(self.park, AdmissionPark::BeforeTransaction) {
+                self.park_here();
+            }
+            let result = self
+                .inner
+                .admit_ledgered(peer_fp, call, reservation_bytes, try_acquire);
+            if matches!(self.park, AdmissionPark::AfterCommit) {
+                self.park_here();
+            }
+            let committed = result.as_ref().is_ok_and(|result| result.committed);
+            let _ = self.returned.send(committed);
+            result
+        }
+
+        fn abandon_admitted(&self, peer_fp: &str, effect: &EffectRef) {
+            self.inner.abandon_admitted(peer_fp, effect);
+            let _ = self.abandoned.send(());
+        }
+
+        fn settle(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            outcome_kind: &str,
+            body: &[u8],
+        ) -> Result<(), String> {
+            self.inner.settle(peer_fp, call, outcome_kind, body)
+        }
+    }
+
     struct ParkSecondPureAdmit {
         inner: Arc<dyn EffectAdmission>,
         calls: AtomicUsize,
@@ -5349,22 +5474,49 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
-    async fn ledgered_admission_deadline_releases_permit_and_suppresses_late_commit() {
-        let profile = test_peer();
-        let peer = &profile.peers[0];
+    /// Deadline far above any real-time delay before admission starts, so the
+    /// forwarder's wall-clock check before spawning the admission never refuses
+    /// first. The tests fire this deadline by advancing tokio's paused clock,
+    /// which is what the forwarder's deadline timer runs on.
+    const PARKED_ADMISSION_DEADLINE_MS: u64 = 60_000;
+
+    struct ParkedDeadlineRun {
+        store: Arc<FedStore>,
+        dir: std::path::PathBuf,
+        dispatch: Arc<FakeDispatch>,
+        forwarder: Arc<Forwarder<FakeDispatch>>,
+        /// `committed` of the ledger admission that ran after the deadline.
+        committed: bool,
+        abandoned: std::sync::mpsc::Receiver<()>,
+    }
+
+    /// Park the blocking ledger admission at `park`, fire the call's deadline
+    /// while it is parked, confirm the peer got `fed_deadline`, then let the
+    /// admission finish and wait until it has returned. Every step is ordered by
+    /// a channel or the paused clock, so the interleaving is the same each run.
+    /// Requires a paused current-thread runtime: tokio does not auto-advance a
+    /// paused clock while a `spawn_blocking` task runs, so the deadline fires
+    /// only when the explicit `advance` below moves the clock.
+    async fn ledgered_deadline_while_admission_parked(
+        tag: &str,
+        park: AdmissionPark,
+    ) -> ParkedDeadlineRun {
+        let profile = Arc::new(test_peer());
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(
             b"must-not-run".to_vec(),
         )));
-        let (store, dir) = temp_store("ledgered-admission-deadline");
-        let admission = Arc::new(DelayedLedgerAdmission::new(
-            Arc::clone(&store),
-            Duration::from_millis(25),
-        ));
+        let (store, dir) = temp_store(tag);
+        let (admission, handles) = SteppedLedgerAdmission::new(Arc::clone(&store), park);
+        let SteppedLedgerAdmissionHandles {
+            parked,
+            release,
+            returned,
+            abandoned,
+        } = handles;
         let (tx, mut rx) = mpsc::channel(1);
-        let fwd = Forwarder::new(
+        let forwarder = Arc::new(Forwarder::new(
             Arc::clone(&dispatch),
-            admission,
+            Arc::new(admission),
             Arc::clone(&store),
             "fp".to_string(),
             1,
@@ -5372,31 +5524,105 @@ mod tests {
             true,
             4096,
             tx,
-        );
+        ));
         let mut inbound = effects_call(1, "stub", "stub_echo", true);
-        inbound.deadline_ms = 1;
+        inbound.deadline_ms = PARKED_ADMISSION_DEADLINE_MS;
+        let owner = {
+            let forwarder = Arc::clone(&forwarder);
+            let profile = Arc::clone(&profile);
+            tokio::spawn(async move { forwarder.on_call(&profile.peers[0], inbound).await })
+        };
 
-        fwd.on_call(peer, inbound).await;
-        let frame = rx.recv().await.unwrap();
-        assert_eq!(error_code(&frame), "fed_deadline");
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if store.ledger_lookup("fp", &effect(1)).unwrap()
-                    == (LedgerAnswer::NotFound {
-                        ledger_complete: false,
-                    })
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        wait_for_test_signal(parked, "ledger admission must reach its park point").await;
+        tokio::time::advance(Duration::from_millis(PARKED_ADMISSION_DEADLINE_MS)).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_deadline");
+        owner.await.expect("call owner task");
+        // The deadline releases the execution slot at once, even though the
+        // admission transaction is still parked.
+        assert_eq!(forwarder.execution_budget.available_permits(), 1);
+
+        release
+            .send(())
+            .expect("ledger admission must still be parked");
+        let committed =
+            tokio::task::spawn_blocking(move || returned.recv_timeout(Duration::from_secs(5)))
+                .await
+                .expect("admission return waiter must not panic")
+                .expect("released ledger admission must return");
+        ParkedDeadlineRun {
+            store,
+            dir,
+            dispatch,
+            forwarder,
+            committed,
+            abandoned,
+        }
+    }
+
+    /// The deadline wins after the admission has taken its execution slot and
+    /// committed the admitted row, but before the forwarder has seen that
+    /// result. The committed row has no dispatcher left and must be abandoned
+    /// as an orphan by the admission thread itself.
+    #[tokio::test(start_paused = true)]
+    async fn ledgered_admission_deadline_releases_permit_and_suppresses_late_commit() {
+        let run = ledgered_deadline_while_admission_parked(
+            "ledgered-admission-deadline",
+            AdmissionPark::AfterCommit,
+        )
+        .await;
+        assert!(run.committed, "the parked transaction must commit its row");
+        let abandoned = run.abandoned;
+        // Hang guard only: the admission thread abandons the row as soon as it
+        // learns the owner is gone, but on its own thread, so the test waits
+        // for that signal instead of assuming it already happened.
+        tokio::task::spawn_blocking(move || abandoned.recv_timeout(Duration::from_secs(5)))
+            .await
+            .expect("abandon waiter must not panic")
+            .expect("a late admitted-row commit must be abandoned");
+
+        assert_eq!(
+            run.store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false,
             }
-        })
-        .await
-        .expect("a late admitted-row commit must become an orphan");
-        wait_for_orphan_queue(&store).await;
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(fwd.execution_budget.available_permits(), 1);
-        std::fs::remove_dir_all(&dir).ok();
+        );
+        assert_eq!(run.store.queued_orphan_releases("fp"), 1);
+        assert_eq!(run.dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(run.forwarder.execution_budget.available_permits(), 1);
+        std::fs::remove_dir_all(&run.dir).ok();
+    }
+
+    /// The deadline wins before the admission transaction has taken its
+    /// execution slot. The slot acquisition then fails, the transaction rolls
+    /// back, and there is no row, reservation, or orphan at all. This is the
+    /// state a 1 ms deadline occasionally produced, and it is correct.
+    #[tokio::test(start_paused = true)]
+    async fn ledgered_admission_deadline_before_slot_acquire_commits_nothing() {
+        let run = ledgered_deadline_while_admission_parked(
+            "ledgered-deadline-before-acquire",
+            AdmissionPark::BeforeTransaction,
+        )
+        .await;
+        assert!(
+            !run.committed,
+            "a released owner must refuse the execution slot"
+        );
+        assert_eq!(
+            run.store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            }
+        );
+        assert_eq!(run.store.ledger_usage("fp").unwrap().reserved_bytes, 0);
+        assert_eq!(run.store.ledger_quota_usage("fp").unwrap(), (0, 0));
+        assert_eq!(run.store.queued_orphan_releases("fp"), 0);
+        assert!(
+            run.abandoned.try_recv().is_err(),
+            "nothing committed, so nothing may be abandoned"
+        );
+        assert_eq!(run.dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(run.forwarder.execution_budget.available_permits(), 1);
+        std::fs::remove_dir_all(&run.dir).ok();
     }
 
     #[tokio::test]
