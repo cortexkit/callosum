@@ -522,6 +522,77 @@ impl std::fmt::Display for HelloError {
 
 impl std::error::Error for HelloError {}
 
+/// How long the typed `bye` for a refused hello may take to write. The
+/// session closes either way; a peer that stops reading must not hold the
+/// refusal (and the caller's connection setup) open longer than this.
+pub const HELLO_REFUSAL_BYE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longest `message` a hello refusal `bye` carries. The error text can quote
+/// a value the peer sent (a key-record kind, for one), so it is cut to a
+/// fixed size rather than echoing arbitrary peer input back.
+const HELLO_REFUSAL_BYE_MESSAGE_MAX_BYTES: usize = 256;
+
+/// Why the typed `bye` for a refused hello was not delivered.
+#[derive(Debug)]
+pub enum HelloByeError {
+    Transport(TransportError),
+    /// The write did not finish within [`HELLO_REFUSAL_BYE_WRITE_TIMEOUT`].
+    Timeout,
+}
+
+impl std::fmt::Display for HelloByeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "transport while sending the refusal bye: {e}"),
+            Self::Timeout => f.write_str("the refusal bye was not written in time"),
+        }
+    }
+}
+
+impl std::error::Error for HelloByeError {}
+
+/// Tell the peer why its hello was refused (fed-wire §6) before the caller
+/// closes the session.
+///
+/// Writes `bye {code}` only when [`HelloError::bye_code`] names one
+/// (`fed_limits_unsupported`, `fed_version_unsupported`) and returns whether it
+/// did; transport errors, timeouts and protocol violations get no bye. The
+/// Noise handshake has completed by the time a hello fails, so the reason goes
+/// only to an authenticated peer. The write is cut off after
+/// [`HELLO_REFUSAL_BYE_WRITE_TIMEOUT`]; after an error or a timeout the
+/// stream is unusable and the caller must drop it.
+pub async fn send_hello_refusal_bye<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    error: &HelloError,
+) -> Result<bool, HelloByeError> {
+    let Some(code) = error.bye_code() else {
+        return Ok(false);
+    };
+    let mut message = error.to_string();
+    if message.len() > HELLO_REFUSAL_BYE_MESSAGE_MAX_BYTES {
+        let mut end = HELLO_REFUSAL_BYE_MESSAGE_MAX_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    let header = bye_header(code, &message);
+    #[cfg(debug_assertions)]
+    debug_assert_header_valid(&header);
+    let frame = encode_frame(&header, &[]);
+    match tokio::time::timeout(
+        HELLO_REFUSAL_BYE_WRITE_TIMEOUT,
+        send_plaintext(stream, noise, &frame),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) => Err(HelloByeError::Transport(e)),
+        Err(_) => Err(HelloByeError::Timeout),
+    }
+}
+
 /// Run the post-hello session loop until close. Owns the stream and Noise
 /// state; communicates through the returned channels.
 ///

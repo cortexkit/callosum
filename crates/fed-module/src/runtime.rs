@@ -68,10 +68,10 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello_announcing, CatalogCredit, CatalogCreditPool,
-        CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionClosed, SessionDriver, SessionEvent, SessionHandle, RECIPIENT_TOMBSTONED_BYE,
-        SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
+        effect_status_result_header, exchange_hello_announcing, send_hello_refusal_bye,
+        CatalogCredit, CatalogCreditPool, CatalogCreditReacquirer, CloseReason, HelloParams,
+        NegotiatedSession, OutboundFrame, SessionClosed, SessionDriver, SessionEvent,
+        SessionHandle, RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -10790,6 +10790,17 @@ impl ConnectionManager {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!(target: "runtime", "hello with {} failed: {e}", peer.name);
+                // A refusal the peer can act on (limits or version) is told to
+                // it before the close, so it reads as a build mismatch rather
+                // than an unreachable peer. The session closes either way.
+                if let Err(bye_error) =
+                    send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &e).await
+                {
+                    tracing::debug!(target: "runtime",
+                        "hello refusal bye to {} not delivered: {bye_error}",
+                        peer.name
+                    );
+                }
                 return None;
             }
         };
@@ -34399,6 +34410,216 @@ mod n1_identity_tests {
                 key_record: None,
             }),
             "the contradicting id in the refused hello withheld nothing"
+        );
+        node.stop();
+    }
+
+    // -----------------------------------------------------------------------
+    // Typed bye on a refused hello (fed-wire §6)
+    // -----------------------------------------------------------------------
+
+    /// A remote whose hello carries a key record with five kinds, one more
+    /// than the record allows.
+    fn over_bound_hello() -> Vec<u8> {
+        let mut header: serde_json::Value = serde_json::from_slice(
+            &fed_core::session::encode_hello(&remote_params(), &announce(None, None, None)),
+        )
+        .unwrap();
+        header["key_record"] = serde_json::json!({
+            "generation": "1",
+            "keys": { "a": "00", "b": "00", "c": "00", "d": "00", "e": "00" },
+        });
+        serde_json::to_vec(&header).unwrap()
+    }
+
+    /// Noise-connect a pipe of `capacity` bytes per direction: the local end
+    /// as a `RawConnection`, the remote end as a stream and its session.
+    async fn connect(
+        local: &DeviceKeypair,
+        remote: &DeviceKeypair,
+        capacity: usize,
+    ) -> (RawConnection, tokio::io::DuplexStream, NoiseSession) {
+        let (mut a, mut b) = tokio::io::duplex(capacity);
+        let pinned = [local.public()];
+        let (local_noise, remote_noise) = tokio::join!(
+            initiate(&mut a, local, remote.public()),
+            respond(&mut b, remote, &pinned),
+        );
+        let raw = RawConnection {
+            stream: Box::new(a),
+            noise: local_noise.unwrap(),
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        (raw, b, remote_noise.unwrap())
+    }
+
+    /// Read frames from the local side until it closes the pipe, returning
+    /// their headers in order. A read error ends the list: it is the close.
+    async fn headers_until_close(
+        stream: &mut tokio::io::DuplexStream,
+        noise: &mut NoiseSession,
+    ) -> Vec<fed_core::frame::FedHeader> {
+        let mut assembler = fed_core::frame::FrameAssembler::new(DEFAULT_MAX_BODY_BYTES as usize);
+        let mut headers = Vec::new();
+        loop {
+            let mut plaintext = Vec::new();
+            if noise.recv_chunk(stream, &mut plaintext).await.is_err() {
+                return headers;
+            }
+            let frames = assembler
+                .feed(&plaintext)
+                .expect("the local side sends well-formed frames");
+            headers.extend(frames.into_iter().map(|frame| frame.header));
+        }
+    }
+
+    /// Run the real `prepare_session` against a remote whose first frame is
+    /// `first_frame_header`, and return whether the session was prepared and
+    /// every frame header the remote read after our hello until the close.
+    async fn frames_after_hello(
+        manager: &ConnectionManager,
+        local: &DeviceKeypair,
+        remote: &DeviceKeypair,
+        first_frame_header: Vec<u8>,
+    ) -> (bool, Vec<fed_core::frame::FedHeader>) {
+        let (raw, mut b, mut remote_noise) = connect(local, remote, 1 << 20).await;
+        let remote_side = async move {
+            remote_noise
+                .send_all(&mut b, &encode_frame(&first_frame_header, &[]))
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                headers_until_close(&mut b, &mut remote_noise),
+            )
+            .await
+            .expect("the local side did not close the refused session")
+        };
+        let (prepared, mut headers) = tokio::join!(manager.prepare_session(raw), remote_side);
+        assert!(
+            matches!(headers.first(), Some(fed_core::frame::FedHeader::Hello(_))),
+            "the local side's first frame is its hello: {headers:?}"
+        );
+        headers.remove(0);
+        (prepared.is_some(), headers)
+    }
+
+    fn assert_single_bye(headers: &[fed_core::frame::FedHeader], expected_code: &str) {
+        match headers {
+            [fed_core::frame::FedHeader::Bye { code, .. }] => assert_eq!(code, expected_code),
+            other => {
+                panic!("expected exactly one bye {expected_code:?} before the close, got {other:?}")
+            }
+        }
+    }
+
+    /// A hello over a bound is refused with `bye {code:"fed_limits_unsupported"}`
+    /// before the close, so the remote learns why rather than seeing a drop.
+    #[tokio::test]
+    async fn over_bound_hello_is_refused_with_a_limits_bye() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-limits", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let (prepared, headers) =
+            frames_after_hello(&manager, &node.keypair, &remote, over_bound_hello()).await;
+        assert!(!prepared);
+        assert_single_bye(&headers, "fed_limits_unsupported");
+        node.stop();
+    }
+
+    /// A hello sharing no version with us is refused with
+    /// `bye {code:"fed_version_unsupported"}` before the close.
+    #[tokio::test]
+    async fn hello_without_a_common_version_is_refused_with_a_version_bye() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-version", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let mut header: serde_json::Value = serde_json::from_slice(
+            &fed_core::session::encode_hello(&remote_params(), &announce(None, None, None)),
+        )
+        .unwrap();
+        header["versions"] = serde_json::json!([99]);
+        let (prepared, headers) = frames_after_hello(
+            &manager,
+            &node.keypair,
+            &remote,
+            serde_json::to_vec(&header).unwrap(),
+        )
+        .await;
+        assert!(!prepared);
+        assert_single_bye(&headers, "fed_version_unsupported");
+        node.stop();
+    }
+
+    /// A first frame that is not a hello is a protocol violation: the session
+    /// closes with no bye, because `bye_code()` names none for it.
+    #[tokio::test]
+    async fn non_hello_first_frame_closes_without_a_bye() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-protocol", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let (prepared, headers) = frames_after_hello(
+            &manager,
+            &node.keypair,
+            &remote,
+            fed_core::session::keepalive_header(None),
+        )
+        .await;
+        assert!(!prepared);
+        assert!(
+            headers.is_empty(),
+            "a protocol violation must close with no frame after our hello: {headers:?}"
+        );
+        node.stop();
+    }
+
+    /// A remote that stops reading cannot hold a refusal open: the bye write
+    /// is cut off at its bound and `prepare_session` returns.
+    #[tokio::test]
+    async fn refusal_bye_to_a_peer_that_never_reads_is_bounded() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("bye-bounded", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        // A pipe too small to hold the bye record, so its write blocks until
+        // the remote reads, which it never does after taking our hello.
+        let (raw, mut b, mut remote_noise) = connect(&node.keypair, &remote, 64).await;
+        let remote_side = async move {
+            let mut assembler =
+                fed_core::frame::FrameAssembler::new(DEFAULT_MAX_BODY_BYTES as usize);
+            loop {
+                let mut plaintext = Vec::new();
+                remote_noise
+                    .recv_chunk(&mut b, &mut plaintext)
+                    .await
+                    .unwrap();
+                if !assembler.feed(&plaintext).unwrap().is_empty() {
+                    break;
+                }
+            }
+            remote_noise
+                .send_all(&mut b, &encode_frame(&over_bound_hello(), &[]))
+                .await
+                .unwrap();
+            // Hand the open, unread pipe back so it outlives the refusal.
+            (b, remote_noise)
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            fed_core::session::HELLO_REFUSAL_BYE_WRITE_TIMEOUT + Duration::from_secs(5),
+            async { tokio::join!(manager.prepare_session(raw), remote_side) },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let (prepared, _held_open) =
+            outcome.expect("a peer that never reads held the hello refusal open");
+        assert!(prepared.is_none());
+        // The write really blocked: returning sooner would mean the bye fit
+        // in the pipe and the bound was never exercised.
+        assert!(
+            elapsed >= fed_core::session::HELLO_REFUSAL_BYE_WRITE_TIMEOUT,
+            "the refusal returned after {elapsed:?}, before the write bound"
         );
         node.stop();
     }
