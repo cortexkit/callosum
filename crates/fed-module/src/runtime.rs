@@ -1798,10 +1798,15 @@ impl HealthState {
     ///   `awaiting_dial` are NEUTRAL, not down: an accept-only peer (e.g. a
     ///   phone that dials in) sits there forever by design while it waits for
     ///   the remote to dial. Reporting Failing for that idle listener would
-    ///   misclassify an intentional wait as a failure. Genuine dial failures
-    ///   surface as `dialing` transitions and `closed:<reason>`, which DO count
-    ///   as down, so neutrality here does not mask an unreachable dial-capable
-    ///   peer.
+    ///   misclassify an intentional wait as a failure. `dialing` and
+    ///   `closed:<reason>` DO count as down, so neutrality here does not mask
+    ///   an unreachable dial-capable peer. Note that `dialing` means an attempt
+    ///   is in progress, not that one failed: a peer whose candidate will not
+    ///   answer (a sleeping phone with a relay candidate still published) sits
+    ///   in `dialing` across retries, so a node whose only peers are asleep
+    ///   reports Failing. That is harmless while the supervisor only reports
+    ///   Failing; it would restart callosum for a remote device's sleep if
+    ///   `on_failing` were ever set to restart.
     /// - Degraded (second bool): any DOWN peer, any `dormant` peer (dormant
     ///   is deliberately first-class degraded), a refused rendezvous, candidate
     ///   publication that cannot enumerate local interfaces, or a profile that
