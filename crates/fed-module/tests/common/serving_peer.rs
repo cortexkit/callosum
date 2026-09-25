@@ -44,6 +44,16 @@ impl Drop for ServingPeerRig {
     }
 }
 
+/// A further pinned peer written into the serving profile before the first
+/// boot. Callosum migrates profile peers into its roster (the trust
+/// authority) only on that first boot, so a key added to the profile later
+/// is refused with "has no roster authority".
+pub(crate) struct ExtraPeer {
+    pub(crate) name: String,
+    pub(crate) key: PathBuf,
+    pub(crate) public_key: String,
+}
+
 /// `peer_knobs` are additional serving-profile peer fields (for example
 /// ledger quotas); the identity, exposure and bind identity remain rig-owned.
 /// `stub_env` supplies the fixture's tool list and result, alongside the
@@ -53,6 +63,20 @@ pub(crate) async fn start_serving_peer_rig(
     stub_env: Value,
     peer_knobs: Value,
 ) -> ServingPeerRig {
+    start_serving_peer_rig_with_extra_peers(expose, stub_env, peer_knobs, &[])
+        .await
+        .0
+}
+
+/// As `start_serving_peer_rig`, and also pins one further verified peer per
+/// name in `extra_peer_names`, each with its own generated static key and
+/// the same exposure, knobs and bind identity except the `session` field.
+pub(crate) async fn start_serving_peer_rig_with_extra_peers(
+    expose: Vec<Value>,
+    stub_env: Value,
+    peer_knobs: Value,
+    extra_peer_names: &[&str],
+) -> (ServingPeerRig, Vec<ExtraPeer>) {
     let subc = build_subc_binary("ck-subc");
     let stub = build_subc_binary("fake-aft-stub");
     let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
@@ -93,12 +117,28 @@ pub(crate) async fn start_serving_peer_rig(
         );
         peer[key] = value.clone();
     }
+    let mut extras = Vec::new();
+    let mut peers = vec![peer.clone()];
+    for name in extra_peer_names {
+        let key = keys_dir.join(format!("{name}.key"));
+        let (public_key, _) = fed_init(&key);
+        let mut entry = peer.clone();
+        entry["name"] = json!(name);
+        entry["public_key_hex"] = json!(public_key);
+        entry["bind_identity"]["session"] = json!(format!("fed-peer-{name}"));
+        peers.push(entry);
+        extras.push(ExtraPeer {
+            name: name.to_string(),
+            key,
+            public_key,
+        });
+    }
     std::fs::write(
         &profile,
         serde_json::to_vec_pretty(&json!({
             "device_key_path": serving_key,
             "listen_addr": listen_addr,
-            "peers": [peer]
+            "peers": peers
         }))
         .unwrap(),
     )
@@ -129,7 +169,7 @@ pub(crate) async fn start_serving_peer_rig(
     });
     let daemon = start_daemon(&subc, "fed-conformance-serving", daemon_config.clone()).await;
     wait_for_listener(&listen_addr).await;
-    ServingPeerRig {
+    let rig = ServingPeerRig {
         daemon: Some(daemon),
         listen_addr,
         serving_public_key,
@@ -139,5 +179,6 @@ pub(crate) async fn start_serving_peer_rig(
         daemon_config,
         subc,
         keys_dir,
-    }
+    };
+    (rig, extras)
 }
