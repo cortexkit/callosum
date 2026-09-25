@@ -340,8 +340,8 @@ async fn stub_until_admitted(
 /// Procedure: capacity 2 (serving profile `max_in_flight`, asserted from
 /// `NegotiatedSession`); two held ledgered calls; budget-full proven on the
 /// wire; the TCP socket is dropped with no `bye`; the same static key
-/// redials, polled until `exchange_hello` yields a `NegotiatedSession`
-/// within the staleness window (3 × `KEEPALIVE_MS`); a new ledgered call on
+/// redials, polled until a session is admitted within the staleness window
+/// (3 × `KEEPALIVE_MS`) plus one window for the reaper; a new ledgered call on
 /// the new session must answer `fed_busy` with no 2b increase WHILE the probe
 /// still reads entered N, completed 0.
 ///
@@ -351,9 +351,10 @@ async fn stub_until_admitted(
 /// closed. Controls: C2, C3, C4, C21 (keepalives during the hold), C22.
 ///
 /// MUTATION: in the forwarder's ledgered dispatch task, drop the execution
-/// permit in the `Deadline | Cancelled | Shutdown` arm before waiting for the
+/// permit in the `TerminalChoice::Shutdown` arm before waiting for the
 /// dispatch; session loss then frees the budget and the redialed session's
-/// call is admitted instead of answering `fed_busy`.
+/// call is admitted (and goes silent behind the serial fixture) instead of
+/// answering `fed_busy`.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14c_13_cross_session_budget() {
@@ -384,12 +385,23 @@ async fn serving_14c_13_cross_session_budget() {
 
     // Drop the socket with no bye.
     drop(peer);
+    let dropped_at = Instant::now();
 
-    // Redial with the same static key until a NegotiatedSession is returned,
-    // bounded by the staleness window.
+    // Redial with the same static key until a session is admitted. Until the
+    // server reaps the dropped session, a redial may be refused or may be
+    // closed right after its hello with `bye fed_duplicate_session`; either
+    // way the peer redials. The bound is the staleness window (3 ×
+    // `KEEPALIVE_MS`, §9) plus one more window for the reaper to act on it.
     let staleness = Duration::from_millis(3 * KEEPALIVE_MS);
-    let redial_deadline = Instant::now() + staleness;
-    let mut peer = loop {
+    let redial_deadline = dropped_at + staleness * 2;
+    let mut seq = 4;
+    let busy = loop {
+        assert!(
+            Instant::now() < redial_deadline,
+            "redial not admitted within {:?} of the drop; frames read: {log:?}",
+            staleness * 2
+        );
+        assert_eq!(journal.counts(), (N, 0), "hold released before the redial");
         let addr = rig.listen_addr.clone();
         let key = rig.peer_key.clone();
         let server = rig.serving_public_key.clone();
@@ -400,27 +412,34 @@ async fn serving_14c_13_cross_session_budget() {
             (peer, negotiated)
         })
         .await;
-        match attempt {
-            Ok((mut peer, negotiated)) => {
-                assert!(negotiated.peer_supports_effects(), "C22 on the redial");
-                peer.keepalives_during_hold(true);
-                break peer;
+        let Ok((mut peer, negotiated)) = attempt else {
+            continue;
+        };
+        assert!(negotiated.peer_supports_effects(), "C22 on the redial");
+        peer.keepalives_during_hold(true);
+        assert_eq!(
+            journal.counts(),
+            (N, 0),
+            "C4 probe: held dispatches survived the socket drop"
+        );
+        send_modeflip(&mut peer, seq, CALL_DEADLINE_MS).await;
+        let answer = loop {
+            match peer.read(READ_TIMEOUT).await {
+                ReadOutcome::Frame(frame) => {
+                    log.push((*frame).clone());
+                    if is_terminal_for(&frame, &effect(seq)) {
+                        break Some(*frame);
+                    }
+                }
+                ReadOutcome::Bye(code) if code == "fed_duplicate_session" => break None,
+                other => panic!("redialed session: expected seq {seq}'s terminal, read {other:?}"),
             }
-            Err(error) => assert!(
-                Instant::now() < redial_deadline,
-                "redial not admitted within the staleness window {staleness:?}: {error}"
-            ),
+        };
+        match answer {
+            Some(frame) => break frame,
+            None => seq += 1,
         }
-        assert_eq!(journal.counts(), baseline, "hold released before redial");
     };
-    assert_eq!(
-        journal.counts(),
-        (N, 0),
-        "C4 probe: held dispatches survived the socket drop"
-    );
-
-    send_modeflip(&mut peer, 4, CALL_DEADLINE_MS).await;
-    let busy = terminal_for(&mut peer, &mut log, &effect(4)).await;
     assert_eq!(
         error_code(&busy).as_deref(),
         Some("fed_busy"),
@@ -880,9 +899,9 @@ fn rewrite_peers(profile: &Path, peers: Vec<Value>) {
 ///
 /// The teardown and re-export GOODBYE arms are separate rows under C16.
 ///
-/// MUTATION: make the Noise responder admit an unpinned initiator (skip the
-/// pinned-key check in `fed_core::transport`'s responder); the removed key
-/// then reads msg2, so arm (c) sees response bytes.
+/// MUTATION: make the Noise responder's `pin_check` in `fed_core::transport`
+/// treat every initiator as pinned; the removed key then reads msg2 and
+/// completes the handshake, failing arm (c).
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14_12_removed_key_redial() {
