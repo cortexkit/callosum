@@ -663,7 +663,7 @@ the code.
 8. **Cross-version tolerance:** a hello with unknown fields, an unknown feature string, and an unknown frame type is ignored without error; version mismatch closes typed.
 9. **Effect-id discipline:** serving side observes strictly increasing `seq` per incarnation across a crash-restart of the origin (block reservation proof); incarnation changes on store recreation; catalog `generation` also survives restart (persisted) — a restarted peer's first snapshot is not discarded as stale.
 10. **No plaintext leakage:** packet capture of a full session shows nothing but outer record lengths + Noise ciphertext; no tool names, module ids, or key material on the wire outside the tunnel.
-11. **Duplicate effect refused:** a replayed `call` header (same incarnation+seq, in-flight and settled variants) gets `fed_duplicate_effect` with zero loopback frames.
+11. **Duplicate effect refused:** a replayed NON-ledgered `call` header (same incarnation+seq, in-flight and settled-ring variants) gets `fed_duplicate_effect` with zero loopback frames. A replay of a LEDGERED effect is not this vector: per §8.8 it MUST NOT be answered `fed_duplicate_effect`, and resolves through recorded replay (the recorded terminal verbatim, zero dispatch), fence, or expiry, which §14b 6 checks.
 12. **Revocation teardown:** removing a peer from the profile mid-session closes its sessions, GOODBYEs its `fed:*` re-exports, and a redial from the removed key dies pre-msg2 with no response bytes.
 13. **Sanitized pre-dispatch errors:** with the serving module stopped, a call returns `fed_target_unavailable` and the wire carries no local path/config detail; fuzz: duplicate JSON keys, non-finite numbers, and 200-deep nesting in headers/catalog/call bodies are rejected per §5.0.
 
