@@ -273,10 +273,11 @@ async fn assert_session_survives(
 /// is asserted as the 2b entered count unchanged; a loopback frame that died
 /// before reaching the fixture would be invisible to it.
 ///
-/// MUTATION: in `Forwarder` pure admission (`PureDedupTracker` in-flight
-/// check), let an in-flight effect id through; the duplicate is dispatched,
-/// so the fixture's entered count rises past the baseline and the first
-/// terminal read for the effect is not `fed_duplicate_effect`.
+/// MUTATION: drop the in-flight checks from pure admission
+/// (`PureDedupTracker::reserve` and the forwarder's session-local
+/// `state.in_flight` check); the duplicate is then admitted to dispatch, no
+/// `fed_duplicate_effect` refusal arrives, and the read for it goes silent
+/// (the serial fixture queues it behind the held original).
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14_11_inflight_duplicate() {
@@ -340,10 +341,10 @@ async fn serving_14_11_inflight_duplicate() {
 /// Controls: C2, C22. Dispatch instrument: 2b; baseline = the entered count
 /// recorded after W settled (1), and after the new-incarnation admission (2).
 ///
-/// MUTATION: in `LedgerAdmission::admit_ledgered` map
-/// `LedgerAdmitDecision::ReplayRecorded` to `AdmissionDecision::Admit`
-/// (or skip the recorded-hit lookup in `admit_pure`); a re-send then answers
-/// something other than the recorded terminal and/or dispatches again.
+/// MUTATION: in `LedgerAdmission::admit_pure`, send a
+/// `LedgerAnswer::Recorded` hit to the pure ring admission instead of
+/// replaying it; the `mutating:false` re-send is then dispatched again and
+/// the 2b entered count rises past the post-settlement baseline.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14b_6_fence_dedup() {
