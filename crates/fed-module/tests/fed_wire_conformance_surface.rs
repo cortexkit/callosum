@@ -37,6 +37,7 @@ const DISPATCH_KIND: &str = "tool_call";
 const STUB_RESULT: &str = "serving-stub-answered";
 /// §12: "best-effort `bye {code:"fed_protocol_violation", message:<what>}`".
 const PROTOCOL_VIOLATION: &str = "fed_protocol_violation";
+const DUPLICATE_SESSION: &str = "fed_duplicate_session";
 /// §5 / §7.2 Class A: the catalog body cap is `min(negotiated, 1_048_576)`.
 const CATALOG_BODY_CAP: usize = 1_048_576;
 /// §6 default and the serving profile's default receive cap.
@@ -97,28 +98,78 @@ async fn dial_established(
     rig: &ServingPeerRig,
     params: HelloParams,
 ) -> (ConformancePeer, u64, Value) {
-    let mut peer = dial(rig, params).await;
-    let (generation, snapshot) = next_snapshot(&mut peer).await;
-    (peer, generation, snapshot)
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        let mut peer = dial(rig, params.clone()).await;
+        match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
+            Ok((generation, snapshot)) => return (peer, generation, snapshot),
+            // §3.5: "A third concurrent handshake from the same key is refused
+            // (close after handshake, `bye {code:"fed_duplicate_session"}`)".
+            // A session this test already saw closed can stay registered in
+            // the daemon for a moment, so that code on a fresh dial means "not
+            // reaped yet", not a vector outcome: redial, bounded by the setup
+            // deadline. Any other close is a failure.
+            Err(code) => {
+                assert!(
+                    code == DUPLICATE_SESSION && Instant::now() < deadline,
+                    "session closed during establishment: {code}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
 }
 
+/// Waits for a snapshot caused by a local provides change. The daemon polls its
+/// local catalog on a timer, so this uses the setup budget, not a frame read
+/// budget.
 async fn next_snapshot(peer: &mut ConformancePeer) -> (u64, Value) {
-    let deadline = Instant::now() + READ_TIMEOUT;
+    snapshot_or_close(peer, SETUP_TIMEOUT)
+        .await
+        .unwrap_or_else(|code| panic!("expected a catalog snapshot, got bye {code}"))
+}
+
+async fn snapshot_or_close(
+    peer: &mut ConformancePeer,
+    timeout: Duration,
+) -> Result<(u64, Value), String> {
+    let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "no catalog snapshot arrived");
         match peer.read(remaining).await {
             ReadOutcome::Frame(frame) => {
                 if let FedHeader::Catalog { generation } = frame.header {
-                    return (
+                    return Ok((
                         generation,
                         serde_json::from_slice(&frame.body).expect("snapshot body is JSON"),
-                    );
+                    ));
                 }
             }
+            ReadOutcome::Bye(code) => return Err(code),
             other => panic!("expected a catalog snapshot, got {other:?}"),
         }
     }
+}
+
+/// Read until the daemon closes the stream, so the next dial of this test
+/// does not overlap a session that is still open.
+async fn observe_closed(peer: &mut ConformancePeer) {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "daemon never closed the session");
+        match peer.read(remaining).await {
+            ReadOutcome::Eof => return,
+            ReadOutcome::Silence => panic!("daemon never closed the session"),
+            ReadOutcome::Bye(_) | ReadOutcome::Frame(_) => {}
+        }
+    }
+}
+
+async fn close_session(mut peer: ConformancePeer) {
+    peer.bye("fed_shutdown").await;
+    observe_closed(&mut peer).await;
 }
 
 /// Channel 1: the terminal `call_frame` for `seq`, skipping unrelated frames.
@@ -296,8 +347,7 @@ async fn serving_14b_2_r3_compat() {
         "channel 2a: the unknown-surface call must not dispatch"
     );
     exposed_call_succeeds(&mut peer, 4).await;
-    peer.bye("fed_shutdown").await;
-    drop(peer);
+    close_session(peer).await;
 
     // Missing-`mutating` arm over an effects-v1 session.
     let (mut peer, _, _) = dial_established(&rig, hello_params(incarnation, &["effects-v1"])).await;
@@ -628,6 +678,7 @@ async fn serving_14c_16_catalog_class_a() {
             PROTOCOL_VIOLATION,
             "{dimension}: N+1 snapshot"
         );
+        observe_closed(&mut peer).await;
     }
 }
 
@@ -690,8 +741,7 @@ async fn serving_14c_17_catalog_body_cap() {
         "under-cap catalog declaration was closed: {outcome:?}"
     );
     exposed_call_succeeds(&mut peer, 1).await;
-    peer.bye("fed_shutdown").await;
-    drop(peer);
+    close_session(peer).await;
 
     // Declared-over-cap stimulus: 1 MiB + 1, one byte written, then read.
     let (mut peer, _, _) = dial_established(&rig, hello_params(incarnation, &[])).await;
@@ -730,7 +780,7 @@ async fn serving_14c_17_catalog_body_cap() {
 /// poll, so the empty snapshot cannot come from a stub that has not
 /// registered yet); redial with the same static key. Channel 1: the first
 /// snapshot is EMPTY (no modules, so no tools or operations) with G2 > G1
-/// (C23), and no snapshot listing any module follows within three daemon
+/// (C23), and no snapshot listing any module follows within five daemon
 /// catalog-poll intervals. The local health reason is out of scope.
 ///
 /// MUTATION: disable sender suppression in the serving snapshot builder so
@@ -759,8 +809,7 @@ async fn serving_14c_18_sender_suppression() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(listed, ["stub_echo"], "under-cap snapshot: {snapshot}");
-    peer.bye("fed_shutdown").await;
-    drop(peer);
+    close_session(peer).await;
     eprintln!("sender suppression: G1 = {g1}");
 
     let mut profile: Value = serde_json::from_slice(&std::fs::read(&rig.profile).unwrap()).unwrap();
@@ -809,8 +858,10 @@ async fn serving_14c_18_sender_suppression() {
         "C23: generation must advance across respawn: G1 {g1}, G2 {g2}"
     );
 
-    // Three catalog-poll intervals at the rig's 1 s keepalive cadence.
-    let quiet_until = Instant::now() + Duration::from_secs(3);
+    // Five catalog-poll intervals at the rig's 1 s keepalive cadence: if the
+    // first snapshot was empty only because callosum had not yet polled the
+    // stub, the over-cap snapshot would surface here.
+    let quiet_until = Instant::now() + Duration::from_secs(5);
     loop {
         let remaining = quiet_until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

@@ -36,6 +36,7 @@ const DISPATCH_KIND: &str = "tool_call";
 const STUB_RESULT: &str = "serving-stub-answered";
 /// §12: "best-effort `bye {code:"fed_protocol_violation", message:<what>}`".
 const PROTOCOL_VIOLATION: &str = "fed_protocol_violation";
+const DUPLICATE_SESSION: &str = "fed_duplicate_session";
 
 /// Peer-side keepalive cadence. The maximum §6 allows keeps the daemon's
 /// staleness window far longer than any vector here, so silence between
@@ -80,29 +81,80 @@ async fn dial(rig: &ServingPeerRig, params: HelloParams) -> ConformancePeer {
 /// Dial, run `exchange_hello`, and consume the daemon's establishment
 /// snapshot so later reads start from a quiet session.
 async fn dial_established(rig: &ServingPeerRig, params: HelloParams) -> (ConformancePeer, Value) {
-    let mut peer = dial(rig, params).await;
-    peer.hello().await;
-    let (_, snapshot) = next_snapshot(&mut peer).await;
-    (peer, snapshot)
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        let mut peer = dial(rig, params.clone()).await;
+        peer.hello().await;
+        match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
+            Ok((_, snapshot)) => return (peer, snapshot),
+            Err(code) => retry_after_duplicate(&code, deadline).await,
+        }
+    }
 }
 
+/// §3.5: "A third concurrent handshake from the same key is refused (close
+/// after handshake, `bye {code:"fed_duplicate_session"}`)". A session this
+/// test already saw closed can stay registered in the daemon for a moment, so
+/// that code on a fresh dial means "not reaped yet", not a vector outcome:
+/// redial, bounded by the setup deadline. Any other close is a failure.
+async fn retry_after_duplicate(code: &str, deadline: Instant) {
+    assert!(
+        code == DUPLICATE_SESSION && Instant::now() < deadline,
+        "session closed during establishment: {code}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// Waits for a snapshot caused by a local provides change. The daemon polls its
+/// local catalog on a timer, so this uses the setup budget, not a frame read
+/// budget.
 async fn next_snapshot(peer: &mut ConformancePeer) -> (u64, Value) {
-    let deadline = Instant::now() + READ_TIMEOUT;
+    snapshot_or_close(peer, SETUP_TIMEOUT)
+        .await
+        .unwrap_or_else(|code| panic!("expected a catalog snapshot, got bye {code}"))
+}
+
+async fn snapshot_or_close(
+    peer: &mut ConformancePeer,
+    timeout: Duration,
+) -> Result<(u64, Value), String> {
+    let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "no catalog snapshot arrived");
         match peer.read(remaining).await {
             ReadOutcome::Frame(frame) => {
                 if let FedHeader::Catalog { generation } = frame.header {
-                    return (
+                    return Ok((
                         generation,
                         serde_json::from_slice(&frame.body).expect("snapshot body is JSON"),
-                    );
+                    ));
                 }
             }
+            ReadOutcome::Bye(code) => return Err(code),
             other => panic!("expected a catalog snapshot, got {other:?}"),
         }
     }
+}
+
+/// Read until the daemon closes the stream, so the next dial of this test
+/// does not overlap a session that is still open.
+async fn observe_closed(peer: &mut ConformancePeer) {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "daemon never closed the session");
+        match peer.read(remaining).await {
+            ReadOutcome::Eof => return,
+            ReadOutcome::Silence => panic!("daemon never closed the session"),
+            ReadOutcome::Bye(_) | ReadOutcome::Frame(_) => {}
+        }
+    }
+}
+
+async fn close_session(mut peer: ConformancePeer) {
+    peer.bye("fed_shutdown").await;
+    observe_closed(&mut peer).await;
 }
 
 /// Channel 1: the terminal `call_frame` for `seq`, skipping unrelated frames.
@@ -353,8 +405,7 @@ async fn serving_14_6_onwire_oversize() {
         "under-cap call refused: {}",
         String::from_utf8_lossy(&answer)
     );
-    peer.bye("fed_shutdown").await;
-    drop(peer);
+    close_session(peer).await;
 
     // Stimulus: declare CAP + 1 bytes, write one, then read.
     let (mut peer, _) = dial_established(&rig, hello_params(incarnation, &[])).await;
@@ -414,8 +465,7 @@ async fn serving_14_8_cross_version() {
     peer.send_frame(br#"{"type":"x_future_frame","note":"ignore me"}"#, &[])
         .await;
     exposed_call_succeeds(&mut peer, 2).await;
-    peer.bye("fed_shutdown").await;
-    drop(peer);
+    close_session(peer).await;
 
     // Unknown hello field: fed-core's hello bytes plus one nested member.
     let params = hello_params(incarnation, &[]);
@@ -423,13 +473,19 @@ async fn serving_14_8_cross_version() {
     assert_eq!(ordinary.first(), Some(&b'{'));
     let mut unknown_field = br#"{"x_future_field":{"nested":{"depth":2}},"#.to_vec();
     unknown_field.extend_from_slice(&ordinary[1..]);
-    let mut peer = dial(&rig, params.clone()).await;
-    let hello = ConformancePeer::hello_frame(peer.raw_hello(&unknown_field, READ_TIMEOUT).await);
-    assert!(hello.versions.contains(&1), "daemon hello: {hello:?}");
-    let _ = next_snapshot(&mut peer).await;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let mut peer = loop {
+        let mut peer = dial(&rig, params.clone()).await;
+        let hello =
+            ConformancePeer::hello_frame(peer.raw_hello(&unknown_field, READ_TIMEOUT).await);
+        assert!(hello.versions.contains(&1), "daemon hello: {hello:?}");
+        match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
+            Ok(_) => break peer,
+            Err(code) => retry_after_duplicate(&code, deadline).await,
+        }
+    };
     exposed_call_succeeds(&mut peer, 3).await;
-    peer.bye("fed_shutdown").await;
-    drop(peer);
+    close_session(peer).await;
 
     // Version mismatch: the same hello bytes advertising only version 99.
     let ordinary_text = String::from_utf8(ordinary.clone()).unwrap();
@@ -438,13 +494,20 @@ async fn serving_14_8_cross_version() {
         "{ordinary_text}"
     );
     let mismatched = ordinary_text.replace(r#""versions":[1]"#, r#""versions":[99]"#);
-    let mut peer = dial(&rig, params).await;
-    let code = match peer.raw_hello(mismatched.as_bytes(), READ_TIMEOUT).await {
-        ReadOutcome::Bye(code) => code,
-        ReadOutcome::Frame(frame) if matches!(frame.header, FedHeader::Hello(_)) => {
-            typed_close(&mut peer).await
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let code = loop {
+        let mut peer = dial(&rig, params.clone()).await;
+        let code = match peer.raw_hello(mismatched.as_bytes(), READ_TIMEOUT).await {
+            ReadOutcome::Bye(code) => code,
+            ReadOutcome::Frame(frame) if matches!(frame.header, FedHeader::Hello(_)) => {
+                typed_close(&mut peer).await
+            }
+            other => panic!("version mismatch was not closed typed: {other:?}"),
+        };
+        if code != DUPLICATE_SESSION {
+            break code;
         }
-        other => panic!("version mismatch was not closed typed: {other:?}"),
+        retry_after_duplicate(&code, deadline).await;
     };
     assert_eq!(code, "fed_version_unsupported");
 }
@@ -614,8 +677,7 @@ async fn serving_14_13_sanitized_and_strict_json() {
         baseline + 4,
         "channel 2a: only the three controls and the survival call dispatch"
     );
-    peer.bye("fed_shutdown").await;
-    drop(peer);
+    close_session(peer).await;
 
     // Header fuzz: each defect closes its session, so each gets a fresh one.
     for (class, valid_member, fuzzed_member) in [
@@ -657,6 +719,7 @@ async fn serving_14_13_sanitized_and_strict_json() {
             PROTOCOL_VIOLATION,
             "header {class}"
         );
+        observe_closed(&mut peer).await;
     }
 
     // Catalog-body fuzz (C21: `catalog_header` plus a test-authored body).
@@ -691,5 +754,6 @@ async fn serving_14_13_sanitized_and_strict_json() {
             PROTOCOL_VIOLATION,
             "catalog body {class}"
         );
+        observe_closed(&mut peer).await;
     }
 }
