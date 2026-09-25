@@ -405,13 +405,22 @@ async fn serving_14c_13_cross_session_budget() {
         let addr = rig.listen_addr.clone();
         let key = rig.peer_key.clone();
         let server = rig.serving_public_key.clone();
-        let attempt = tokio::spawn(async move {
+        // A redial that panics (refused) or does not finish its handshake and
+        // hello within one keepalive interval (unanswered) is retried.
+        let mut attempt = tokio::spawn(async move {
             let mut peer =
                 ConformancePeer::dial(&addr, &key, &server, effects_hello(16 * MIB)).await;
             let negotiated = peer.hello().await.clone();
             (peer, negotiated)
-        })
-        .await;
+        });
+        let attempt =
+            match tokio::time::timeout(Duration::from_millis(KEEPALIVE_MS), &mut attempt).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    attempt.abort();
+                    continue;
+                }
+            };
         let Ok((mut peer, negotiated)) = attempt else {
             continue;
         };
@@ -423,8 +432,10 @@ async fn serving_14c_13_cross_session_budget() {
             "C4 probe: held dispatches survived the socket drop"
         );
         send_modeflip(&mut peer, seq, CALL_DEADLINE_MS).await;
+        let read_deadline = Instant::now() + READ_TIMEOUT;
         let answer = loop {
-            match peer.read(READ_TIMEOUT).await {
+            let remaining = read_deadline.saturating_duration_since(Instant::now());
+            match peer.read(remaining).await {
                 ReadOutcome::Frame(frame) => {
                     log.push((*frame).clone());
                     if is_terminal_for(&frame, &effect(seq)) {
