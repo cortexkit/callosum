@@ -394,3 +394,221 @@ pub(crate) fn count_origin_send_log_rows(root: &Path, module: &str) -> usize {
     visit(root, module, &mut rows);
     rows
 }
+
+// The origin daemon's only peer is the scripted listener, which does not run a daemon.
+pub(crate) struct OriginRig {
+    pub(crate) daemon: DaemonRig,
+    pub(crate) config: Value,
+    pub(crate) profile: PathBuf,
+    pub(crate) key_dir: PathBuf,
+    pub(crate) peer_pub: String,
+}
+
+impl OriginRig {
+    /// Wait for both the daemon and its supervised callosum to exit before
+    /// inspecting or deleting the SQLite store that callosum owns.
+    pub(crate) async fn stop_retaining(daemon: DaemonRig) -> PathBuf {
+        let mut stream = connect_consumer(&daemon.connection_file).await;
+        let deadline = Instant::now() + super::SETUP_TIMEOUT;
+        let mut corr = 90_001;
+        let pid = loop {
+            let frame = control_rpc(
+                &mut stream,
+                corr,
+                json!({ "op": "supervisor.spawn_snapshot" }),
+            )
+            .await;
+            assert_eq!(frame.header.ty, FrameType::Response, "supervisor snapshot");
+            let snapshot: Value = serde_json::from_slice(&frame.body).unwrap();
+            if let Some(pid) = snapshot["live"].as_array().and_then(|live| {
+                live.iter()
+                    .find(|spawn| spawn["module_id"] == "callosum")
+                    .and_then(|spawn| spawn["pid"].as_u64())
+            }) {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "origin callosum did not register: {snapshot}"
+            );
+            corr += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        drop(stream);
+        let rig = stop_daemon_retaining(daemon).await;
+        let deadline = Instant::now() + super::SETUP_TIMEOUT;
+        loop {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("check supervised callosum pid")
+                .success();
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "supervised callosum pid {pid} did not exit"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        rig
+    }
+}
+
+pub(crate) async fn start_origin_rig(
+    subc: &Path,
+    peer_pub: &str,
+    peer_address: &str,
+    body_cap: u64,
+) -> OriginRig {
+    let key_dir = unique_temp_dir("fed-scripted-origin-keys");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    let key = key_dir.join("origin.key");
+    fed_init(&key);
+    let root = key_dir.join("origin-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = key_dir.join("origin-profile.json");
+    std::fs::write(
+        &profile,
+        serde_json::to_vec_pretty(&json!({
+            "device_key_path": key,
+            "peers": [{
+                "name": "scripted",
+                "public_key_hex": peer_pub,
+                "verified": true,
+                "address": peer_address,
+                "keepalive_interval_ms": 1000,
+                "max_body_bytes": body_cap,
+                "bind_identity": {
+                    "project_root": root,
+                    "harness": "fed-e2e",
+                    "session": "scripted-peer"
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let config = json!({
+        "version": 1,
+        "storage": { "backend": "sqlite" },
+        "modules": { "callosum": {
+            "program": env!("CARGO_BIN_EXE_ck-callosum"),
+            "env": { "FED_PROFILE": profile },
+            "reserved": true,
+            "reserved_prefixes": ["fed:"]
+        }}
+    });
+    let daemon = start_daemon(subc, "fed-scripted-origin", config.clone()).await;
+    OriginRig {
+        daemon,
+        config,
+        profile,
+        key_dir,
+        peer_pub: peer_pub.to_string(),
+    }
+}
+
+pub(crate) struct OriginStore {
+    pub(crate) incarnation: String,
+    pub(crate) roster_keys: Vec<String>,
+    pub(crate) send_log: Vec<(String, String, String, i64, Option<String>)>,
+    pub(crate) peer_epoch_poison: Vec<(String, String, i64, String)>,
+}
+
+// Read only after OriginRig::stop_retaining confirms the daemon and callosum exited.
+pub(crate) fn read_origin_store(root: &Path) -> OriginStore {
+    fn visit(path: &Path) -> Option<OriginStore> {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).ok()?.flatten() {
+                if let Some(store) = visit(&entry.path()) {
+                    return Some(store);
+                }
+            }
+            return None;
+        }
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok()?;
+        let incarnation: String = conn
+            .query_row(
+                "SELECT incarnation FROM fed_identity WHERE id = 0",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let roster_keys = conn
+            .prepare("SELECT peer_pubkey_hex FROM roster")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let send_log = conn.prepare("SELECT state, peer_fp, incarnation, seq, peer_ledger_epoch FROM send_log ORDER BY seq").unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+            .unwrap().map(Result::unwrap).collect();
+        let peer_epoch_poison = conn
+            .prepare(
+                "SELECT peer_fp, peer_ledger_epoch, poisoned_ms, reason FROM peer_epoch_poison",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        Some(OriginStore {
+            incarnation,
+            roster_keys,
+            send_log,
+            peer_epoch_poison,
+        })
+    }
+    visit(root).expect("origin fed store after child exit")
+}
+
+pub(crate) async fn wait_for_origin_migration(profile: &Path) {
+    let deadline = Instant::now() + super::SETUP_TIMEOUT;
+    loop {
+        if let Ok(bytes) = std::fs::read(profile) {
+            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                if value["peers"][0].get("verified").is_none() {
+                    return;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "origin profile verification was not migrated"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+pub(crate) async fn recreate_origin_store(subc: &Path, origin: OriginRig) -> OriginRig {
+    let OriginRig {
+        daemon,
+        config,
+        profile,
+        key_dir,
+        peer_pub,
+    } = origin;
+    let rig = OriginRig::stop_retaining(daemon).await;
+    std::fs::remove_dir_all(rig.join("data")).expect("remove origin store, retain device key");
+    let mut profile_json: Value =
+        serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+    profile_json["peers"][0]["verified"] = json!(true);
+    std::fs::write(&profile, serde_json::to_vec_pretty(&profile_json).unwrap()).unwrap();
+    let daemon = start_daemon_in(subc, rig, None, config.clone()).await;
+    OriginRig {
+        daemon,
+        config,
+        profile,
+        key_dir,
+        peer_pub,
+    }
+}
