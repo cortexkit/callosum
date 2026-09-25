@@ -21303,8 +21303,10 @@ mod tests {
             accepted_rx,
             control_rx,
         });
-        // Both sessions are dialed by the peer with the same static key and no
-        // attempt id, exactly as a reconnecting scripted peer does.
+        // Both sessions use the peer's static key and carry no connection
+        // attempt id. With equal candidates, ordinary arbitration keeps the
+        // incumbent, so the redial can only win if the closed session is
+        // excluded from arbitration.
         let candidate = SessionCandidate {
             is_rekey_replacement: false,
             connection_attempt_id_hex: None,
@@ -21412,8 +21414,9 @@ mod tests {
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
         };
-        // The barrier opens only after admission has started, so admission
-        // decides while session 1 is still in the manager's slot.
+        // Session 1's task stays parked at its barrier until the new session's
+        // admission has begun, so when the manager decides whether to accept
+        // session 2, session 1 still occupies its active slot.
         tokio::join!(manager.admit_prepared(&mut active, prepared), async {
             let _ = release_tx.send(());
         });
