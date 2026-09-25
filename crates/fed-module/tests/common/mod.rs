@@ -33,7 +33,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use subc_protocol::{Flags, FrameType, Priority};
+use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     net::TcpStream,
@@ -70,6 +70,17 @@ pub(crate) async fn start_daemon(subc_core: &Path, label: &str, subc_jsonc: Valu
     start_daemon_in(subc_core, rig, None, subc_jsonc).await
 }
 
+/// Stop a daemon without deleting its rig, so callers can inspect or replace its data.
+pub(crate) async fn stop_daemon_retaining(mut previous: DaemonRig) -> PathBuf {
+    previous.child.start_kill().expect("stop previous daemon");
+    tokio::time::timeout(super::SETUP_TIMEOUT, previous.child.wait())
+        .await
+        .expect("previous daemon did not exit within setup deadline")
+        .expect("wait for previous daemon exit");
+    previous.cleanup = false;
+    previous.rig.clone()
+}
+
 /// Start in an existing rig, retaining its config/runtime/data directories.
 /// When replacing a daemon, wait for its exit before discarding its connection
 /// descriptor; otherwise a stale descriptor can authenticate against the old process.
@@ -81,14 +92,9 @@ pub(crate) async fn start_daemon_in(
 ) -> DaemonRig {
     let setup_timeout = super::SETUP_TIMEOUT;
     let deadline = Instant::now() + setup_timeout;
-    if let Some(mut previous) = previous {
+    if let Some(previous) = previous {
         assert_eq!(previous.rig, rig, "replacement must use the previous rig");
-        previous.child.start_kill().expect("stop previous daemon");
-        tokio::time::timeout_at(deadline, previous.child.wait())
-            .await
-            .expect("previous daemon did not exit within setup deadline")
-            .expect("wait for previous daemon exit");
-        previous.cleanup = false;
+        stop_daemon_retaining(previous).await;
     }
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
@@ -299,4 +305,92 @@ pub(crate) async fn catalog_modules(stream: &mut TcpStream, corr: u64) -> Vec<Va
     assert_eq!(frame.header.ty, FrameType::Response);
     let value: Value = serde_json::from_slice(&frame.body).unwrap();
     value["modules"].as_array().cloned().unwrap_or_default()
+}
+
+/// Open a local tool-provider route on the consumer connection.
+pub(crate) async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u64) -> (u16, u32) {
+    let target = RouteTarget::ToolProvider {
+        module_id: module_id.to_string(),
+    };
+    let project_root = std::env::temp_dir().join("fed-e2e-consumer");
+    std::fs::create_dir_all(&project_root).unwrap();
+    let identity = BindIdentity::new(project_root, "fed-e2e".to_string(), "session-1".to_string());
+    let frame = control_rpc(
+        stream,
+        corr,
+        json!({ "op": "route.open", "target": target, "identity": identity }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "route.open should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let value: Value = serde_json::from_slice(&frame.body).unwrap();
+    (
+        value["route_channel"].as_u64().unwrap() as u16,
+        value["route_epoch"].as_u64().unwrap() as u32,
+    )
+}
+
+/// Send a tool call on the route channel; return the terminal frame.
+pub(crate) async fn tool_call(
+    stream: &mut TcpStream,
+    route: (u16, u32),
+    corr: u64,
+    name: &str,
+) -> subc_protocol::frame::Frame {
+    let frame = subc_protocol::frame::Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Interactive, false),
+        route.0,
+        route.1,
+        corr,
+        serde_json::to_vec(&json!({ "name": name, "arguments": {} })).unwrap(),
+    )
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+    loop {
+        let frame = read_frame_timeout(stream).await;
+        if frame.header.corr == corr
+            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+        {
+            return frame;
+        }
+    }
+}
+
+pub(crate) fn count_origin_send_log_rows(root: &Path, module: &str) -> usize {
+    fn visit(path: &Path, module: &str, rows: &mut usize) {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return;
+        };
+        if metadata.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                visit(&entry.path(), module, rows);
+            }
+            return;
+        }
+        let Ok(connection) =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return;
+        };
+        let Ok(count) = connection.query_row(
+            "SELECT COUNT(*) FROM send_log WHERE module = ?1",
+            [module],
+            |row| row.get::<_, usize>(0),
+        ) else {
+            return;
+        };
+        *rows += count;
+    }
+
+    let mut rows = 0;
+    visit(root, module, &mut rows);
+    rows
 }

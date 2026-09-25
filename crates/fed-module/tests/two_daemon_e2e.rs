@@ -38,14 +38,12 @@ use std::{
 };
 
 use common::{
-    build_subc_binary, catalog_modules, connect_consumer, control_rpc, fed_init,
-    read_frame_timeout, reserve_port, start_daemon, stub_event_count, unique_temp_dir, DaemonRig,
+    build_subc_binary, catalog_modules, connect_consumer, control_rpc, count_origin_send_log_rows,
+    fed_init, reserve_port, route_open, start_daemon, stub_event_count, tool_call, unique_temp_dir,
+    DaemonRig,
 };
 use serde_json::{json, Value};
-use subc_protocol::{
-    manifest::ExecutionMode, BindIdentity, Flags, FrameType, Priority, RouteTarget,
-};
-use subc_transport::write_frame;
+use subc_protocol::{manifest::ExecutionMode, FrameType};
 use tokio::{net::TcpStream, time::Instant};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -100,59 +98,6 @@ async fn wait_for_module_gone(stream: &mut TcpStream, module_id: &str, wait: Dur
         );
         corr += 1;
         tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u64) -> (u16, u32) {
-    let target = RouteTarget::ToolProvider {
-        module_id: module_id.to_string(),
-    };
-    let project_root = std::env::temp_dir().join("fed-e2e-consumer");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let identity = BindIdentity::new(project_root, "fed-e2e".to_string(), "session-1".to_string());
-    let frame = control_rpc(
-        stream,
-        corr,
-        json!({ "op": "route.open", "target": target, "identity": identity }),
-    )
-    .await;
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Response,
-        "route.open should succeed: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    let value: Value = serde_json::from_slice(&frame.body).unwrap();
-    (
-        value["route_channel"].as_u64().unwrap() as u16,
-        value["route_epoch"].as_u64().unwrap() as u32,
-    )
-}
-
-/// Send a tool call on the route channel; return the terminal frame.
-async fn tool_call(
-    stream: &mut TcpStream,
-    route: (u16, u32),
-    corr: u64,
-    name: &str,
-) -> subc_protocol::frame::Frame {
-    let frame = subc_protocol::frame::Frame::build(
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        route.0,
-        route.1,
-        corr,
-        serde_json::to_vec(&json!({ "name": name, "arguments": {} })).unwrap(),
-    )
-    .unwrap();
-    write_frame(stream, &frame).await.unwrap();
-    loop {
-        let frame = read_frame_timeout(stream).await;
-        if frame.header.corr == corr
-            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
-        {
-            return frame;
-        }
     }
 }
 
@@ -334,40 +279,6 @@ async fn wait_for_tool_mode(
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-fn count_origin_send_log_rows(root: &Path, module: &str) -> usize {
-    fn visit(path: &Path, module: &str, rows: &mut usize) {
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return;
-        };
-        if metadata.is_dir() {
-            let Ok(entries) = std::fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                visit(&entry.path(), module, rows);
-            }
-            return;
-        }
-        let Ok(connection) =
-            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            return;
-        };
-        let Ok(count) = connection.query_row(
-            "SELECT COUNT(*) FROM send_log WHERE module = ?1",
-            [module],
-            |row| row.get::<_, usize>(0),
-        ) else {
-            return;
-        };
-        *rows += count;
-    }
-
-    let mut rows = 0;
-    visit(root, module, &mut rows);
-    rows
 }
 
 /// Proof 1 + 2: the exposed call succeeds end-to-end; the unexposed tool on
@@ -873,4 +784,211 @@ async fn connection_close_tears_down_then_exits_zero_and_stays_stopped() {
         "callosum must not die by a signal when its registration connection closes; \
          supervisor entry: {entry}"
     );
+}
+
+// The origin daemon's only peer is the scripted listener, which does not run a daemon.
+struct OriginRig {
+    daemon: DaemonRig,
+    config: Value,
+    profile: PathBuf,
+    key_dir: PathBuf,
+    peer_pub: String,
+}
+
+async fn start_origin_rig(
+    subc: &Path,
+    peer_pub: &str,
+    peer_address: &str,
+    body_cap: u64,
+) -> OriginRig {
+    let key_dir = unique_temp_dir("fed-scripted-origin-keys");
+    std::fs::create_dir_all(&key_dir).unwrap();
+    let key = key_dir.join("origin.key");
+    fed_init(&key);
+    let root = key_dir.join("origin-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = key_dir.join("origin-profile.json");
+    std::fs::write(
+        &profile,
+        serde_json::to_vec_pretty(&json!({
+            "device_key_path": key,
+            "peers": [{
+                "name": "scripted",
+                "public_key_hex": peer_pub,
+                "verified": true,
+                "address": peer_address,
+                "keepalive_interval_ms": 1000,
+                "max_body_bytes": body_cap,
+                "bind_identity": {
+                    "project_root": root,
+                    "harness": "fed-e2e",
+                    "session": "scripted-peer"
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let config = json!({
+        "version": 1,
+        "storage": { "backend": "sqlite" },
+        "modules": { "callosum": {
+            "program": env!("CARGO_BIN_EXE_ck-callosum"),
+            "env": { "FED_PROFILE": profile },
+            "reserved": true,
+            "reserved_prefixes": ["fed:"]
+        }}
+    });
+    let daemon = start_daemon(subc, "fed-scripted-origin", config.clone()).await;
+    OriginRig {
+        daemon,
+        config,
+        profile,
+        key_dir,
+        peer_pub: peer_pub.to_string(),
+    }
+}
+
+struct OriginStore {
+    incarnation: String,
+    roster_keys: Vec<String>,
+    send_log: Vec<(String, String, String, i64, Option<String>)>,
+    peer_epoch_poison: Vec<(String, String, i64, String)>,
+}
+
+// Only open the store after the child exits; live SQLite WAL reads can race a write.
+fn read_origin_store(root: &Path) -> OriginStore {
+    fn visit(path: &Path) -> Option<OriginStore> {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).ok()?.flatten() {
+                if let Some(store) = visit(&entry.path()) {
+                    return Some(store);
+                }
+            }
+            return None;
+        }
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok()?;
+        let incarnation: String = conn
+            .query_row(
+                "SELECT incarnation FROM fed_identity WHERE id = 0",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let roster_keys = conn
+            .prepare("SELECT peer_pubkey_hex FROM roster")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let send_log = conn.prepare("SELECT state, peer_fp, incarnation, seq, peer_ledger_epoch FROM send_log ORDER BY seq").unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+            .unwrap().map(Result::unwrap).collect();
+        let peer_epoch_poison = conn
+            .prepare(
+                "SELECT peer_fp, peer_ledger_epoch, poisoned_ms, reason FROM peer_epoch_poison",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        Some(OriginStore {
+            incarnation,
+            roster_keys,
+            send_log,
+            peer_epoch_poison,
+        })
+    }
+    visit(root).expect("origin fed store after child exit")
+}
+
+async fn wait_for_origin_migration(profile: &Path) {
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        if let Ok(bytes) = std::fs::read(profile) {
+            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                if value["peers"][0].get("verified").is_none() {
+                    return;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "origin profile verification was not migrated"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn recreate_origin_store(subc: &Path, origin: OriginRig) -> OriginRig {
+    let OriginRig {
+        daemon,
+        config,
+        profile,
+        key_dir,
+        peer_pub,
+    } = origin;
+    let rig = common::stop_daemon_retaining(daemon).await;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        match std::fs::remove_dir_all(rig.join("data")) {
+            Ok(()) => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    && Instant::now() < deadline =>
+            {
+                // A supervised module may still be closing a store file after subc exits.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("remove origin store, retain device key: {error}"),
+        }
+    }
+    let mut profile_json: Value =
+        serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+    profile_json["peers"][0]["verified"] = json!(true);
+    std::fs::write(&profile, serde_json::to_vec_pretty(&profile_json).unwrap()).unwrap();
+    let daemon = common::start_daemon_in(subc, rig, None, config.clone()).await;
+    OriginRig {
+        daemon,
+        config,
+        profile,
+        key_dir,
+        peer_pub,
+    }
+}
+
+#[tokio::test]
+#[ignore = "builds sibling binary and starts a real daemon"]
+async fn scripted_origin_store_recreation_remigrates_peer() {
+    let subc = build_subc_binary("ck-subc");
+    let keys = unique_temp_dir("fed-scripted-peer-key");
+    std::fs::create_dir_all(&keys).unwrap();
+    let (peer_pub, _) = fed_init(&keys.join("peer.key"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let scripted_peer_hello_body_cap = 16_777_216;
+    let origin = start_origin_rig(&subc, &peer_pub, &address, scripted_peer_hello_body_cap).await;
+    wait_for_origin_migration(&origin.profile).await;
+    let first_path = common::stop_daemon_retaining(origin.daemon).await;
+    let first = read_origin_store(&first_path.join("data"));
+    assert!(first.roster_keys.contains(&peer_pub));
+    assert!(first.send_log.is_empty());
+    assert!(first.peer_epoch_poison.is_empty());
+    let daemon = common::start_daemon_in(&subc, first_path, None, origin.config.clone()).await;
+    let origin = OriginRig { daemon, ..origin };
+    let origin = recreate_origin_store(&subc, origin).await;
+    wait_for_origin_migration(&origin.profile).await;
+    let second_path = common::stop_daemon_retaining(origin.daemon).await;
+    let second = read_origin_store(&second_path.join("data"));
+    assert_ne!(first.incarnation, second.incarnation);
+    assert!(second.roster_keys.contains(&origin.peer_pub));
+    std::fs::remove_dir_all(second_path).unwrap();
+    std::fs::remove_dir_all(origin.key_dir).unwrap();
+    std::fs::remove_dir_all(keys).unwrap();
 }
