@@ -859,6 +859,12 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        // The server must keep the socket open until the client has given up.
+        // A fixed server-side sleep races the client's ready timeout on a
+        // loaded machine: if the client's timer fires late, the server has
+        // already hung up and the dial fails as a closed relay, not the
+        // ReadyTimeout this test is about.
+        let (client_done_tx, client_done_rx) = oneshot::channel::<()>();
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -876,7 +882,7 @@ mod tests {
             ))
             .await
             .unwrap();
-            sleep(Duration::from_millis(100)).await;
+            let _ = client_done_rx.await;
             drop(ws);
         });
 
@@ -890,6 +896,7 @@ mod tests {
             Ok(_) => panic!("relay dial unexpectedly succeeded"),
             Err(error) => error,
         };
+        let _ = client_done_tx.send(());
         assert_eq!(error, RelayDialError::ReadyTimeout);
         server.await.unwrap();
     }
