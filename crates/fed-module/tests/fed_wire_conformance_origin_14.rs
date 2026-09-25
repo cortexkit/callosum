@@ -203,8 +203,8 @@ fn answer() -> ServeAction {
     ServeAction::Response(json!({"content": [{"type": "text", "text": "ok"}], "isError": false}))
 }
 
-/// MUTATION: suppress the peer's catalog frame in `Fixture::catalog`; the
-/// bounded peer-send barrier fails before the consumer can find module `n`.
+/// MUTATION: discard translated modules in runtime.rs's
+/// `process_catalog_with_credit`; the consumer cannot find advertised module `n`.
 #[tokio::test]
 #[ignore = "builds a sibling daemon and binds a loopback federation listener"]
 async fn origin_3_1_reexport() {
@@ -236,8 +236,8 @@ async fn origin_3_1_reexport() {
     let _ = std::fs::remove_dir_all(keys);
 }
 
-/// MUTATION: disable peer keepalives before the five-tick convergence window;
-/// the anchor call either moves to another session or cannot complete.
+/// MUTATION: force `RekeyNeeded` on the first origin keepalive in fed-core/session.rs;
+/// the later consumer call cannot prove the first session stayed active.
 #[tokio::test]
 #[ignore = "builds a sibling daemon and binds a loopback federation listener"]
 async fn origin_5_1_deterministic() {
@@ -292,8 +292,8 @@ async fn origin_5_1_deterministic() {
     let _ = std::fs::remove_dir_all(keys);
 }
 
-/// MUTATION: shrink the consumer body below the configured peer cap; the
-/// fed_body_too_large OC assertion fails instead of accepting a silent refusal.
+/// MUTATION: bypass both runtime.rs `peer_max_body` guards (provider and
+/// dispatch); the oversized attempt no longer terminates locally.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a sibling daemon and binds a loopback federation listener"]
 async fn origin_6_1_local_without_transmission() {
@@ -303,6 +303,8 @@ async fn origin_6_1_local_without_transmission() {
         .catalog(vec![ListeningPeer::catalog_entry("n", true, false)])
         .await;
     let route = route_open(&mut consumer, &fixture.module_id, 1).await;
+    // The live-store counts are committed observations: intent is fsynced
+    // before the corresponding call frame reaches the peer (fed-wire §8.5).
     let before = count_origin_send_log_rows(&fixture.origin.daemon.rig.join("data"), "n");
     // The serialized request, not merely the arguments field, exceeds the
     // identical peer hello and profile caps.
@@ -434,8 +436,8 @@ async fn settled_call(
     effect
 }
 
-/// MUTATION: retain the store on the second restart instead of recreating it;
-/// the peer then sees the old incarnation rather than a freshly minted one.
+/// MUTATION: mint a fixed incarnation in store.rs when creating a new store;
+/// the peer sees the old incarnation after the store is recreated.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a sibling daemon and restarts its origin store"]
 async fn origin_9_1_effect_id_discipline() {
@@ -500,8 +502,8 @@ fn settled_status() -> ServeAction {
     }
 }
 
-/// MUTATION: keep sending peer keepalives instead of partitioning; OW then
-/// cannot observe EOF before the 12T peer-clock cap.
+/// MUTATION: lengthen the staleness window in fed-core/session.rs; the origin
+/// fails to reap the silent peer within 12 advertised keepalive intervals.
 #[tokio::test]
 #[ignore = "builds a sibling daemon and waits for a peer-clock partition"]
 async fn origin_4_2_keepalive_loss_pure() {
@@ -586,8 +588,9 @@ async fn origin_4_2_keepalive_loss_pure() {
     let _ = std::fs::remove_dir_all(keys);
 }
 
-/// MUTATION: suppress the effect suffix on the ledgered partition terminal;
-/// OC then cannot identify the unsettled effect it must reconcile.
+/// MUTATION: return the bare force-cancel error in runtime.rs instead of
+/// `ambiguous_error(true, effect, ...)`; the consumer loses the effect id
+/// needed to reconcile the ledgered call.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a sibling daemon and waits for a peer-clock partition/redial"]
 async fn origin_4_1_keepalive_loss_ledgered() {
@@ -676,8 +679,8 @@ async fn origin_4_1_keepalive_loss_ledgered() {
     let _ = std::fs::remove_dir_all(keys);
 }
 
-/// MUTATION: compare post-seq2 keepalives against seq2 instead of seq1;
-/// the peer still reads seq1 until EOF, so the watermark assertion fails.
+/// MUTATION: publish seq2 as confirmed in runtime.rs after its call is sent;
+/// the peer then reads seq2 instead of the settled seq1 before EOF.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a sibling daemon and inspects its stopped origin store"]
 async fn origin_4_3_keepalive_loss_watermark() {
