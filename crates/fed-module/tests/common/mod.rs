@@ -19,6 +19,7 @@
 //! enforcement.
 
 pub(crate) mod modeflip;
+pub(crate) mod serving_peer;
 
 use std::{
     net::Ipv4Addr,

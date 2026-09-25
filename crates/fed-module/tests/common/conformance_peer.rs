@@ -168,16 +168,15 @@ impl ConformancePeer {
         timeout: Duration,
     ) -> ReadOutcome {
         assert!(!first.is_empty() && !rest.is_empty());
-        let mut prefix = Vec::with_capacity(4 + header.len() + 4 + first.len());
-        prefix.extend_from_slice(&(header.len() as u32).to_le_bytes());
-        prefix.extend_from_slice(header);
-        prefix.extend_from_slice(&((first.len() + rest.len()) as u32).to_le_bytes());
-        prefix.extend_from_slice(first);
-        self.send_plaintext(&prefix).await;
+        // fed-core owns the framing. Only the transport-record boundary is
+        // chosen here, so the receiver sees a declaration before the full body.
+        let frame = encode_frame(header, &[first, rest].concat());
+        let cut = 4 + header.len() + 4 + first.len();
+        self.send_plaintext(&frame[..cut]).await;
         match self.read(timeout).await {
             close @ (ReadOutcome::Bye(_) | ReadOutcome::Eof) => close,
             other => {
-                self.send_plaintext(rest).await;
+                self.send_plaintext(&frame[cut..]).await;
                 other
             }
         }

@@ -6,12 +6,9 @@ mod common;
 #[path = "common/conformance_peer.rs"]
 mod conformance_peer;
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
-use common::{
-    build_subc_binary, fed_init, reserve_port, start_daemon, stub_event_count, unique_temp_dir,
-    wait_for_listener,
-};
+use common::{serving_peer::start_serving_peer_rig, stub_event_count};
 use conformance_peer::{ConformancePeer, ReadOutcome};
 use fed_core::{
     frame::{CallFrameKind, FedHeader},
@@ -28,74 +25,20 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_smoke_handshake_and_exposed_call() {
-    let subc = build_subc_binary("ck-subc");
-    let stub = build_subc_binary("fake-aft-stub");
-    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
-    let keys = unique_temp_dir("fed-conformance-smoke-keys");
-    std::fs::create_dir_all(&keys).unwrap();
-    let serving_root = keys.join("serving-root");
-    std::fs::create_dir_all(&serving_root).unwrap();
-    let serving_key = keys.join("serving.key");
-    let peer_key = keys.join("peer.key");
-    let (serving_pub, _) = fed_init(&serving_key);
-    let (peer_pub, _) = fed_init(&peer_key);
-    let port = reserve_port().await;
-    let listen_addr = format!("127.0.0.1:{port}");
-    let events = keys.join("stub-events.jsonl");
-    let profile = keys.join("serving-profile.json");
-    std::fs::write(
-        &profile,
-        serde_json::to_vec_pretty(&json!({
-            "device_key_path": serving_key,
-            "listen_addr": listen_addr,
-            "peers": [{
-                "name": "scripted-peer",
-                "public_key_hex": peer_pub,
-                "verified": true,
-                "expose": [{"module": "stub", "tool": "stub_echo"}],
-                "keepalive_interval_ms": 1000,
-                "bind_identity": {
-                    "project_root": serving_root,
-                    "harness": "fed-e2e",
-                    "session": "fed-peer-scripted"
-                }
-            }]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let _daemon = start_daemon(
-        &subc,
-        "fed-conformance-smoke",
+    let rig = start_serving_peer_rig(
+        vec![json!({"module": "stub", "tool": "stub_echo"})],
         json!({
-            "version": 1,
-            "storage": { "backend": "sqlite" },
-            "modules": {
-                "stub": {
-                    "program": stub,
-                    "env": {
-                        "FAKE_AFT_MODULE_ID": "stub",
-                        "FAKE_AFT_TOOLS": "stub_echo,stub_hidden",
-                        "FAKE_AFT_EVENTS_PATH": events,
-                        "FAKE_AFT_TOOLCALL_RESULT": "serving-stub-answered"
-                    }
-                },
-                "callosum": {
-                    "program": fed_module,
-                    "env": { "FED_PROFILE": profile },
-                    "reserved": true,
-                    "reserved_prefixes": ["fed:"]
-                }
-            }
+            "FAKE_AFT_TOOLS": "stub_echo,stub_hidden",
+            "FAKE_AFT_TOOLCALL_RESULT": "serving-stub-answered"
         }),
+        json!({}),
     )
     .await;
-    wait_for_listener(&listen_addr).await;
 
     let mut peer = ConformancePeer::dial(
-        &listen_addr,
-        &peer_key,
-        &serving_pub,
+        &rig.listen_addr,
+        &rig.peer_key,
+        &rig.serving_public_key,
         HelloParams {
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
@@ -114,7 +57,7 @@ async fn serving_smoke_handshake_and_exposed_call() {
         .features
         .iter()
         .any(|feature| feature == "effects-v1"));
-    let baseline = stub_event_count(&events, "tool_call");
+    let baseline = stub_event_count(&rig.stub_events, "tool_call");
     // r3-shaped: no surface or mutating field. The C1 writer carries the call.
     peer.call(
         1,
@@ -153,11 +96,8 @@ async fn serving_smoke_handshake_and_exposed_call() {
         }
     }
     assert_eq!(
-        stub_event_count(&events, "tool_call"),
+        stub_event_count(&rig.stub_events, "tool_call"),
         baseline + 1,
         "channel 2a stub dispatch kind must increase exactly once"
     );
-    drop(peer);
-    // The daemon handle owns the rig directory; keys are outside it.
-    let _ = std::fs::remove_dir_all(keys);
 }
