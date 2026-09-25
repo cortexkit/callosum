@@ -18,6 +18,9 @@
 //! that omits either constant fails to compile, which is the intended
 //! enforcement.
 
+pub(crate) mod conformance;
+#[allow(clippy::duplicate_mod)] // The smoke binary also mounts this peer at its crate root.
+pub(crate) mod conformance_peer;
 pub(crate) mod modeflip;
 pub(crate) mod serving_peer;
 

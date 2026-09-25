@@ -8,17 +8,21 @@
 //! reads on the wire, channel 2a is the stub's `tool_call` event journal.
 
 mod common;
-#[path = "common/conformance_peer.rs"]
-mod conformance_peer;
 
 use std::time::Duration;
 
+use common::conformance_peer::{ConformancePeer, ReadOutcome};
 use common::{
-    catalog_modules, connect_consumer,
+    catalog_modules,
+    conformance::serving::{
+        self, close_session, error_code, next_snapshot, observe_closed, snapshot_or_close,
+        terminal, tool_call, typed_close, DuplicateRedial, DISPATCH_KIND, PARTIAL_READ_TIMEOUT,
+        PEER_KEEPALIVE_MS, PROTOCOL_VIOLATION, READ_TIMEOUT, SETUP_TIMEOUT, STUB_RESULT,
+    },
+    connect_consumer,
     serving_peer::{start_serving_peer_rig, ServingPeerRig},
     stub_event_count,
 };
-use conformance_peer::{ConformancePeer, ReadOutcome};
 use fed_core::{
     frame::{CallFrameKind, CallSurface, FedHeader},
     session::{catalog_header, HelloParams},
@@ -26,47 +30,41 @@ use fed_core::{
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
-/// After writing a body-length declaration and only part of the body, how long
-/// the peer reads for a close before writing the rest. Only the under-cap
-/// control, which the daemon must not close, waits this out.
-const PARTIAL_READ_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// The stub's tool-dispatch event kind, as `two_daemon_e2e.rs` counts it.
-const DISPATCH_KIND: &str = "tool_call";
-const STUB_RESULT: &str = "serving-stub-answered";
-/// §12: "best-effort `bye {code:"fed_protocol_violation", message:<what>}`".
-const PROTOCOL_VIOLATION: &str = "fed_protocol_violation";
-const DUPLICATE_SESSION: &str = "fed_duplicate_session";
-/// How long a redial may keep meeting `fed_duplicate_session` after the
-/// previous session's close was observed. See `DuplicateRedial`. Measured:
-/// across 10 runs of each conformance file (6 with both files running
-/// concurrently, 4 one after the other), no redial met this code at all once
-/// the close had been read to EOF, so the maximum observed wait is 0 ms and
-/// the bound is the 2 s floor.
-const DUPLICATE_REDIAL_BOUND: Duration = Duration::from_secs(2);
 /// §5 / §7.2 Class A: the catalog body cap is `min(negotiated, 1_048_576)`.
 const CATALOG_BODY_CAP: usize = 1_048_576;
 /// Largest frame body, in bytes, the daemon accepts from this peer: the §6
 /// default, which the serving profile keeps unless it sets `max_body_bytes`.
 const DEFAULT_BODY_CAP: u64 = 16 * 1024 * 1024;
 
-/// Peer-side keepalive cadence. The §6 maximum keeps the daemon's staleness
-/// window for this peer far longer than any vector here.
-const PEER_KEEPALIVE_MS: u64 = 60_000;
-
 fn hello_params(incarnation: &str, features: &[&str]) -> HelloParams {
-    HelloParams {
-        max_body_bytes: DEFAULT_BODY_CAP,
-        max_in_flight: 64,
-        keepalive_interval_ms: PEER_KEEPALIVE_MS,
-        incarnation: incarnation.into(),
-        ledger_epoch: "conformance-surface-epoch".into(),
-        device_name: "scripted-peer".into(),
-        features: features.iter().map(|feature| feature.to_string()).collect(),
-        connection_attempt_id: None,
+    serving::hello_params(incarnation, features, "conformance-surface-epoch")
+}
+
+async fn dial(rig: &ServingPeerRig, params: HelloParams) -> ConformancePeer {
+    let mut peer = serving::dial(rig, params).await;
+    peer.hello().await;
+    peer
+}
+
+async fn dial_established(
+    rig: &ServingPeerRig,
+    params: HelloParams,
+) -> (ConformancePeer, u64, Value) {
+    let mut redial = DuplicateRedial::start();
+    loop {
+        let mut peer = dial(rig, params.clone()).await;
+        match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
+            Ok((generation, snapshot)) => {
+                redial.succeeded();
+                return (peer, generation, snapshot);
+            }
+            Err(code) => redial.retry(&code).await,
+        }
     }
+}
+
+async fn exposed_call_succeeds(peer: &mut ConformancePeer, seq: u64) {
+    serving::exposed_call_succeeds(peer, seq, true).await;
 }
 
 async fn rig_with_tools(tools: &str, expose: Vec<Value>, peer_knobs: Value) -> ServingPeerRig {
@@ -89,191 +87,6 @@ fn expose_echo() -> Vec<Value> {
     vec![json!({"module": "stub", "tool": "stub_echo"})]
 }
 
-async fn dial(rig: &ServingPeerRig, params: HelloParams) -> ConformancePeer {
-    let mut peer = ConformancePeer::dial(
-        &rig.listen_addr,
-        &rig.peer_key,
-        &rig.serving_public_key,
-        params,
-    )
-    .await;
-    peer.hello().await;
-    peer
-}
-
-/// Dial, run `exchange_hello`, and consume the daemon's establishment
-/// snapshot so later reads start from a quiet session.
-async fn dial_established(
-    rig: &ServingPeerRig,
-    params: HelloParams,
-) -> (ConformancePeer, u64, Value) {
-    let mut redial = DuplicateRedial::start();
-    loop {
-        let mut peer = dial(rig, params.clone()).await;
-        match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
-            Ok((generation, snapshot)) => {
-                redial.succeeded();
-                return (peer, generation, snapshot);
-            }
-            Err(code) => redial.retry(&code).await,
-        }
-    }
-}
-
-/// §3.5: "A third concurrent handshake from the same key is refused (close
-/// after handshake, `bye {code:"fed_duplicate_session"}`)". Every dial in
-/// these tests follows a close the peer has already read to EOF, yet the
-/// daemon can keep that session registered for a moment, so a fresh dial may
-/// still meet this code. It is redialed only within `DUPLICATE_REDIAL_BOUND`:
-/// a daemon that keeps a dead session registered longer than that would
-/// refuse a client redialing right after a drop, which is a defect this
-/// bound must expose rather than wait out. Any other close is a failure.
-struct DuplicateRedial {
-    started: Instant,
-    refusals: u32,
-}
-
-impl DuplicateRedial {
-    fn start() -> Self {
-        Self {
-            started: Instant::now(),
-            refusals: 0,
-        }
-    }
-
-    async fn retry(&mut self, code: &str) {
-        assert_eq!(
-            code, DUPLICATE_SESSION,
-            "session closed during establishment"
-        );
-        self.refusals += 1;
-        assert!(
-            self.started.elapsed() < DUPLICATE_REDIAL_BOUND,
-            "daemon still refused a redial after an observed close with \
-             fed_duplicate_session after {:?} ({} refusals)",
-            self.started.elapsed(),
-            self.refusals
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    /// Logs how long the redial took whenever it needed a retry; the
-    /// figure behind `DUPLICATE_REDIAL_BOUND` comes from these lines.
-    fn succeeded(&self) {
-        if self.refusals > 0 {
-            eprintln!(
-                "duplicate-session redial recovered in {} ms after {} refusals",
-                self.started.elapsed().as_millis(),
-                self.refusals
-            );
-        }
-    }
-}
-
-/// Waits for a snapshot caused by a local provides change. The daemon polls its
-/// local catalog on a timer, so this uses the setup budget, not a frame read
-/// budget.
-async fn next_snapshot(peer: &mut ConformancePeer) -> (u64, Value) {
-    snapshot_or_close(peer, SETUP_TIMEOUT)
-        .await
-        .unwrap_or_else(|code| panic!("expected a catalog snapshot, got bye {code}"))
-}
-
-async fn snapshot_or_close(
-    peer: &mut ConformancePeer,
-    timeout: Duration,
-) -> Result<(u64, Value), String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "no catalog snapshot arrived");
-        match peer.read(remaining).await {
-            ReadOutcome::Frame(frame) => {
-                if let FedHeader::Catalog { generation } = frame.header {
-                    return Ok((
-                        generation,
-                        serde_json::from_slice(&frame.body).expect("snapshot body is JSON"),
-                    ));
-                }
-            }
-            ReadOutcome::Bye(code) => return Err(code),
-            other => panic!("expected a catalog snapshot, got {other:?}"),
-        }
-    }
-}
-
-/// Read until the daemon closes the stream, so the next dial of this test
-/// does not overlap a session that is still open.
-async fn observe_closed(peer: &mut ConformancePeer) {
-    let deadline = Instant::now() + READ_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "daemon never closed the session");
-        match peer.read(remaining).await {
-            ReadOutcome::Eof => return,
-            ReadOutcome::Silence => panic!("daemon never closed the session"),
-            ReadOutcome::Bye(_) | ReadOutcome::Frame(_) => {}
-        }
-    }
-}
-
-async fn close_session(mut peer: ConformancePeer) {
-    peer.bye("fed_shutdown").await;
-    observe_closed(&mut peer).await;
-}
-
-/// Channel 1: the terminal `call_frame` for `seq`, skipping unrelated frames.
-async fn terminal(peer: &mut ConformancePeer, seq: u64) -> (CallFrameKind, Vec<u8>) {
-    let deadline = Instant::now() + READ_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "no terminal for seq {seq}");
-        match peer.read(remaining).await {
-            ReadOutcome::Frame(frame) => {
-                if let FedHeader::CallFrame { effect, kind, .. } = frame.header {
-                    if effect.seq == seq && kind.is_terminal() {
-                        return (kind, frame.body);
-                    }
-                }
-            }
-            other => panic!("expected terminal for seq {seq}, got {other:?}"),
-        }
-    }
-}
-
-/// Channel 1: a typed `bye`. EOF and silence fail, as does a terminal
-/// `call_frame` read first (the stimulus was answered instead of closed).
-async fn typed_close(peer: &mut ConformancePeer) -> String {
-    let deadline = Instant::now() + READ_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "no typed close arrived");
-        match peer.read(remaining).await {
-            ReadOutcome::Bye(code) => return code,
-            ReadOutcome::Frame(frame) => {
-                if let FedHeader::CallFrame { kind, .. } = &frame.header {
-                    assert!(
-                        !kind.is_terminal(),
-                        "expected a typed close, got a terminal: {:?} {}",
-                        frame.header,
-                        String::from_utf8_lossy(&frame.body)
-                    );
-                }
-            }
-            other => panic!("expected a typed close, got {other:?}"),
-        }
-    }
-}
-
-fn error_code(body: &[u8]) -> String {
-    let value: Value = serde_json::from_slice(body).expect("fed error body is JSON");
-    value["code"].as_str().expect("error body code").to_string()
-}
-
-fn tool_call(name: &str) -> Value {
-    json!({ "name": name, "arguments": {} })
-}
-
 async fn expect_response(peer: &mut ConformancePeer, seq: u64, what: &str) -> Vec<u8> {
     let (kind, body) = terminal(peer, seq).await;
     assert_eq!(
@@ -294,27 +107,6 @@ async fn expect_error(peer: &mut ConformancePeer, seq: u64, what: &str) -> Strin
         String::from_utf8_lossy(&body)
     );
     error_code(&body)
-}
-
-/// A well-formed exposed `stub_echo` call that must return the stub result:
-/// the session-survives predicate, and the §14c 16 acceptance predicate.
-async fn exposed_call_succeeds(peer: &mut ConformancePeer, seq: u64) {
-    peer.call(
-        seq,
-        "stub",
-        None,
-        None,
-        None,
-        15_000,
-        &tool_call("stub_echo"),
-    )
-    .await;
-    let body = expect_response(peer, seq, "exposed call on the same session").await;
-    assert!(
-        String::from_utf8_lossy(&body).contains(STUB_RESULT),
-        "unexpected stub result: {}",
-        String::from_utf8_lossy(&body)
-    );
 }
 
 /// §14b 2 — "an r3-shaped call (no `surface`, no `mutating`) executes as a

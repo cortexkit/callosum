@@ -26,197 +26,57 @@
 //! every settled re-send.
 
 mod common;
-#[path = "common/conformance_peer.rs"]
-mod conformance_peer;
 
-use std::time::Duration;
-
+use common::conformance_peer::{ConformancePeer, ReadOutcome};
 use common::{
-    modeflip::{self, Registration},
-    serving_peer::{start_serving_peer_rig, ServingPeerRig},
+    conformance::{
+        effects::{self, answered, error_code, pump_until, CALL_DEADLINE_MS},
+        serving::{READ_TIMEOUT, SETUP_TIMEOUT, STUB_RESULT},
+    },
+    modeflip::Registration,
+    serving_peer::ServingPeerRig,
 };
-use conformance_peer::{ConformancePeer, ReadOutcome};
 use fed_core::{
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
-    session::{call_header, HelloParams, FEATURE_EFFECTS_V1},
+    session::HelloParams,
 };
 use serde_json::{json, Value};
-use subc_protocol::manifest::ExecutionMode;
-use tokio::time::Instant;
 
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
-/// The peer's advertised keepalive cadence. The serving side's staleness
-/// window is 3x this (§9), and `ConformancePeer::read` sends a keepalive at
-/// this interval whenever `keepalives_during_hold` is enabled.
-const KEEPALIVE_MS: u64 = 1000;
-/// Longer than any hold in this file, so a call deadline is never what fires.
-const CALL_DEADLINE_MS: u64 = 120_000;
-const STUB_RESULT: &str = "serving-stub-answered";
 const INCARNATION_A: &str = "a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1";
 const INCARNATION_B: &str = "b2b2b2b2-b2b2-42b2-82b2-b2b2b2b2b2b2";
 
 // ---- rig and wire helpers --------------------------------------------------
 
 fn effects_hello(incarnation: &str) -> HelloParams {
-    HelloParams {
-        max_body_bytes: 16 * 1024 * 1024,
-        max_in_flight: 64,
-        keepalive_interval_ms: KEEPALIVE_MS,
-        incarnation: incarnation.into(),
-        ledger_epoch: "conformance-peer-epoch".into(),
-        device_name: "scripted-peer".into(),
-        features: vec![FEATURE_EFFECTS_V1.into()],
-        connection_attempt_id: None,
-    }
+    effects::effects_hello(incarnation, 16 * 1024 * 1024)
 }
 
-/// One serving daemon exposing `stub_echo` and the `modeflip` fixture's
-/// `write` tool, with the fixture registered against THAT daemon's
-/// connection file (C2). `gated` installs the fixture's barrier (C3).
 async fn ledgered_rig(peer_knobs: Value, gated: bool) -> (ServingPeerRig, Registration) {
-    let rig = start_serving_peer_rig(
-        vec![
-            json!({"module": "stub", "tool": "stub_echo"}),
-            json!({"module": "modeflip", "tool": "write"}),
-        ],
-        json!({
-            "FAKE_AFT_TOOLS": "stub_echo,stub_hidden",
-            "FAKE_AFT_TOOLCALL_RESULT": STUB_RESULT
-        }),
-        peer_knobs,
-    )
-    .await;
-    // Registered Pure: the serving side ledgers by the CALLER's declaration,
-    // and a pure registration keeps a `mutating:false` re-send from being
-    // refused as a stale mutability declaration before it reaches the ledger.
-    let registration = modeflip::register(
-        &rig.daemon.as_ref().expect("serving daemon").connection_file,
-        ExecutionMode::Pure,
-        gated,
-    )
-    .await;
-    (rig, registration)
+    effects::ledgered_rig(peer_knobs, gated, None).await
 }
 
-/// Dial, hello, and assert `effects-v1` from `NegotiatedSession` (C22)
-/// BEFORE anything is scored. Keepalives are sent at `KEEPALIVE_MS` for the
-/// rest of the session so a hold never becomes a §14 4 partition.
 async fn dial_effects(rig: &ServingPeerRig, incarnation: &str) -> ConformancePeer {
-    let mut peer = ConformancePeer::dial(
-        &rig.listen_addr,
-        &rig.peer_key,
-        &rig.serving_public_key,
-        effects_hello(incarnation),
-    )
-    .await;
-    let negotiated = peer.hello().await;
-    assert!(
-        negotiated.peer_supports_effects(),
-        "C22 precondition: serving side must negotiate effects-v1, got {:?}",
-        negotiated.peer_features
-    );
-    peer.keepalives_during_hold(true);
-    peer
+    effects::dial_effects(rig, effects_hello(incarnation)).await
 }
 
-fn modeflip_body() -> Value {
-    json!({"name": "write", "arguments": {}})
-}
-
-fn stub_body() -> Value {
-    json!({"name": "stub_echo", "arguments": {}})
-}
-
-/// A `modeflip` call with an explicit incarnation, so a vector can address an
-/// old incarnation's effect from a session whose hello named another.
 async fn send_modeflip(peer: &mut ConformancePeer, incarnation: &str, seq: u64, mutating: bool) {
-    let header = call_header(
-        incarnation,
-        seq,
-        "modeflip",
-        Some(&CallSurface::Tool),
-        Some(mutating),
-        None,
-        CALL_DEADLINE_MS,
-    );
-    peer.send_frame(&header, &serde_json::to_vec(&modeflip_body()).unwrap())
-        .await;
+    effects::send_modeflip(peer, incarnation, seq, mutating, CALL_DEADLINE_MS).await;
 }
 
 fn effect(incarnation: &str, seq: u64) -> EffectRef {
-    EffectRef {
-        incarnation: incarnation.into(),
-        seq,
-    }
+    effects::effect(incarnation, seq)
 }
 
-/// Read until the terminal `call_frame` for `wanted`, logging every frame.
-/// A typed close, EOF or silence before it fails the vector (channel 1).
 async fn terminal_for(
     peer: &mut ConformancePeer,
     log: &mut Vec<FedFrame>,
     wanted: &EffectRef,
 ) -> FedFrame {
-    let deadline = Instant::now() + READ_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match peer.read(remaining).await {
-            ReadOutcome::Frame(frame) => {
-                log.push((*frame).clone());
-                if let FedHeader::CallFrame { effect, kind, .. } = &frame.header {
-                    if effect == wanted && kind.is_terminal() {
-                        return *frame;
-                    }
-                }
-            }
-            other => panic!("expected a terminal for {wanted:?}, read {other:?}"),
-        }
-    }
+    effects::terminal_for(peer, log, wanted, false).await
 }
 
-/// Keep reading (and so keep sending keepalives) until `done` holds, bounded
-/// by the setup deadline. Frames that arrive meanwhile are logged.
-async fn pump_until(
-    peer: &mut ConformancePeer,
-    log: &mut Vec<FedFrame>,
-    what: &str,
-    mut done: impl FnMut() -> bool,
-) {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
-    while !done() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {what}; frames read: {log:?}"
-        );
-        match peer.read(Duration::from_millis(50)).await {
-            ReadOutcome::Frame(frame) => log.push(*frame),
-            ReadOutcome::Silence => {}
-            other => panic!("session closed while waiting for {what}: {other:?}"),
-        }
-    }
-}
-
-/// Whether any terminal for one of `seqs` appears in `log`.
-fn answered(log: &[FedFrame], incarnation: &str, seqs: &[u64]) -> bool {
-    log.iter().any(|frame| {
-        matches!(&frame.header, FedHeader::CallFrame { effect, kind, .. }
-            if kind.is_terminal()
-                && effect.incarnation == incarnation
-                && seqs.contains(&effect.seq))
-    })
-}
-
-fn error_code(frame: &FedFrame) -> Option<String> {
-    match frame.header {
-        FedHeader::CallFrame {
-            kind: CallFrameKind::Error,
-            ..
-        } => serde_json::from_slice::<Value>(&frame.body)
-            .ok()
-            .and_then(|body| body["code"].as_str().map(str::to_string)),
-        _ => None,
-    }
+fn stub_body() -> Value {
+    json!({"name": "stub_echo", "arguments": {}})
 }
 
 fn assert_response(frame: &FedFrame, contains: &str) {
