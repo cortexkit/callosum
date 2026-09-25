@@ -366,12 +366,13 @@ async fn origin_14b_10_reclassification() {
         .iter()
         .any(|r| r["tools"].is_array()));
     let mut management = ListeningPeer::catalog_entry("vector", false, true);
-    management["concurrency"] = json!("parallel");
+    management["concurrency"] = json!("serial");
     fixture.catalog(2, vec![management]);
     let deadline = Instant::now() + T * 5;
     let mut corr = 30_000;
     loop {
-        let modules = tokio::time::timeout_at(deadline, catalog_modules(&mut consumer, corr))
+        let mut poller = connect_consumer(&fixture.origin.daemon.connection_file).await;
+        let modules = tokio::time::timeout_at(deadline, catalog_modules(&mut poller, corr))
             .await
             .expect("replacement catalog K=5T");
         if let Some(after) = modules.iter().find(|m| m["module_id"] == fixture.module) {
@@ -400,7 +401,7 @@ async fn origin_14b_10_reclassification() {
 async fn origin_14b_10_tool_role_fidelity() {
     let fixture = Fixture::start(&["mgmt-v1", "effects-v1"]).await;
     let mut mixed = ListeningPeer::catalog_entry("vector", true, true);
-    mixed["concurrency"] = json!("parallel");
+    mixed["concurrency"] = json!("serial");
     fixture.catalog(1, vec![mixed]);
     let mut consumer = fixture.consumer().await;
     let module = fixture
@@ -548,6 +549,11 @@ async fn origin_14b_8_rekey_ordering() {
         .find(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello))
         .unwrap()
         .session_id;
+    assert!(
+        !log.iter()
+            .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof)),
+        "OW: session 1 closed before call 1 could be answered after replacement hello"
+    );
     fixture.peer.send(
         fixture.session,
         fed_core::session::call_frame_header(
