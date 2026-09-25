@@ -529,9 +529,14 @@ impl ListeningPeer {
 
     pub(crate) fn catalog_entry(id: &str, tool: bool, management: bool) -> Value {
         let mut module = serde_json::json!({
-            "module_id": id, "module_version": "1.0.0", "concurrency": "serial"
+            "module_id": id, "module_version": "1.0.0"
         });
+        // `tools` and `concurrency` travel together: fed-wire §7 requires both
+        // exactly when the module has a tool surface, and the receiver drops a
+        // module that declares one without the other (fed-core catalog.rs).
+        // A management-only entry must therefore carry neither.
         if tool {
+            module["concurrency"] = serde_json::json!("serial");
             module["tools"] = serde_json::json!([{
                 "name": "write", "execution_mode": "mutating", "schema": {"type": "object"}
             }]);

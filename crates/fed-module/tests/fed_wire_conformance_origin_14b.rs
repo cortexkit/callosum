@@ -367,11 +367,7 @@ async fn origin_14b_10_reclassification() {
         .unwrap()
         .iter()
         .any(|r| r["tools"].is_array()));
-    let mut management = ListeningPeer::catalog_entry("vector", false, true);
-    // fed-core's catalog parser treats a concurrency field as a declaration
-    // of a tool surface, which requires a tools array. Management-only
-    // modules must omit both fields (catalog.rs:314-319).
-    management.as_object_mut().unwrap().remove("concurrency");
+    let management = ListeningPeer::catalog_entry("vector", false, true);
     fixture.catalog(2, vec![management]);
     let deadline = Instant::now() + T * 5;
     let mut corr = 30_000;
@@ -405,8 +401,7 @@ async fn origin_14b_10_reclassification() {
 #[ignore = "requires a sibling daemon and a loopback listener"]
 async fn origin_14b_10_tool_role_fidelity() {
     let fixture = Fixture::start(&["mgmt-v1", "effects-v1"]).await;
-    let mut mixed = ListeningPeer::catalog_entry("vector", true, true);
-    mixed["concurrency"] = json!("serial");
+    let mixed = ListeningPeer::catalog_entry("vector", true, true);
     fixture.catalog(1, vec![mixed]);
     let mut consumer = fixture.consumer().await;
     let module = fixture
