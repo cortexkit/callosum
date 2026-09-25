@@ -15370,6 +15370,19 @@ mod tests {
         store
             .ledger_accrue_reachable_time(peer_fp, grace_ms / 2)
             .unwrap();
+        // Compare against the value read just before reopening, not against
+        // grace_ms / 2: closed_retention builds a reachability tracker and
+        // closes it, and close() flushes the real time that elapsed in between.
+        // That is normally 0 ms but can be 1 ms or more on a loaded machine.
+        let before_reopen = store
+            .ledger_meta_get(peer_fp, &effect.incarnation)
+            .unwrap()
+            .unwrap()
+            .reachable_time_ms;
+        assert!(
+            before_reopen >= grace_ms / 2,
+            "the explicit accrual must be recorded"
+        );
         drop(store);
         let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
         assert_eq!(
@@ -15378,7 +15391,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .reachable_time_ms,
-            grace_ms / 2,
+            before_reopen,
             "reachable-time accumulator must survive reopen without double counting"
         );
         closed_retention(Arc::clone(&store), peer_fp, grace_ms).prune_due();
