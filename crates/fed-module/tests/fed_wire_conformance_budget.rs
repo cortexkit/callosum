@@ -612,9 +612,12 @@ async fn serving_14b_12_effect_status() {
 /// call acquires it. A post-advisory module terminal is persisted and
 /// releases the permit without a second wire frame."
 ///
-/// C7: serving profile `ledger_dispatch_max_ms` = 1000 (with
-/// `default_deadline_ms` = 1000, the parser's lower bound), capacity 1. Three
-/// rows, one stimulus sequence:
+/// C7: serving profile `ledger_dispatch_max_ms` = 5000 (with
+/// `default_deadline_ms` = 5000, since the parser requires the default
+/// deadline to be at most the bound), capacity 1. The 300 ms advisory
+/// deadline sits several seconds before the bound, so releasing the fixture
+/// after the advisory cannot race the bound on a loaded machine. Three rows,
+/// one stimulus sequence:
 /// - post-advisory ORDERING row (channel 1): a held call with a 300 ms call
 ///   deadline gets the `fed_deadline` advisory; the fixture is then released
 ///   and its completion observed on 2b; a later distinct exposed call returns
@@ -625,9 +628,9 @@ async fn serving_14b_12_effect_status() {
 ///   outcome is the module's own terminal, not the advisory.
 /// - permit-bound row: a held call with a call deadline far past the bound;
 ///   budget-full proven by `fed_busy` with no 2b entry; a later pure call is
-///   admitted within 10 s (well inside the 120 s call deadline) while 2b still
-///   shows the held call un-completed, so the bound, not the deadline or the
-///   module, released the permit. `effect_status` then reports the bound
+///   admitted within 3 × the bound (15 s, well inside the 120 s call deadline)
+///   while 2b still shows the held call un-completed, so the bound, not the
+///   deadline or the module, released the permit. `effect_status` then reports the bound
 ///   effect `not_found` with `ledger_complete:false` (orphan set, §8.8).
 ///
 /// Controls: C2, C3, C7, C10 (persistence row only), C21, C22.
@@ -638,7 +641,7 @@ async fn serving_14b_12_effect_status() {
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14c_14_permit_at_bound() {
-    const BOUND_MS: u64 = 1000;
+    const BOUND_MS: u64 = 5000;
     const ADVISORY_DEADLINE_MS: u64 = 300;
     const P: u64 = 1; // post-advisory effect
     const B: u64 = 3; // bound effect
@@ -696,7 +699,13 @@ async fn serving_14c_14_permit_at_bound() {
     let busy = terminal_for(&mut peer, &mut log, &effect(B + 1)).await;
     assert_eq!(error_code(&busy).as_deref(), Some("fed_busy"), "{busy:?}");
     assert_eq!(journal.counts(), baseline, "2b: fed_busy must not dispatch");
-    stub_until_admitted(&mut peer, &mut log, stub_seq, Duration::from_secs(10)).await;
+    stub_until_admitted(
+        &mut peer,
+        &mut log,
+        stub_seq,
+        Duration::from_millis(3 * BOUND_MS),
+    )
+    .await;
     assert_eq!(
         journal.counts(),
         baseline,
