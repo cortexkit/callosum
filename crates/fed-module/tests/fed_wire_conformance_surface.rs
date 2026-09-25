@@ -39,6 +39,13 @@ const STUB_RESULT: &str = "serving-stub-answered";
 /// §12: "best-effort `bye {code:"fed_protocol_violation", message:<what>}`".
 const PROTOCOL_VIOLATION: &str = "fed_protocol_violation";
 const DUPLICATE_SESSION: &str = "fed_duplicate_session";
+/// How long a redial may keep meeting `fed_duplicate_session` after the
+/// previous session's close was observed. See `DuplicateRedial`. Measured:
+/// across 10 runs of each conformance file (6 with both files running
+/// concurrently, 4 one after the other), no redial met this code at all once
+/// the close had been read to EOF, so the maximum observed wait is 0 ms and
+/// the bound is the 2 s floor.
+const DUPLICATE_REDIAL_BOUND: Duration = Duration::from_secs(2);
 /// §5 / §7.2 Class A: the catalog body cap is `min(negotiated, 1_048_576)`.
 const CATALOG_BODY_CAP: usize = 1_048_576;
 /// Largest frame body, in bytes, the daemon accepts from this peer: the §6
@@ -100,24 +107,65 @@ async fn dial_established(
     rig: &ServingPeerRig,
     params: HelloParams,
 ) -> (ConformancePeer, u64, Value) {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let mut redial = DuplicateRedial::start();
     loop {
         let mut peer = dial(rig, params.clone()).await;
         match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
-            Ok((generation, snapshot)) => return (peer, generation, snapshot),
-            // §3.5: "A third concurrent handshake from the same key is refused
-            // (close after handshake, `bye {code:"fed_duplicate_session"}`)".
-            // A session this test already saw closed can stay registered in
-            // the daemon for a moment, so that code on a fresh dial means "not
-            // reaped yet", not a vector outcome: redial, bounded by the setup
-            // deadline. Any other close is a failure.
-            Err(code) => {
-                assert!(
-                    code == DUPLICATE_SESSION && Instant::now() < deadline,
-                    "session closed during establishment: {code}"
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok((generation, snapshot)) => {
+                redial.succeeded();
+                return (peer, generation, snapshot);
             }
+            Err(code) => redial.retry(&code).await,
+        }
+    }
+}
+
+/// §3.5: "A third concurrent handshake from the same key is refused (close
+/// after handshake, `bye {code:"fed_duplicate_session"}`)". Every dial in
+/// these tests follows a close the peer has already read to EOF, yet the
+/// daemon can keep that session registered for a moment, so a fresh dial may
+/// still meet this code. It is redialed only within `DUPLICATE_REDIAL_BOUND`:
+/// a daemon that keeps a dead session registered longer than that would
+/// refuse a client redialing right after a drop, which is a defect this
+/// bound must expose rather than wait out. Any other close is a failure.
+struct DuplicateRedial {
+    started: Instant,
+    refusals: u32,
+}
+
+impl DuplicateRedial {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            refusals: 0,
+        }
+    }
+
+    async fn retry(&mut self, code: &str) {
+        assert_eq!(
+            code, DUPLICATE_SESSION,
+            "session closed during establishment"
+        );
+        self.refusals += 1;
+        assert!(
+            self.started.elapsed() < DUPLICATE_REDIAL_BOUND,
+            "daemon still refused a redial after an observed close with \
+             fed_duplicate_session after {:?} ({} refusals)",
+            self.started.elapsed(),
+            self.refusals
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// Logs how long the redial took whenever it needed a retry; the
+    /// figure behind `DUPLICATE_REDIAL_BOUND` comes from these lines.
+    fn succeeded(&self) {
+        if self.refusals > 0 {
+            eprintln!(
+                "duplicate-session redial recovered in {} ms after {} refusals",
+                self.started.elapsed().as_millis(),
+                self.refusals
+            );
         }
     }
 }
@@ -715,27 +763,28 @@ async fn serving_14c_16_catalog_class_a() {
 /// 1_048_576)` ... a `catalog` frame declaring more is the same §12
 /// violation"; §12 names the code `fed_protocol_violation`.
 ///
-/// Declared-over-cap arm, by the §14 6 partial-write-then-read sequence.
-/// Each session first asserts from `NegotiatedSession` (C22) that the
-/// daemon's receive cap is 16 MiB, so the catalog-specific cap is the
-/// binding one. The first plaintext carries the `catalog` header, `body_len`
-/// 1 MiB + 1 and a single body byte; the peer reads before writing more;
-/// pass only if that read is the typed close. Negative control on its own
-/// session: the same construction declaring a small valid catalog body is
-/// not closed on the read, and after the rest is written a later exposed
-/// call succeeds.
+/// Both arms use the §14 6 partial-write-then-read sequence. Each session
+/// first asserts from `NegotiatedSession` (C22) that the daemon's receive
+/// cap is 16 MiB, so the catalog-specific cap is the binding one. The first
+/// plaintext carries the `catalog` header, the declared `body_len` and a
+/// single body byte; the peer reads before writing more; pass only if that
+/// read is the typed close.
 ///
-/// The §12 2 MiB arm (full body written, then read) is NOT written here: it
-/// is a `not-checkable` row naming C19. Probe: after an accepted small
-/// catalog on the same session, `send_all` of a 2 MiB catalog body under the
-/// 16 MiB negotiated cap failed with `BrokenPipe` part-way through, because
-/// the daemon closes the session on the header, before the body, so the
-/// record path cannot carry the full body and the read the arm requires
-/// never happens.
+/// - Declared over cap: `body_len` 1 MiB + 1. Negative control on its own
+///   session: the same construction declaring a small valid catalog body is
+///   not closed on the read, and after the rest is written a later exposed
+///   call succeeds.
+/// - §12 case: `body_len` 2 MiB, under the 16 MiB negotiated cap but over
+///   the catalog cap, so the daemon must close on the header. Writing the
+///   whole body first is not possible: the daemon has already closed, and
+///   the rest of the write fails with `BrokenPipe`. Negative control, earlier
+///   on the same session: a small catalog body is accepted (no close, and a
+///   later exposed call succeeds).
 ///
 /// MUTATION: remove the catalog-specific `min(cap, 1 MiB)` body cap from
 /// fed-core's frame assembly (`crates/fed-core/src/frame.rs`); the 1 MiB + 1
-/// declaration is then buffered instead of closed and this test fails.
+/// declaration is then buffered instead of closed and this test fails. With
+/// the 1 MiB + 1 arm removed, the same break also turns the 2 MiB arm red.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14c_17_catalog_body_cap() {
@@ -783,6 +832,32 @@ async fn serving_14c_17_catalog_body_cap() {
     {
         ReadOutcome::Bye(code) => assert_eq!(code, PROTOCOL_VIOLATION),
         other => panic!("1 MiB + 1 catalog declaration was not closed typed: {other:?}"),
+    }
+    observe_closed(&mut peer).await;
+
+    // §12 case: a 2 MiB catalog declared under the 16 MiB negotiated cap.
+    let (mut peer, _, _) = dial_established(&rig, hello_params(incarnation, &[])).await;
+    let (cap, _, _) = peer.limits_and_features();
+    assert!(
+        cap >= 2 * CATALOG_BODY_CAP as u64,
+        "C22: negotiated cap {cap} must admit the 2 MiB declaration"
+    );
+    // Negative control on this session: a small catalog is accepted.
+    peer.send_frame(&catalog_header(generation + 3), &small)
+        .await;
+    exposed_call_succeeds(&mut peer, 2).await;
+    let two_mib = vec![b' '; 2 * CATALOG_BODY_CAP];
+    match peer
+        .partial_body_until_close(
+            &catalog_header(generation + 4),
+            &two_mib[..1],
+            &two_mib[1..],
+            READ_TIMEOUT,
+        )
+        .await
+    {
+        ReadOutcome::Bye(code) => assert_eq!(code, PROTOCOL_VIOLATION),
+        other => panic!("2 MiB catalog declaration was not closed typed: {other:?}"),
     }
 }
 
