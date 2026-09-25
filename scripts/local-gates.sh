@@ -10,7 +10,8 @@
 #
 # Usage: scripts/local-gates.sh [--e2e]
 #   --e2e  also run the ignored two-daemon, identity-read, and fed-wire
-#          conformance rigs, which build and spawn ck-subc from ../subconscious.
+#          serving and origin conformance rigs, which build and spawn ck-subc
+#          from ../subconscious.
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -43,6 +44,18 @@ if [[ "${1:-}" == "--e2e" ]]; then
         --test fed_wire_conformance_surface \
         --test fed_wire_conformance_dedup \
         --test fed_wire_conformance_budget -- --ignored
+    echo "RUN   fed_wire_conformance_origin_smoke -- --ignored"
+    run_gate fed_wire_conformance_origin_smoke-ignored cargo test --locked -p fed-module \
+        --test fed_wire_conformance_origin_smoke -- --ignored
+    echo "RUN   fed_wire_conformance_origin_14 -- --ignored"
+    run_gate fed_wire_conformance_origin_14-ignored cargo test --locked -p fed-module \
+        --test fed_wire_conformance_origin_14 -- --ignored
+    echo "RUN   fed_wire_conformance_origin_14b -- --ignored"
+    run_gate fed_wire_conformance_origin_14b-ignored cargo test --locked -p fed-module \
+        --test fed_wire_conformance_origin_14b -- --ignored
+    echo "RUN   fed_wire_conformance_origin_14c -- --ignored"
+    run_gate fed_wire_conformance_origin_14c-ignored cargo test --locked -p fed-module \
+        --test fed_wire_conformance_origin_14c -- --ignored
 fi
 
 if ((${#failed[@]})); then
