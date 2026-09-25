@@ -18,7 +18,10 @@
 //! that omits either constant fails to compile, which is the intended
 //! enforcement.
 
+pub(crate) mod modeflip;
+
 use std::{
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
@@ -46,21 +49,49 @@ pub(crate) struct DaemonRig {
     pub(crate) child: Child,
     pub(crate) rig: PathBuf,
     pub(crate) connection_file: PathBuf,
+    cleanup: bool,
 }
 
 impl Drop for DaemonRig {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
-        let _ = std::fs::remove_dir_all(&self.rig);
+        if self.cleanup {
+            let _ = std::fs::remove_dir_all(&self.rig);
+        }
     }
 }
 
 pub(crate) async fn start_daemon(subc_core: &Path, label: &str, subc_jsonc: Value) -> DaemonRig {
     let rig = unique_temp_dir(label);
+    start_daemon_in(subc_core, rig, None, subc_jsonc).await
+}
+
+/// Start in an existing rig, retaining its config/runtime/data directories.
+/// When replacing a daemon, wait for its exit before discarding its connection
+/// descriptor; otherwise a stale descriptor can authenticate against the old process.
+pub(crate) async fn start_daemon_in(
+    subc_core: &Path,
+    rig: PathBuf,
+    previous: Option<DaemonRig>,
+    subc_jsonc: Value,
+) -> DaemonRig {
+    if let Some(mut previous) = previous {
+        assert_eq!(previous.rig, rig, "replacement must use the previous rig");
+        previous
+            .child
+            .wait()
+            .await
+            .expect("wait for previous daemon exit");
+        previous.cleanup = false;
+    }
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&runtime_dir).unwrap();
+    let connection_file = runtime_dir.join("subc-connection.json");
+    if connection_file.exists() {
+        std::fs::remove_file(&connection_file).expect("remove stale daemon connection file");
+    }
     std::fs::write(
         config_dir.join("subc.jsonc"),
         serde_json::to_vec_pretty(&subc_jsonc).unwrap(),
@@ -83,21 +114,94 @@ pub(crate) async fn start_daemon(subc_core: &Path, label: &str, subc_jsonc: Valu
         .spawn()
         .expect("spawn subc-core");
 
-    let connection_file = runtime_dir.join("subc-connection.json");
     let setup_timeout = super::SETUP_TIMEOUT;
     let deadline = Instant::now() + setup_timeout;
-    while !connection_file.exists() {
+    loop {
+        if connection_file.exists() {
+            // The descriptor may precede the listener. Authenticate against the
+            // replacement before returning it to callers.
+            if let Ok(Ok(())) = tokio::time::timeout_at(deadline, async {
+                let conn =
+                    connection_file::read(&connection_file).map_err(std::io::Error::other)?;
+                let endpoint = conn.endpoints.first().expect("daemon endpoint");
+                let mut stream =
+                    TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
+                authenticate_client(&mut stream, &conn, Duration::from_secs(2))
+                    .await
+                    .map_err(std::io::Error::other)
+            })
+            .await
+            {
+                break;
+            }
+        }
         assert!(
             Instant::now() < deadline,
-            "{label}: no connection file within {setup_timeout:?}"
+            "daemon did not publish a usable connection file within {setup_timeout:?}"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
     }
     DaemonRig {
         child,
         rig,
         connection_file,
+        cleanup: true,
     }
+}
+
+/// Poll a fed listener until TCP accepts connections, within the rig's setup budget.
+pub(crate) async fn wait_for_listener(listen_addr: &str) {
+    let deadline = Instant::now() + super::SETUP_TIMEOUT;
+    loop {
+        if let Ok(Ok(_)) = tokio::time::timeout_at(deadline, TcpStream::connect(listen_addr)).await
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "listener {listen_addr} did not become ready"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+pub(crate) fn subconscious_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../subconscious")
+        .canonicalize()
+        .expect("sibling ../subconscious repo must exist")
+}
+
+pub(crate) fn build_subc_binary(name: &str) -> PathBuf {
+    let root = subconscious_root();
+    let status = std::process::Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args(["build", "--bin", name])
+        .status()
+        .unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
+    assert!(status.success(), "building {name} failed");
+    let bin = root.join("target/debug").join(name);
+    assert!(bin.exists(), "{name} missing at {}", bin.display());
+    bin
+}
+
+pub(crate) async fn reserve_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+pub(crate) fn stub_event_count(path: &Path, kind: &str) -> usize {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    raw.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["kind"] == kind)
+        .count()
 }
 
 /// Run `ck-callosum keygen` and return (public_key_hex, fingerprint).

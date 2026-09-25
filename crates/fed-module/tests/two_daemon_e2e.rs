@@ -33,59 +33,40 @@
 mod common;
 
 use std::{
-    net::Ipv4Addr,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use common::{
-    catalog_modules, connect_consumer, control_rpc, fed_init, read_frame_timeout, start_daemon,
-    unique_temp_dir, DaemonRig,
+    build_subc_binary, catalog_modules, connect_consumer, control_rpc, fed_init,
+    read_frame_timeout, reserve_port, start_daemon, stub_event_count, unique_temp_dir, DaemonRig,
 };
 use serde_json::{json, Value};
-use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::{
-    manifest::{Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool},
-    BindIdentity, Flags, FrameType, Priority, RouteTarget,
+    manifest::ExecutionMode, BindIdentity, Flags, FrameType, Priority, RouteTarget,
 };
 use subc_transport::write_frame;
-use tokio::{
-    net::{TcpListener, TcpStream},
-    time::Instant,
-};
+use tokio::{net::TcpStream, time::Instant};
 
-const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn subconscious_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(SUBCONSCIOUS_REL)
-        .canonicalize()
-        .expect("sibling ../subconscious repo must exist")
-}
-
-/// Build a binary in the subconscious workspace and return its path.
-fn build_subc_binary(name: &str) -> PathBuf {
-    let root = subconscious_root();
-    let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args(["build", "--bin", name])
-        .status()
-        .unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
-    assert!(status.success(), "building {name} failed");
-    let bin = root.join("target/debug").join(name);
-    assert!(bin.exists(), "{name} missing at {}", bin.display());
-    bin
-}
-
-/// Reserve a loopback port for the fed listener: bind :0, read, release.
-/// (Test-only pattern; the tiny reuse race is acceptable in a rig.)
-async fn reserve_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+/// A reused runtime directory must not make the new startup accept the old
+/// connection descriptor. The helper waits for the previous child to exit,
+/// removes that descriptor and authenticates against the replacement.
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn reused_runtime_waits_for_replacement_connection() {
+    let subc = build_subc_binary("ck-subc");
+    let config = json!({ "version": 1, "modules": {} });
+    let mut first = start_daemon(&subc, "fed-reused-runtime", config.clone()).await;
+    let stale = std::fs::read(&first.connection_file).expect("first descriptor");
+    let rig_path = first.rig.clone();
+    first.child.start_kill().expect("stop first daemon");
+    let second = common::start_daemon_in(&subc, rig_path, Some(first), config).await;
+    let replacement = std::fs::read(&second.connection_file).expect("replacement descriptor");
+    assert_ne!(stale, replacement, "must not return the stale descriptor");
+    let _consumer = connect_consumer(&second.connection_file).await;
 }
 
 async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration) {
@@ -293,6 +274,7 @@ async fn start_fed_rig() -> FedRig {
         }),
     )
     .await;
+    common::wait_for_listener(&format!("127.0.0.1:{fed_port}")).await;
 
     // ORIGIN daemon: fed-module only.
     let origin = start_daemon(
@@ -320,37 +302,6 @@ async fn start_fed_rig() -> FedRig {
         stub_events,
         keys_dir,
     }
-}
-
-struct ModeFlipHandler;
-
-#[async_trait::async_trait]
-impl ModuleHandler for ModeFlipHandler {
-    async fn handle(&self, _ctx: RequestCtx, _body: Vec<u8>) -> HandlerOutcome {
-        HandlerOutcome::Response(b"mode-flip-ok".to_vec())
-    }
-}
-
-fn mode_flip_provides(execution_mode: ExecutionMode) -> Vec<ProviderRole> {
-    vec![ProviderRole::ToolProvider {
-        tools: vec![Tool {
-            name: "write".to_string(),
-            description: Some("catalog mutability reclassification probe".to_string()),
-            execution_mode,
-            schema: json!({ "type": "object" }),
-        }],
-        identity_scope: vec![],
-        concurrency: Concurrency::Serial,
-        emits_push: false,
-        sub_supervises: false,
-    }]
-}
-
-fn mode_flip_manifest(execution_mode: ExecutionMode) -> ModuleManifest {
-    ModuleManifest::builder("modeflip", "1.0.0")
-        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
-        .provides(mode_flip_provides(execution_mode))
-        .build()
 }
 
 async fn wait_for_tool_mode(
@@ -419,16 +370,6 @@ fn count_origin_send_log_rows(root: &Path, module: &str) -> usize {
     rows
 }
 
-fn stub_event_count(path: &Path, kind: &str) -> usize {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return 0;
-    };
-    raw.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["kind"] == kind)
-        .count()
-}
-
 /// Proof 1 + 2: the exposed call succeeds end-to-end; the unexposed tool on
 /// the SAME module is refused with the typed error and never reaches the stub.
 #[tokio::test]
@@ -484,14 +425,8 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log() {
     let rig = start_fed_rig().await;
-    let (provider, serve_future) = serve_with_handle(
-        &rig.serving.connection_file,
-        mode_flip_manifest(ExecutionMode::Pure),
-        ModeFlipHandler,
-    )
-    .await
-    .expect("register mode-flip provider");
-    let serve_task = tokio::spawn(serve_future);
+    let modeflip =
+        common::modeflip::register(&rig.serving.connection_file, ExecutionMode::Pure, false).await;
 
     let fed_id = format!("fed:{}:modeflip", rig.serving_fp);
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
@@ -512,10 +447,7 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
         "the initial pure call must not create an origin send-log intent"
     );
 
-    provider
-        .catalog_update(mode_flip_provides(ExecutionMode::Mutating))
-        .await
-        .expect("publish mutating catalog update");
+    modeflip.catalog_update(ExecutionMode::Mutating).await;
     wait_for_tool_mode(&mut consumer, &fed_id, "mutating", SETUP_TIMEOUT).await;
     let mutating_route = route_open(&mut consumer, &fed_id, 30_002).await;
     let mutating = tool_call(&mut consumer, mutating_route, 30_003, "write").await;
@@ -530,7 +462,29 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    serve_task.abort();
+    assert_eq!(modeflip.journal.counts(), (2, 2));
+    modeflip.serve_task.abort();
+}
+
+/// The shared modeflip journal records entry before its controllable dispatch
+/// barrier, and completion only after a release.
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn modeflip_barrier_distinguishes_entered_from_completed() {
+    let rig = start_fed_rig().await;
+    let modeflip =
+        common::modeflip::register(&rig.serving.connection_file, ExecutionMode::Pure, true).await;
+    let mut consumer = connect_consumer(&rig.origin.connection_file).await;
+    let fed_id = format!("fed:{}:modeflip", rig.serving_fp);
+    wait_for_module(&mut consumer, &fed_id, SETUP_TIMEOUT).await;
+    let route = route_open(&mut consumer, &fed_id, 60_000).await;
+    let call = tokio::spawn(async move { tool_call(&mut consumer, route, 60_001, "write").await });
+    modeflip.journal.wait_entered().await;
+    assert_eq!(modeflip.journal.counts(), (1, 0));
+    modeflip.journal.release();
+    let terminal = call.await.expect("join modeflip call");
+    assert_eq!(terminal.header.ty, FrameType::Response);
+    assert_eq!(modeflip.journal.counts(), (1, 1));
 }
 
 /// The machine id the daemon sends on HELLO_ACK reaches the serving callosum's
