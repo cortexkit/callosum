@@ -1,12 +1,15 @@
 //! One-daemon serving rig for scripted fed-wire peers.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use serde_json::{json, Value};
 
 use super::{
-    build_subc_binary, fed_init, reserve_port, start_daemon, start_daemon_in, unique_temp_dir,
-    wait_for_listener, DaemonRig,
+    build_subc_binary, catalog_modules, connect_consumer, fed_init, reserve_port, start_daemon,
+    start_daemon_in, unique_temp_dir, wait_for_listener, DaemonRig,
 };
 
 /// The daemon and its peer credentials have the same lifetime. Keep the
@@ -34,6 +37,29 @@ impl ServingPeerRig {
             start_daemon_in(&self.subc, rig, Some(previous), self.daemon_config.clone()).await,
         );
         wait_for_listener(&self.listen_addr).await;
+        wait_for_stub(self.daemon.as_ref().expect("serving daemon")).await;
+    }
+}
+
+async fn wait_for_stub(daemon: &DaemonRig) {
+    let deadline = Instant::now() + crate::SETUP_TIMEOUT;
+    let mut stream = connect_consumer(&daemon.connection_file).await;
+    let mut corr = 1;
+    loop {
+        // The listener can accept before the separately supervised stub registers;
+        // dialing then captures an empty catalog in the session's first snapshot.
+        let modules = tokio::time::timeout_at(deadline.into(), catalog_modules(&mut stream, corr))
+            .await
+            .expect("stub did not register within setup timeout");
+        if modules.iter().any(|module| module["module_id"] == "stub") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stub did not register within setup timeout"
+        );
+        corr += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -169,6 +195,7 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
     });
     let daemon = start_daemon(&subc, "fed-conformance-serving", daemon_config.clone()).await;
     wait_for_listener(&listen_addr).await;
+    wait_for_stub(&daemon).await;
     let rig = ServingPeerRig {
         daemon: Some(daemon),
         listen_addr,
