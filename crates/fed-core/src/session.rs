@@ -381,6 +381,12 @@ impl SessionHandle {
         .await
     }
 
+    /// True once the driver has stopped and the session can carry no more
+    /// frames. The owner may not have processed the `Closed` event yet.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Synchronously revoke this handle and stop its driver before more bytes can be written.
     pub fn fence(&self) {
         self.fence.fence();
@@ -785,6 +791,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     /// The session loop. Consumes the driver; resolves when the session ends.
     pub async fn run(mut self) {
         let reason = self.pump().await;
+        // Close the command channel before anything else. The peer learns that
+        // this session ended either from a `bye` that `pump` just wrote or from
+        // EOF when `self` (and its stream) drops at the end of this function.
+        // Without this line the channel would close only during that drop, and
+        // the stream field drops before the command receiver does. Closing it
+        // here makes `SessionHandle::is_closed` true before any EOF, and in the
+        // same poll that wrote any `bye`, so a peer that redials on seeing the
+        // close finds this session already marked closed.
+        self.commands.close();
         let _ = self.events.send(SessionEvent::Closed(reason)).await;
     }
 

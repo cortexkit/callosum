@@ -11116,6 +11116,33 @@ impl ConnectionManager {
             );
             return;
         }
+        // The slot is cleared only when this loop observes the session task's
+        // end, but the peer sees the close earlier: the driver has already
+        // written its bye or dropped the socket. A peer that redials the moment
+        // it sees that close can therefore arrive while the dead session still
+        // occupies the slot. A session whose driver has stopped can never carry
+        // another frame, so it does not take part in arbitration: retire it
+        // through the ordinary close path and admit the new session.
+        if active
+            .as_ref()
+            .is_some_and(|session| session.handle.is_closed())
+        {
+            let closed = self
+                .take_active_session(active)
+                .expect("closed session was checked above");
+            let carrier = closed.carrier;
+            let reason = closed
+                .task
+                .await
+                .unwrap_or_else(|e| CloseReason::Transport {
+                    what: format!("session task failed: {e}"),
+                });
+            tracing::info!(target: "runtime",
+                "session with {} ({carrier:?}) closed before a new session was admitted: {reason:?}",
+                self.peer().name
+            );
+            self.after_session_close(&reason, carrier).await;
+        }
         let Some(active_session) = active.as_ref() else {
             if let Some(session) = self.activate_prepared(prepared).await {
                 self.install_active_session(active, session);
@@ -21192,6 +21219,231 @@ mod tests {
         );
         active.handle.bye(SHUTDOWN_BYE).await.unwrap();
         let _ = active.task.await.unwrap();
+    }
+
+    /// A peer that closes its session and redials at once must get its new
+    /// session. The old session's driver has stopped and its socket is closed,
+    /// but the old session task is held open by a barrier, standing in for the
+    /// close work that runs before the manager observes the task's end and
+    /// clears its active slot. Both candidates carry no attempt id and the
+    /// same initiator key, so ordinary arbitration keeps the incumbent; a
+    /// session that can no longer carry frames must not be that incumbent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redial_after_visible_close_is_not_refused_as_duplicate() {
+        const INC_REDIAL: &str = "7c1e5b0a-3f2d-4e8a-9b6c-1d2e3f4a5b6c";
+        let root = temp_dir("redial-after-visible-close");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let local_public = local_key.public();
+        let peer_public = peer_key.public();
+        let raw_profile = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "peers": [{{
+                "name": "peer",
+                "public_key_hex": "{}",
+                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "bind_identity": {{
+                  "project_root": ".",
+                  "harness": "fed-test",
+                  "session": "redial-after-visible-close"
+                }}
+              }}]
+            }}"#,
+            peer_public.to_hex()
+        );
+        let profile = Profile::parse(&raw_profile, local_public).unwrap();
+        let peer = Arc::new(
+            Profile::parse(&raw_profile, local_public)
+                .unwrap()
+                .peers
+                .into_iter()
+                .next()
+                .unwrap(),
+        );
+        let health = Arc::new(HealthState::default());
+        let shutdown = CancellationToken::new();
+        let shared = Arc::new(Shared {
+            keypair: Arc::clone(&local_key),
+            profile,
+            store: Arc::clone(&store),
+            roster: RosterAuthority::new(),
+            local_membership: LocalMembershipAuthority::new(),
+            authority_domains: AuthorityDomains::ready_for_test(),
+            catalog: CatalogClient::new(&root.join("missing-connection.json")),
+            catalog_tx: new_catalog_watch(),
+            active_peers: Default::default(),
+            catalog_hub_wake: Default::default(),
+            dispatch: ConsumerDispatchShared::disconnected(),
+            relay_control: None,
+            connection_file: root.join("missing-connection.json"),
+            own_module_id: "fed-test".to_string(),
+            health: Arc::clone(&health),
+            probe_watch: ProbeWatch::default(),
+            shutdown: shutdown.clone(),
+            catalog_credit_pool: new_catalog_credit_pool(),
+            catalog_parse_permits: new_catalog_parse_permits(),
+            startup_buffer_budget: new_startup_buffer_budget(),
+        });
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let admission = PeerAdmission::new_for_peer(
+            Arc::clone(&health),
+            peer.name.clone(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        let mut manager = ConnectionManager::new(PeerRuntime {
+            shared,
+            peer,
+            origin: PeerOrigin::StaticProfile,
+            admission,
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        });
+        // Both sessions are dialed by the peer with the same static key and no
+        // attempt id, exactly as a reconnecting scripted peer does.
+        let candidate = SessionCandidate {
+            is_rekey_replacement: false,
+            connection_attempt_id_hex: None,
+            initiator_pubkey: peer_public,
+        };
+        let pinned_peer = [peer_public];
+
+        // Session 1: established, then installed as the manager's active session.
+        let (mut local_one, mut peer_one) = tokio::io::duplex(1 << 20);
+        let (local_noise, peer_noise) = tokio::join!(
+            respond(&mut local_one, &local_key, &pinned_peer),
+            initiate(&mut peer_one, &peer_key, local_public),
+        );
+        let (mut local_noise, mut peer_one_noise) = (local_noise.unwrap(), peer_noise.unwrap());
+        let local_hello = params("local", store.incarnation(), &[FEATURE_EFFECTS_V1], 1_000);
+        let peer_hello = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
+        let (local_negotiated, peer_negotiated) = tokio::join!(
+            exchange_hello(&mut local_one, &mut local_noise, &local_hello),
+            exchange_hello(&mut peer_one, &mut peer_one_noise, &peer_hello),
+        );
+        let local_negotiated = local_negotiated.unwrap();
+        peer_negotiated.unwrap();
+        let (driver, handle, mut events) = SessionDriver::new(
+            Box::new(local_one) as BoxedSessionStream,
+            local_noise,
+            local_negotiated.clone(),
+            local_hello,
+        );
+        let driver_task = tokio::spawn(driver.run());
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let reason = loop {
+                match events.recv().await {
+                    Some(SessionEvent::Closed(reason)) => break reason,
+                    Some(_) => {}
+                    None => panic!("session 1 driver ended without a Closed event"),
+                }
+            };
+            // The barrier: session 1's owner has seen the close but has not
+            // finished, so the manager still holds session 1 in its slot.
+            let _ = release_rx.await;
+            driver_task.await.unwrap();
+            reason
+        });
+        let mut active = None;
+        manager.install_active_session(
+            &mut active,
+            ActivePeerSession {
+                candidate: candidate.clone(),
+                handle,
+                task,
+                carrier: CarrierKind::Tcp,
+                negotiated: local_negotiated,
+            },
+        );
+
+        // The peer closes session 1 and waits until the close is visible: EOF.
+        send_bye_bounded(&mut peer_one, &mut peer_one_noise, SHUTDOWN_BYE, "redial")
+            .await
+            .unwrap();
+        let mut drained = [0_u8; 4096];
+        loop {
+            let read = timeout(
+                Duration::from_secs(5),
+                tokio::io::AsyncReadExt::read(&mut peer_one, &mut drained),
+            )
+            .await
+            .expect("session 1 never closed after the peer's bye")
+            .unwrap();
+            if read == 0 {
+                break;
+            }
+        }
+        assert!(
+            !active.as_ref().unwrap().task.is_finished(),
+            "session 1 must still be held in the close window"
+        );
+
+        // Session 2: the immediate redial with the same key.
+        let (mut local_two, mut peer_two) = tokio::io::duplex(1 << 20);
+        let (local_noise, peer_noise) = tokio::join!(
+            respond(&mut local_two, &local_key, &pinned_peer),
+            initiate(&mut peer_two, &peer_key, local_public),
+        );
+        let (mut local_noise, mut peer_two_noise) = (local_noise.unwrap(), peer_noise.unwrap());
+        let local_hello = params("local", store.incarnation(), &[FEATURE_EFFECTS_V1], 1_000);
+        let peer_hello = params("peer", INC_REDIAL, &[FEATURE_EFFECTS_V1], 1_000);
+        let (local_negotiated, peer_negotiated) = tokio::join!(
+            exchange_hello(&mut local_two, &mut local_noise, &local_hello),
+            exchange_hello(&mut peer_two, &mut peer_two_noise, &peer_hello),
+        );
+        let peer_negotiated = peer_negotiated.unwrap();
+        let mut peer_wire = ActivationPeer {
+            stream: peer_two,
+            noise: peer_two_noise,
+            assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
+            pending: VecDeque::new(),
+        };
+        let prepared = PreparedSession {
+            stream: Box::new(local_two),
+            noise: local_noise,
+            negotiated: local_negotiated.unwrap(),
+            ours: local_hello,
+            candidate,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+        // The barrier opens only after admission has started, so admission
+        // decides while session 1 is still in the manager's slot.
+        tokio::join!(manager.admit_prepared(&mut active, prepared), async {
+            let _ = release_tx.send(());
+        });
+
+        assert_eq!(
+            active
+                .as_ref()
+                .map(|session| session.negotiated.peer_incarnation.as_str()),
+            Some(INC_REDIAL),
+            "the redialed session must replace the closed one"
+        );
+        // The first bye the peer sees on session 2 must be the one sent below,
+        // not a duplicate-session refusal sent during admission.
+        let session = manager
+            .take_active_session(&mut active)
+            .expect("session 2 is active");
+        session.handle.bye(SHUTDOWN_BYE).await.unwrap();
+        loop {
+            let frame = peer_wire.next_frame(Duration::from_secs(5)).await;
+            if let FedHeader::Bye { code, .. } = frame.header {
+                assert_eq!(code, SHUTDOWN_BYE, "session 2 was refused");
+                break;
+            }
+        }
+        let _ = session.task.await;
+
+        shutdown.cancel();
+        drop(manager);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }
 
     fn active_from_driver(
