@@ -75,12 +75,14 @@ pub(crate) async fn start_daemon_in(
     previous: Option<DaemonRig>,
     subc_jsonc: Value,
 ) -> DaemonRig {
+    let setup_timeout = super::SETUP_TIMEOUT;
+    let deadline = Instant::now() + setup_timeout;
     if let Some(mut previous) = previous {
         assert_eq!(previous.rig, rig, "replacement must use the previous rig");
-        previous
-            .child
-            .wait()
+        previous.child.start_kill().expect("stop previous daemon");
+        tokio::time::timeout_at(deadline, previous.child.wait())
             .await
+            .expect("previous daemon did not exit within setup deadline")
             .expect("wait for previous daemon exit");
         previous.cleanup = false;
     }
@@ -88,6 +90,12 @@ pub(crate) async fn start_daemon_in(
     let runtime_dir = rig.join("runtime");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&runtime_dir).unwrap();
+    // Deletion and authentication jointly protect reuse: after the old child
+    // exits, its descriptor can remain in the runtime directory. Deletion
+    // removes it; authentication also rejects it if deletion is lost. The
+    // reused-runtime test fails when both guards are removed, not when either
+    // is removed alone. Authentication would matter independently if a daemon
+    // published its descriptor before its listener became ready.
     let connection_file = runtime_dir.join("subc-connection.json");
     if connection_file.exists() {
         std::fs::remove_file(&connection_file).expect("remove stale daemon connection file");
@@ -114,8 +122,6 @@ pub(crate) async fn start_daemon_in(
         .spawn()
         .expect("spawn subc-core");
 
-    let setup_timeout = super::SETUP_TIMEOUT;
-    let deadline = Instant::now() + setup_timeout;
     loop {
         if connection_file.exists() {
             // The descriptor may precede the listener. Authenticate against the
@@ -139,7 +145,8 @@ pub(crate) async fn start_daemon_in(
             Instant::now() < deadline,
             "daemon did not publish a usable connection file within {setup_timeout:?}"
         );
-        tokio::task::yield_now().await;
+        // Space connection attempts so concurrent rigs do not busy-spin during startup.
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     DaemonRig {
         child,
@@ -161,7 +168,8 @@ pub(crate) async fn wait_for_listener(listen_addr: &str) {
             Instant::now() < deadline,
             "listener {listen_addr} did not become ready"
         );
-        tokio::task::yield_now().await;
+        // Space connection attempts so concurrent rigs do not busy-spin during startup.
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

@@ -40,14 +40,12 @@ struct ModeFlipHandler(Arc<Journal>);
 #[async_trait::async_trait]
 impl ModuleHandler for ModeFlipHandler {
     async fn handle(&self, _ctx: RequestCtx, _body: Vec<u8>) -> HandlerOutcome {
-        let (entered, completed) = self.0.counts();
-        self.0.events.send_replace((entered + 1, completed));
+        self.0.events.send_modify(|(entered, _)| *entered += 1);
         if let Some(barrier) = &self.0.barrier {
             // Keep the permit consumed so each release admits exactly one call.
             barrier.acquire().await.expect("barrier closed").forget();
         }
-        let (entered, completed) = self.0.counts();
-        self.0.events.send_replace((entered, completed + 1));
+        self.0.events.send_modify(|(_, completed)| *completed += 1);
         HandlerOutcome::Response(b"mode-flip-ok".to_vec())
     }
 }
