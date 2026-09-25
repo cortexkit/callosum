@@ -253,7 +253,8 @@ async fn settled_anchor(peer: &ListeningPeer, id: u64, effect: &EffectRef) {
         WireEvent::Received(frame) if matches!(&frame.header, FedHeader::Keepalive { confirmed_watermark: Some(w) } if w == effect)))).await;
 }
 
-/// MUTATION: change the OS ambiguous assertion to not_sent; a complete miss in the new epoch cannot prove what happened in the old epoch.
+/// MUTATION: in recovery.rs, settle a new-epoch complete NotFound as not_sent;
+/// the old-epoch request must remain ambiguous.
 #[tokio::test]
 #[ignore = "builds sibling daemon and exercises loopback federation"]
 async fn origin_14c_1_epoch_honesty() {
@@ -290,14 +291,16 @@ async fn origin_14c_1_epoch_honesty() {
     std::fs::remove_dir_all(rig.keys).unwrap();
 }
 
-/// MUTATION: replace the unsettled OS predicate with a recorded-state predicate; the peer's cancellation advisory leaves the request's send-log row unsettled.
+/// MUTATION: in runtime.rs, settle a fed_cancelled terminal instead of handing
+/// it to recovery; the send-log row must remain unsettled.
 #[tokio::test]
 #[ignore = "builds sibling daemon and exercises loopback federation"]
 async fn origin_14c_3_non_settling_terminal() {
     advisory(false).await;
 }
 
-/// MUTATION: require the replay message to say "recorded" instead of "omitted"; the omitted-body OC message assertion fails.
+/// MUTATION: in runtime.rs, ignore body_omitted in nonsettling_terminal;
+/// the replay must still produce fed_dispatch_ambiguous without settling.
 #[tokio::test]
 #[ignore = "builds sibling daemon and exercises loopback federation"]
 async fn origin_14c_5_omitted_body_replay() {
@@ -349,7 +352,8 @@ async fn advisory(omitted: bool) {
     std::fs::remove_dir_all(rig.keys).unwrap();
 }
 
-/// MUTATION: demand no poison row after the peer denies a previously recorded effect under the same epoch; the origin must retain evidence that this epoch is inconsistent.
+/// MUTATION: in recovery.rs, skip poison_peer_epoch after a same-epoch
+/// complete miss for a recorded sentinel; OS must retain the poison row.
 #[tokio::test]
 #[ignore = "builds sibling daemon and exercises loopback federation"]
 async fn origin_14c_7_regression_tripwire() {
@@ -380,7 +384,8 @@ async fn origin_14c_7_regression_tripwire() {
     std::fs::remove_dir_all(rig.keys).unwrap();
 }
 
-/// MUTATION: expect ambiguous rather than not_sent in OS after the peer rejects the call as busy; the origin must classify that rejected call as not sent.
+/// MUTATION: in runtime.rs, classify a peer-sent fed_busy as Ambiguous;
+/// a rejected call must settle not_sent.
 #[tokio::test]
 #[ignore = "builds sibling daemon and exercises loopback federation"]
 async fn origin_14c_15_busy_settles_not_sent() {
@@ -390,6 +395,8 @@ async fn origin_14c_15_busy_settles_not_sent() {
     rig.peer.script_call(ServeAction::Error("fed_busy".into()));
     let first = tool_call(&mut stream, route, 102, "write").await;
     let effect = next_call(&rig.peer, id).await;
+    // Peer terminals are relayed without an effect suffix; only origin-authored
+    // ambiguity errors add one (runtime.rs:15483-15499,15566).
     assert_eq!(first.header.ty, FrameType::Error);
     assert!(String::from_utf8_lossy(&first.body).contains("fed_busy"));
     settled_anchor(&rig.peer, id, &effect).await;
