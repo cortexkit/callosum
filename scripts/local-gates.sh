@@ -9,8 +9,8 @@
 # master. Each gate here is checked by its own exit status.
 #
 # Usage: scripts/local-gates.sh [--e2e]
-#   --e2e  also run the ignored two-daemon and identity-read rigs, which build
-#          and spawn ck-subc from ../subconscious.
+#   --e2e  also run the ignored two-daemon, identity-read, and fed-wire
+#          conformance rigs, which build and spawn ck-subc from ../subconscious.
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -37,7 +37,12 @@ run_gate test cargo test --locked --workspace
 run_gate vendored-ids python3 test-vectors/scan-vendored-ids.py
 if [[ "${1:-}" == "--e2e" ]]; then
     run_gate e2e cargo test --locked -p fed-module --test two_daemon_e2e \
-        --test identity_read_e2e -- --ignored
+        --test identity_read_e2e \
+        --test fed_wire_conformance_smoke \
+        --test fed_wire_conformance_refusals \
+        --test fed_wire_conformance_surface \
+        --test fed_wire_conformance_dedup \
+        --test fed_wire_conformance_budget -- --ignored
 fi
 
 if ((${#failed[@]})); then
