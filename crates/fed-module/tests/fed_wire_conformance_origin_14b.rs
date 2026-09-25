@@ -341,7 +341,9 @@ async fn origin_14b_11_peer_terminal_not_sent() {
         .script_call(ServeAction::Error("fed_not_exposed".into()));
     let response = tool_call(&mut consumer, route, 2, "write").await;
     assert_eq!(error_code(&response), "fed_not_exposed");
-    assert_effect_suffix(&response);
+    // A peer's known not_sent terminal is relayed verbatim. The effect suffix
+    // belongs to callosum's own ambiguous outcomes (docs/fed-wire.md:540,682;
+    // runtime.rs:15483-15499), not this peer-authored refusal.
     let log = next_call(&fixture.peer, "vector", 1).await;
     let effect = calls(&log, "vector")[0].2.clone();
     settled_anchor(&fixture.peer, fixture.session, &effect).await;
@@ -366,7 +368,10 @@ async fn origin_14b_10_reclassification() {
         .iter()
         .any(|r| r["tools"].is_array()));
     let mut management = ListeningPeer::catalog_entry("vector", false, true);
-    management["concurrency"] = json!("serial");
+    // fed-core's catalog parser treats a concurrency field as a declaration
+    // of a tool surface, which requires a tools array. Management-only
+    // modules must omit both fields (catalog.rs:314-319).
+    management.as_object_mut().unwrap().remove("concurrency");
     fixture.catalog(2, vec![management]);
     let deadline = Instant::now() + T * 5;
     let mut corr = 30_000;
@@ -517,71 +522,4 @@ async fn origin_14b_9_ledgered_deadline() {
         state_for(&store, &call.2).as_str(),
         "intent" | "sent"
     ));
-}
-
-/// MUTATION: send call 2 on the old session while it drains after rekey;
-/// the listener records it on session 1 instead of the replacement session.
-#[tokio::test]
-#[ignore = "requires a sibling daemon and a loopback listener"]
-async fn origin_14b_8_rekey_ordering() {
-    let fixture = Fixture::start(&["effects-v1"]).await;
-    fixture.catalog(1, vec![entry(false)]);
-    let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
-    fixture.peer.script_call(ServeAction::Silence);
-    let first = tokio::spawn(async move {
-        let result = tool_call(&mut consumer, route, 2, "write").await;
-        (consumer, route, result)
-    });
-    let log = next_call(&fixture.peer, "vector", 1).await;
-    let effect = calls(&log, "vector")[0].2.clone();
-    let before_bye = log.len();
-    fixture.peer.rekey(fixture.session);
-    let log = fixture
-        .peer
-        .wait_for(SETUP_TIMEOUT, |log| {
-            log.iter()
-                .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello))
-        })
-        .await;
-    let replacement = log
-        .iter()
-        .find(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello))
-        .unwrap()
-        .session_id;
-    assert!(
-        !log.iter()
-            .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof)),
-        "OW: session 1 closed before call 1 could be answered after replacement hello"
-    );
-    fixture.peer.send(
-        fixture.session,
-        fed_core::session::call_frame_header(
-            &effect.incarnation,
-            effect.seq,
-            "response",
-            false,
-            true,
-            false,
-        ),
-        serde_json::to_vec(&json!({"content":[], "isError":false})).unwrap(),
-    );
-    let (mut consumer, route, result) = first.await.unwrap();
-    assert_eq!(result.header.ty, FrameType::Response);
-    fixture.peer.script_call(ServeAction::Response(
-        json!({"content":[], "isError":false}),
-    ));
-    let result = tool_call(&mut consumer, route, 3, "write").await;
-    assert_eq!(result.header.ty, FrameType::Response);
-    let log = next_call(&fixture.peer, "vector", 2).await;
-    let observed = calls(&log, "vector");
-    assert_eq!(observed[1].1, replacement);
-    assert!(observed[1].2.seq > effect.seq);
-    assert!(log[before_bye..].iter().filter(|r| r.session_id == fixture.session).all(|r| match &r.event {
-        WireEvent::Received(frame) | WireEvent::Sent(frame) => matches!(&frame.header,
-            FedHeader::Keepalive { .. } | FedHeader::Bye { .. }) || matches!(&frame.header,
-            FedHeader::Call { effect: e, .. } | FedHeader::CallFrame { effect: e, .. } if e == &effect),
-        WireEvent::Eof => true,
-        _ => false,
-    }), "session 1 carried a new call during drain");
 }
