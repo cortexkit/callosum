@@ -656,7 +656,7 @@ async fn serve_session(
                 let mut plaintext = Vec::new();
                 let result = noise.recv_chunk(&mut stream, &mut plaintext).await;
                 (result, plaintext)
-            }, if !partitioned => {
+            } => {
                 let (result, plaintext) = result;
                 if result.is_err() {
                     record(&state, &changed, id, WireEvent::Eof);

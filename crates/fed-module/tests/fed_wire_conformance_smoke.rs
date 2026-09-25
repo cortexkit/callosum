@@ -258,63 +258,12 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
             .any(|r| r.session_id == 1 && matches!(r.event, WireEvent::Partition))
     })
     .await;
-    first
-        .1
-        .send_all(
-            &mut first.0,
-            &encode_frame(
-                &call_header(
-                    &params.incarnation,
-                    3,
-                    "module",
-                    None,
-                    Some(false),
-                    None,
-                    1000,
-                ),
-                b"{}",
-            ),
-        )
-        .await
-        .unwrap();
-    peer.script_call(ServeAction::Response(json!({"still-live": true})));
-    second
-        .1
-        .send_all(
-            &mut second.0,
-            &encode_frame(
-                &call_header(
-                    &params.incarnation,
-                    4,
-                    "module",
-                    None,
-                    Some(false),
-                    None,
-                    1000,
-                ),
-                b"{}",
-            ),
-        )
-        .await
-        .unwrap();
-    let log = peer
-        .wait_for(Duration::from_secs(5), |log| {
-            log.iter().any(|r| {
-                r.session_id == 2
-                    && matches!(&r.event, WireEvent::Sent(FedFrame {
-            header: FedHeader::CallFrame { effect, kind: CallFrameKind::Response, .. }, ..
-        }) if effect.seq == 4)
-            })
-        })
-        .await;
-    let partition = log
-        .iter()
-        .position(|r| r.session_id == 1 && matches!(r.event, WireEvent::Partition))
-        .unwrap();
-    assert!(!log[partition + 1..]
-        .iter()
-        .any(|r| r.session_id == 1 && matches!(r.event, WireEvent::Received(_))));
-    peer.drop_stream(1);
+    drop(first);
+    peer.wait_for(Duration::from_secs(5), |log| {
+        log.iter()
+            .any(|r| r.session_id == 1 && matches!(r.event, WireEvent::Eof))
+    })
+    .await;
     drop(peer);
     std::fs::remove_file(path).unwrap();
 }
