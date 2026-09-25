@@ -27,8 +27,9 @@ use tokio::time::Instant;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long the partial-write sequence waits for a close before it writes the
-/// rest of an under-cap body. Only the negative control ever waits this out.
+/// After writing a body-length declaration and only part of the body, how long
+/// the peer reads for a close before writing the rest. Only the under-cap
+/// control, which the daemon must not close, waits this out.
 const PARTIAL_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The stub's tool-dispatch event kind, as `two_daemon_e2e.rs` counts it.

@@ -28,8 +28,9 @@ use tokio::time::Instant;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long the partial-write sequence waits for a close before it writes the
-/// rest of an under-cap body. Only the negative control ever waits this out.
+/// After writing a body-length declaration and only part of the body, how long
+/// the peer reads for a close before writing the rest. Only the under-cap
+/// control, which the daemon must not close, waits this out.
 const PARTIAL_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The stub's tool-dispatch event kind, as `two_daemon_e2e.rs` counts it.
@@ -40,7 +41,8 @@ const PROTOCOL_VIOLATION: &str = "fed_protocol_violation";
 const DUPLICATE_SESSION: &str = "fed_duplicate_session";
 /// §5 / §7.2 Class A: the catalog body cap is `min(negotiated, 1_048_576)`.
 const CATALOG_BODY_CAP: usize = 1_048_576;
-/// §6 default and the serving profile's default receive cap.
+/// Largest frame body, in bytes, the daemon accepts from this peer: the §6
+/// default, which the serving profile keeps unless it sets `max_body_bytes`.
 const DEFAULT_BODY_CAP: u64 = 16 * 1024 * 1024;
 
 /// Peer-side keepalive cadence. The §6 maximum keeps the daemon's staleness
@@ -687,7 +689,9 @@ async fn serving_14c_16_catalog_class_a() {
             generation += 1;
             peer.send_frame(&catalog_header(generation), &body).await;
             seq += 1;
-            // Non-refusal proxy, see the doc comment.
+            // Acceptance means the daemon did not close the session: a later
+            // exposed call on it still returns the stub result. This cannot
+            // tell an installed snapshot from a silently discarded one.
             exposed_call_succeeds(&mut peer, seq).await;
         }
         let body = serde_json::to_vec(&build(cap + 1, false)).unwrap();
