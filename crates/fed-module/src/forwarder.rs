@@ -5085,12 +5085,17 @@ mod tests {
 
         let ledgered_forwarder = Arc::clone(&forwarder);
         let ledgered_profile = Arc::clone(&profile);
+        // The call is held parked while the colliding pure call is refused, so
+        // its deadline runs on the wall clock for that whole time. The property
+        // under test is the collision refusal, not the deadline: with the
+        // shared 5 s deadline a loaded machine can expire the parked call and
+        // turn its terminal into fed_deadline, failing the response assertion
+        // below for a reason unrelated to what this test checks.
+        let mut ledgered_call = effects_call(1, "stub", "stub_echo", true);
+        ledgered_call.deadline_ms = 600_000;
         let ledgered = tokio::spawn(async move {
             ledgered_forwarder
-                .on_call(
-                    &ledgered_profile.peers[0],
-                    effects_call(1, "stub", "stub_echo", true),
-                )
+                .on_call(&ledgered_profile.peers[0], ledgered_call)
                 .await;
         });
         wait_for_test_signal(
@@ -6142,7 +6147,10 @@ mod tests {
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
         fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        // A hang guard, not a latency bound: the terminal is written after an
+        // audit commit, which can take seconds on a loaded machine. What the
+        // test asserts is that a terminal arrives at all.
+        let frame = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("non-string code must not suppress the terminal")
             .expect("non-string code still gets a terminal");
