@@ -14879,7 +14879,7 @@ impl ReexportHandler {
         } else {
             CallSurfaceKind::Tool
         };
-        self.handle_request_with_provider(cancellation, surface_kind, body, None, None)
+        self.handle_request_with_provider(cancellation, surface_kind, body, None, None, None)
             .await
     }
 
@@ -14890,6 +14890,7 @@ impl ReexportHandler {
         body: Vec<u8>,
         provider_generation: Option<u64>,
         provider_facts: Option<SessionFacts>,
+        ledgered_effect: Option<&std::sync::OnceLock<EffectRef>>,
     ) -> subc_client_rs::HandlerOutcome {
         let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
         let mut mutation = if mutating {
@@ -15004,6 +15005,14 @@ impl ReexportHandler {
                     "fed_partition",
                     "session changed while the durable intent was committing",
                 );
+            }
+            // The durable intent row now exists and the guard is armed. Publish
+            // the effect id so a caller that drops this future (the provider
+            // drain's force-cancel) can still tell the consumer which mutation
+            // has an unknown outcome. Pure calls never publish: they have no
+            // durable row for anyone to reconcile later.
+            if let Some(slot) = ledgered_effect {
+                let _ = slot.set(effect.clone());
             }
         }
 
@@ -15138,12 +15147,25 @@ impl ReexportHandler {
         };
         let force_cancel = permit.force_cancel.clone();
         let facts = permit.facts.clone();
+        // Filled by the request path once a ledgered call's durable intent is
+        // committed. When the force-cancel arm wins, the request future is
+        // dropped; its `MutationGuard` drop hands the still-unsettled effect to
+        // recovery (the same handoff the session-lost path in `await_outcome`
+        // performs) and the send_log row is left untouched. This slot is how
+        // the cancel arm still reports which effect that was.
+        let ledgered_effect = std::sync::OnceLock::new();
         tokio::select! {
             biased;
-            () = force_cancel.cancelled() => subc_client_rs::HandlerOutcome::Error {
-                code: "fed_partition".to_string(),
-                message: "re-export provider generation was force-cancelled during drain".to_string(),
-            },
+            () = force_cancel.cancelled() => {
+                const MESSAGE: &str = "re-export provider generation was force-cancelled during drain";
+                match ledgered_effect.get() {
+                    Some(effect) => self.ambiguous_error(true, effect, "fed_partition", MESSAGE),
+                    None => subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_partition".to_string(),
+                        message: MESSAGE.to_string(),
+                    },
+                }
+            }
             outcome = async {
                 if body.len() as u64 > facts.peer_max_body {
                     return Self::body_too_large(body.len(), facts.peer_max_body);
@@ -15154,6 +15176,7 @@ impl ReexportHandler {
                     body,
                     Some(permit.provider_generation),
                     Some(facts),
+                    Some(&ledgered_effect),
                 ).await
             } => outcome,
         }
@@ -28960,8 +28983,10 @@ mod tests {
             request.await.unwrap(),
             subc_client_rs::HandlerOutcome::Error {
                 code: "fed_partition".to_string(),
-                message: "re-export provider generation was force-cancelled during drain"
-                    .to_string(),
+                message: format!(
+                    "re-export provider generation was force-cancelled during drain [effect:{}:{}]",
+                    effect.incarnation, effect.seq
+                ),
             }
         );
         let row = harness.store.send_log_get(&effect).unwrap().unwrap();
@@ -28975,6 +29000,91 @@ mod tests {
         );
         harness.admission.resolve_recovery(&effect);
         assert!(harness.admission.retire_provider(generation));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn ledgered_call_force_cancelled_by_provider_drain_reports_effect_id() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.provider_handler(300_000);
+        let generation = handler.provider_generation;
+        let request = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_provider_request(
+                        CancellationToken::new(),
+                        CallSurfaceKind::Tool,
+                        call_body("mutate"),
+                    )
+                    .await
+            }
+        });
+        // Barrier: the call frame reaching the peer proves the seq was minted,
+        // the intent row committed, and the request is parked in its outcome wait.
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, mutating, _) = take_call(frame);
+        assert_eq!(mutating, Some(true));
+
+        harness.admission.force_cancel_provider(generation);
+        assert_eq!(
+            request.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: format!(
+                    "re-export provider generation was force-cancelled during drain [effect:{}:{}]",
+                    effect.incarnation, effect.seq
+                ),
+            },
+            "a force-cancelled ledgered call must name its effect for later reconciliation"
+        );
+        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        assert!(
+            matches!(row.state.as_str(), "intent" | "sent"),
+            "force cancellation must leave the durable row unsettled, got {}",
+            row.state
+        );
+        assert!(
+            harness.admission.owns_recovery(&effect),
+            "the unsettled effect must be handed to recovery, not settled or leaked"
+        );
+        harness.admission.resolve_recovery(&effect);
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pure_call_force_cancelled_by_provider_drain_reports_no_effect_id() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.provider_handler(300_000);
+        let generation = handler.provider_generation;
+        let request = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_provider_request(
+                        CancellationToken::new(),
+                        CallSurfaceKind::Tool,
+                        call_body("pure"),
+                    )
+                    .await
+            }
+        });
+        // Barrier: a seq was minted and transmitted, but a pure call has no
+        // durable row, so there is no effect for the consumer to reconcile.
+        let frame = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let (effect, mutating, _) = take_call(frame);
+        assert_eq!(mutating, Some(false));
+
+        harness.admission.force_cancel_provider(generation);
+        assert_eq!(
+            request.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_partition".to_string(),
+                message: "re-export provider generation was force-cancelled during drain"
+                    .to_string(),
+            }
+        );
+        assert!(harness.store.send_log_get(&effect).unwrap().is_none());
         harness.cleanup();
     }
 
