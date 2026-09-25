@@ -293,7 +293,10 @@ async fn exposed_call_succeeds(peer: &mut ConformancePeer, seq: u64) {
 /// MUTATION: in `crates/fed-module/src/runtime.rs`, make the serving call
 /// path accept a missing `mutating` on an `effects-v1` session as `false`;
 /// the missing-`mutating` arm then gets an answer instead of a typed close
-/// and this test fails.
+/// and this test fails. The unknown-surface arm has its own break: have the
+/// `CallSurface::Unknown` refusal in `crates/fed-module/src/forwarder.rs`
+/// answer `fed_internal` instead of `fed_bad_call`, and this test fails on
+/// that code.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14b_2_r3_compat() {
@@ -406,8 +409,10 @@ async fn serving_14b_2_r3_compat() {
 /// `fed_not_exposed`. A final exposed call shows the session survived.
 ///
 /// MUTATION: make the serving management exposure check in
-/// `crates/fed-module/src/forwarder.rs` consult the tool axis as well; the
-/// cross-axis management call is then admitted and this test fails.
+/// `crates/fed-module/src/forwarder.rs` (`ManagementSurface::exposed`)
+/// also accept a name exposed on the tool axis; the cross-axis management
+/// call then passes the exposure boundary, is no longer answered
+/// `fed_not_exposed`, and this test fails.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14b_1_surface_discrimination() {
@@ -546,6 +551,19 @@ async fn serving_14b_1_surface_discrimination() {
     exposed_call_succeeds(&mut peer, seq + 1).await;
 }
 
+/// Tools across every module of a snapshot, for compact failure messages.
+fn snapshot_tool_count(snapshot: &Value) -> usize {
+    snapshot["modules"]
+        .as_array()
+        .map(|modules| {
+            modules
+                .iter()
+                .map(|module| module["tools"].as_array().map_or(0, Vec::len))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 fn catalog_tool(name: &str) -> Value {
     json!({ "name": name, "execution_mode": "pure", "schema": { "type": "object" } })
 }
@@ -627,9 +645,12 @@ fn ops_snapshot(count: usize, invalid: bool) -> Value {
 /// channel 1 from one it installed; installation on channel 4 (C20) is not
 /// asserted because C20 is not established for this one-daemon rig.
 ///
-/// MUTATION: lower the Class-A surviving-module cap in the serving catalog
-/// validation from 64 to 63; the at-cap module snapshot is then refused and
-/// this test fails.
+/// MUTATION: lower `CLASS_A_MODULES_PER_PEER` in
+/// `crates/fed-module/src/reexport.rs` from 64 to 63; the at-cap module
+/// snapshot is then refused and this test fails. The other dimensions have
+/// their own breaks: `CLASS_A_TOOLS_PER_MODULE` 256 to 255 refuses the
+/// at-cap tool snapshot, and `CLASS_A_OPERATIONS_PER_MODULE` 256 to 257
+/// admits the N+1 operations snapshot; each fails this test.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14c_16_catalog_class_a() {
@@ -783,9 +804,10 @@ async fn serving_14c_17_catalog_body_cap() {
 /// (C23), and no snapshot listing any module follows within five daemon
 /// catalog-poll intervals. The local health reason is out of scope.
 ///
-/// MUTATION: disable sender suppression in the serving snapshot builder so
-/// the over-cap snapshot is sent as-is; the redialed session then reads a
-/// 257-tool snapshot and this test fails.
+/// MUTATION: in the serving snapshot builder in
+/// `crates/fed-module/src/runtime.rs`, discard the `validate_class_a` result
+/// for the outbound snapshot so it is never suppressed; the redialed session
+/// then reads a 257-tool snapshot and this test fails.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14c_18_sender_suppression() {
@@ -851,7 +873,8 @@ async fn serving_14c_18_sender_suppression() {
     assert_eq!(
         snapshot["modules"].as_array().map(Vec::len),
         Some(0),
-        "first snapshot after respawn must be EMPTY: {snapshot}"
+        "first snapshot after respawn must be EMPTY, got {} stub tools",
+        snapshot_tool_count(&snapshot)
     );
     assert!(
         g2 > g1,
@@ -874,7 +897,8 @@ async fn serving_14c_18_sender_suppression() {
                     assert_eq!(
                         later["modules"].as_array().map(Vec::len),
                         Some(0),
-                        "over-cap exposure leaked in snapshot {generation}: {later}"
+                        "over-cap exposure leaked in snapshot {generation}: {} tools",
+                        snapshot_tool_count(&later)
                     );
                 }
             }

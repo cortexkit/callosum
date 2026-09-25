@@ -261,9 +261,9 @@ fn snapshot_tools(snapshot: &Value, module: &str) -> Vec<String> {
 /// audit-row arm is a separate coverage row (control C10).
 ///
 /// MUTATION: make the serving exposure check in
-/// `crates/fed-module/src/forwarder.rs` admit every tool name; the
-/// `stub_hidden` call is then dispatched and answered, and this test fails on
-/// the `fed_not_exposed` assertion.
+/// `crates/fed-module/src/forwarder.rs` (`ToolSurface::exposed`) admit every
+/// tool name; the `stub_hidden` call then passes the exposure boundary, is no
+/// longer answered `fed_not_exposed`, and this test fails on that assertion.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14_2_not_exposed() {
@@ -443,10 +443,10 @@ async fn serving_14_6_onwire_oversize() {
 ///   frame of an unknown type is written (C21 via the C1 path); pass only if
 ///   a later distinct exposed call on the same session succeeds.
 ///
-/// MUTATION: make the serving hello negotiation in `fed_core::session`
-/// accept a hello with no common version instead of refusing it with
-/// `fed_version_unsupported`; the version-mismatch arm then reads no typed
-/// close and this test fails.
+/// MUTATION: make `HelloHeader::negotiate_version`
+/// (`crates/fed-core/src/frame.rs`) fall back to version 1 when no version
+/// is shared; the daemon then accepts the mismatched hello, the
+/// version-mismatch arm reads no typed close, and this test fails.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14_8_cross_version() {
@@ -557,9 +557,9 @@ fn header_with_prefix(prefix: &str, header: &[u8]) -> Vec<u8> {
 /// decryption.
 ///
 /// MUTATION: disable the duplicate-member rejection in fed-core's strict
-/// JSON parser (`crates/fed-core/src/frame.rs`); the duplicate-key header
-/// arm then gets an answered call instead of a typed close and this test
-/// fails.
+/// JSON parser (`crates/fed-core/src/strict_json.rs`, `visit_map`); the
+/// duplicate-key call body is then answered instead of refused
+/// `fed_bad_call` and this test fails.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds a loopback fed listener"]
 async fn serving_14_13_sanitized_and_strict_json() {
