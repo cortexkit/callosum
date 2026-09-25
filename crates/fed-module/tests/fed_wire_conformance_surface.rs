@@ -15,9 +15,10 @@ use common::conformance_peer::{ConformancePeer, ReadOutcome};
 use common::{
     catalog_modules,
     conformance::serving::{
-        self, close_session, error_code, next_snapshot, observe_closed, snapshot_or_close,
-        terminal, tool_call, typed_close, DuplicateRedial, DISPATCH_KIND, PARTIAL_READ_TIMEOUT,
-        PEER_KEEPALIVE_MS, PROTOCOL_VIOLATION, READ_TIMEOUT, SETUP_TIMEOUT, STUB_RESULT,
+        self, assert_not_duplicate_after_visible_close, close_session, error_code, next_snapshot,
+        observe_closed, snapshot_or_close, terminal, tool_call, typed_close, DISPATCH_KIND,
+        PARTIAL_READ_TIMEOUT, PEER_KEEPALIVE_MS, PROTOCOL_VIOLATION, READ_TIMEOUT, SETUP_TIMEOUT,
+        STUB_RESULT,
     },
     connect_consumer,
     serving_peer::{start_serving_peer_rig, ServingPeerRig},
@@ -50,17 +51,14 @@ async fn dial_established(
     rig: &ServingPeerRig,
     params: HelloParams,
 ) -> (ConformancePeer, u64, Value) {
-    let mut redial = DuplicateRedial::start();
-    loop {
-        let mut peer = dial(rig, params.clone()).await;
-        match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
-            Ok((generation, snapshot)) => {
-                redial.succeeded();
-                return (peer, generation, snapshot);
-            }
-            Err(code) => redial.retry(&code).await,
-        }
-    }
+    let mut peer = dial(rig, params).await;
+    let (generation, snapshot) = snapshot_or_close(&mut peer, READ_TIMEOUT)
+        .await
+        .unwrap_or_else(|code| {
+            assert_not_duplicate_after_visible_close(&code);
+            panic!("session closed during establishment: {code}")
+        });
+    (peer, generation, snapshot)
 }
 
 async fn exposed_call_succeeds(peer: &mut ConformancePeer, seq: u64) {

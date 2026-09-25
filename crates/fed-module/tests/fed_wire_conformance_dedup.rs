@@ -31,7 +31,10 @@ use common::conformance_peer::{ConformancePeer, ReadOutcome};
 use common::{
     conformance::{
         effects::{self, answered, error_code, pump_until, CALL_DEADLINE_MS},
-        serving::{READ_TIMEOUT, SETUP_TIMEOUT, STUB_RESULT},
+        serving::{
+            assert_not_duplicate_after_visible_close, snapshot_or_close, READ_TIMEOUT,
+            SETUP_TIMEOUT, STUB_RESULT,
+        },
     },
     modeflip::Registration,
     serving_peer::ServingPeerRig,
@@ -280,6 +283,12 @@ async fn serving_14b_6_fence_dedup() {
     );
     drop(peer);
     let mut peer = dial_effects(&rig, INCARNATION_B).await;
+    snapshot_or_close(&mut peer, READ_TIMEOUT)
+        .await
+        .unwrap_or_else(|code| {
+            assert_not_duplicate_after_visible_close(&code);
+            panic!("new incarnation closed during establishment: {code}")
+        });
 
     // The seq fenced under A is admitted under B: a fresh fence space.
     send_modeflip(&mut peer, INCARNATION_B, S, true).await;

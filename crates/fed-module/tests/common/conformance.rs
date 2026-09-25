@@ -30,13 +30,15 @@ pub(crate) mod serving {
     /// Protocol code sent in a best-effort `bye` for a fed-wire violation.
     pub(crate) const PROTOCOL_VIOLATION: &str = "fed_protocol_violation";
     pub(crate) const DUPLICATE_SESSION: &str = "fed_duplicate_session";
-    /// How long a redial may keep meeting `fed_duplicate_session` after the
-    /// previous session's close was observed. See `DuplicateRedial`. Measured:
-    /// across 10 runs of each conformance file (6 with both files running
-    /// concurrently, 4 one after the other), no redial met this code at all once
-    /// the close had been read to EOF, so the maximum observed wait is 0 ms and
-    /// the bound is the 2 s floor.
-    pub(crate) const DUPLICATE_REDIAL_BOUND: Duration = Duration::from_secs(2);
+
+    /// A peer-visible close must retire the old session before the next dial
+    /// competes for the same key's active slot.
+    pub(crate) fn assert_not_duplicate_after_visible_close(code: &str) {
+        assert_ne!(
+            code, DUPLICATE_SESSION,
+            "a closed session must not win arbitration against a redial after its close is visible"
+        );
+    }
 
     /// Peer-side keepalive cadence. The fed-wire maximum keeps the daemon's
     /// staleness window far longer than any vector here, so silence between
@@ -67,56 +69,6 @@ pub(crate) mod serving {
             params,
         )
         .await
-    }
-
-    /// Fed-wire §3.5: "A third concurrent handshake from the same key is refused (close
-    /// after handshake, `bye {code:"fed_duplicate_session"}`)". Every dial in
-    /// these tests follows a close the peer has already read to EOF, yet the
-    /// daemon can keep that session registered for a moment, so a fresh dial may
-    /// still meet this code. It is redialed only within `DUPLICATE_REDIAL_BOUND`:
-    /// a daemon that keeps a dead session registered longer than that would
-    /// refuse a client redialing right after a drop, which is a defect this
-    /// bound must expose rather than wait out. Any other close is a failure.
-    pub(crate) struct DuplicateRedial {
-        started: Instant,
-        refusals: u32,
-    }
-
-    impl DuplicateRedial {
-        pub(crate) fn start() -> Self {
-            Self {
-                started: Instant::now(),
-                refusals: 0,
-            }
-        }
-
-        pub(crate) async fn retry(&mut self, code: &str) {
-            assert_eq!(
-                code, DUPLICATE_SESSION,
-                "session closed during establishment"
-            );
-            self.refusals += 1;
-            assert!(
-                self.started.elapsed() < DUPLICATE_REDIAL_BOUND,
-                "daemon still refused a redial after an observed close with \
-             fed_duplicate_session after {:?} ({} refusals)",
-                self.started.elapsed(),
-                self.refusals
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        /// Log the recovery time and refusal count after a retry to help assess
-        /// whether the redial bound leaves enough time for session cleanup.
-        pub(crate) fn succeeded(&self) {
-            if self.refusals > 0 {
-                eprintln!(
-                    "duplicate-session redial recovered in {} ms after {} refusals",
-                    self.started.elapsed().as_millis(),
-                    self.refusals
-                );
-            }
-        }
     }
 
     /// Waits for a snapshot caused by a local provides change. The daemon polls its

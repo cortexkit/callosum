@@ -55,7 +55,10 @@ use common::conformance_peer::{ConformancePeer, ReadOutcome};
 use common::{
     conformance::{
         effects::{self, pump_until, CALL_DEADLINE_MS, KEEPALIVE_MS},
-        serving::{READ_TIMEOUT, SETUP_TIMEOUT, STUB_RESULT},
+        serving::{
+            assert_not_duplicate_after_visible_close, snapshot_or_close, READ_TIMEOUT,
+            SETUP_TIMEOUT, STUB_RESULT,
+        },
     },
     modeflip::Registration,
     serving_peer::{start_serving_peer_rig_with_extra_peers, ServingPeerRig},
@@ -273,7 +276,9 @@ async fn serving_14c_13_cross_session_budget() {
     );
     assert_eq!(journal.counts(), baseline, "2b: fed_busy must not dispatch");
 
-    // Drop the socket with no bye.
+    // No bye is sent and the peer does not observe a close: the server may
+    // still hold this live session until it reads EOF, so bounded duplicate
+    // refusals on the redial are legitimate.
     drop(peer);
     let dropped_at = Instant::now();
 
@@ -480,6 +485,12 @@ async fn serving_14b_12_effect_status() {
     drop(peer);
 
     let mut peer = dial_effects(&rig, effects_hello(SESSION_2_CAP)).await;
+    snapshot_or_close(&mut peer, READ_TIMEOUT)
+        .await
+        .unwrap_or_else(|code| {
+            assert_not_duplicate_after_visible_close(&code);
+            panic!("session 2 closed during establishment: {code}")
+        });
     assert_eq!(peer.ours.max_body_bytes, SESSION_2_CAP);
     let status = effect_status(&mut peer, &mut log, 1).await;
     let FedHeader::EffectStatusResult {

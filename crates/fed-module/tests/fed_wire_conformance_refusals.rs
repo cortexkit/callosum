@@ -12,10 +12,10 @@ mod common;
 use common::conformance_peer::{ConformancePeer, ReadOutcome};
 use common::{
     conformance::serving::{
-        self, close_session, dial, error_code, next_snapshot, observe_closed, snapshot_or_close,
-        terminal, tool_call, typed_close, DuplicateRedial, DISPATCH_KIND, DUPLICATE_SESSION,
-        PARTIAL_READ_TIMEOUT, PEER_KEEPALIVE_MS, PROTOCOL_VIOLATION, READ_TIMEOUT, SETUP_TIMEOUT,
-        STUB_RESULT,
+        self, assert_not_duplicate_after_visible_close, close_session, dial, error_code,
+        next_snapshot, observe_closed, snapshot_or_close, terminal, tool_call, typed_close,
+        DISPATCH_KIND, PARTIAL_READ_TIMEOUT, PEER_KEEPALIVE_MS, PROTOCOL_VIOLATION, READ_TIMEOUT,
+        SETUP_TIMEOUT, STUB_RESULT,
     },
     serving_peer::{start_serving_peer_rig, ServingPeerRig},
     stub_event_count,
@@ -31,18 +31,15 @@ fn hello_params(incarnation: &str, features: &[&str]) -> HelloParams {
 }
 
 async fn dial_established(rig: &ServingPeerRig, params: HelloParams) -> (ConformancePeer, Value) {
-    let mut redial = DuplicateRedial::start();
-    loop {
-        let mut peer = dial(rig, params.clone()).await;
-        peer.hello().await;
-        match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
-            Ok((_, snapshot)) => {
-                redial.succeeded();
-                return (peer, snapshot);
-            }
-            Err(code) => redial.retry(&code).await,
-        }
-    }
+    let mut peer = dial(rig, params).await;
+    peer.hello().await;
+    let (_, snapshot) = snapshot_or_close(&mut peer, READ_TIMEOUT)
+        .await
+        .unwrap_or_else(|code| {
+            assert_not_duplicate_after_visible_close(&code);
+            panic!("session closed during establishment: {code}")
+        });
+    (peer, snapshot)
 }
 
 async fn exposed_call_succeeds(peer: &mut ConformancePeer, seq: u64) {
@@ -297,20 +294,15 @@ async fn serving_14_8_cross_version() {
     assert_eq!(ordinary.first(), Some(&b'{'));
     let mut unknown_field = br#"{"x_future_field":{"nested":{"depth":2}},"#.to_vec();
     unknown_field.extend_from_slice(&ordinary[1..]);
-    let mut redial = DuplicateRedial::start();
-    let mut peer = loop {
-        let mut peer = dial(&rig, params.clone()).await;
-        let hello =
-            ConformancePeer::hello_frame(peer.raw_hello(&unknown_field, READ_TIMEOUT).await);
-        assert!(hello.versions.contains(&1), "daemon hello: {hello:?}");
-        match snapshot_or_close(&mut peer, READ_TIMEOUT).await {
-            Ok(_) => {
-                redial.succeeded();
-                break peer;
-            }
-            Err(code) => redial.retry(&code).await,
-        }
-    };
+    let mut peer = dial(&rig, params.clone()).await;
+    let hello = ConformancePeer::hello_frame(peer.raw_hello(&unknown_field, READ_TIMEOUT).await);
+    assert!(hello.versions.contains(&1), "daemon hello: {hello:?}");
+    snapshot_or_close(&mut peer, READ_TIMEOUT)
+        .await
+        .unwrap_or_else(|code| {
+            assert_not_duplicate_after_visible_close(&code);
+            panic!("session closed during establishment: {code}")
+        });
     exposed_call_succeeds(&mut peer, 3).await;
     close_session(peer).await;
 
@@ -321,22 +313,15 @@ async fn serving_14_8_cross_version() {
         "{ordinary_text}"
     );
     let mismatched = ordinary_text.replace(r#""versions":[1]"#, r#""versions":[99]"#);
-    let mut redial = DuplicateRedial::start();
-    let code = loop {
-        let mut peer = dial(&rig, params.clone()).await;
-        let code = match peer.raw_hello(mismatched.as_bytes(), READ_TIMEOUT).await {
-            ReadOutcome::Bye(code) => code,
-            ReadOutcome::Frame(frame) if matches!(frame.header, FedHeader::Hello(_)) => {
-                typed_close(&mut peer).await
-            }
-            other => panic!("version mismatch was not closed typed: {other:?}"),
-        };
-        if code != DUPLICATE_SESSION {
-            redial.succeeded();
-            break code;
+    let mut peer = dial(&rig, params).await;
+    let code = match peer.raw_hello(mismatched.as_bytes(), READ_TIMEOUT).await {
+        ReadOutcome::Bye(code) => code,
+        ReadOutcome::Frame(frame) if matches!(frame.header, FedHeader::Hello(_)) => {
+            typed_close(&mut peer).await
         }
-        redial.retry(&code).await;
+        other => panic!("version mismatch was not closed typed: {other:?}"),
     };
+    assert_not_duplicate_after_visible_close(&code);
     assert_eq!(code, "fed_version_unsupported");
 }
 
