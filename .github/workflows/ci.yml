@@ -62,42 +62,22 @@ jobs:
         run: scripts/check-train-preconditions.sh
 
       # The subc wire crates come from crates.io, but the end-to-end rig builds
-      # `ck-subc` from the private cortexkit/subconscious sibling and spawns it,
-      # and fed-module path-deps cortexkit/commons (cortexkit-store). The default
-      # GITHUB_TOKEN is scoped to this repo only, so mint a short-lived token from
-      # the org-installed cortexkit-ci GitHub App (Contents: read) to check them out.
-      - name: Mint cross-repo read token
-        id: app-token
-        # Pinned to an immutable commit rather than the v3 major tag: a mutable
-        # tag is a supply-chain surface, and this step mints a cross-repo token.
-        # bcd2ba4 is v3.2.0; refs/tags/v3 and refs/tags/v3.2.0 both resolve
-        # directly to it, with no annotated-tag indirection.
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          # v3 deprecates app-id for client-id. The client ID is public App
-          # metadata, so it lives in a variable rather than a secret; the
-          # CK_CI_APP_ID secret stays in place as the one-line rollback and
-          # because other repos still consume it.
-          client-id: ${{ vars.CK_CI_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
-          owner: cortexkit
-          repositories: subconscious,commons
-
-      # The rig locates ../subconscious and the path dep ../commons relative to
-      # the workspace, so check the siblings out next to subc-federation.
+      # `ck-subc` from the cortexkit/subconscious sibling and spawns it, and
+      # fed-module path-deps cortexkit/commons (cortexkit-store, cortexkit-log).
+      # Both repositories are public, so a plain checkout needs no token. The
+      # rig and the path deps find them relative to the workspace, so they are
+      # checked out next to this repository.
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
           path: subconscious
-          token: ${{ steps.app-token.outputs.token }}
 
       - name: Checkout commons
         uses: actions/checkout@v5
         with:
           repository: cortexkit/commons
           path: commons
-          token: ${{ steps.app-token.outputs.token }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
