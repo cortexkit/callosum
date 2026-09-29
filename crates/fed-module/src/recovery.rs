@@ -51,6 +51,9 @@ pub(crate) enum StatusQueryAnswer {
     Expired {
         ledger_epoch: String,
     },
+    Confirmed {
+        ledger_epoch: String,
+    },
     Busy {
         ledger_epoch: String,
     },
@@ -62,6 +65,7 @@ impl StatusQueryAnswer {
             Self::Recorded { ledger_epoch, .. }
             | Self::NotFound { ledger_epoch, .. }
             | Self::Expired { ledger_epoch }
+            | Self::Confirmed { ledger_epoch }
             | Self::Busy { ledger_epoch } => ledger_epoch,
         }
     }
@@ -86,6 +90,7 @@ impl StatusQueryAnswer {
                 ledger_complete,
             },
             EffectStatusKind::Expired => Self::Expired { ledger_epoch },
+            EffectStatusKind::Confirmed => Self::Confirmed { ledger_epoch },
             EffectStatusKind::Busy => Self::Busy { ledger_epoch },
         })
     }
@@ -220,7 +225,9 @@ pub(crate) async fn reconcile_peer(
             return ReconcileResult::Incomplete;
         }
         match answer {
-            StatusQueryAnswer::Recorded { .. } | StatusQueryAnswer::Expired { .. } => {}
+            StatusQueryAnswer::Recorded { .. }
+            | StatusQueryAnswer::Expired { .. }
+            | StatusQueryAnswer::Confirmed { .. } => {}
             StatusQueryAnswer::NotFound {
                 ledger_complete: false,
                 ..
@@ -401,7 +408,7 @@ fn apply_recovery_answer(
                 body_omitted: true, ..
             }
             | StatusQueryAnswer::Busy { .. } => return Err(ReconcileResult::Incomplete),
-            StatusQueryAnswer::Expired { .. } => (
+            StatusQueryAnswer::Expired { .. } | StatusQueryAnswer::Confirmed { .. } => (
                 settle_state(store, admission, effect, "ambiguous"),
                 RecoverySettlement::Ambiguous,
             ),
@@ -615,6 +622,10 @@ mod tests {
 
     impl Harness {
         async fn new() -> Self {
+            Self::new_with_peer_features(vec![FEATURE_EFFECTS_V1.to_string()]).await
+        }
+
+        async fn new_with_peer_features(peer_features: Vec<String>) -> Self {
             let root = temp_dir("recovery");
             let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
             let alice = DeviceKeypair::generate().unwrap();
@@ -629,7 +640,8 @@ mod tests {
             );
             let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
             let origin_params = params("origin", store.incarnation());
-            let peer_params = params("peer", PEER_INCARNATION);
+            let mut peer_params = params("peer", PEER_INCARNATION);
+            peer_params.features = peer_features;
             let (origin_negotiated, peer_negotiated) = tokio::join!(
                 exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
                 exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
@@ -1459,6 +1471,73 @@ mod tests {
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "intent"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn confirmed_unsettled_answer_settles_ambiguous() {
+        let mut harness = Harness::new_with_peer_features(vec![
+            FEATURE_EFFECTS_V1.to_string(),
+            "effects-v2".to_string(),
+        ])
+        .await;
+        let unsettled = harness.insert_unsettled(5);
+        let recovery = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, unsettled);
+        harness
+            .send_status(&unsettled, EffectStatusKind::Confirmed, None, true, vec![])
+            .await;
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&unsettled)
+                .unwrap()
+                .unwrap()
+                .state,
+            "ambiguous"
+        );
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn confirmed_sentinel_and_unsettled_answer_do_not_poison_or_prove_not_sent() {
+        let mut harness = Harness::new_with_peer_features(vec![
+            FEATURE_EFFECTS_V1.to_string(),
+            "effects-v2".to_string(),
+        ])
+        .await;
+        let sentinel = harness.insert_unsettled(4);
+        assert!(settle_recorded(
+            &harness.store,
+            &harness.admission,
+            &sentinel,
+            CallFrameKind::Response,
+            b"recorded"
+        ));
+        let unsettled = harness.insert_unsettled(5);
+        let recovery = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, sentinel);
+        harness
+            .send_status(&sentinel, EffectStatusKind::Confirmed, None, true, vec![])
+            .await;
+        assert_eq!(harness.next_status_query().await, unsettled);
+        harness
+            .send_status(&unsettled, EffectStatusKind::Confirmed, None, true, vec![])
+            .await;
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        assert!(!harness
+            .store
+            .is_peer_epoch_poisoned(&harness.peer_fp, "peer-ledger-epoch"));
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&unsettled)
+                .unwrap()
+                .unwrap()
+                .state,
+            "ambiguous"
         );
         harness.cleanup();
     }

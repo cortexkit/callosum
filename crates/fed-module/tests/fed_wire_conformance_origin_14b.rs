@@ -204,7 +204,7 @@ fn watermark_after(log: &[WireRecord], session: u64, effect: &EffectRef, after: 
         r.session_id == session
             && matches!(&r.event,
         WireEvent::Received(frame) if matches!(&frame.header,
-            FedHeader::Keepalive { confirmed_watermark: Some(w) } if w == effect))
+            FedHeader::Keepalive { confirmed_watermark: Some(w), .. } if w == effect))
     })
 }
 

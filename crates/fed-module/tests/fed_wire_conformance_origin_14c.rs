@@ -250,7 +250,7 @@ fn not_found() -> ServeAction {
 
 async fn settled_anchor(peer: &ListeningPeer, id: u64, effect: &EffectRef) {
     peer.wait_for(T * 2, |l| l.iter().any(|r| r.session_id == id && matches!(&r.event,
-        WireEvent::Received(frame) if matches!(&frame.header, FedHeader::Keepalive { confirmed_watermark: Some(w) } if w == effect)))).await;
+        WireEvent::Received(frame) if matches!(&frame.header, FedHeader::Keepalive { confirmed_watermark: Some(w), .. } if w == effect)))).await;
 }
 
 /// MUTATION: in recovery.rs, settle a new-epoch complete NotFound as not_sent;
