@@ -365,6 +365,31 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    struct CountingApplier(AtomicU64);
+    impl ExposureApplier for CountingApplier {
+        fn apply(&self, _profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn non_exposure_edit_requires_restart_and_never_reaches_applier() {
+        let original = br#"{"device_key_path":"key","peers":[]}"#;
+        let changed = br#"{"device_key_path":"key","mdns_advertise":false,"peers":[]}"#;
+        let (path, now) = temp_profile("knob-drift", original);
+        let gauge = ProfileHealthGauge::new(path.clone(), original, PublicKey([0; 32]));
+        let applier = Arc::new(CountingApplier(AtomicU64::new(0)));
+        gauge.install_applier(Arc::clone(&applier) as Arc<dyn ExposureApplier>);
+        assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
+        std::fs::write(&path, changed).unwrap();
+        let report = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL);
+        assert_eq!(report.status, ProfileHealthStatus::Drifted);
+        assert!(report.restart_required);
+        assert_eq!(applier.0.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn content_change_reports_drifted_and_names_when_file_changed() {
         let original = br#"{"device_key_path":"key","peers":[]}"#;

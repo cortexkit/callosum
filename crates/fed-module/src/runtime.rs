@@ -6065,6 +6065,8 @@ pub(crate) struct PeerAdmission {
     /// durable exposure I/O without blocking admission or authority readers.
     reconcile_lock: Arc<Mutex<()>>,
     reconcile_sequence: AtomicU64,
+    #[cfg(test)]
+    after_exposure_phase1: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     exposure_context: Option<(PublicKey, Arc<FedStore>)>,
     exposure_retry_shutdown: CancellationToken,
     reconnect_authority: Option<(PublicKey, Arc<RosterAuthority>)>,
@@ -6217,6 +6219,8 @@ impl PeerAdmission {
             }),
             reconcile_lock: Arc::new(Mutex::new(())),
             reconcile_sequence: AtomicU64::new(1),
+            #[cfg(test)]
+            after_exposure_phase1: StdMutex::new(None),
             exposure_context: None,
             exposure_retry_shutdown: CancellationToken::new(),
             reconnect_authority: None,
@@ -6969,6 +6973,14 @@ impl PeerAdmission {
                 live_latch,
             )
         };
+        #[cfg(test)]
+        {
+            let pause = self.after_exposure_phase1.lock().unwrap().take();
+            if let Some((entered, release)) = pause {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
         let token = self.reconcile_sequence.fetch_add(1, Ordering::Relaxed);
         let (phase2_authority, provisional) = {
             let mut state = self.state.lock().expect("peer admission lock poisoned");
@@ -17271,6 +17283,10 @@ mod tests {
 
     impl Harness {
         async fn new(peer_features: &[&str]) -> Self {
+            Self::new_with_exposure_context(peer_features, false).await
+        }
+
+        async fn new_with_exposure_context(peer_features: &[&str], with_exposure: bool) -> Self {
             let root = temp_dir("runtime");
             let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
             let alice = DeviceKeypair::generate().unwrap();
@@ -17304,11 +17320,21 @@ mod tests {
             let link_handle = PeerLinkHandle::with_session(handle.clone());
             let health = Arc::new(HealthState::default());
             health.set_established("peer", CarrierKind::Tcp);
-            let admission = PeerAdmission::new_for_peer(
-                Arc::clone(&health),
-                "peer".to_string(),
-                DEFAULT_MAX_BODY_BYTES,
-            );
+            let admission = if with_exposure {
+                PeerAdmission::new_for_peer_with_exposure(
+                    Arc::clone(&store),
+                    bob_pub,
+                    Arc::clone(&health),
+                    "peer".to_string(),
+                    DEFAULT_MAX_BODY_BYTES,
+                )
+            } else {
+                PeerAdmission::new_for_peer(
+                    Arc::clone(&health),
+                    "peer".to_string(),
+                    DEFAULT_MAX_BODY_BYTES,
+                )
+            };
             admission.reconstruct_origin_send_log_capacity(&store, &peer_fp);
             let (generation, _, _) = admission
                 .bind_session(handle.clone(), &origin_negotiated, false)
@@ -33826,6 +33852,140 @@ mod tests {
         harness.cleanup();
     }
 
+    #[tokio::test]
+    async fn reconcile_phase2_recomputes_static_widen_after_phase1_barrier() {
+        let (root, store, admission, peer) = exposure_test_authority();
+        let old = exposure_entry("mod", "old");
+        let added = exposure_entry("mod", "added");
+        admission.state.lock().unwrap().static_expose = vec![old.clone()].into();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *admission.after_exposure_phase1.lock().unwrap() = Some((entered_tx, release_rx));
+        let target = vec![old.clone(), added.clone()];
+        let worker = {
+            let admission = Arc::clone(&admission);
+            let target = target.clone();
+            tokio::spawn(async move {
+                admission
+                    .reconcile_exposure(MemberExposureClaims::from_claim(Some(target), true))
+                    .await
+            })
+        };
+        entered_rx.await.expect("phase 1 released its state lock");
+        let after_apply = {
+            let mut state = admission.state.lock().unwrap();
+            state.static_expose = target.clone().into();
+            state.authority_generation += 1;
+            state.authority_generation
+        };
+        let observed = Arc::new(StdMutex::new(None));
+        let observed_hook = Arc::clone(&observed);
+        let admission_hook = Arc::clone(&admission);
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::ExposureAfterLatch, move || {
+                *observed_hook.lock().unwrap() = Some(admission_hook.authority_snapshot());
+            });
+        release_tx.send(()).unwrap();
+        assert!(
+            worker.await.unwrap(),
+            "reconcile must commit rather than abandon a changed static set"
+        );
+        let phase2 = observed
+            .lock()
+            .unwrap()
+            .take()
+            .expect("phase-2 latch observed");
+        assert!(
+            exposure_entries_equal(phase2.org_grant_exposure.as_deref().unwrap(), &target),
+            "phase 2 must recompute the intersection with the widened set"
+        );
+        let snapshot = admission.authority_snapshot();
+        assert!(snapshot.authority_generation >= after_apply);
+        assert!(exposure_entries_equal(
+            snapshot.org_grant_exposure.as_deref().unwrap(),
+            &target
+        ));
+        assert_eq!(
+            store
+                .exposure_record(peer)
+                .unwrap()
+                .unwrap()
+                .org_grant_exposure,
+            Some(target)
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn reconcile_reassertion_after_static_widen_keeps_live_authority_untouched() {
+        let (root, _store, admission, _peer) = exposure_test_authority();
+        let added = exposure_entry("mod", "added");
+        {
+            let mut state = admission.state.lock().unwrap();
+            state.static_expose = vec![added.clone()].into();
+            state.authority_generation += 1;
+        }
+        let before = admission.authority_snapshot();
+        let latch_before = admission.state.lock().unwrap().latch_owner;
+        let retry_before = admission.exposure_retry_state();
+        assert!(
+            admission
+                .reconcile_exposure(MemberExposureClaims::from_claim(None, false))
+                .await
+        );
+        let after = admission.authority_snapshot();
+        assert_eq!(before, after);
+        assert_eq!(admission.state.lock().unwrap().latch_owner, latch_before);
+        assert_eq!(admission.exposure_retry_state(), retry_before);
+        assert_eq!(&*after.static_expose, &[added]);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn pure_widening_after_roster_downgrade_persists_max_live_and_durable_plus_one() {
+        let (root, store, _initial, peer) = exposure_test_authority();
+        let narrow = exposure_entry("mod", "read");
+        let wider = exposure_entry("mod", "write");
+        store
+            .exposure_record_set_for_test(
+                peer,
+                &DurableExposureRecord {
+                    org_grant_exposure: Some(vec![narrow.clone()]),
+                    exposure_provenance: ExposureProvenance::OrgGrant,
+                    exposure_generation: 0,
+                    authority_generation: 0,
+                },
+            )
+            .unwrap();
+        let admission = PeerAdmission::new_for_peer_with_exposure(
+            Arc::clone(&store),
+            peer,
+            Arc::new(HealthState::default()),
+            "generation-peer".into(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        admission.state.lock().unwrap().static_expose = vec![narrow.clone(), wider.clone()].into();
+        assert!(admission.publish_roster_downgrade(RosterEntry::local(LocalTrust::Pending, 1)));
+        let after_downgrade = admission.authority_snapshot().authority_generation;
+        assert!(after_downgrade > 0);
+        assert!(
+            admission
+                .reconcile_exposure(MemberExposureClaims::from_claim(
+                    Some(vec![narrow, wider]),
+                    true
+                ))
+                .await
+        );
+        let committed = store.exposure_record(peer).unwrap().unwrap();
+        assert_eq!(committed.authority_generation, after_downgrade + 1);
+        assert_eq!(
+            admission.authority_snapshot().authority_generation,
+            committed.authority_generation
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[test]
     fn durable_install_never_rolls_back_live_generation_and_bumps_changed_authority() {
         let admission = PeerAdmission::new_for_peer(
@@ -33923,6 +34083,250 @@ mod tests {
         );
         runtime.shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_static_widening_republishes_connected_catalog_without_local_generation_change() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let catalog = sender_local_catalog(
+            7,
+            vec![sender_local_module(
+                "remote".into(),
+                vec!["mutate".into(), "added".into()],
+                Vec::new(),
+            )],
+        );
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(catalog))));
+        let attempts = Arc::clone(&session.snapshot_send_attempts);
+        let shutdown = session.shared.shutdown.clone();
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
+        runtime
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&session.peer.public_key)
+            .unwrap()
+            .admission = Arc::clone(&harness.admission);
+        let task = tokio::spawn(session.run(events));
+        let (_, first) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        assert_eq!(first["modules"][0]["tools"].as_array().unwrap().len(), 1);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let before_attempts = attempts.load(Ordering::Relaxed);
+        let before_generation = runtime
+            .shared
+            .catalog_tx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .generation;
+        let mut candidate = runtime.shared.profile.clone();
+        candidate.peers[0]
+            .expose
+            .push(exposure_entry("remote", "added"));
+        assert_eq!(runtime.apply(&candidate), Ok(()));
+        let (_, widened) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        let names = widened["modules"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            names.contains(&"mutate") && names.contains(&"added"),
+            "widened catalog: {widened}"
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), before_attempts + 1);
+        assert_eq!(
+            runtime
+                .shared
+                .catalog_tx
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .generation,
+            before_generation
+        );
+        shutdown.cancel();
+        let _ = task.await.unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lower_generation_cas_winner_after_static_catalog_bump_republishes_winner() {
+        let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let local = sender_local_catalog(
+            7,
+            vec![sender_local_module(
+                "remote".into(),
+                vec!["mutate".into(), "added".into(), "winner".into()],
+                Vec::new(),
+            )],
+        );
+        session
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(local))));
+        let admission = Arc::clone(&harness.admission);
+        let store = Arc::clone(&session.shared.store);
+        let peer_key = session.peer.public_key;
+        let shutdown = session.shared.shutdown.clone();
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
+        runtime
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&peer_key)
+            .unwrap()
+            .admission = Arc::clone(&admission);
+        let task = tokio::spawn(session.run(events));
+        let _ = harness.next_peer_frame(Duration::from_secs(1)).await;
+        let mut candidate = runtime.shared.profile.clone();
+        candidate.peers[0]
+            .expose
+            .push(exposure_entry("remote", "added"));
+        assert_eq!(runtime.apply(&candidate), Ok(()));
+        let (_, added) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        assert!(added["modules"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "added"));
+        let cataloged = admission.authority_snapshot().authority_generation;
+        let winning = DurableExposureRecord {
+            org_grant_exposure: Some(vec![exposure_entry("remote", "winner")]),
+            exposure_provenance: ExposureProvenance::OrgGrant,
+            exposure_generation: 1,
+            authority_generation: 0,
+        };
+        let store_for_hook = Arc::clone(&store);
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::ExposureCas, move || {
+                assert!(store_for_hook
+                    .exposure_compare_and_swap(peer_key, 0, &winning)
+                    .unwrap());
+            });
+        assert!(
+            !admission
+                .reconcile_exposure(MemberExposureClaims::from_claim(
+                    Some(vec![exposure_entry("remote", "stale")]),
+                    true
+                ))
+                .await
+        );
+        let after = admission.authority_snapshot();
+        assert!(
+            after.authority_generation > cataloged,
+            "a lower durable generation cannot roll back the catalog key: cataloged={cataloged}, after={after:?}, durable={:?}", store.exposure_record(peer_key).unwrap()
+        );
+        assert_eq!(
+            after.org_grant_exposure.as_deref(),
+            Some(&[exposure_entry("remote", "winner")][..])
+        );
+        let mut saw_winner = false;
+        for _ in 0..3 {
+            let (_, body) = catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+            if body["modules"].as_array().unwrap().iter().any(|module| {
+                module["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "winner")
+            }) {
+                saw_winner = true;
+                break;
+            }
+        }
+        assert!(
+            saw_winner,
+            "CAS winner must reach the connected peer rather than being deduplicated"
+        );
+        shutdown.cancel();
+        let _ = task.await.unwrap();
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn live_static_narrowing_fences_parked_call_but_keeps_control_surface() {
+        let mut harness = Harness::new(&[]).await;
+        let kept = exposure_entry("remote", "kept");
+        let withdrawn = exposure_entry("remote", "mutate");
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (session, _events, _dispatch, _link) = harness.peer_session_with_catalog_and_exposure(
+            None,
+            None,
+            &[withdrawn.clone(), kept.clone()],
+            catalog,
+        );
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
+        runtime
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&session.peer.public_key)
+            .unwrap()
+            .admission = Arc::clone(&harness.admission);
+        let before = harness.admission.authority_snapshot();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let parked_admission = Arc::clone(&harness.admission);
+        let parked_peer = Arc::clone(&session.peer);
+        let parked = tokio::spawn(async move {
+            release_rx.await.unwrap();
+            parked_admission
+                .final_start(
+                    &parked_peer,
+                    CallSurfaceKind::Tool,
+                    "remote",
+                    "mutate",
+                    &before,
+                )
+                .is_some()
+        });
+        let mut candidate = session.shared.profile.clone();
+        candidate.peers[0].expose = vec![kept];
+        assert_eq!(runtime.apply(&candidate), Ok(()));
+        release_tx.send(()).unwrap();
+        assert!(
+            !parked.await.unwrap(),
+            "a call captured before withdrawal cannot start afterward"
+        );
+        let after = harness.admission.authority_snapshot();
+        assert!(
+            harness
+                .admission
+                .final_start(
+                    session.peer(),
+                    CallSurfaceKind::Tool,
+                    "remote",
+                    "mutate",
+                    &after
+                )
+                .is_none(),
+            "fresh authority must refuse the removed surface"
+        );
+        let running = harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Tool,
+                "remote",
+                "kept",
+                &after,
+            )
+            .expect("still-exposed control must remain usable");
+        drop(running);
+        harness.cleanup();
     }
 
     #[tokio::test]
