@@ -41,7 +41,12 @@ cargo build --locked --release -p fed-module --bin ck-callosum
 staged="${bin_dir}/.ck-callosum.deploy.$$"
 trap 'rm -f "$staged"' EXIT
 cp target/release/ck-callosum "$staged"
-codesign --force --sign - --options runtime "$staged"
+# Name the identifier explicitly: codesign otherwise derives it from the file
+# name, which is the temp name here, so it would change on every deploy. For an
+# ad hoc signature that costs nothing (grants key on the cdhash), but under a
+# team identity the identifier is part of the designated requirement, and a
+# changed one silently voids every keychain item and privacy grant tied to it.
+codesign --force --sign - --options runtime --identifier ck-callosum "$staged"
 mv -f "$staged" "$placed"
 trap - EXIT
 
@@ -51,6 +56,8 @@ case ",${flags}," in
   *,runtime,*) ;;
   *) fail "placed binary is not hardened (flags: ${flags:-none})" ;;
 esac
+identifier="$(codesign -dv "$placed" 2>&1 | sed -n 's/^Identifier=//p')"
+[ "$identifier" = "ck-callosum" ] || fail "placed binary's signing identifier is '${identifier}', not ck-callosum"
 entitlements="$(codesign -d --entitlements - "$placed" 2>/dev/null || true)"
 if printf '%s' "$entitlements" | grep -q "get-task-allow"; then
   fail "placed binary carries get-task-allow, which reopens debugger attach"
