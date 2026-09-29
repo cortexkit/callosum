@@ -163,7 +163,7 @@ pub fn build_snapshot(
     verified: bool,
     peer_mgmt_v1: bool,
 ) -> Value {
-    build_snapshot_with_exposure(local, peer, verified, None, peer_mgmt_v1)
+    build_snapshot_with_exposure(local, peer, verified, &peer.expose, None, peer_mgmt_v1)
 }
 
 /// Build a peer-filtered catalog using the same optional org-grant exposure
@@ -173,10 +173,11 @@ pub fn build_snapshot_with_exposure(
     local: &[LocalModule],
     peer: &Peer,
     verified: bool,
+    static_expose: &[ExposeEntry],
     org_grant_exposure: Option<&[ExposeEntry]>,
     peer_mgmt_v1: bool,
 ) -> Value {
-    let exposed_modules = peer.exposed_modules(verified, org_grant_exposure);
+    let exposed_modules = peer.exposed_modules(verified, static_expose, org_grant_exposure);
     let mut modules = Vec::new();
     for module in local {
         if !exposed_modules.contains(module.module_id.as_str()) {
@@ -187,7 +188,13 @@ pub fn build_snapshot_with_exposure(
             .tools
             .iter()
             .filter(|tool| {
-                peer.exposes_tool(&module.module_id, &tool.name, verified, org_grant_exposure)
+                peer.exposes_tool(
+                    &module.module_id,
+                    &tool.name,
+                    verified,
+                    static_expose,
+                    org_grant_exposure,
+                )
             })
             .map(|tool| {
                 let mut obj = Map::new();
@@ -214,6 +221,7 @@ pub fn build_snapshot_with_exposure(
                             &module.module_id,
                             &op.name,
                             verified,
+                            static_expose,
                             org_grant_exposure,
                         )
                     })
@@ -495,9 +503,10 @@ mod tests {
         let json = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {} ] }} }},
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
-                   "expose": [ {} ],
+                   "expose_profile": "phone",
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#,
@@ -611,6 +620,7 @@ mod tests {
             &local_catalog(),
             &peer,
             true,
+            &peer.expose,
             Some(&org_grant_exposure),
             true,
         );
@@ -632,6 +642,21 @@ mod tests {
     }
 
     #[test]
+    fn explicit_static_exposure_overrides_boot_peer_for_catalog() {
+        let peer = peer_with_expose(&[r#"{ "module": "stub", "tool": "stub_echo" }"#]);
+        let empty = build_snapshot_with_exposure(&local_catalog(), &peer, true, &[], None, true);
+        assert!(empty["modules"].as_array().unwrap().is_empty());
+        let peer = peer_with_expose(&[]);
+        let live = [ExposeEntry::Tool {
+            module: "stub".into(),
+            tool: "stub_echo".into(),
+        }];
+        let snapshot =
+            build_snapshot_with_exposure(&local_catalog(), &peer, true, &live, None, true);
+        assert_eq!(snapshot["modules"][0]["tools"][0]["name"], "stub_echo");
+    }
+
+    #[test]
     fn deny_all_peer_gets_empty_snapshot() {
         let peer = peer_with_expose(&[]);
         let snapshot = build_snapshot(&local_catalog(), &peer, true, true);
@@ -645,11 +670,12 @@ mod tests {
         let json = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ] }} }},
               "peers": [
                 {{
                   "name": "p",
                   "public_key_hex": "{peer_hex}",
-                   "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                   "expose_profile": "phone",
                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }}
                 }}
               ]
@@ -659,7 +685,7 @@ mod tests {
         let mut profile = Profile::parse(&json, own).unwrap();
         let peer = profile.peers.remove(0);
         let snapshot = build_snapshot(&local_catalog(), &peer, false, true);
-        assert!(peer.exposed_modules(false, None).is_empty());
+        assert!(peer.exposed_modules(false, &peer.expose, None).is_empty());
         assert_eq!(snapshot["modules"].as_array().unwrap().len(), 0);
     }
 
