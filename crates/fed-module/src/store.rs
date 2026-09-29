@@ -282,6 +282,7 @@ const NEVER_RESTORE_TABLES: &[&str] = &[
     "dedup_ledger",
     "send_log",
     "ledger_meta",
+    "ledger_confirmed_ranges",
     "ledger_peer_usage",
     "fed_counters",
     "fed_audit",
@@ -1180,6 +1181,18 @@ const MIGRATIONS: &[Migration] = &[
                 version INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
                 PRIMARY KEY (peer_pubkey_hex, kind)
+            );
+        ",
+    },
+    Migration {
+        version: 37,
+        statements: "
+            CREATE TABLE ledger_confirmed_ranges (
+                peer_fp TEXT NOT NULL,
+                incarnation TEXT NOT NULL,
+                from_seq INTEGER NOT NULL CHECK (from_seq >= 0),
+                to_seq INTEGER NOT NULL CHECK (to_seq >= from_seq),
+                PRIMARY KEY (peer_fp, incarnation, from_seq)
             );
         ",
     },
@@ -4033,6 +4046,7 @@ pub enum LedgerAnswer {
     Recorded { kind: String, body: Vec<u8> },
     NotFound { ledger_complete: bool },
     Expired,
+    Confirmed,
 }
 
 /// Recorded body projection for a peer-cap-aware effect lookup.
@@ -8698,6 +8712,10 @@ impl FedStore {
                 });
             }
 
+            if confirmed_range_contains(conn, peer_fp, &effect.incarnation, effect.seq)? {
+                return Ok(LedgerAnswer::Confirmed);
+            }
+
             // A plain miss is complete within the current on-disk epoch. Callers
             // that need cross-restart honesty must compare `ledger_epoch()` too:
             // a recreated store has no local evidence for the prior epoch's rows.
@@ -8705,6 +8723,22 @@ impl FedStore {
                 ledger_complete: true,
             })
         })
+    }
+
+    /// Legacy sessions have no wire value for confirmed, so only a confirmed
+    /// range hit becomes expired; every other lookup result stays unchanged.
+    pub fn ledger_lookup_for_session(
+        &self,
+        peer_fp: &str,
+        effect: &EffectRef,
+        effects_v2: bool,
+    ) -> Result<LedgerAnswer, StoreError> {
+        let answer = self.ledger_lookup(peer_fp, effect)?;
+        if !effects_v2 && answer == LedgerAnswer::Confirmed {
+            Ok(LedgerAnswer::Expired)
+        } else {
+            Ok(answer)
+        }
     }
 
     /// Query one serving-side ledger effect answer without reading a recorded
@@ -8836,6 +8870,12 @@ impl FedStore {
                 });
             }
 
+            // The existing capped lookup serves legacy sessions; a range hit
+            // substitutes expired because their wire vocabulary lacks confirmed.
+            if confirmed_range_contains(conn, peer_fp, &effect.incarnation, effect.seq)? {
+                return Ok(CappedLedgerAnswer::Expired);
+            }
+
             Ok(CappedLedgerAnswer::NotFound {
                 ledger_complete: true,
             })
@@ -8960,6 +9000,79 @@ impl FedStore {
                 reserved_bytes: checked_nonnegative(usage.reserved_bytes, "reserved_bytes")? as u64,
                 settled_bytes: checked_nonnegative(usage.settled_bytes, "settled_bytes")? as u64,
             })
+        })
+    }
+
+    /// Apply all confirmations from one frame atomically. A frame exceeding the
+    /// per-incarnation range limit is ignored without affecting its other fields.
+    pub fn ledger_apply_confirmed_ranges(
+        &self,
+        peer_fp: &str,
+        ranges: &[fed_core::frame::ConfirmedRange],
+    ) -> Result<(), StoreError> {
+        self.with_ledger_transaction(peer_fp, |conn| {
+            let mut updates: std::collections::BTreeMap<String, Vec<(u64, u64)>> =
+                std::collections::BTreeMap::new();
+            for range in ranges {
+                let Some(meta) = query_ledger_meta(conn, peer_fp, &range.incarnation)? else {
+                    continue;
+                };
+                let Some(high) = meta.high_water_seq else {
+                    continue;
+                };
+                let start = meta.expired_floor_seq.map_or(range.from, |floor| {
+                    range.from.max(floor.saturating_add(1))
+                });
+                let end = range.to.min(high);
+                if start > end {
+                    continue;
+                }
+                let current = match updates.entry(range.incarnation.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(query_confirmed_ranges(conn, peer_fp, &range.incarnation)?)
+                    }
+                };
+                let mut cursor = start;
+                let mut orphans = conn.prepare_cached(
+                    "SELECT seq FROM dedup_ledger
+                     WHERE peer_fp = ?1 AND incarnation = ?2
+                       AND seq BETWEEN ?3 AND ?4 AND state = 'admitted'
+                       AND outcome_kind IS NULL ORDER BY seq",
+                )?;
+                let orphan_seqs = orphans.query_map(
+                    rusqlite::params![peer_fp, range.incarnation, start as i64, end as i64],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                for orphan in orphan_seqs {
+                    let orphan = nonnegative_i64(orphan?, "dedup_ledger.seq")?;
+                    if cursor < orphan {
+                        current.push((cursor, orphan - 1));
+                    }
+                    cursor = orphan + 1;
+                }
+                if cursor <= end {
+                    current.push((cursor, end));
+                }
+                merge_confirmed_ranges(current);
+            }
+            if updates.values().any(|ranges| ranges.len() > 64) {
+                return Ok(());
+            }
+            for (incarnation, merged) in updates {
+                conn.execute(
+                    "DELETE FROM ledger_confirmed_ranges WHERE peer_fp = ?1 AND incarnation = ?2",
+                    rusqlite::params![peer_fp, incarnation],
+                )?;
+                for (from, to) in merged {
+                    conn.execute(
+                        "INSERT INTO ledger_confirmed_ranges (peer_fp, incarnation, from_seq, to_seq)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![peer_fp, incarnation, from as i64, to as i64],
+                    )?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -9096,26 +9209,45 @@ impl FedStore {
                         )?,
                         None => false,
                     };
-                    let pruned = delete_eligible_ledger_rows(
+                    if let Some(watermark) = candidate.meta.confirmed_watermark_seq {
+                        let pruned = delete_eligible_ledger_rows(
+                            &transaction,
+                            peer_fp,
+                            &candidate.incarnation,
+                            watermark,
+                            candidate.cutoff_reachable_ms,
+                            !quota_exempt,
+                        )?;
+                        if let Some(pruned_high) = pruned.high_seq {
+                            let mut meta = candidate.meta.clone();
+                            meta.expired_floor_seq = Some(
+                                meta.expired_floor_seq
+                                    .map_or(pruned_high, |floor| floor.max(pruned_high)),
+                            );
+                            upsert_ledger_meta(
+                                &transaction,
+                                peer_fp,
+                                &candidate.incarnation,
+                                &meta,
+                            )?;
+                            evict_confirmed_ranges(
+                                &transaction,
+                                peer_fp,
+                                &candidate.incarnation,
+                                meta.expired_floor_seq.expect("just set expired floor"),
+                            )?;
+                        }
+                        totals.merge(pruned)?;
+                    }
+                    let range_pruned = delete_eligible_confirmed_rows(
                         &transaction,
                         peer_fp,
                         &candidate.incarnation,
-                        candidate
-                            .meta
-                            .confirmed_watermark_seq
-                            .expect("retention candidate must have a watermark"),
+                        candidate.meta.confirmed_watermark_seq,
                         candidate.cutoff_reachable_ms,
                         !quota_exempt,
                     )?;
-                    if let Some(pruned_high) = pruned.high_seq {
-                        let mut meta = candidate.meta;
-                        meta.expired_floor_seq = Some(
-                            meta.expired_floor_seq
-                                .map_or(pruned_high, |floor| floor.max(pruned_high)),
-                        );
-                        upsert_ledger_meta(&transaction, peer_fp, &candidate.incarnation, &meta)?;
-                    }
-                    totals.merge(pruned)?;
+                    totals.merge(range_pruned)?;
                 }
             }
 
@@ -9255,6 +9387,12 @@ impl FedStore {
                         .map_or(pruned_high, |floor| floor.max(pruned_high)),
                 );
                 upsert_ledger_meta(conn, peer_fp, incarnation, &meta)?;
+                evict_confirmed_ranges(
+                    conn,
+                    peer_fp,
+                    incarnation,
+                    meta.expired_floor_seq.expect("just set expired floor"),
+                )?;
             }
             #[cfg(any(test, feature = "fault-hooks"))]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
@@ -9373,6 +9511,72 @@ impl PrunedLedgerRows {
     }
 }
 
+fn query_confirmed_ranges(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+) -> rusqlite::Result<Vec<(u64, u64)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT from_seq, to_seq FROM ledger_confirmed_ranges
+         WHERE peer_fp = ?1 AND incarnation = ?2 ORDER BY from_seq",
+    )?;
+    let rows = statement.query_map(rusqlite::params![peer_fp, incarnation], |row| {
+        Ok((
+            nonnegative_i64(row.get(0)?, "confirmed range start")?,
+            nonnegative_i64(row.get(1)?, "confirmed range end")?,
+        ))
+    })?;
+    rows.collect()
+}
+
+fn merge_confirmed_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges.iter() {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    *ranges = merged;
+}
+
+fn confirmed_range_contains(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+    seq: u64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ledger_confirmed_ranges
+         WHERE peer_fp = ?1 AND incarnation = ?2 AND from_seq <= ?3 AND to_seq >= ?3)",
+        rusqlite::params![peer_fp, incarnation, seq as i64],
+        |row| row.get(0),
+    )
+}
+
+fn evict_confirmed_ranges(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+    floor: u64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM ledger_confirmed_ranges
+         WHERE peer_fp = ?1 AND incarnation = ?2 AND to_seq <= ?3",
+        rusqlite::params![peer_fp, incarnation, floor as i64],
+    )?;
+    conn.execute(
+        "UPDATE ledger_confirmed_ranges SET from_seq = ?3 + 1
+         WHERE peer_fp = ?1 AND incarnation = ?2 AND from_seq <= ?3",
+        rusqlite::params![peer_fp, incarnation, floor as i64],
+    )?;
+    Ok(())
+}
+
 fn eligible_retention_candidates(
     conn: &rusqlite::Connection,
     peer_fp: &str,
@@ -9384,7 +9588,10 @@ fn eligible_retention_candidates(
             "SELECT incarnation, high_water_seq, expired_floor_seq,
                     confirmed_watermark_seq, reachable_time_ms
              FROM ledger_meta
-             WHERE peer_fp = ?1 AND confirmed_watermark_seq != ?2
+             WHERE peer_fp = ?1 AND (confirmed_watermark_seq != ?2
+                OR EXISTS (SELECT 1 FROM ledger_confirmed_ranges AS r
+                           WHERE r.peer_fp = ledger_meta.peer_fp
+                             AND r.incarnation = ledger_meta.incarnation))
              ORDER BY incarnation ASC",
         )?;
         let metas = statement
@@ -9412,6 +9619,17 @@ fn eligible_retention_candidates(
                AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
          )",
     )?;
+    let mut range_statement = conn.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM dedup_ledger AS d
+             JOIN ledger_confirmed_ranges AS r
+               ON r.peer_fp = d.peer_fp AND r.incarnation = d.incarnation
+              AND d.seq BETWEEN r.from_seq AND r.to_seq
+             WHERE d.peer_fp = ?1 AND d.incarnation = ?2
+               AND d.state = 'recorded' AND d.seq > ?3
+               AND COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms) <= ?4
+         )",
+    )?;
     let mut candidates = Vec::new();
     for (incarnation, meta) in metas {
         let effective_reachable_ms = meta
@@ -9424,22 +9642,29 @@ fn eligible_retention_candidates(
         let cutoff_reachable_ms = effective_reachable_ms
             .checked_sub(retention_grace_ms)
             .ok_or_else(|| counter_error("reachable-time retention cutoff underflow"))?;
+        let cutoff = i64::try_from(cutoff_reachable_ms).map_err(|_| {
+            counter_error("reachable-time retention cutoff does not fit sqlite INTEGER")
+        })?;
         let watermark = meta
             .confirmed_watermark_seq
-            .ok_or_else(|| counter_error("retention candidate has no confirmed watermark"))?;
-        let eligible = exists_statement.query_row(
-            rusqlite::params![
-                peer_fp,
-                incarnation,
-                i64::try_from(watermark).map_err(|_| counter_error(
-                    "confirmed watermark does not fit sqlite INTEGER"
-                ))?,
-                i64::try_from(cutoff_reachable_ms).map_err(|_| counter_error(
-                    "reachable-time retention cutoff does not fit sqlite INTEGER"
-                ))?,
-            ],
-            |row| row.get::<_, bool>(0),
-        )?;
+            .map(|seq| {
+                i64::try_from(seq)
+                    .map_err(|_| counter_error("confirmed watermark does not fit sqlite INTEGER"))
+            })
+            .transpose()?;
+        let watermark_eligible = if let Some(watermark) = watermark {
+            exists_statement.query_row(
+                rusqlite::params![peer_fp, incarnation, watermark, cutoff],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        let eligible = watermark_eligible
+            || range_statement.query_row(
+                rusqlite::params![peer_fp, incarnation, watermark.unwrap_or(NONE_SEQ), cutoff],
+                |row| row.get::<_, bool>(0),
+            )?;
         if eligible {
             candidates.push(RetentionCandidate {
                 incarnation,
@@ -9527,6 +9752,58 @@ fn delete_eligible_ledger_rows(
                 checked_u64_add(pruned.charged_row_count, 1, "pruned charged row_count")?;
         }
         pruned.high_seq = Some(pruned.high_seq.map_or(seq, |high| high.max(seq)));
+    }
+    Ok(pruned)
+}
+
+fn delete_eligible_confirmed_rows(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+    watermark: Option<u64>,
+    cutoff_reachable_ms: u64,
+    counts_toward_quota: bool,
+) -> rusqlite::Result<PrunedLedgerRows> {
+    let mut statement = conn.prepare_cached(
+        "DELETE FROM dedup_ledger
+         WHERE peer_fp = ?1 AND incarnation = ?2 AND state = 'recorded'
+           AND seq > ?3
+           AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
+           AND EXISTS (SELECT 1 FROM ledger_confirmed_ranges AS r
+                       WHERE r.peer_fp = dedup_ledger.peer_fp
+                         AND r.incarnation = dedup_ledger.incarnation
+                         AND dedup_ledger.seq BETWEEN r.from_seq AND r.to_seq)
+         RETURNING LENGTH(outcome_body), reservation_bytes",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![
+            peer_fp,
+            incarnation,
+            encode_seq_option(watermark),
+            i64::try_from(cutoff_reachable_ms).map_err(|_| counter_error(
+                "reachable-time retention cutoff does not fit sqlite INTEGER"
+            ))?
+        ],
+        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    let mut pruned = PrunedLedgerRows::default();
+    for row in rows {
+        let (body_len, reservation) = row?;
+        if reservation != 0 {
+            return Err(counter_error("recorded row retains reservation_bytes"));
+        }
+        let body_len =
+            body_len.ok_or_else(|| counter_error("recorded row has a NULL outcome body"))?;
+        pruned.row_count = checked_u64_add(pruned.row_count, 1, "pruned row_count")?;
+        if counts_toward_quota {
+            pruned.charged_row_count =
+                checked_u64_add(pruned.charged_row_count, 1, "pruned charged row_count")?;
+            pruned.charged_settled_bytes = checked_u64_add(
+                pruned.charged_settled_bytes,
+                checked_nonnegative(body_len, "outcome body length")? as u64,
+                "pruned charged settled_bytes",
+            )?;
+        }
     }
     Ok(pruned)
 }
