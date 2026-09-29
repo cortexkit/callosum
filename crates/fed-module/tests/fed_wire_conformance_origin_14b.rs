@@ -519,11 +519,14 @@ async fn origin_14b_9_ledgered_deadline() {
     ));
 }
 
-/// A rotation close must not strand the exported route or send a newly issued
-/// mutating call over the retiring session. The second call also exercises the
+/// A peer-initiated rotation close must not strand the exported route or send
+/// a newly issued mutating call over the retiring session. The second call is
+/// issued after the retiring session has closed and before its successor is
+/// established, so it has to park and be written on the successor. The third
+/// call runs on the established successor. Both calls also exercise the
 /// sequence fence after the first call's terminal has settled.
 #[tokio::test]
-#[ignore = "rotation: post-rekey mutating call answers fed_busy; fix pending"]
+#[ignore = "requires a sibling daemon and a loopback listener"]
 async fn origin_rotation_rekey_ordering_and_retained_route() {
     let fixture = Fixture::start(&["effects-v1"]).await;
     fixture.catalog(1, vec![entry(false)]);
@@ -537,42 +540,69 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
     let log = next_call(&fixture.peer, "vector", 1).await;
     let first_effect = calls(&log, "vector")[0].2.clone();
     settled_anchor(&fixture.peer, fixture.session, &first_effect).await;
-
-    fixture.peer.rekey(fixture.session);
-    fixture.peer.wait_for(T * 5, |log| log.iter().any(|r| {
-        r.session_id == fixture.session && matches!(&r.event,
-            WireEvent::Sent(frame) if matches!(&frame.header, FedHeader::Bye { code, .. } if code == "fed_rekey_needed"))
-    })).await;
-    let successor_log = fixture
-        .peer
-        .wait_for(T * 12, |log| {
-            log.iter()
-                .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello))
-        })
-        .await;
-    let successor_id = successor_log
-        .iter()
-        .find(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello))
-        .unwrap()
-        .session_id;
-    fixture
-        .peer
-        .catalog(successor_id, 1, &json!({"modules": [entry(false)]}));
+    // Every reconnect, a rotation successor included, reconciles before it
+    // admits mutations, and reconciliation first asks about the highest
+    // recorded effect (the serving-ledger regression sentinel). This listening
+    // peer answers only scripted effect_status queries; a real peer answers
+    // from its ledger. Unanswered, the successor's mutation gate would stay
+    // closed for the whole status timeout.
+    fixture.peer.script_status(
+        first_effect.clone(),
+        ServeAction::EffectStatusResult {
+            status: fed_core::frame::EffectStatusKind::Recorded,
+            kind: Some(fed_core::frame::CallFrameKind::Response),
+            body_omitted: false,
+            ledger_complete: true,
+            body: Some(json!({"content":[], "isError":false})),
+        },
+    );
     fixture.peer.script_call(ServeAction::Response(
         json!({"content":[], "isError":false}),
     ));
+
+    fixture.peer.rekey(fixture.session);
+    // EOF on the retiring session means its driver has stopped, so no later
+    // call can be written on it.
+    let closed_log = fixture.peer.wait_for(T * 5, |log| {
+        let bye = log.iter().position(|r| r.session_id == fixture.session && matches!(&r.event,
+            WireEvent::Sent(frame) if matches!(&frame.header, FedHeader::Bye { code, .. } if code == "fed_rekey_needed")));
+        bye.is_some_and(|bye| log[bye..].iter().any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof)))
+    }).await;
+    assert!(
+        !closed_log
+            .iter()
+            .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello)),
+        "the successor was established before the rotation-window call could be issued"
+    );
     let issued_at = Instant::now();
-    let second = tokio::time::timeout(T * 12, tool_call(&mut consumer, route, 3, "write"))
-        .await
-        .expect("successor call did not complete after redial");
-    eprintln!(
-        "rotation successor call issued={issued_at:?}, duration={:?}, terminal={}",
-        issued_at.elapsed(),
-        String::from_utf8_lossy(&second.body)
+    let peer = &fixture.peer;
+    let retiring = fixture.session;
+    let (second, successor_id) = tokio::join!(
+        async {
+            tokio::time::timeout(T * 12, tool_call(&mut consumer, route, 3, "write"))
+                .await
+                .expect("rotation-window call did not complete after redial")
+        },
+        async move {
+            let log = peer
+                .wait_for(T * 12, |log| {
+                    log.iter()
+                        .any(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
+                })
+                .await;
+            let successor_id = log
+                .iter()
+                .find(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
+                .unwrap()
+                .session_id;
+            peer.catalog(successor_id, 1, &json!({"modules": [entry(false)]}));
+            successor_id
+        }
     );
     eprintln!(
-        "catalog after successor: {:?}",
-        catalog_modules(&mut consumer, 4).await
+        "rotation-window call issued={issued_at:?}, duration={:?}, terminal={}",
+        issued_at.elapsed(),
+        String::from_utf8_lossy(&second.body)
     );
     for record in fixture.peer.log() {
         match &record.event {
@@ -583,7 +613,10 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
             WireEvent::Sent(frame) | WireEvent::Received(frame)
                 if matches!(
                     frame.header,
-                    FedHeader::Bye { .. } | FedHeader::Catalog { .. } | FedHeader::Call { .. }
+                    FedHeader::Bye { .. }
+                        | FedHeader::Catalog { .. }
+                        | FedHeader::Call { .. }
+                        | FedHeader::EffectStatus { .. }
                 ) =>
             {
                 eprintln!(
@@ -597,35 +630,55 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
     assert_eq!(
         second.header.ty,
         FrameType::Response,
-        "successor call failed: {}",
+        "rotation-window call failed: {}",
         String::from_utf8_lossy(&second.body)
     );
     assert!(!String::from_utf8_lossy(&second.body).contains("fed_seq_fenced"));
+
+    // The re-export survives the rotation: it is still listed, and a call on
+    // the established successor runs through the same route.
+    let modules = catalog_modules(&mut consumer, 4).await;
+    assert!(
+        modules
+            .iter()
+            .any(|module| module["module_id"] == fixture.module.as_str()),
+        "rotation withdrew the re-export: {modules:?}"
+    );
+    fixture.peer.script_call(ServeAction::Response(
+        json!({"content":[], "isError":false}),
+    ));
+    let third = tokio::time::timeout(T * 12, tool_call(&mut consumer, route, 5, "write"))
+        .await
+        .expect("call on the established successor did not complete");
+    assert_eq!(
+        third.header.ty,
+        FrameType::Response,
+        "successor call failed: {}",
+        String::from_utf8_lossy(&third.body)
+    );
+    assert!(!String::from_utf8_lossy(&third.body).contains("fed_seq_fenced"));
+
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| {
-            calls(log, "vector").len() >= 2
-                && log
-                    .iter()
-                    .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello))
-        })
+        .wait_for(T * 5, |log| calls(log, "vector").len() >= 3)
         .await;
     let written = calls(&log, "vector");
-    assert_eq!(written.len(), 2, "exactly one wire write per call");
+    assert_eq!(written.len(), 3, "exactly one wire write per call");
     assert_eq!(written[0].1, fixture.session);
-    assert_ne!(
-        written[1].1, fixture.session,
-        "post-rekey call leaked onto retiring session"
+    assert_eq!(
+        written[1].1, successor_id,
+        "rotation-window call leaked onto the retiring session"
     );
+    assert_eq!(written[2].1, successor_id);
     let bye = log.iter().position(|r| r.session_id == fixture.session && matches!(&r.event,
         WireEvent::Sent(frame) if matches!(&frame.header, FedHeader::Bye { code, .. } if code == "fed_rekey_needed"))).unwrap();
     let successor = log
         .iter()
-        .position(|r| r.session_id == written[1].1 && matches!(r.event, WireEvent::Accepted))
+        .position(|r| r.session_id == successor_id && matches!(r.event, WireEvent::Accepted))
         .unwrap();
     assert!(
         bye < successor,
         "rotation must close before the next dial: {log:?}"
     );
-    assert!(written[0].0 < bye && bye < written[1].0);
+    assert!(written[0].0 < bye && bye < written[1].0 && written[1].0 < written[2].0);
 }
