@@ -1294,34 +1294,30 @@ fn candidate_hygiene_table_and_dial_order_follow_the_spec() {
 }
 
 #[test]
-fn initiator_rule_and_session_arbitration_follow_precedence_order() {
+fn initiator_rule_and_session_arbitration_use_attempt_then_pubkey() {
     let low = PublicKey([0x01; 32]);
     let high = PublicKey([0x02; 32]);
     assert!(lower_pubkey_initiates(low, high));
     assert!(!lower_pubkey_initiates(high, low));
 
     let first = SessionCandidate {
-        is_rekey_replacement: true,
         connection_attempt_id_hex: Some("ff".repeat(16)),
         initiator_pubkey: high,
     };
     let second = SessionCandidate {
-        is_rekey_replacement: false,
         connection_attempt_id_hex: Some("00".repeat(16)),
         initiator_pubkey: low,
     };
     assert_eq!(
         choose_session_winner(&first, &second).unwrap(),
-        SessionWinner::First
+        SessionWinner::Second
     );
 
     let first = SessionCandidate {
-        is_rekey_replacement: false,
         connection_attempt_id_hex: Some("00".repeat(16)),
         initiator_pubkey: high,
     };
     let second = SessionCandidate {
-        is_rekey_replacement: false,
         connection_attempt_id_hex: Some("01".repeat(16)),
         initiator_pubkey: low,
     };
@@ -1331,12 +1327,10 @@ fn initiator_rule_and_session_arbitration_follow_precedence_order() {
     );
 
     let first = SessionCandidate {
-        is_rekey_replacement: false,
         connection_attempt_id_hex: None,
         initiator_pubkey: low,
     };
     let second = SessionCandidate {
-        is_rekey_replacement: false,
         connection_attempt_id_hex: Some("00".repeat(16)),
         initiator_pubkey: high,
     };

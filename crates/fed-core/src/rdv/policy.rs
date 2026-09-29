@@ -203,7 +203,6 @@ pub fn lower_pubkey_initiates(local: PublicKey, peer: PublicKey) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCandidate {
-    pub is_rekey_replacement: bool,
     pub connection_attempt_id_hex: Option<String>,
     pub initiator_pubkey: PublicKey,
 }
@@ -218,12 +217,6 @@ pub fn choose_session_winner(
     first: &SessionCandidate,
     second: &SessionCandidate,
 ) -> Result<SessionWinner, PolicyError> {
-    match (first.is_rekey_replacement, second.is_rekey_replacement) {
-        (true, false) => return Ok(SessionWinner::First),
-        (false, true) => return Ok(SessionWinner::Second),
-        _ => {}
-    }
-
     if let (Some(first_id), Some(second_id)) = (
         first.connection_attempt_id_hex.as_deref(),
         second.connection_attempt_id_hex.as_deref(),

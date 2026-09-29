@@ -165,7 +165,8 @@ fn assert_not_closed(label: &str, side: &str, event: Option<SessionEvent>) {
         }
         Some(SessionEvent::Frame(_))
         | Some(SessionEvent::CatalogFrame { .. })
-        | Some(SessionEvent::Watermark(_)) => {}
+        | Some(SessionEvent::Watermark(_))
+        | Some(SessionEvent::RekeyDue { .. }) => {}
         None => panic!("{label}: {side} event stream ended before close reason"),
     }
 }

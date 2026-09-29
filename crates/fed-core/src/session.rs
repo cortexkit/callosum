@@ -275,7 +275,7 @@ pub enum SessionEvent {
     /// A consumed keepalive carried a confirmed settlement watermark.
     Watermark(EffectRef),
     /// The send counter or initiator session age calls for rotation; the session remains open.
-    RekeyDue,
+    RekeyDue { triggered_at: Instant },
     /// The session closed. Terminal: no further events follow.
     Closed(CloseReason),
 }
@@ -859,7 +859,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 () = sleep_until(rekey_at), if !rekey_notified => {
                     rekey_at = far_future();
                     rekey_notified = true;
-                    staged_events.push_back(SessionEvent::RekeyDue);
+                    staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                 }
 
                 // Close a session whose partial frame never completed within the
@@ -1008,7 +1008,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             if !rekey_notified && self.noise.needs_rekey() {
                                 rekey_notified = true;
                                 rekey_at = far_future();
-                                staged_events.push_back(SessionEvent::RekeyDue);
+                                staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                             }
                         }
                         Some(SessionCommand::SetWatermark(watermark)) => {
@@ -1047,7 +1047,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     if !rekey_notified && self.noise.needs_rekey() {
                         rekey_notified = true;
                         rekey_at = far_future();
-                        staged_events.push_back(SessionEvent::RekeyDue);
+                        staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                     }
                 }
             }
@@ -2501,7 +2501,10 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert!(matches!(events.recv().await, Some(SessionEvent::RekeyDue)));
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::RekeyDue { .. })
+            ));
             assert!(!handle.is_closed());
             handle
                 .send(OutboundFrame {
@@ -2522,6 +2525,59 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn rekey_notice_deadline_stays_anchored_while_event_delivery_is_backpressured() {
+        let ((stream, noise, negotiated), (mut peer_stream, mut peer_noise, _)) =
+            establish_pair(CarrierKind::Tcp).await;
+        let rekey_after = noise.messages_sent() + 1;
+        let (driver, handle, mut events) = SessionDriver::new(
+            stream,
+            noise.with_rekey_after(rekey_after),
+            negotiated,
+            params("alice", INC_A),
+        );
+        for _ in 0..CHANNEL_DEPTH {
+            driver
+                .events
+                .try_send(SessionEvent::Watermark(EffectRef {
+                    incarnation: INC_A.to_string(),
+                    seq: 1,
+                }))
+                .unwrap();
+        }
+        let task = tokio::spawn(driver.run());
+        let started = Instant::now();
+        handle
+            .send(OutboundFrame {
+                header_json: keepalive_header(None),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        noise_recv(&mut peer_stream, &mut peer_noise, &mut received)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..CHANNEL_DEPTH {
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::Watermark(_))
+            ));
+        }
+        let triggered_at = match events.recv().await {
+            Some(SessionEvent::RekeyDue { triggered_at }) => triggered_at,
+            other => panic!("expected rekey notice after backlog, got {other:?}"),
+        };
+        let budget = Duration::from_secs(2);
+        assert!(
+            triggered_at + budget <= started + budget + Duration::from_millis(100),
+            "drain deadline must start at trigger, not delayed delivery"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn idle_keepalive_crossing_rekey_threshold_notifies_once() {
         let ((sa, na, ra), peer) = establish_pair(CarrierKind::Tcp).await;
         let rekey_after = na.messages_sent() + 1;
@@ -2535,7 +2591,10 @@ mod tests {
         let _peer = peer;
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(matches!(events.recv().await, Some(SessionEvent::RekeyDue)));
+        assert!(matches!(
+            events.recv().await,
+            Some(SessionEvent::RekeyDue { .. })
+        ));
         assert!(!handle.is_closed());
         task.abort();
     }
@@ -2575,7 +2634,10 @@ mod tests {
         }
         tokio::time::advance(Duration::from_secs(60)).await;
         tokio::task::yield_now().await;
-        assert!(matches!(events.try_recv(), Ok(SessionEvent::RekeyDue)));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::RekeyDue { .. })
+        ));
         assert!(!handle.is_closed());
         task.abort();
     }
