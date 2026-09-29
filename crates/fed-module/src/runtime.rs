@@ -7835,10 +7835,15 @@ impl PeerAdmission {
         if !local.allows_new || state.tombstoned || state.membership_latched {
             return None;
         }
-        let facts = state
-            .session
-            .as_ref()
-            .and_then(|session| (!session.fence.is_cancelled()).then(|| session.facts.clone()))?;
+        // A rotation close fences the retiring session before the successor is
+        // bound, but re-export providers are retained across the rotation. A
+        // call accepted in that window parks: a mutating call waits in
+        // `begin_mutation` and mints with the successor's facts, and a pure
+        // call waits at the link's demand gate and is written on the successor
+        // with the retiring session's facts, which describe the same peer.
+        let facts = state.session.as_ref().and_then(|session| {
+            (!session.fence.is_cancelled() || state.rotating).then(|| session.facts.clone())
+        })?;
         let provider = state.providers.get_mut(&generation)?;
         if provider.lifecycle != ProviderLifecycle::Active {
             return None;
@@ -24659,6 +24664,122 @@ mod tests {
             "notifying install must release parked mutation"
         );
         caller.abort();
+        first.cleanup();
+        successor.cleanup();
+    }
+
+    /// After the peer sends `bye {code:"fed_rekey_needed"}`, the dialer marks
+    /// the rotation and enters the dormant slot, which fences the retiring
+    /// session before the successor is dialled. The re-export provider is
+    /// retained across that gap, so a mutating call reaching the provider in
+    /// it must park and be written on the successor instead of being refused.
+    #[tokio::test(start_paused = true)]
+    async fn peer_rekey_window_provider_call_parks_and_mints_on_successor() {
+        let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut successor = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_, _events, _, link) = first.peer_session(None, None);
+        let mut handler = first.provider_handler(10_000);
+        let owned = Arc::get_mut(&mut handler).unwrap();
+        owned.session = link.session.clone();
+        owned.outbound = Arc::clone(&link.outbound);
+
+        // The same steps, in the same order, as the manager's handling of a
+        // rotation close: the retiring handle is closed, `after_session_close`
+        // marks the rotation and retires its unwritten work, then
+        // `enter_dormant` closes the admission gate and fences the session.
+        first.handle.bye(FED_REKEY_NEEDED_BYE).await.unwrap();
+        while !first.handle.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        link.admission.set_rotating(&link.session, 1);
+        link.complete_rotation().await;
+        link.enter_dormant(Instant::now() + Duration::from_secs(60), 1);
+        assert!(
+            first
+                .admission
+                .state
+                .lock()
+                .unwrap()
+                .session
+                .as_ref()
+                .is_some_and(|session| session.fence.is_cancelled()),
+            "the window under test has a fenced retiring session"
+        );
+
+        let capacity = Arc::clone(&first.admission.state.lock().unwrap().demand_capacity);
+        let caller = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_provider_request(
+                        CancellationToken::new(),
+                        CallSurfaceKind::Tool,
+                        call_body("mutate"),
+                    )
+                    .await
+            }
+        });
+        // A parked mutation holds one demand permit while it waits for a
+        // session it can mint on.
+        while capacity.available_permits() == first.negotiated.peer_max_in_flight as usize {
+            if caller.is_finished() {
+                panic!(
+                    "rotation-window call was answered instead of parking: {:?}",
+                    caller.await.unwrap()
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            first
+                .store
+                .send_log_unsettled_for_peer(&first.peer_fp)
+                .unwrap()
+                .is_empty(),
+            "a parked call has not minted an intent"
+        );
+
+        let (generation, _, _) = first
+            .admission
+            .bind_session(successor.handle.clone(), &successor.negotiated, false)
+            .unwrap();
+        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+        assert!(first.admission.final_install(
+            generation,
+            &link.session,
+            &budget,
+            DEFAULT_MAX_IN_FLIGHT as usize
+        ));
+        let (effect, _, _) = loop {
+            let frame = successor.next_peer_non_keepalive().await;
+            if matches!(frame.header, FedHeader::Call { .. }) {
+                break take_call(frame);
+            }
+        };
+        assert_eq!(
+            first.store.send_log_get(&effect).unwrap().unwrap().state,
+            "intent"
+        );
+        assert_eq!(
+            first
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1,
+            "the re-export provider is retained across the rotation"
+        );
+        let entry = link.outbound.lock().await.remove(&effect).unwrap();
+        assert!(entry
+            .reply
+            .send(OutboundReply::Terminal(OutboundTerminal {
+                kind: CallFrameKind::Response,
+                body: b"successor".to_vec(),
+                body_omitted: false,
+            }))
+            .is_ok());
+        assert_eq!(
+            caller.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"successor".to_vec())
+        );
         first.cleanup();
         successor.cleanup();
     }
