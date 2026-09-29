@@ -13,7 +13,7 @@ use fed_core::identity::{
     sync_parent_directory, verification_code, verification_code_with_machine_ids, DeviceKeypair,
     PublicKey, PushSealKeypair, MACHINE_ID_LEN,
 };
-use fed_core::profile::Profile;
+use fed_core::profile::{ExposeEntry, Profile};
 use fed_core::rdv::{
     parse_challenge_body, parse_enrollment_response, prove_enroll_context, AccountSigningKeyPin,
     ChallengeBody, EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
@@ -54,7 +54,7 @@ pub fn run_from_env() -> ExitCode {
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
     let Some(command) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|expose|verify-code|enroll|login|devices|pair|roster|trust> ...",
+            "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|login|devices|pair|roster|trust> ...",
         ));
     };
     match string_arg(command, "command")?.as_str() {
@@ -62,6 +62,7 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "key" => cmd_key(&args[1..]),
         "fingerprint" => cmd_fingerprint(&args[1..]),
         "add-peer" => cmd_add_peer(&args[1..]),
+        "peer" => cmd_peer(&args[1..]),
         "expose" => cmd_expose(&args[1..]),
         "verify-code" => cmd_verify_code(&args[1..]),
         "enroll" => cmd_enroll(&args[1..]),
@@ -71,7 +72,7 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "roster" => cmd_roster(&args[1..]),
         "trust" => cmd_trust(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, expose, verify-code, enroll, login, devices, pair, roster, or trust)"
+            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, peer, expose, verify-code, enroll, login, devices, pair, roster, or trust)"
         ))),
     }
 }
@@ -272,89 +273,204 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
-    let Some(action) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>] [--store <store-path>]",
-        ));
+    const USAGE: &str = "usage: ck callosum expose <show|add|remove> <file> [--profile <name> --module <module> (--tool <tool> | --operation <operation>) [--store <store-path>]]";
+    let (Some(action), Some(path)) = (args.first(), args.get(1)) else {
+        return Err(CliError::usage(USAGE));
     };
-    let Some(profile_path) = args.get(1) else {
-        return Err(CliError::usage(
-            "usage: ck callosum expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>] [--store <store-path>]",
-        ));
-    };
-    let action = string_arg(action, "action")?;
-    let profile_path = Path::new(profile_path);
+    let path = Path::new(path);
+    match string_arg(action, "expose action")?.as_str() {
+        "show" => {
+            if args.len() != 2 {
+                return Err(CliError::usage("usage: ck callosum expose show <file>"));
+            }
+            let loaded = load_profile(path)?;
+            print!("{}", render_exposures(&loaded.profile));
+            Ok(())
+        }
+        action @ ("add" | "remove") => cmd_expose_edit(path, &args[2..], action),
+        other => Err(CliError::usage(format!(
+            "unknown expose action '{other}' (expected show, add, or remove)"
+        ))),
+    }
+}
 
-    let mut peer_name = None;
+fn render_exposures(profile: &Profile) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::new();
+    let mut peers: Vec<_> = profile.peers.iter().collect();
+    peers.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.public_key.to_hex().cmp(&b.public_key.to_hex()))
+    });
+    for peer in peers {
+        writeln!(output, "{} {}", peer.name, peer.public_key.to_hex()).expect("string write");
+        let mut entries: Vec<_> = peer
+            .expose
+            .iter()
+            .map(|entry| match entry {
+                ExposeEntry::Operation { module, operation } => (module, "operation", operation),
+                ExposeEntry::Tool { module, tool } => (module, "tool", tool),
+            })
+            .collect();
+        entries.sort_unstable();
+        for (module, axis, name) in entries {
+            writeln!(output, "  {module} {axis} {name}").expect("string write");
+        }
+    }
+    if output.is_empty() {
+        output.push('\n');
+    }
+    output
+}
+
+fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), CliError> {
+    const USAGE: &str = "usage: ck callosum expose <add|remove> <file> --profile <name> --module <module> (--tool <tool> | --operation <operation>) [--store <store-path>]";
+    let mut profile_name = None;
     let mut module = None;
     let mut tool = None;
     let mut operation = None;
     let mut store_path = None;
-    let mut i = 2;
+    let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
-            "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
+            "--profile" => profile_name = Some(parse_string_flag(args, &mut i, "--profile")?),
             "--module" => module = Some(parse_string_flag(args, &mut i, "--module")?),
             "--tool" => tool = Some(parse_string_flag(args, &mut i, "--tool")?),
             "--operation" => operation = Some(parse_string_flag(args, &mut i, "--operation")?),
             "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum expose <add|remove> <profile> --peer <name> --module <module> [--tool <tool> | --operation <operation>])"
-                )));
+                    "unexpected argument '{other}' ({USAGE})"
+                )))
             }
         }
     }
-
-    let peer_name = require_flag(peer_name, "--peer")?;
+    let profile_name = require_flag(profile_name, "--profile")?;
     let module = require_flag(module, "--module")?;
     let axis = parse_axis(tool, operation)?;
-
-    let mut loaded = load_profile(profile_path)?;
+    let mut loaded = load_profile(path)?;
     normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
-    let peer = find_parsed_peer(&loaded.profile, &peer_name)?;
-    let store_path = resolve_store_path(store_path).ok_or_else(|| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("expose requires --store <store-path> or {FED_STORE_PATH_ENV}"),
-        )
-    })?;
-    let verified = roster_cli_effective_verified(&store_path, &peer.public_key.to_hex())
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("read roster authority failed: {e}")))?;
-    if !verified {
+    if !loaded.profile.expose_profiles.contains_key(&profile_name) {
         return Err(CliError::new(
-            EXIT_UNVERIFIED,
-            format!(
-                "peer '{peer_name}' is unverified; compare ck callosum verify-code on both machines, open a pairing window, then confirm before changing exposure"
-            ),
+            EXIT_FAILURE,
+            format!("undefined expose profile '{profile_name}'"),
         ));
     }
-
-    let peer_obj = find_peer_object_mut(&mut loaded.document, &peer_name)?;
-    let expose = expose_array_mut(peer_obj)?;
-    match action.as_str() {
-        "add" => expose.push(axis.to_value(&module)),
+    let peers = referencing_peers(&loaded.profile, &profile_name);
+    let statuses = peer_verification_statuses(store_path, &peers, "expose")?;
+    let expose = loaded.document["expose_profiles"][profile_name.as_str()]["expose"]
+        .as_array_mut()
+        .expect("validated expose profile has an array");
+    match action {
+        "add" => {
+            if expose.iter().any(|entry| axis.matches(entry, &module)) {
+                return Err(CliError::new(EXIT_FAILURE, format!("expose profile '{profile_name}' already exposes the requested {} on module '{module}'", axis.axis_name())));
+            }
+            expose.push(axis.to_value(&module));
+        }
         "remove" => {
             let before = expose.len();
             expose.retain(|entry| !axis.matches(entry, &module));
             if expose.len() == before {
-                return Err(CliError::new(
-                    EXIT_FAILURE,
-                    format!(
-                        "peer '{peer_name}' does not expose the requested {} on module '{module}'",
-                        axis.axis_name()
-                    ),
-                ));
+                return Err(CliError::new(EXIT_FAILURE, format!("expose profile '{profile_name}' does not expose the requested {} on module '{module}'", axis.axis_name())));
             }
         }
-        other => {
-            return Err(CliError::usage(format!(
-                "unknown expose action '{other}' (expected add or remove)"
-            )));
+        _ => unreachable!("action checked by dispatcher"),
+    }
+    write_validated_profile(path, &loaded.document, loaded.own_public_key)?;
+    for (name, verified) in statuses {
+        println!("{name} verified={verified}");
+    }
+    Ok(())
+}
+
+fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
+    const USAGE: &str = "usage: ck callosum peer set-profile <file> --peer <name> --profile <name> [--store <store-path>]";
+    if args.first().map(|s| s.to_str()) != Some(Some("set-profile")) {
+        return Err(CliError::usage(USAGE));
+    }
+    let Some(path) = args.get(1) else {
+        return Err(CliError::usage(USAGE));
+    };
+    let path = Path::new(path);
+    let mut peer_name = None;
+    let mut profile_name = None;
+    let mut store_path = None;
+    let mut i = 2;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
+            "--profile" => profile_name = Some(parse_string_flag(args, &mut i, "--profile")?),
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' ({USAGE})"
+                )))
+            }
         }
     }
+    let peer_name = require_flag(peer_name, "--peer")?;
+    let profile_name = require_flag(profile_name, "--profile")?;
+    let mut loaded = load_profile(path)?;
+    normalize_verified_fields(&mut loaded.document, &loaded.profile)?;
+    let peer = find_parsed_peer(&loaded.profile, &peer_name)?;
+    if !loaded.profile.expose_profiles.contains_key(&profile_name) {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!("undefined expose profile '{profile_name}'"),
+        ));
+    }
+    let statuses = peer_verification_statuses(store_path, &[peer], "peer set-profile")?;
+    if !statuses[0].1 {
+        return Err(CliError::new(EXIT_UNVERIFIED, format!("peer '{peer_name}' is unverified; compare ck callosum verify-code on both machines, open a pairing window, then confirm before changing exposure")));
+    }
+    find_peer_object_mut(&mut loaded.document, &peer_name)?
+        .insert("expose_profile".to_string(), Value::String(profile_name));
+    write_validated_profile(path, &loaded.document, loaded.own_public_key)
+}
 
-    write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)
+fn referencing_peers<'a>(profile: &'a Profile, name: &str) -> Vec<&'a fed_core::profile::Peer> {
+    let mut peers: Vec<_> = profile
+        .peers
+        .iter()
+        .filter(|peer| peer.expose_profile.as_deref() == Some(name))
+        .collect();
+    peers.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.public_key.to_hex().cmp(&b.public_key.to_hex()))
+    });
+    peers
+}
+
+fn peer_verification_statuses(
+    store: Option<PathBuf>,
+    peers: &[&fed_core::profile::Peer],
+    command: &str,
+) -> Result<Vec<(String, bool)>, CliError> {
+    let store = resolve_store_path(store).ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("{command} requires --store <store-path> or {FED_STORE_PATH_ENV}"),
+        )
+    })?;
+    // Probe even when no peer references the profile: an unusable store must not permit a write.
+    if peers.is_empty() {
+        roster_cli_effective_verified(&store, "").map_err(|e| {
+            CliError::new(EXIT_FAILURE, format!("read roster authority failed: {e}"))
+        })?;
+    }
+    peers
+        .iter()
+        .map(|peer| {
+            let verified = roster_cli_effective_verified(&store, &peer.public_key.to_hex())
+                .map_err(|e| {
+                    CliError::new(EXIT_FAILURE, format!("read roster authority failed: {e}"))
+                })?;
+            Ok((peer.name.clone(), verified))
+        })
+        .collect()
 }
 
 fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
@@ -1438,18 +1554,6 @@ fn peers_array_mut(document: &mut Value) -> Result<&mut Vec<Value>, CliError> {
         })
 }
 
-fn expose_array_mut(peer: &mut Map<String, Value>) -> Result<&mut Vec<Value>, CliError> {
-    let entry = peer
-        .entry("expose".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    entry.as_array_mut().ok_or_else(|| {
-        CliError::new(
-            EXIT_FAILURE,
-            "peer field 'expose' must be an array".to_string(),
-        )
-    })
-}
-
 fn find_parsed_peer<'a>(
     profile: &'a Profile,
     name: &str,
@@ -1861,6 +1965,60 @@ mod tests {
     }
 
     #[test]
+    fn peer_add_is_not_an_alias_for_add_peer() {
+        let error = run(vec!["peer".into(), "add".into()]).err().unwrap();
+        assert_eq!(error.exit_code, EXIT_FAILURE);
+        assert!(error.message.contains("peer set-profile"));
+    }
+
+    #[test]
+    fn show_renders_named_exposures_in_stable_byte_order_across_key_paths() {
+        let temp = std::env::temp_dir().join(format!(
+            "fed-cli-show-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let zed = "de9edb7d7b7dc1b4d35b61c2ece43537bf8343c85b78674dadfc7e146f882b4f";
+        let alice = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+        // The committed template contains only public peer identities; private keys live in temp files.
+        let template = serde_json::json!({
+            "device_key_path": "REPLACE_WITH_TEMP_KEY",
+            "expose_profiles": {"shared": {"expose": [
+                {"module": "zeta", "tool": "write"},
+                {"module": "alpha", "tool": "read"},
+                {"module": "alpha", "operation": "sync"}
+            ]}},
+            "peers": [
+                {"name": "zed", "public_key_hex": zed, "expose_profile": "shared", "bind_identity": {"project_root": "/srv/fed", "harness": "fed", "session": "zed"}},
+                {"name": "alice", "public_key_hex": alice, "bind_identity": {"project_root": "/srv/fed", "harness": "fed", "session": "alice"}}
+            ]
+        });
+        let expected = format!("alice {alice}\nzed {zed}\n  alpha operation sync\n  alpha tool read\n  zeta tool write\n");
+        for index in 0..2 {
+            let key = temp.join(format!("device-{index}.key"));
+            DeviceKeypair::generate().unwrap().save(&key).unwrap();
+            let mut document = template.clone();
+            document["device_key_path"] = Value::String(key.to_string_lossy().into_owned());
+            let path = temp.join(format!("profile-{index}.json"));
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let loaded = load_profile(&path).unwrap();
+            assert_eq!(
+                render_exposures(&loaded.profile).as_bytes(),
+                expected.as_bytes()
+            );
+            let mut invalid = document;
+            invalid["peers"][0]["expose"] = serde_json::json!([]);
+            fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(load_profile(&path).err().unwrap().message.contains("zed"));
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
     fn load_profile_keeps_typed_and_editable_peer_keys_on_one_snapshot() {
         let temp_dir = std::env::temp_dir().join(format!(
             "fed-cli-profile-snapshot-{}-{}",
@@ -1883,10 +2041,11 @@ mod tests {
             serde_json::json!({
                 "device_key_path": device_key_path,
                 "listen_addr": "0.0.0.0:7841",
+                "expose_profiles": {"empty": {"expose": []}},
                 "peers": [{
                     "name": "alice",
                     "public_key_hex": peer_key,
-                    "expose": [],
+                    "expose_profile": "empty",
                     "bind_identity": {
                         "project_root": "/srv/fed",
                         "harness": "fed",
