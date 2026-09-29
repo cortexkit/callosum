@@ -2169,3 +2169,241 @@ fn the_a2_claim_path_refuses_an_over_limit_exposure_set_whole() {
         "must refuse on cardinality and name the observed count: {error:?}"
     );
 }
+
+const EFFECTS_V2_INC: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+const EFFECTS_V2_QUERY_ID: u64 = 42;
+
+fn effects_v2_entries() -> Vec<(fed_core::frame::EffectStatusListItem, Vec<u8>)> {
+    use fed_core::frame::{CallFrameKind, EffectRef, EffectStatusKind, EffectStatusListItem};
+    let item = |seq, status, ledger_complete, k| EffectStatusListItem {
+        effect: EffectRef {
+            incarnation: EFFECTS_V2_INC.into(),
+            seq,
+        },
+        status,
+        ledger_complete,
+        k,
+        body_omitted: false,
+        body_deferred: false,
+        body_len: 0,
+    };
+    let mut deferred = item(
+        43,
+        EffectStatusKind::Recorded,
+        true,
+        Some(CallFrameKind::Error),
+    );
+    deferred.body_deferred = true;
+    let mut omitted = item(
+        44,
+        EffectStatusKind::Recorded,
+        true,
+        Some(CallFrameKind::Response),
+    );
+    omitted.body_omitted = true;
+    vec![
+        (
+            item(
+                42,
+                EffectStatusKind::Recorded,
+                true,
+                Some(CallFrameKind::Response),
+            ),
+            b"one".to_vec(),
+        ),
+        (deferred, vec![]),
+        (omitted, vec![]),
+        (item(45, EffectStatusKind::Confirmed, true, None), vec![]),
+        (item(46, EffectStatusKind::NotFound, false, None), vec![]),
+        (item(47, EffectStatusKind::Expired, true, None), vec![]),
+        (
+            item(
+                48,
+                EffectStatusKind::Recorded,
+                true,
+                Some(CallFrameKind::Error),
+            ),
+            b"two".to_vec(),
+        ),
+    ]
+}
+
+fn effects_v2_vectors() -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    use fed_core::frame::{ConfirmedRange, EffectStatusKind};
+    use fed_core::session::{
+        call_header_with_confirmations, effect_status_list_header, effect_status_list_result_frame,
+        effect_status_result_header, keepalive_header_with_confirmations,
+    };
+    let entries = effects_v2_entries();
+    let effects: Vec<_> = entries
+        .iter()
+        .map(|(item, _)| item.effect.clone())
+        .collect();
+    let confirmation = [ConfirmedRange {
+        incarnation: EFFECTS_V2_INC.into(),
+        from: 42,
+        to: 45,
+    }];
+    vec![
+        ("list_query", "list query with numeric correlation id", effect_status_list_header(EFFECTS_V2_QUERY_ID, &effects)),
+        ("list_reply", "recorded included, deferred and omitted bodies; confirmed, orphan and expired dispositions", effect_status_list_result_frame(EFFECTS_V2_QUERY_ID, "ep-1", Some(&entries), 1024).header_json),
+        ("list_busy", "whole-reply busy echoes the query id without items", effect_status_list_result_frame(EFFECTS_V2_QUERY_ID, "ep-1", None, 1024).header_json),
+        ("single_confirmed", "single-id confirmed disposition", effect_status_result_header(EFFECTS_V2_INC, 45, "ep-1", EffectStatusKind::Confirmed, None, false, true)),
+        ("call_confirmations", "call carrying inclusive confirmed effect range", call_header_with_confirmations(EFFECTS_V2_INC, 49, "aft", None, Some(true), None, &confirmation, 30_000)),
+        ("keepalive_confirmations", "keepalive carrying inclusive confirmed effect range", keepalive_header_with_confirmations(None, &confirmation)),
+    ]
+}
+
+fn assert_no_kind_key(value: &Value) {
+    match value {
+        Value::Object(object) => {
+            assert!(
+                !object.contains_key("kind"),
+                "wire objects must never carry a kind key: {value}"
+            );
+            for child in object.values() {
+                assert_no_kind_key(child);
+            }
+        }
+        Value::Array(array) => {
+            for child in array {
+                assert_no_kind_key(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn fed_wire_effects_v2_vectors_pin_item_fields_and_query_ids() {
+    #[derive(Deserialize)]
+    struct HeaderVector {
+        name: String,
+        note: String,
+        header: Value,
+    }
+    let raw = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/fed-wire/effects-v2.jsonl"),
+    )
+    .expect("effects-v2 wire vectors must be present");
+    let vectors: Vec<HeaderVector> = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//") && !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("vector must parse"))
+        .collect();
+    assert_eq!(vectors.len(), 6, "effects-v2 vector count is pinned");
+    let built = effects_v2_vectors();
+    let mut seen = std::collections::HashSet::new();
+    for vector in &vectors {
+        assert!(
+            seen.insert(vector.name.as_str()),
+            "duplicate vector name: {}",
+            vector.name
+        );
+        let (_, note, header) = built
+            .iter()
+            .find(|(name, _, _)| *name == vector.name)
+            .unwrap_or_else(|| panic!("vector '{}' has no production builder", vector.name));
+        assert_eq!(&vector.note, note, "vector '{}' note drifted", vector.name);
+        let produced: Value = serde_json::from_slice(header).expect("built header must be JSON");
+        assert_eq!(
+            vector.header, produced,
+            "header '{}' drifted from its production builder",
+            vector.name
+        );
+        assert_eq!(
+            serde_json::to_vec(&vector.header).unwrap(),
+            *header,
+            "header '{}' must serialize byte-identically to its builder",
+            vector.name
+        );
+        assert_no_kind_key(&vector.header);
+        let object = vector.header.as_object().expect("header must be an object");
+        if matches!(
+            object.get("type").and_then(Value::as_str),
+            Some("effect_status_list" | "effect_status_list_result")
+        ) {
+            assert!(
+                object.get("query_id").and_then(Value::as_u64).is_some(),
+                "{} needs an unsigned numeric query_id",
+                vector.name
+            );
+        }
+        if let Some(items) = object.get("items") {
+            for item in items.as_array().expect("items must be an array") {
+                let item = item.as_object().expect("item must be an object");
+                assert_eq!(
+                    item.contains_key("k"),
+                    item.get("status").and_then(Value::as_str) == Some("recorded"),
+                    "{}: k is present iff recorded",
+                    vector.name
+                );
+                assert!(
+                    item.get("ledger_complete")
+                        .and_then(Value::as_bool)
+                        .is_some(),
+                    "{}: ledger_complete must be a boolean on every item",
+                    vector.name
+                );
+            }
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        built.len(),
+        "every production header needs a vector"
+    );
+}
+
+#[test]
+fn effects_v2_packed_reply_and_bodyless_headers_are_framed_by_assembler() {
+    use fed_core::frame::{encode_frame, FedHeader, FrameAssembler, FrameError};
+    use fed_core::session::{effect_status_list_header, effect_status_list_result_frame};
+
+    let entries = effects_v2_entries();
+    let reply = effect_status_list_result_frame(EFFECTS_V2_QUERY_ID, "ep-1", Some(&entries), 1024);
+    assert_eq!(reply.body, b"onetwo");
+    let header: Value = serde_json::from_slice(&reply.header_json).unwrap();
+    let included_len: u64 = header["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["body_len"].as_u64().unwrap())
+        .sum();
+    assert_eq!(included_len, reply.body.len() as u64);
+    let frames = FrameAssembler::new(1024)
+        .feed(&encode_frame(&reply.header_json, &reply.body))
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].body, b"onetwo");
+    assert!(
+        matches!(&frames[0].header, FedHeader::EffectStatusListResult { query_id: EFFECTS_V2_QUERY_ID, busy: false, items, .. } if items.len() == entries.len())
+    );
+
+    let busy = effect_status_list_result_frame(EFFECTS_V2_QUERY_ID, "ep-1", None, 1024);
+    let query = effect_status_list_header(EFFECTS_V2_QUERY_ID, &[entries[0].0.effect.clone()]);
+    for header in [&busy.header_json, &query] {
+        let result = FrameAssembler::new(1024).feed(&encode_frame(header, b"x"));
+        assert!(
+            matches!(result, Err(FrameError::UnexpectedBody { .. })),
+            "bodyless list header must not yield a list result: {result:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "regenerate test-vectors/fed-wire/effects-v2.jsonl from production builders"]
+fn print_generated_effects_v2_vectors() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/fed-wire/effects-v2.jsonl");
+    let mut lines = String::from(
+        "// fed-wire effects-v2 header vectors generated from production session builders.\n",
+    );
+    for (name, note, bytes) in effects_v2_vectors() {
+        let header: Value = serde_json::from_slice(&bytes).unwrap();
+        lines.push_str(&json!({ "name": name, "note": note, "header": header }).to_string());
+        lines.push('\n');
+    }
+    fs::write(path, lines).unwrap();
+}
