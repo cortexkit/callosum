@@ -1,7 +1,12 @@
 //! Profile v1.6: immutable federation peer settings and exposure policy
 //! (fed-wire §13). Live trust is owned by fed-module's durable roster.
 
-use std::{collections::HashSet, error::Error, fmt, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    fmt,
+    path::PathBuf,
+};
 
 use serde::Deserialize;
 
@@ -45,6 +50,9 @@ pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 2_592_000_000;
 pub const DEFAULT_AUDIT_MAX_ROWS: u64 = 500_000;
 pub const DEFAULT_MDNS_ADVERTISE: bool = true;
 pub const DEFAULT_WAN_PORT_MAPPING: bool = true;
+
+/// Modules whose services callosum consumes must never be exposed to peers.
+pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 
 fn default_mdns_advertise() -> bool {
     DEFAULT_MDNS_ADVERTISE
@@ -134,7 +142,7 @@ impl std::fmt::Display for NonDefaultSetting {
 }
 
 /// A validated profile: what `fed-module` runs from.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Profile {
     pub device_key_path: PathBuf,
     /// Absent on a dial-only node.
@@ -159,6 +167,7 @@ pub struct Profile {
     /// Audit row count at which the background retention worker begins pruning.
     pub audit_max_rows: u64,
     pub peers: Vec<Peer>,
+    pub expose_profiles: BTreeMap<String, Vec<ExposeEntry>>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,15 +179,16 @@ pub struct RendezvousConfig {
     pub device_token_path: PathBuf,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Peer {
     /// Display only; never an identity.
     pub name: String,
     pub public_key: PublicKey,
     /// Absent when this peer dials us.
     pub address: Option<String>,
-    /// Exposure entries as authored in the profile. Accessors apply the live
-    /// roster decision supplied by the caller; the profile stores no trust bit.
+    /// Named source of the resolved static exposure set.
+    pub expose_profile: Option<String>,
+    /// Resolved static exposure set; the live admission set is supplied to accessors.
     pub expose: Vec<ExposeEntry>,
     pub bind_identity: BindIdentityConfig,
     pub max_body_bytes: u64,
@@ -195,19 +205,20 @@ pub struct Peer {
 impl Peer {
     /// True iff the (module, tool) pair is exposed to this peer. The capability
     /// axis is the effective exposure set: the reconciled org-grant
-    /// `federation_exposure` when present, else the static profile `expose`
-    /// (spec §3; provenance Local < OrgGrant). `org_grant_exposure = None`
-    /// preserves the pre-org static behavior; `Some([])` denies all; `Some([...])`
-    /// governs. The trust axis (`verified`) composes as a conjunction.
+    /// `federation_exposure` when present, which takes precedence over the
+    /// caller's live static set. `org_grant_exposure = None` uses that static set;
+    /// `Some([])` denies all; `Some([...])` governs. The trust axis (`verified`)
+    /// composes as a conjunction.
     pub fn exposes_tool(
         &self,
         module: &str,
         tool: &str,
         verified: bool,
+        static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
         verified
-            && effective_expose(org_grant_exposure, &self.expose).iter().any(|entry| {
+            && effective_expose(org_grant_exposure, static_expose).iter().any(|entry| {
                 matches!(entry, ExposeEntry::Tool { module: m, tool: t } if m == module && t == tool)
             })
     }
@@ -219,10 +230,11 @@ impl Peer {
         module: &str,
         operation: &str,
         verified: bool,
+        static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
         verified
-            && effective_expose(org_grant_exposure, &self.expose)
+            && effective_expose(org_grant_exposure, static_expose)
                 .iter()
                 .any(|entry| {
                     matches!(
@@ -243,9 +255,10 @@ impl Peer {
     pub fn configured_module(
         &self,
         module: &str,
+        static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
-        effective_expose(org_grant_exposure, &self.expose)
+        effective_expose(org_grant_exposure, static_expose)
             .iter()
             .any(|entry| entry.module() == module)
     }
@@ -254,14 +267,15 @@ impl Peer {
     /// from the effective exposure so OrgGrant-only modules appear in the
     /// re-export catalog snapshot (spec §3).
     pub fn exposed_modules<'a>(
-        &'a self,
+        &self,
         verified: bool,
+        static_expose: &'a [ExposeEntry],
         org_grant_exposure: Option<&'a [ExposeEntry]>,
     ) -> HashSet<&'a str> {
         if !verified {
             return HashSet::new();
         }
-        effective_expose(org_grant_exposure, &self.expose)
+        effective_expose(org_grant_exposure, static_expose)
             .iter()
             .map(ExposeEntry::module)
             .collect()
@@ -667,8 +681,8 @@ pub struct BindIdentityConfig {
     pub session: String,
 }
 
-// Raw deserialization shapes: serde-tolerant, then validated into the public
-// types so every constraint failure carries a named-peer error message.
+// Raw deserialization preserves peer-field presence so validation can name
+// the offending peer; profile entries are validated with their profile name.
 
 /// Keeps omitted optional fields distinct from explicit JSON `null`, which serde
 /// otherwise maps to the same `None` value.
@@ -683,6 +697,13 @@ where
             "explicit null is not allowed for this field",
         )),
     }
+}
+
+/// Deserialize present JSON values without collapsing explicit null into omission.
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -702,6 +723,8 @@ struct RawProfile {
     audit_max_rows: Option<u64>,
     #[serde(default)]
     peers: Vec<RawPeer>,
+    #[serde(default)]
+    expose_profiles: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -721,8 +744,10 @@ struct RawPeer {
     public_key_hex: String,
     #[serde(default)]
     address: Option<String>,
-    #[serde(default)]
-    expose: Vec<RawExposeEntry>,
+    #[serde(default, deserialize_with = "present_value")]
+    expose_profile: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    expose: Option<serde_json::Value>,
     #[serde(
         default,
         rename = "verified",
@@ -775,6 +800,104 @@ impl Profile {
         let raw: RawProfile =
             serde_json::from_str(raw).map_err(|e| ProfileError::Parse(e.to_string()))?;
 
+        let mut expose_profiles = BTreeMap::new();
+        for (profile, value) in raw.expose_profiles {
+            let fail = |kind| ProfileError::ExposeProfile {
+                profile: profile.clone(),
+                kind,
+            };
+            if !valid_identifier(&profile) {
+                return Err(fail(ExposeProfileErrorKind::InvalidName));
+            }
+            let Some(entries) = value.as_object().and_then(|object| object.get("expose")) else {
+                return Err(fail(ExposeProfileErrorKind::MissingExpose));
+            };
+            let Some(entries) = entries.as_array() else {
+                return Err(fail(ExposeProfileErrorKind::InvalidEntry {
+                    index: 0,
+                    detail: "expose must be an array".into(),
+                }));
+            };
+            let mut expose = Vec::with_capacity(entries.len());
+            for (index, entry) in entries.iter().enumerate() {
+                let entry: RawExposeEntry =
+                    serde_json::from_value(entry.clone()).map_err(|error| {
+                        fail(ExposeProfileErrorKind::InvalidEntry {
+                            index,
+                            detail: format!("{entry}: {error}"),
+                        })
+                    })?;
+                let parsed = match (entry.tool, entry.operation) {
+                    (Some(tool), Some(operation)) => {
+                        return Err(fail(ExposeProfileErrorKind::Entry(
+                            PeerErrorKind::ExposeEntryHasBothFields {
+                                module: entry.module,
+                                tool,
+                                operation,
+                            },
+                        )))
+                    }
+                    (None, None) => {
+                        return Err(fail(ExposeProfileErrorKind::Entry(
+                            PeerErrorKind::ExposeEntryMissingTarget {
+                                module: entry.module,
+                            },
+                        )))
+                    }
+                    (Some(tool), None) => {
+                        if !valid_identifier(&entry.module) || !valid_identifier(&tool) {
+                            return Err(fail(ExposeProfileErrorKind::Entry(
+                                PeerErrorKind::BadExposeEntry {
+                                    module: entry.module,
+                                    axis: "tool",
+                                    name: tool,
+                                },
+                            )));
+                        }
+                        ExposeEntry::Tool {
+                            module: entry.module,
+                            tool,
+                        }
+                    }
+                    (None, Some(operation)) => {
+                        if !valid_identifier(&entry.module) || !valid_operation_name(&operation) {
+                            return Err(fail(ExposeProfileErrorKind::Entry(
+                                PeerErrorKind::BadExposeEntry {
+                                    module: entry.module,
+                                    axis: "operation",
+                                    name: operation,
+                                },
+                            )));
+                        }
+                        ExposeEntry::Operation {
+                            module: entry.module,
+                            operation,
+                        }
+                    }
+                };
+                if CONSUMED_SERVICES.contains(&parsed.module()) {
+                    return Err(fail(ExposeProfileErrorKind::ConsumedService {
+                        module: parsed.module().to_owned(),
+                    }));
+                }
+                if expose.contains(&parsed) {
+                    let (module, axis, name) = match &parsed {
+                        ExposeEntry::Tool { module, tool } => {
+                            (module.clone(), "tool", tool.clone())
+                        }
+                        ExposeEntry::Operation { module, operation } => {
+                            (module.clone(), "operation", operation.clone())
+                        }
+                    };
+                    return Err(fail(ExposeProfileErrorKind::Entry(
+                        PeerErrorKind::DuplicateExposeEntry { module, axis, name },
+                    )));
+                }
+                expose.push(parsed);
+            }
+            expose_profiles.insert(profile, expose);
+        }
+
         let mut peers = Vec::with_capacity(raw.peers.len());
         let mut seen_keys: HashSet<PublicKey> = HashSet::new();
         let mut seen_fingerprints: HashSet<String> = HashSet::new();
@@ -800,71 +923,26 @@ impl Profile {
                 return Err(fail(PeerErrorKind::FingerprintCollision));
             }
 
-            let mut expose = Vec::with_capacity(peer.expose.len());
-            for entry in peer.expose {
-                match (entry.tool, entry.operation) {
-                    (Some(tool), Some(operation)) => {
-                        return Err(fail(PeerErrorKind::ExposeEntryHasBothFields {
-                            module: entry.module,
-                            tool,
-                            operation,
-                        }));
-                    }
-                    (None, None) => {
-                        return Err(fail(PeerErrorKind::ExposeEntryMissingTarget {
-                            module: entry.module,
-                        }));
-                    }
-                    (Some(tool), None) => {
-                        if !valid_identifier(&entry.module) || !valid_identifier(&tool) {
-                            return Err(fail(PeerErrorKind::BadExposeEntry {
-                                module: entry.module,
-                                axis: "tool",
-                                name: tool,
-                            }));
-                        }
-                        let entry = ExposeEntry::Tool {
-                            module: entry.module,
-                            tool,
-                        };
-                        if expose.contains(&entry) {
-                            let ExposeEntry::Tool { module, tool } = &entry else {
-                                unreachable!();
-                            };
-                            return Err(fail(PeerErrorKind::DuplicateExposeEntry {
-                                module: module.clone(),
-                                axis: "tool",
-                                name: tool.clone(),
-                            }));
-                        }
-                        expose.push(entry);
-                    }
-                    (None, Some(operation)) => {
-                        if !valid_identifier(&entry.module) || !valid_operation_name(&operation) {
-                            return Err(fail(PeerErrorKind::BadExposeEntry {
-                                module: entry.module,
-                                axis: "operation",
-                                name: operation,
-                            }));
-                        }
-                        let entry = ExposeEntry::Operation {
-                            module: entry.module,
-                            operation,
-                        };
-                        if expose.contains(&entry) {
-                            let ExposeEntry::Operation { module, operation } = &entry else {
-                                unreachable!();
-                            };
-                            return Err(fail(PeerErrorKind::DuplicateExposeEntry {
-                                module: module.clone(),
-                                axis: "operation",
-                                name: operation.clone(),
-                            }));
-                        }
-                        expose.push(entry);
-                    }
-                }
+            if peer.expose.is_some() {
+                return Err(fail(PeerErrorKind::LegacyExpose));
             }
+            let expose_profile = match peer.expose_profile {
+                None => None,
+                Some(serde_json::Value::String(name)) => {
+                    if !expose_profiles.contains_key(&name) {
+                        return Err(fail(PeerErrorKind::UnknownExposeProfile { name }));
+                    }
+                    Some(name)
+                }
+                Some(serde_json::Value::Null) => {
+                    return Err(fail(PeerErrorKind::NullExposeProfile))
+                }
+                Some(_) => return Err(fail(PeerErrorKind::NonStringExposeProfile)),
+            };
+            let expose = expose_profile
+                .as_ref()
+                .map(|name| expose_profiles[name].clone())
+                .unwrap_or_default();
 
             if peer.legacy_verified.is_some() {
                 return Err(fail(PeerErrorKind::LegacyVerified));
@@ -951,6 +1029,7 @@ impl Profile {
                 name: peer.name,
                 public_key,
                 address: peer.address,
+                expose_profile,
                 expose,
                 bind_identity: BindIdentityConfig {
                     project_root: PathBuf::from(peer.bind_identity.project_root),
@@ -1029,6 +1108,7 @@ impl Profile {
             audit_retention_ms,
             audit_max_rows,
             peers,
+            expose_profiles,
         })
     }
 
@@ -1077,6 +1157,7 @@ impl Profile {
                 public_key: _,
                 address: _,
                 expose: _,
+                expose_profile: _,
                 bind_identity: _,
                 max_body_bytes,
                 max_in_flight,
@@ -1254,11 +1335,21 @@ pub enum ProfileError {
         peer: String,
         kind: PeerErrorKind,
     },
+    ExposeProfile {
+        profile: String,
+        kind: ExposeProfileErrorKind,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerErrorKind {
     Key(String),
+    LegacyExpose,
+    UnknownExposeProfile {
+        name: String,
+    },
+    NullExposeProfile,
+    NonStringExposeProfile,
     SelfPeering,
     DuplicateKey,
     FingerprintCollision,
@@ -1300,6 +1391,29 @@ pub enum PeerErrorKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExposeProfileErrorKind {
+    InvalidName,
+    MissingExpose,
+    InvalidEntry { index: usize, detail: String },
+    Entry(PeerErrorKind),
+    ConsumedService { module: String },
+}
+
+impl fmt::Display for ExposeProfileErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName => write!(f, "name violates identifier rules"),
+            Self::MissingExpose => write!(f, "expected an object with expose"),
+            Self::InvalidEntry { index, detail } => write!(f, "expose entry {index}: {detail}"),
+            Self::Entry(kind) => write!(f, "{kind}"),
+            Self::ConsumedService { module } => {
+                write!(f, "consumed service '{module}' cannot be exposed")
+            }
+        }
+    }
+}
+
 impl fmt::Display for ProfileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1322,6 +1436,7 @@ impl fmt::Display for ProfileError {
                 "audit_max_rows value {value} is above the maximum {max}; a cap above SQLite's signed row limit is not meaningful"
             ),
             Self::Peer { peer, kind } => write!(f, "peer '{peer}': {kind}"),
+            Self::ExposeProfile { profile, kind } => write!(f, "expose profile '{profile}': {kind}"),
         }
     }
 }
@@ -1330,6 +1445,10 @@ impl fmt::Display for PeerErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Key(e) => write!(f, "{e}"),
+            Self::LegacyExpose => write!(f, "per-peer expose is no longer accepted; use expose_profile"),
+            Self::UnknownExposeProfile { name } => write!(f, "unknown expose_profile '{name}'"),
+            Self::NullExposeProfile => write!(f, "expose_profile cannot be null"),
+            Self::NonStringExposeProfile => write!(f, "expose_profile must be a string"),
             Self::SelfPeering => write!(f, "public key equals this device's own key"),
             Self::DuplicateKey => write!(f, "public key duplicates another peer"),
             Self::FingerprintCollision => {
@@ -1400,13 +1519,14 @@ mod tests {
         format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ] }} }},
               "listen_addr": "0.0.0.0:7841",
               "peers": [
                 {{
                   "name": "vps",
                   "public_key_hex": "{peer_hex}",
                   "address": "203.0.113.7:7841",
-                   "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                   "expose_profile": "phone",
                   "bind_identity": {{
                     "project_root": "/srv/fed",
                     "harness": "fed:x",
@@ -1416,6 +1536,133 @@ mod tests {
               ]
             }}"#
         )
+    }
+
+    #[test]
+    fn named_profile_refusals_preserve_peer_and_profile_identity() {
+        let base: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        for legacy in [
+            serde_json::json!([]),
+            serde_json::Value::Null,
+            serde_json::json!([{"bad": true}]),
+        ] {
+            let mut doc = base.clone();
+            doc["peers"][0]["expose"] = legacy;
+            let error = Profile::parse(&doc.to_string(), own_key()).unwrap_err();
+            assert!(
+                matches!(error, ProfileError::Peer { peer, kind: PeerErrorKind::LegacyExpose } if peer == "vps")
+            );
+        }
+        for reference in [
+            serde_json::Value::Null,
+            serde_json::json!(42),
+            serde_json::json!({}),
+        ] {
+            let mut doc = base.clone();
+            doc["peers"][0]["expose_profile"] = reference.clone();
+            let error = Profile::parse(&doc.to_string(), own_key()).unwrap_err();
+            assert!(
+                matches!(&error, ProfileError::Peer { peer, kind: PeerErrorKind::NullExposeProfile } if peer == "vps")
+                    || matches!(&error, ProfileError::Peer { peer, kind: PeerErrorKind::NonStringExposeProfile } if peer == "vps"),
+                "{reference}: {error:?}"
+            );
+        }
+        for name in ["", "unknown"] {
+            let mut doc = base.clone();
+            doc["peers"][0]["expose_profile"] = serde_json::json!(name);
+            assert!(
+                matches!(Profile::parse(&doc.to_string(), own_key()), Err(ProfileError::Peer { peer, kind: PeerErrorKind::UnknownExposeProfile { name: found } }) if peer == "vps" && found == name)
+            );
+        }
+        for (name, value) in [
+            ("bad:name", serde_json::json!({"expose": []})),
+            ("phone", serde_json::json!([])),
+            ("phone", serde_json::json!({})),
+        ] {
+            let mut doc = base.clone();
+            doc["expose_profiles"]
+                .as_object_mut()
+                .unwrap()
+                .insert(name.into(), value);
+            assert!(
+                matches!(Profile::parse(&doc.to_string(), own_key()), Err(ProfileError::ExposeProfile { profile, .. }) if profile == name)
+            );
+        }
+        for value in [serde_json::Value::Null, serde_json::json!([])] {
+            let mut doc = base.clone();
+            doc["expose_profiles"] = value;
+            assert!(matches!(
+                Profile::parse(&doc.to_string(), own_key()),
+                Err(ProfileError::Parse(_))
+            ));
+        }
+        let mut doc = base;
+        doc.as_object_mut().unwrap().remove("expose_profiles");
+        doc["peers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("expose_profile");
+        let parsed = Profile::parse(&doc.to_string(), own_key()).unwrap();
+        assert!(parsed.expose_profiles.is_empty());
+        assert!(parsed.peers[0].expose.is_empty());
+    }
+
+    #[test]
+    fn consumed_service_guard_refuses_claustrum_but_accepts_phone_profile() {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        let entries = (0..32).map(|i| serde_json::json!({"module": "prefrontal-core", "tool": format!("phone_tool_{i}")})).collect::<Vec<_>>();
+        doc["expose_profiles"]["phone"]["expose"] = serde_json::json!(entries);
+        assert!(!CONSUMED_SERVICES.contains(&"prefrontal-core"));
+        assert_eq!(
+            Profile::parse(&doc.to_string(), own_key()).unwrap().peers[0]
+                .expose
+                .len(),
+            32
+        );
+        doc["expose_profiles"]["phone"]["expose"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"module": "claustrum", "operation": "read"}));
+        let error = Profile::parse(&doc.to_string(), own_key()).unwrap_err();
+        assert!(
+            matches!(&error, ProfileError::ExposeProfile { profile, kind: ExposeProfileErrorKind::ConsumedService { module } } if profile == "phone" && module == "claustrum")
+        );
+        assert!(error.to_string().contains("phone") && error.to_string().contains("claustrum"));
+        doc["expose_profiles"]["phone"]["expose"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(Profile::parse(&doc.to_string(), own_key()).is_ok());
+    }
+
+    #[test]
+    fn parser_does_not_log_unused_profiles() {
+        use std::sync::Mutex;
+        struct Capture(Mutex<Vec<String>>);
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                self.0.lock().unwrap().push(record.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+        static LOGGER: Capture = Capture(Mutex::new(Vec::new()));
+        log::set_logger(&LOGGER).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        doc["expose_profiles"]["unused_parser_log_marker"] = serde_json::json!({"expose": []});
+        Profile::parse(&doc.to_string(), own_key()).unwrap();
+        assert!(!LOGGER
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("unused_parser_log_marker")));
     }
 
     #[test]
@@ -1448,10 +1695,10 @@ mod tests {
         assert_eq!(profile.audit_retention_ms, DEFAULT_AUDIT_RETENTION_MS);
         assert_eq!(profile.audit_max_rows, DEFAULT_AUDIT_MAX_ROWS);
         assert!(profile.mdns_advertise);
-        assert!(peer.exposes_tool("stub", "stub_echo", true, None));
-        assert!(!peer.exposes_tool("stub", "stub_hidden", true, None));
-        assert!(!peer.exposes_tool("aft", "stub_echo", true, None));
-        assert!(!peer.exposes_operation("stub", "stub_echo", true, None));
+        assert!(peer.exposes_tool("stub", "stub_echo", true, &peer.expose, None));
+        assert!(!peer.exposes_tool("stub", "stub_hidden", true, &peer.expose, None));
+        assert!(!peer.exposes_tool("aft", "stub_echo", true, &peer.expose, None));
+        assert!(!peer.exposes_operation("stub", "stub_echo", true, &peer.expose, None));
         assert_eq!(profile.peer_by_key(&peer.public_key).unwrap().name, "vps");
         assert!(profile.rendezvous.is_none());
     }
@@ -1608,9 +1855,9 @@ mod tests {
         let profile = Profile::parse(&json, own_key()).unwrap();
         let peer = &profile.peers[0];
         assert!(peer.expose.is_empty());
-        assert!(!peer.exposes_tool("anything", "at_all", false, None));
-        assert!(!peer.exposes_operation("anything", "at_all", false, None));
-        assert!(peer.exposed_modules(true, None).is_empty());
+        assert!(!peer.exposes_tool("anything", "at_all", false, &peer.expose, None));
+        assert!(!peer.exposes_operation("anything", "at_all", false, &peer.expose, None));
+        assert!(peer.exposed_modules(true, &peer.expose, None).is_empty());
         assert!(profile.listen_addr.is_none());
         assert!(peer.address.is_none());
     }
@@ -1621,11 +1868,12 @@ mod tests {
         let json = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ] }} }},
               "peers": [
                 {{
                   "name": "compat",
                   "public_key_hex": "{hex}",
-                  "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                  "expose_profile": "phone",
                   "bind_identity": {{
                     "project_root": "/srv/fed", "harness": "h", "session": "s"
                   }}
@@ -1635,7 +1883,7 @@ mod tests {
         );
 
         let profile = Profile::parse(&json, own_key()).unwrap();
-        assert!(profile.peers[0].configured_module("stub", None));
+        assert!(profile.peers[0].configured_module("stub", &profile.peers[0].expose, None));
     }
 
     #[test]
@@ -1657,16 +1905,22 @@ mod tests {
         );
 
         let profile = Profile::parse(&json, own_key()).unwrap();
-        assert!(!profile.peers[0].exposes_tool("anything", "at_all", false, None));
+        assert!(!profile.peers[0].exposes_tool(
+            "anything",
+            "at_all",
+            false,
+            &profile.peers[0].expose,
+            None
+        ));
     }
 
     #[test]
     fn rejects_explicit_null_verified_even_with_expose() {
         let hex = peer_key_hex();
         let json = minimal_profile_json(&hex).replace(
-            r#""expose": [ { "module": "stub", "tool": "stub_echo" } ],"#,
+            r#""expose_profile": "phone","#,
             r#""verified": null,
-                   "expose": [ { "module": "stub", "tool": "stub_echo" } ],"#,
+                   "expose_profile": "phone","#,
         );
         let result = Profile::parse(&json, own_key());
         assert!(
@@ -1684,12 +1938,13 @@ mod tests {
         let json = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ] }} }},
               "peers": [
                 {{
                   "name": "locked",
                   "public_key_hex": "{hex}",
                   "verified": false,
-                  "expose": [ {{ "module": "stub", "tool": "stub_echo" }} ],
+                  "expose_profile": "phone",
                   "bind_identity": {{
                     "project_root": "/srv/fed", "harness": "h", "session": "s"
                   }}
@@ -1774,9 +2029,10 @@ mod tests {
             let json = format!(
                 r#"{{
                   "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {{ "module": "{module}", "tool": "{tool}" }} ] }} }},
                   "peers": [
                     {{ "name": "p", "public_key_hex": "{hex}",
-                       "expose": [ {{ "module": "{module}", "tool": "{tool}" }} ],
+                       "expose_profile": "phone",
                        "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
                   ]
                 }}"#
@@ -1785,8 +2041,11 @@ mod tests {
             assert!(
                 matches!(
                     err,
-                    ProfileError::Peer {
-                        kind: PeerErrorKind::BadExposeEntry { axis: "tool", .. },
+                    ProfileError::ExposeProfile {
+                        kind: ExposeProfileErrorKind::Entry(PeerErrorKind::BadExposeEntry {
+                            axis: "tool",
+                            ..
+                        }),
                         ..
                     }
                 ),
@@ -1801,22 +2060,25 @@ mod tests {
         let json = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
-              "peers": [
-                 {{ "name": "p", "public_key_hex": "{hex}",
-                   "expose": [
+              "expose_profiles": {{ "phone": {{ "expose": [
                      {{ "module": "quota", "operation": "usage.get" }},
                      {{ "module": "quota", "tool": "usage_get" }}
-                   ],
+                   ] }} }},
+              "peers": [
+                 {{ "name": "p", "public_key_hex": "{hex}",
+                   "expose_profile": "phone",
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#
         );
         let profile = Profile::parse(&json, own_key()).unwrap();
         let peer = &profile.peers[0];
-        assert!(peer.exposes_operation("quota", "usage.get", true, None));
-        assert!(!peer.exposes_tool("quota", "usage.get", true, None));
-        assert!(peer.exposes_tool("quota", "usage_get", true, None));
-        assert!(peer.exposed_modules(true, None).contains("quota"));
+        assert!(peer.exposes_operation("quota", "usage.get", true, &peer.expose, None));
+        assert!(!peer.exposes_tool("quota", "usage.get", true, &peer.expose, None));
+        assert!(peer.exposes_tool("quota", "usage_get", true, &peer.expose, None));
+        assert!(peer
+            .exposed_modules(true, &peer.expose, None)
+            .contains("quota"));
     }
 
     #[test]
@@ -1826,9 +2088,10 @@ mod tests {
             let json = format!(
                 r#"{{
                   "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {{ "module": "m", "operation": "{operation}" }} ] }} }},
                   "peers": [
                     {{ "name": "p", "public_key_hex": "{hex}",
-                       "expose": [ {{ "module": "m", "operation": "{operation}" }} ],
+                       "expose_profile": "phone",
                        "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
                   ]
                 }}"#
@@ -1836,11 +2099,11 @@ mod tests {
             let err = Profile::parse(&json, own_key()).unwrap_err();
             assert!(matches!(
                 err,
-                ProfileError::Peer {
-                    kind: PeerErrorKind::BadExposeEntry {
+                ProfileError::ExposeProfile {
+                    kind: ExposeProfileErrorKind::Entry(PeerErrorKind::BadExposeEntry {
                         axis: "operation",
                         ..
-                    },
+                    }),
                     ..
                 }
             ));
@@ -1853,17 +2116,18 @@ mod tests {
         let both = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {{ "module": "m", "tool": "x", "operation": "x.y" }} ] }} }},
               "peers": [
                 {{ "name": "p", "public_key_hex": "{hex}",
-                   "expose": [ {{ "module": "m", "tool": "x", "operation": "x.y" }} ],
+                   "expose_profile": "phone",
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#
         );
         assert!(matches!(
             Profile::parse(&both, own_key()).unwrap_err(),
-            ProfileError::Peer {
-                kind: PeerErrorKind::ExposeEntryHasBothFields { .. },
+            ProfileError::ExposeProfile {
+                kind: ExposeProfileErrorKind::Entry(PeerErrorKind::ExposeEntryHasBothFields { .. }),
                 ..
             }
         ));
@@ -1871,17 +2135,18 @@ mod tests {
         let neither = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {{ "module": "m" }} ] }} }},
               "peers": [
                 {{ "name": "p", "public_key_hex": "{hex}",
-                   "expose": [ {{ "module": "m" }} ],
+                   "expose_profile": "phone",
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#
         );
         assert!(matches!(
             Profile::parse(&neither, own_key()).unwrap_err(),
-            ProfileError::Peer {
-                kind: PeerErrorKind::ExposeEntryMissingTarget { .. },
+            ProfileError::ExposeProfile {
+                kind: ExposeProfileErrorKind::Entry(PeerErrorKind::ExposeEntryMissingTarget { .. }),
                 ..
             }
         ));
@@ -1897,9 +2162,10 @@ mod tests {
             let json = format!(
                 r#"{{
                   "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{ "phone": {{ "expose": [ {expose} ] }} }},
                   "peers": [
                     {{ "name": "p", "public_key_hex": "{hex}",
-                       "expose": [ {expose} ],
+                       "expose_profile": "phone",
                        "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
                   ]
                 }}"#
@@ -1908,7 +2174,7 @@ mod tests {
             assert!(
                 matches!(
                     result,
-                    Err(ProfileError::Parse(ref message)) if message.contains("explicit null is not allowed")
+                    Err(ProfileError::ExposeProfile { ref profile, kind: ExposeProfileErrorKind::InvalidEntry { ref detail, .. } }) if profile == "phone" && detail.contains("explicit null is not allowed")
                 ),
                 "expected explicit null rejection for {expose}, got {result:?}"
             );
@@ -1921,20 +2187,24 @@ mod tests {
         let duplicate_tool = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
-              "peers": [
-                {{ "name": "p", "public_key_hex": "{hex}",
-                   "expose": [
+              "expose_profiles": {{ "phone": {{ "expose": [
                      {{ "module": "m", "tool": "x" }},
                      {{ "module": "m", "tool": "x" }}
-                   ],
+                   ] }} }},
+              "peers": [
+                {{ "name": "p", "public_key_hex": "{hex}",
+                   "expose_profile": "phone",
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#
         );
         assert!(matches!(
             Profile::parse(&duplicate_tool, own_key()).unwrap_err(),
-            ProfileError::Peer {
-                kind: PeerErrorKind::DuplicateExposeEntry { axis: "tool", .. },
+            ProfileError::ExposeProfile {
+                kind: ExposeProfileErrorKind::Entry(PeerErrorKind::DuplicateExposeEntry {
+                    axis: "tool",
+                    ..
+                }),
                 ..
             }
         ));
@@ -1942,20 +2212,21 @@ mod tests {
         let cross_axis_same_name = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
-              "peers": [
-                 {{ "name": "p", "public_key_hex": "{hex}",
-                   "expose": [
+              "expose_profiles": {{ "phone": {{ "expose": [
                      {{ "module": "m", "tool": "x" }},
                      {{ "module": "m", "operation": "x" }}
-                   ],
+                   ] }} }},
+              "peers": [
+                 {{ "name": "p", "public_key_hex": "{hex}",
+                   "expose_profile": "phone",
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#
         );
         let profile = Profile::parse(&cross_axis_same_name, own_key()).unwrap();
         let peer = &profile.peers[0];
-        assert!(peer.exposes_tool("m", "x", true, None));
-        assert!(peer.exposes_operation("m", "x", true, None));
+        assert!(peer.exposes_tool("m", "x", true, &peer.expose, None));
+        assert!(peer.exposes_operation("m", "x", true, &peer.expose, None));
     }
 
     #[test]
@@ -2431,13 +2702,13 @@ mod tests {
             tool: "do_thing".into(),
         }];
         // Static-only (None): the module is unknown → refused (baseline).
-        assert!(!peer.configured_module("orgonly", None));
+        assert!(!peer.configured_module("orgonly", &peer.expose, None));
         // OrgGrant supplies the module → configured via effective_expose.
-        assert!(peer.configured_module("orgonly", Some(&org_set)));
+        assert!(peer.configured_module("orgonly", &peer.expose, Some(&org_set)));
         // And the tool is exposed under the OrgGrant set.
-        assert!(peer.exposes_tool("orgonly", "do_thing", true, Some(&org_set)));
+        assert!(peer.exposes_tool("orgonly", "do_thing", true, &peer.expose, Some(&org_set)));
         // A static-only tool is NOT exposed when the OrgGrant governs (Some([...])).
-        assert!(!peer.exposes_tool("stub", "stub_echo", true, Some(&org_set)));
+        assert!(!peer.exposes_tool("stub", "stub_echo", true, &peer.expose, Some(&org_set)));
     }
 
     #[test]
@@ -2455,11 +2726,11 @@ mod tests {
                 operation: "usage.get".into(),
             },
         ];
-        let modules = peer.exposed_modules(true, Some(&org_set));
+        let modules = peer.exposed_modules(true, &peer.expose, Some(&org_set));
         assert!(modules.contains("orgonly"));
         assert!(modules.contains("quota"));
         // Static fallback (None) yields nothing for this empty-static peer.
-        let static_modules = peer.exposed_modules(true, None);
+        let static_modules = peer.exposed_modules(true, &peer.expose, None);
         assert!(static_modules.is_empty());
     }
 
@@ -2468,7 +2739,7 @@ mod tests {
         // Some([]) → deny-all: no modules exposed even if static had some.
         let peer = empty_static_peer();
         let empty_org: Vec<ExposeEntry> = vec![];
-        let modules = peer.exposed_modules(true, Some(&empty_org));
+        let modules = peer.exposed_modules(true, &peer.expose, Some(&empty_org));
         assert!(modules.is_empty());
     }
 
@@ -2481,8 +2752,10 @@ mod tests {
             module: "orgonly".into(),
             tool: "do_thing".into(),
         }];
-        assert!(!peer.exposes_tool("orgonly", "do_thing", false, Some(&org_set)));
-        assert!(peer.exposed_modules(false, Some(&org_set)).is_empty());
+        assert!(!peer.exposes_tool("orgonly", "do_thing", false, &peer.expose, Some(&org_set)));
+        assert!(peer
+            .exposed_modules(false, &peer.expose, Some(&org_set))
+            .is_empty());
     }
 
     /// A default profile must report nothing: a warning that fires for every
