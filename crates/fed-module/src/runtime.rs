@@ -5691,6 +5691,12 @@ struct TestRelayGrantAttempt {
     result: oneshot::Receiver<Option<RawConnection>>,
 }
 
+/// Each faked dormant dial sends one result sender down this channel and
+/// resolves with whatever the test sends back. A dropped dial drops its
+/// receiver, which the test observes as a closed sender.
+#[cfg(test)]
+type TestDormantDialAttempts = mpsc::UnboundedSender<oneshot::Sender<Option<RawConnection>>>;
+
 #[derive(Clone)]
 struct PeerLinkHandle {
     state: Arc<StdMutex<PeerLinkState>>,
@@ -10229,6 +10235,8 @@ struct ConnectionManager {
     relay_grant_attempt: StdMutex<Option<TestRelayGrantAttempt>>,
     #[cfg(test)]
     enter_dormant_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    dormant_dial_attempts: StdMutex<Option<TestDormantDialAttempts>>,
 }
 
 fn link_has_live_session_without_manager_owner(
@@ -10275,6 +10283,8 @@ impl ConnectionManager {
             relay_grant_attempt: StdMutex::new(None),
             #[cfg(test)]
             enter_dormant_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            dormant_dial_attempts: StdMutex::new(None),
         }
     }
 
@@ -10337,6 +10347,25 @@ impl ConnectionManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(TestRelayGrantAttempt { entered, result });
+    }
+
+    /// Replace every dormant-loop dial with a fake: each attempt hands the test
+    /// a result sender and waits on it, so the test decides when (and whether)
+    /// the attempt completes and can count how many attempts were started.
+    #[cfg(test)]
+    fn set_dormant_dial_attempts(&self, attempts: TestDormantDialAttempts) {
+        *self
+            .dormant_dial_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(attempts);
+    }
+
+    #[cfg(test)]
+    fn test_dormant_dial_attempts(&self) -> Option<TestDormantDialAttempts> {
+        self.dormant_dial_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     #[cfg(test)]
@@ -10661,48 +10690,90 @@ impl ConnectionManager {
         let peer_key = peer.public_key;
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
-        let raw = tokio::select! {
-            dialed = Self::dial_candidates_with(
+        let store = Arc::clone(&self.runtime.shared.store);
+        let admission = Arc::clone(&self.runtime.admission);
+        let dialable = &dialable;
+        #[cfg(test)]
+        let test_dial = self.test_dormant_dial_attempts();
+        let dial = async move {
+            #[cfg(test)]
+            if let Some(attempts) = test_dial {
+                let (result_tx, result_rx) = oneshot::channel();
+                if attempts.send(result_tx).is_err() {
+                    return None;
+                }
+                return result_rx.await.unwrap_or(None);
+            }
+            Self::dial_candidates_with(
                 keypair,
-                Arc::clone(&self.runtime.shared.store),
+                store,
                 peer_key,
                 peer_name,
-                &dialable,
+                dialable,
                 relay_control,
-                Arc::clone(&self.runtime.admission),
-            ) => {
-                match dialed {
-                    Some(raw) => raw,
-                    None => return self.sleep_dormant_after_failed_dial(dormant).await,
+                admission,
+            )
+            .await
+        };
+        enum DialWait {
+            Dialed(Option<RawConnection>),
+            Accepted(Option<(BoxedSessionStream, NoiseSession)>),
+            Control(Option<PeerControl>),
+            GraceElapsed,
+            Shutdown,
+        }
+        // The dial is created once and polled across loop iterations so that
+        // demand cannot abandon it. A parked call notifies demand, and parked
+        // calls re-notify on every link-state wake; over a slow path, where one
+        // dial takes seconds, restarting on each notification would keep the
+        // reconnect from ever completing. A dial already in flight is the
+        // answer to that demand, so the demand arm only resets the backoff
+        // (shortening the wait if this dial fails) and keeps waiting. Every
+        // other outcome leaves the block, which drops an unfinished dial
+        // before the outcome is acted on.
+        let outcome = {
+            tokio::pin!(dial);
+            loop {
+                tokio::select! {
+                    dialed = &mut dial => break DialWait::Dialed(dialed),
+                    accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                        break DialWait::Accepted(accepted);
+                    }
+                    command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                        break DialWait::Control(command);
+                    }
+                    () = dormant.demand_gate.notified() => {
+                        self.backoff = DIAL_BACKOFF_INITIAL;
+                    }
+                    () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
+                        break DialWait::GraceElapsed;
+                    }
+                    () = self.runtime.shared.shutdown.cancelled() => break DialWait::Shutdown,
                 }
             }
-            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                match accepted {
-                    Some((stream, noise)) => RawConnection {
-                        stream,
-                        noise,
-                        local_attempt_id: None,
-                        source: CandidateSource::StaticProfile,
-                        carrier: CarrierKind::Tcp,
-                    },
-                    None => return DormantTransition::Remain(dormant),
-                }
+        };
+        let raw = match outcome {
+            DialWait::Dialed(Some(raw)) => raw,
+            DialWait::Dialed(None) => return self.sleep_dormant_after_failed_dial(dormant).await,
+            DialWait::Accepted(Some((stream, noise))) => RawConnection {
+                stream,
+                noise,
+                local_attempt_id: None,
+                source: CandidateSource::StaticProfile,
+                carrier: CarrierKind::Tcp,
+            },
+            DialWait::Accepted(None) | DialWait::Control(None) => {
+                return DormantTransition::Remain(dormant)
             }
-            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
-                return match command {
-                    Some(command) => self.apply_control_to_dormant(command, dormant).await,
-                    None => DormantTransition::Remain(dormant),
-                };
+            DialWait::Control(Some(command)) => {
+                return self.apply_control_to_dormant(command, dormant).await
             }
-            () = dormant.demand_gate.notified() => {
-                self.backoff = DIAL_BACKOFF_INITIAL;
-                return DormantTransition::Remain(dormant);
-            }
-            () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
-                self.partition_dormant("dormant reconnect grace elapsed").await;
+            DialWait::GraceElapsed => {
+                self.partition_dormant("dormant reconnect grace elapsed")
+                    .await;
                 return DormantTransition::Cleared;
             }
-            () = self.runtime.shared.shutdown.cancelled() => {
+            DialWait::Shutdown => {
                 self.link.teardown_reachable_close().await;
                 return DormantTransition::Shutdown;
             }
@@ -24501,6 +24572,110 @@ mod tests {
         };
         assert!(peer_link_is(&manager.link, "active"));
         assert_eq!(manager.link.session.install_count(), 1);
+
+        active.task.abort();
+        let _ = active.task.await;
+        manager.link.teardown_reachable_close().await;
+        peer_task.abort();
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    // A call that parks on a dormant peer notifies demand, and parked calls
+    // re-notify on every link-state wake. Over a slow path a dial can take
+    // seconds, so if demand abandoned the dial in flight and started over, a
+    // steady stream of calls would keep the reconnect from ever finishing and
+    // every parked call would run out its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn dormant_demand_does_not_restart_an_in_flight_dial() {
+        let RelayManagerFixture {
+            root,
+            shared,
+            mut manager,
+            peer_key,
+            accepted_tx: _accepted_tx,
+            control_tx: _control_tx,
+        } = dormant_relay_test_manager("dormant-demand-in-flight-dial");
+        // A static address makes the dormant turn take its dial path; the
+        // faked dial below never touches it.
+        manager.runtime.peer = Arc::new(Peer {
+            address: Some("127.0.0.1:1".to_string()),
+            ..(*manager.runtime.peer).clone()
+        });
+        let peer_public = peer_key.public();
+        let local_key = Arc::clone(&manager.runtime.shared.keypair);
+        let local_public = local_key.public();
+        // In-memory transport, so no step of the reconnect waits on the kernel
+        // while the paused clock is free to jump.
+        let (mut local_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
+        let pinned_peer = [peer_public];
+        let (local_noise, peer_noise) = tokio::join!(
+            respond(&mut local_stream, &local_key, &pinned_peer),
+            initiate(&mut peer_stream, &peer_key, local_public),
+        );
+        let mut peer_noise = peer_noise.unwrap();
+        let peer_params = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
+        let peer_task = tokio::spawn(async move {
+            let negotiated = exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params)
+                .await
+                .unwrap();
+            let session =
+                close_task_from_driver(Box::new(peer_stream), peer_noise, negotiated, peer_params);
+            let _ = session.await;
+        });
+        let raw = RawConnection {
+            stream: Box::new(local_stream),
+            noise: local_noise.unwrap(),
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let dormant = dormant_relay_state(&manager, deadline);
+        let link = Arc::clone(&manager.link);
+        let (attempts_tx, mut attempts_rx) = mpsc::unbounded_channel();
+        manager.set_dormant_dial_attempts(attempts_tx);
+        // Drive dormant turns the way the peer loop does: a Remain goes
+        // straight back into another turn.
+        let turns = tokio::spawn(async move {
+            let mut dormant = dormant;
+            loop {
+                match manager.run_dormant_turn(dormant).await {
+                    DormantTransition::Remain(next) => dormant = next,
+                    other => return (manager, other),
+                }
+            }
+        });
+
+        let first_dial = attempts_rx
+            .recv()
+            .await
+            .expect("dormant turn never started a dial");
+        link.session.notify_demand();
+        // Well inside both the grace deadline and the direct-dial budget; the
+        // dormant task runs to its next await before the paused clock moves.
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !first_dial.is_closed(),
+            "demand dropped the dial that was already in flight"
+        );
+        assert!(
+            attempts_rx.try_recv().is_err(),
+            "demand started a second dial while one was in flight"
+        );
+
+        assert!(first_dial.send(Some(raw)).is_ok());
+        let (manager, transition) = turns.await.unwrap();
+        let DormantTransition::Promoted(active) = transition else {
+            panic!("the held dial did not promote the dormant peer once it completed");
+        };
+        assert!(peer_link_is(&manager.link, "active"));
+        assert_eq!(manager.link.session.install_count(), 1);
+        assert!(
+            attempts_rx.try_recv().is_err(),
+            "a second dial began before the first completed"
+        );
 
         active.task.abort();
         let _ = active.task.await;
