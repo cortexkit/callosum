@@ -4713,7 +4713,10 @@ mod tests {
         );
 
         forwarder
-            .on_call(peer, management_call(1, "quota", "usage.set"))
+            .on_call(
+                peer,
+                management_call_with_boot_snapshot(peer, 1, "quota", "usage.set"),
+            )
             .await;
 
         assert_eq!(
@@ -6636,7 +6639,7 @@ mod tests {
         let (store, dir) = temp_store("mgmt-gate");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        let mut inbound = management_call(1, "quota", "usage.get");
+        let mut inbound = management_call_with_boot_snapshot(peer, 1, "quota", "usage.get");
         inbound.peer_mgmt_v1 = false;
         fwd.on_call(peer, inbound).await;
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_bad_call");
@@ -6656,7 +6659,7 @@ mod tests {
         let (store, dir) = temp_store("mgmt-allow");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        let mut inbound = management_call(1, "quota", "usage.get");
+        let mut inbound = management_call_with_boot_snapshot(peer, 1, "quota", "usage.get");
         inbound.body =
             br#"{"method":"usage.get","params":{"scope":"self"},"future_field":{"nested":true}}"#
                 .to_vec();
@@ -6676,6 +6679,17 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn management_call_with_boot_snapshot(
+        peer: &Peer,
+        seq: u64,
+        module: &str,
+        name: &str,
+    ) -> InboundCall {
+        let mut request = management_call(seq, module, name);
+        request.authority_snapshot.static_expose = peer.expose.clone().into();
+        request
+    }
+
     #[tokio::test]
     async fn federated_identity_read_is_refused_even_when_exposed() {
         let profile = profile_with_expose(&format!(
@@ -6689,7 +6703,7 @@ mod tests {
 
         fwd.on_call(
             peer,
-            management_call(1, "callosum", crate::IDENTITY_READ_OPERATION),
+            management_call_with_boot_snapshot(peer, 1, "callosum", crate::IDENTITY_READ_OPERATION),
         )
         .await;
 
@@ -6711,7 +6725,12 @@ mod tests {
 
         fwd.on_call(
             peer,
-            management_call(1, "callosum", crate::PUSH_DEVICE_READ_OPERATION),
+            management_call_with_boot_snapshot(
+                peer,
+                1,
+                "callosum",
+                crate::PUSH_DEVICE_READ_OPERATION,
+            ),
         )
         .await;
 
@@ -6735,7 +6754,7 @@ mod tests {
 
         fwd.on_call(
             peer,
-            management_call(1, "callosum", PEER_KEYS_READ_OPERATION),
+            management_call_with_boot_snapshot(peer, 1, "callosum", PEER_KEYS_READ_OPERATION),
         )
         .await;
 
@@ -6753,8 +6772,11 @@ mod tests {
         let (store, dir) = temp_store("never-federate-specific");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        fwd.on_call(peer, management_call(1, "callosum", "callosum.health"))
-            .await;
+        fwd.on_call(
+            peer,
+            management_call_with_boot_snapshot(peer, 1, "callosum", "callosum.health"),
+        )
+        .await;
 
         let _ = rx.recv().await.unwrap();
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
@@ -6769,8 +6791,11 @@ mod tests {
         let (store, dir) = temp_store("mgmt-refuse");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        fwd.on_call(peer, management_call(1, "quota", "usage.set"))
-            .await;
+        fwd.on_call(
+            peer,
+            management_call_with_boot_snapshot(peer, 1, "quota", "usage.set"),
+        )
+        .await;
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();

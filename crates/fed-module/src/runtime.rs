@@ -2755,7 +2755,12 @@ impl AcceptRouter {
     }
 }
 
-impl crate::profile_health::ExposureApplier for RendezvousRuntime {
+pub(crate) trait ExposureApplier: Send + Sync {
+    /// A failed transaction must leave every peer's static set unchanged.
+    fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)>;
+}
+
+impl ExposureApplier for RendezvousRuntime {
     fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
         // Copy admission handles before locking any admission; concurrent peer-map
         // updates must never wait for the gauge's authority locks.
@@ -2811,6 +2816,7 @@ impl crate::profile_health::ExposureApplier for RendezvousRuntime {
             })
             .collect::<Vec<_>>();
         let mut fatal = false;
+        let mut exhausted = Vec::new();
         for ((name, target, _), state) in peers.iter().zip(states.iter_mut()) {
             if !exposure_entries_equal(&state.static_expose, target)
                 && state.pending_exposure_retry.is_some()
@@ -2821,6 +2827,7 @@ impl crate::profile_health::ExposureApplier for RendezvousRuntime {
                 && state.authority_generation == u64::MAX
             {
                 blocked.push(name.clone());
+                exhausted.push(name.clone());
                 fatal = true;
                 PeerAdmission::close_locked(state, "authority generation exhausted");
             }
@@ -2828,7 +2835,7 @@ impl crate::profile_health::ExposureApplier for RendezvousRuntime {
         if !blocked.is_empty() {
             drop(states);
             for (name, _, admission) in &peers {
-                if fatal && blocked.contains(name) {
+                if exhausted.contains(name) {
                     let admission = admission.as_ref().unwrap();
                     let gate = admission
                         .state
@@ -17415,6 +17422,7 @@ mod tests {
                     .next()
                     .unwrap(),
             );
+            self.admission.state.lock().unwrap().static_expose = peer.expose.clone().into();
             let dispatch = ConsumerDispatchShared::disconnected();
             let shared = Arc::new(Shared {
                 keypair: own_keypair,
@@ -17993,7 +18001,7 @@ mod tests {
         async fn cancel(&self, _module: &str) {}
     }
 
-    fn pure_inbound(effect: EffectRef) -> InboundCall {
+    fn pure_inbound(effect: EffectRef, peer: &Peer) -> InboundCall {
         InboundCall {
             effect,
             module: "remote".to_string(),
@@ -18004,7 +18012,7 @@ mod tests {
             authority_snapshot: DispatchAuthoritySnapshot {
                 effective_verified: true,
                 org_grant_exposure: None,
-                static_expose: Arc::from([]),
+                static_expose: peer.expose.clone().into(),
                 exposure_indeterminate: false,
                 session_generation: 1,
                 authority_generation: 0,
@@ -18090,11 +18098,11 @@ mod tests {
         );
 
         first_forwarder
-            .on_call(&session.peer, pure_inbound(effect.clone()))
+            .on_call(&session.peer, pure_inbound(effect.clone(), &session.peer))
             .await;
         assert_eq!(first_rx.recv().await.unwrap().kind, "response");
         replacement_forwarder
-            .on_call(&session.peer, pure_inbound(effect))
+            .on_call(&session.peer, pure_inbound(effect, &session.peer))
             .await;
         assert_eq!(
             frame_error_code(&replacement_rx.recv().await.unwrap()),
@@ -21508,10 +21516,11 @@ mod tests {
             r#"{{
               "device_key_path": "/tmp/fed-test.key",
               "listen_addr": "127.0.0.1:7841",
+              "expose_profiles": {{"test": {{"expose": [{{"module":"remote","tool":"mutate"}}]}}}},
               "peers": [{{
                 "name": "peer",
                 "public_key_hex": "{}",
-                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "expose_profile": "test",
                 "bind_identity": {{
                   "project_root": ".",
                   "harness": "fed-test",
@@ -22308,7 +22317,7 @@ mod tests {
             std::env::temp_dir().join(format!("fed-profile-health-runtime-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("profile.json");
-        let original = br#"{"peers":[]}"#;
+        let original = br#"{"device_key_path":"key","peers":[]}"#;
         std::fs::write(&path, original).unwrap();
 
         let health = HealthState::default();
@@ -22318,7 +22327,11 @@ mod tests {
             original,
             DeviceKeypair::generate().unwrap().public(),
         );
-        std::fs::write(&path, br#"{"peers":[1]}"#).unwrap();
+        std::fs::write(
+            &path,
+            br#"{"device_key_path":"key","listen_addr":"127.0.0.1:3000","peers":[]}"#,
+        )
+        .unwrap();
 
         let (failing, degraded) = health.status();
         assert!(!failing);
@@ -22843,10 +22856,11 @@ mod tests {
             r#"{{
               "device_key_path": "/tmp/fed-test.key",
               "listen_addr": "127.0.0.1:7841",
+              "expose_profiles": {{"test": {{"expose": [{{"module":"remote","tool":"mutate"}}]}}}},
               "peers": [{{
                 "name": "peer",
                 "public_key_hex": "{}",
-                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "expose_profile": "test",
                 "bind_identity": {{
                   "project_root": ".",
                   "harness": "fed-test",
@@ -23714,10 +23728,11 @@ mod tests {
             r#"{{
               "device_key_path": "/tmp/fed-test.key",
               "listen_addr": "127.0.0.1:7841",
+              "expose_profiles": {{"test": {{"expose": [{{"module":"remote","tool":"mutate"}}]}}}},
               "peers": [{{
                 "name": "peer",
                 "public_key_hex": "{}",
-                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "expose_profile": "test",
                 "bind_identity": {{
                   "project_root": ".",
                   "harness": "fed-test",
@@ -23858,10 +23873,11 @@ mod tests {
             r#"{{
               "device_key_path": "/tmp/fed-test.key",
               "listen_addr": "127.0.0.1:7841",
+              "expose_profiles": {{"test": {{"expose": [{{"module":"remote","tool":"mutate"}}]}}}},
               "peers": [{{
                 "name": "peer",
                 "public_key_hex": "{}",
-                "expose": [{{"module":"remote","tool":"mutate"}}],
+                "expose_profile": "test",
                 "bind_identity": {{
                   "project_root": ".",
                   "harness": "fed-test",
@@ -32518,7 +32534,7 @@ mod tests {
         let commits = store.durable_transaction_commit_count();
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&[]).to_vec().into();
+                admission.state.lock().unwrap().static_expose = [].to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(None, true))
             }
             .await
@@ -32555,10 +32571,11 @@ mod tests {
             &format!(
                 r#"{{
                   "device_key_path": "/tmp/fed-a2-carriage.key",
-                  "peers": [{{
-                    "name": "a2-carriage-peer",
-                    "public_key_hex": "{}",
-                    "expose": [{{ "module": "legacy", "tool": "static" }}],
+                   "expose_profiles": {{"test": {{"expose": [{{ "module": "legacy", "tool": "static" }}]}}}},
+                   "peers": [{{
+                     "name": "a2-carriage-peer",
+                     "public_key_hex": "{}",
+                     "expose_profile": "test",
                     "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }}
                   }}]
                 }}"#,
@@ -32722,7 +32739,7 @@ mod tests {
         let read = exposure_entry("mod", "read");
         let write = exposure_entry("mod", "write");
         let delete = exposure_entry("mod", "delete");
-        let static_expose = vec![read.clone()];
+        let static_expose = [read.clone()];
         let provisional = Arc::new(StdMutex::new(None));
         let admission_for_hook = Arc::clone(&admission);
         let provisional_for_hook = Arc::clone(&provisional);
@@ -32737,7 +32754,7 @@ mod tests {
         // publishing the target, even when the target is disjoint.
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![write.clone()]),
                     true,
@@ -32769,7 +32786,7 @@ mod tests {
         // schema violation and leaves the last durable target untouched.
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission
                     .reconcile_exposure(MemberExposureClaims::from_claim(Some(Vec::new()), true))
             }
@@ -32780,7 +32797,7 @@ mod tests {
         let generation = denied.exposure_generation;
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(None, true))
             }
             .await
@@ -32802,7 +32819,7 @@ mod tests {
         // skips the CAS and leaves the generation counters unchanged.
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone(), write.clone()]),
                     true,
@@ -32817,7 +32834,7 @@ mod tests {
         );
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone(), delete.clone()]),
                     true,
@@ -32832,7 +32849,7 @@ mod tests {
         let commits = store.durable_transaction_commit_count();
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone(), delete.clone()]),
                     true,
@@ -32846,7 +32863,7 @@ mod tests {
         // claim for an active member.
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(None, false))
             }
             .await
@@ -32869,12 +32886,12 @@ mod tests {
         let (root, store, admission, peer) = exposure_test_authority();
         let read = exposure_entry("mod", "read");
         let write = exposure_entry("mod", "write");
-        let static_expose = vec![read];
+        let static_expose = [read];
         store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
 
         assert!(
             !{
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission
                     .reconcile_exposure(MemberExposureClaims::from_claim(Some(vec![write]), true))
             }
@@ -32896,7 +32913,7 @@ mod tests {
         let static_expose = vec![read.clone(), write.clone()];
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(static_expose.clone()),
                     true,
@@ -32908,7 +32925,7 @@ mod tests {
 
         assert!(
             !{
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone()]),
                     true,
@@ -32965,7 +32982,7 @@ mod tests {
         store.fault_hooks().arm_times(FaultPoint::ExposureCas, 3);
         assert!(
             !{
-                admission.state.lock().unwrap().static_expose = (&[read]).to_vec().into();
+                admission.state.lock().unwrap().static_expose = [read].to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![delete.clone()]),
                     true,
@@ -33013,7 +33030,7 @@ mod tests {
         );
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&[read]).to_vec().into();
+                admission.state.lock().unwrap().static_expose = [read].to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![delete.clone()]),
                     true,
@@ -33146,7 +33163,7 @@ mod tests {
     #[tokio::test]
     async fn exposure_lost_cas_with_unreadable_winner_becomes_indeterminate() {
         let (root, store, admission, peer) = exposure_test_authority();
-        let static_expose = vec![exposure_entry("mod", "read")];
+        let static_expose = [exposure_entry("mod", "read")];
         let winning = DurableExposureRecord {
             org_grant_exposure: Some(vec![exposure_entry("mod", "winner")]),
             exposure_provenance: ExposureProvenance::OrgGrant,
@@ -33165,7 +33182,7 @@ mod tests {
 
         assert!(
             !{
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![exposure_entry("mod", "stale")]),
                     true,
@@ -33182,7 +33199,7 @@ mod tests {
     #[tokio::test]
     async fn exposure_reconcile_cas_failure_restores_full_winning_snapshot() {
         let (root, store, admission, peer) = exposure_test_authority();
-        let static_expose = vec![exposure_entry("mod", "read")];
+        let static_expose = [exposure_entry("mod", "read")];
         let winning = DurableExposureRecord {
             org_grant_exposure: Some(vec![exposure_entry("mod", "winner")]),
             exposure_provenance: ExposureProvenance::OrgGrant,
@@ -33200,7 +33217,7 @@ mod tests {
             });
         assert!(
             !{
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![exposure_entry("mod", "stale")]),
                     true,
@@ -33222,7 +33239,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exposure_reconcile_lock_prevents_overlapping_latches() {
         let (root, store, admission, peer) = exposure_test_authority();
-        let static_expose = vec![exposure_entry("mod", "read")];
+        let static_expose = [exposure_entry("mod", "read")];
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         store
@@ -33236,8 +33253,7 @@ mod tests {
             let static_expose = static_expose.clone();
             tokio::spawn(async move {
                 {
-                    admission.state.lock().unwrap().static_expose =
-                        (&static_expose).to_vec().into();
+                    admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                     admission.reconcile_exposure(MemberExposureClaims::from_claim(
                         Some(vec![exposure_entry("mod", "first")]),
                         true,
@@ -33254,8 +33270,7 @@ mod tests {
             let static_expose = static_expose.clone();
             tokio::spawn(async move {
                 {
-                    admission.state.lock().unwrap().static_expose =
-                        (&static_expose).to_vec().into();
+                    admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                     admission.reconcile_exposure(MemberExposureClaims::from_claim(
                         Some(vec![exposure_entry("mod", "second")]),
                         true,
@@ -33402,7 +33417,7 @@ mod tests {
         let commits_before = store.durable_transaction_commit_count();
         assert!(
             {
-                restarted.state.lock().unwrap().static_expose = (&[static_only]).to_vec().into();
+                restarted.state.lock().unwrap().static_expose = [static_only].to_vec().into();
                 restarted.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![org_tool.clone()]),
                     true,
@@ -33560,12 +33575,12 @@ mod tests {
         let (root, store, admission, peer) = exposure_test_authority();
         let read = exposure_entry("mod", "read");
         let write = exposure_entry("mod", "write");
-        let static_expose = vec![read.clone()];
+        let static_expose = [read.clone()];
 
         // First reconcile: establish an OrgGrant exposure {read}.
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone()]),
                     true,
@@ -33587,7 +33602,7 @@ mod tests {
         let commits_before_widen = store.durable_transaction_commit_count();
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone(), write.clone()]),
                     true,
@@ -33617,7 +33632,7 @@ mod tests {
         let commits_before_reassert = store.durable_transaction_commit_count();
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone(), write.clone()]),
                     true,
@@ -33644,11 +33659,11 @@ mod tests {
         let (root, store, admission, peer) = exposure_test_authority();
         let read = exposure_entry("mod", "read");
         let write = exposure_entry("mod", "write");
-        let static_expose = vec![read.clone()];
+        let static_expose = [read.clone()];
 
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone()]),
                     true,
@@ -33658,7 +33673,7 @@ mod tests {
         );
         assert!(
             {
-                admission.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                admission.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone(), write.clone()]),
                     true,
@@ -33691,7 +33706,7 @@ mod tests {
         let commits_before = store.durable_transaction_commit_count();
         assert!(
             {
-                restarted.state.lock().unwrap().static_expose = (&static_expose).to_vec().into();
+                restarted.state.lock().unwrap().static_expose = static_expose.to_vec().into();
                 restarted.reconcile_exposure(MemberExposureClaims::from_claim(
                     Some(vec![read.clone(), write.clone()]),
                     true,
@@ -33794,7 +33809,7 @@ mod tests {
             .arm_times(FaultPoint::ExposureCas, 3);
         assert!(
             !{
-                admission.state.lock().unwrap().static_expose = (&[read]).to_vec().into();
+                admission.state.lock().unwrap().static_expose = [read].to_vec().into();
                 admission.reconcile_exposure(MemberExposureClaims::from_claim(None, false))
             }
             .await
@@ -33842,7 +33857,6 @@ mod tests {
 
     #[test]
     fn live_exposure_apply_is_atomic_when_second_peer_is_latched() {
-        use crate::profile_health::ExposureApplier;
         let (root, mut shared) = catalog_test_shared("atomic-exposure-apply", Vec::new());
         let a = DeviceKeypair::generate().unwrap().public();
         let b = DeviceKeypair::generate().unwrap().public();
@@ -33856,7 +33870,7 @@ mod tests {
         };
         let boot = make_profile("old");
         let edited = make_profile("new");
-        Arc::get_mut(&mut shared).unwrap().profile = boot;
+        Arc::get_mut(&mut shared).unwrap().profile = boot.clone();
         let (_, _, runtime) = build_runtimes_with_control(shared);
         let (a_admission, b_admission) = {
             let peers = runtime.peers.lock().unwrap();
@@ -33896,6 +33910,16 @@ mod tests {
                 module: "stub".into(),
                 tool: "new".into()
             }
+        );
+        b_admission.state.lock().unwrap().authority_generation = u64::MAX;
+        assert_eq!(runtime.apply(&boot), Err((vec!["b".into()], true)));
+        assert_eq!(
+            a_admission.authority_snapshot().static_expose[0],
+            edited.peers[0].expose[0]
+        );
+        assert_eq!(
+            b_admission.authority_snapshot().static_expose[0],
+            edited.peers[1].expose[0]
         );
         runtime.shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
@@ -34893,10 +34917,11 @@ mod tests {
             &format!(
                 r#"{{
                     "device_key_path": "/tmp/fed-test.key",
+                    "expose_profiles": {{"empty": {{"expose": []}}}},
                     "peers": [{{
                         "name": "org-only-peer",
                         "public_key_hex": "{}",
-                        "expose": [],
+                        "expose_profile": "empty",
                         "bind_identity": {{"project_root":".","harness":"h","session":"s"}}
                     }}]
                 }}"#,
@@ -35168,7 +35193,7 @@ mod n1_identity_tests {
                         r#"{{
                           "name": "p{index}",
                           "public_key_hex": "{}",
-                          "expose": [{{ "module": "remote", "tool": "t" }}],
+                           "expose_profile": "test",
                           "bind_identity": {{ "project_root": ".", "harness": "h", "session": "s" }}
                         }}"#,
                         key.to_hex()
@@ -35177,7 +35202,7 @@ mod n1_identity_tests {
                 .collect();
             let profile = Profile::parse(
                 &format!(
-                    r#"{{ "device_key_path": "/tmp/fed-n1-identity.key", "peers": [{}] }}"#,
+                    r#"{{ "device_key_path": "/tmp/fed-n1-identity.key", "expose_profiles": {{"test": {{"expose": [{{ "module": "remote", "tool": "t" }}]}}}}, "peers": [{}] }}"#,
                     peer_entries.join(",")
                 ),
                 keypair.public(),

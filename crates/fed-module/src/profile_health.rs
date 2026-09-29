@@ -1,11 +1,13 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use fed_core::{identity::PublicKey, profile::Profile};
+
+use crate::runtime::ExposureApplier;
 const PROFILE_DIGEST_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -55,17 +57,11 @@ impl ProfileHealthReport {
     }
 }
 
-pub(crate) trait ExposureApplier: Send + Sync {
-    /// A failed transaction must leave every peer's static set unchanged.
-    fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)>;
-}
-
 struct CachedProfileHealth {
     checked_at: Option<Instant>,
     report: ProfileHealthReport,
     baseline_bytes: Vec<u8>,
     baseline: Profile,
-    logged_unused: HashSet<String>,
     fatal: bool,
     applier: Option<Arc<dyn ExposureApplier>>,
 }
@@ -76,7 +72,12 @@ pub(crate) struct ProfileHealthGauge {
     cached: Mutex<CachedProfileHealth>,
 }
 
-fn log_unused(profile: &Profile, logged: &mut HashSet<String>) {
+fn log_unused(profile: &Profile) {
+    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut logged = LOGGED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     for name in profile.expose_profiles.keys() {
         if !profile
             .peers
@@ -114,8 +115,7 @@ impl ProfileHealthGauge {
             own_public_key,
         )
         .expect("boot profile was validated at startup");
-        let mut logged_unused = HashSet::new();
-        log_unused(&baseline, &mut logged_unused);
+        log_unused(&baseline);
         Self {
             path,
             own_public_key,
@@ -124,7 +124,6 @@ impl ProfileHealthGauge {
                 report: ProfileHealthReport::current(),
                 baseline_bytes: boot_bytes.to_vec(),
                 baseline,
-                logged_unused,
                 fatal: false,
                 applier: None,
             }),
@@ -175,7 +174,7 @@ impl ProfileHealthGauge {
                     )
                 }
                 Ok(profile) => {
-                    log_unused(&profile, &mut cached.logged_unused);
+                    log_unused(&profile);
                     if cached.fatal {
                         ProfileHealthReport::unreadable(
                             "exposure apply deferred: authority generation exhausted".into(),
@@ -240,6 +239,55 @@ mod tests {
     }
 
     #[test]
+    fn unused_exposure_names_log_once_including_names_first_seen_on_reload() {
+        use std::io::Write;
+        #[derive(Clone)]
+        struct LogWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = LogWriter(Arc::clone(&output));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        let _scope = tracing::subscriber::set_default(subscriber);
+        let boot = br#"{"device_key_path":"key","expose_profiles":{"unique_boot_unused_profile":{"expose":[]}},"peers":[]}"#;
+        let edited = br#"{"device_key_path":"key","expose_profiles":{"unique_boot_unused_profile":{"expose":[]},"unique_reload_unused_profile":{"expose":[]}},"peers":[]}"#;
+        let (path, now) = temp_profile("unused-logs", boot);
+        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        let applier = Arc::new(TestApplier(Mutex::new(true)));
+        gauge.install_applier(applier);
+        gauge.check_at(now);
+        std::fs::write(&path, edited).unwrap();
+        gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL);
+        std::fs::write(&path, boot).unwrap();
+        gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 2);
+        std::fs::write(&path, edited).unwrap();
+        gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 3);
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logs.matches("profile=unique_boot_unused_profile").count(),
+            1,
+            "{logs}"
+        );
+        assert_eq!(
+            logs.matches("profile=unique_reload_unused_profile").count(),
+            1,
+            "{logs}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn exposure_edit_defers_until_every_peer_can_apply_and_parse_refusal_recovers() {
         let boot =
             br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[]}},"peers":[]}"#;
@@ -269,6 +317,36 @@ mod tests {
                 .status,
             ProfileHealthStatus::Current
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    struct FatalApplier;
+    impl ExposureApplier for FatalApplier {
+        fn apply(&self, _profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+            Err((vec!["exhausted-peer".into()], true))
+        }
+    }
+
+    #[test]
+    fn exhausted_generation_stays_fatal_after_exact_baseline_restore() {
+        let boot = br#"{"device_key_path":"key","peers":[]}"#;
+        let edited =
+            br#"{"device_key_path":"key","expose_profiles":{"new":{"expose":[]}},"peers":[]}"#;
+        let (path, now) = temp_profile("fatal-restore", boot);
+        let gauge = ProfileHealthGauge::new(path.clone(), boot, PublicKey([0; 32]));
+        gauge.install_applier(Arc::new(FatalApplier));
+        assert_eq!(gauge.check_at(now).status, ProfileHealthStatus::Current);
+        std::fs::write(&path, edited).unwrap();
+        let fatal = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL);
+        assert_eq!(fatal.status, ProfileHealthStatus::Unreadable);
+        assert!(fatal.error.unwrap().contains("exhausted-peer"));
+        std::fs::write(&path, boot).unwrap();
+        let restored = gauge.check_at(now + PROFILE_DIGEST_CHECK_INTERVAL * 2);
+        assert_eq!(restored.status, ProfileHealthStatus::Unreadable);
+        assert!(restored
+            .error
+            .unwrap()
+            .contains("authority generation exhausted"));
         std::fs::remove_file(path).unwrap();
     }
 

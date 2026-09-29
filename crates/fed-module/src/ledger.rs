@@ -567,10 +567,11 @@ mod tests {
             &format!(
                 r#"{{
                     "device_key_path": "/tmp/fed.key",
+                    "expose_profiles": {{"test": {{"expose": [{{"module":"stub","tool":"stub_echo"}}]}}}},
                     "peers": [{{
                         "name": "peer",
                         "public_key_hex": "{peer}",
-                        "expose": [{{"module":"stub","tool":"stub_echo"}}],
+                        "expose_profile": "test",
                         "bind_identity": {{"project_root":"/a","harness":"h","session":"s"}}
                     }}]
                 }}"#
