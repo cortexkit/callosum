@@ -15,16 +15,24 @@ modules it will expose. Build from the pinned commits:
 cargo build --release --bin subc-core            # both machines
 # in callosum/
 cargo build --release -p fed-module --bin ck-callosum   # both machines
-
-# One binary, two roles by argv: subc supervises it with `--subc` (serve mode);
-# any other invocation is the operator CLI. Install it to the fleet bin dir,
-# which is where both the `ck` umbrella dispatch discovers it AND subc.jsonc's
-# program path points. The Cargo bin is "ck-callosum" and the e2e/WAN harnesses
-# locate it via CARGO_BIN_EXE_ck-callosum, so the bin name is load-bearing:
-# renaming it breaks those harnesses at compile time, which is the intent.
-mkdir -p ~/.local/share/cortexkit/bin
-ln -sf "$PWD/target/release/ck-callosum" ~/.local/share/cortexkit/bin/ck-callosum
 ```
+
+One binary, two roles by argv: subc supervises it with `--subc` (serve mode);
+any other invocation is the operator CLI. It lives in the fleet bin dir
+(`~/.local/share/cortexkit/bin/ck-callosum`), which is where both the `ck`
+umbrella dispatch discovers it and subc.jsonc's program path points. The Cargo
+bin is "ck-callosum" and the e2e/WAN harnesses locate it via
+CARGO_BIN_EXE_ck-callosum, so the bin name is load-bearing: renaming it breaks
+those harnesses at compile time, which is the intent.
+
+On macOS, deploy with `scripts/deploy-local.sh`, never by hand. It places a
+copy (not a symlink to `target/`), signed with hardened runtime and no
+entitlements, then restarts the module and checks the running process. Hardened
+runtime is what stops another same-user process from attaching a debugger and
+reading the launch nonce out of callosum's memory. A plain `codesign --force
+--sign -` without `--options runtime` strips it silently, so the script checks
+the flags on the placed file and refuses to finish unless a debugger attach to
+the running daemon is refused. It deploys only a clean tree at `origin/master`.
 
 The operator CLI is reached as `ck callosum <cmd>` (the umbrella `ck` transparently
 execs `ck-callosum <cmd>`) or as `ck-callosum <cmd>` directly. This runbook uses the

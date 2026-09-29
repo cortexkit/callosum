@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Deploy the landed master build of ck-callosum to this machine's daemon.
+#
+# The binary is signed with hardened runtime and no entitlements. Hardened
+# runtime is what stops another same-user process from attaching a debugger
+# and reading the launch nonce out of callosum's memory. The flags are checked
+# on the PLACED binary, never on a staged copy, because re-signing at placement
+# is the step that would strip them. After the restart, the script checks the
+# running process: healthy, the build it reports is HEAD, the image it runs is
+# the placed file, and a debugger attach is refused.
+#
+# Usage: scripts/deploy-local.sh
+# Refuses to run unless the tree is clean and HEAD is origin/master, so only
+# code that is already on master (and so passed the local gates and CI through
+# scripts/train-push.sh) is ever placed.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+bin_dir="${HOME}/.local/share/cortexkit/bin"
+placed="${bin_dir}/ck-callosum"
+store="${HOME}/.local/share/cortexkit/callosum/store.db"
+
+fail() {
+  echo "deploy-local: $*" >&2
+  exit 1
+}
+
+[ "$(uname -s)" = "Darwin" ] || fail "this script signs with codesign and runs on macOS only"
+[ -z "$(git status --porcelain)" ] || fail "working tree is not clean"
+git fetch -q origin
+head="$(git rev-parse HEAD)"
+[ "$head" = "$(git rev-parse origin/master)" ] || fail "HEAD ${head:0:7} is not origin/master; deploy only landed code"
+
+echo "deploy-local: building ${head:0:7}"
+cargo build --locked --release -p fed-module --bin ck-callosum
+
+# Sign a copy beside the target, check it, then rename it into place, so the
+# daemon never sees a half-written or unsigned file at the placed path.
+staged="${bin_dir}/.ck-callosum.deploy.$$"
+trap 'rm -f "$staged"' EXIT
+cp target/release/ck-callosum "$staged"
+codesign --force --sign - --options runtime "$staged"
+mv -f "$staged" "$placed"
+trap - EXIT
+
+# From here on every check reads the placed binary.
+flags="$(codesign -dv "$placed" 2>&1 | sed -n 's/.*flags=\(0x[0-9a-f]*\)(\([^)]*\)).*/\2/p')"
+case ",${flags}," in
+  *,runtime,*) ;;
+  *) fail "placed binary is not hardened (flags: ${flags:-none})" ;;
+esac
+entitlements="$(codesign -d --entitlements - "$placed" 2>/dev/null || true)"
+if printf '%s' "$entitlements" | grep -q "get-task-allow"; then
+  fail "placed binary carries get-task-allow, which reopens debugger attach"
+fi
+echo "deploy-local: placed binary is hardened (flags: ${flags})"
+
+ck module restart callosum
+
+# Wait for the new process to register and report its build.
+deadline=$((SECONDS + 90))
+provenance=""
+while [ $SECONDS -lt $deadline ]; do
+  sleep 3
+  provenance="$(ck --json provenance callosum 2>/dev/null | python3 -c '
+import json, sys
+m = json.load(sys.stdin)["modules"][0]
+b = m["module_declared"]["build"]
+print(b["build_git_sha"], b["store_schema_version"], m["daemon_observed"]["running_image"]["status"])
+' 2>/dev/null || true)"
+  case "$provenance" in
+    "${head} "*" match") break ;;
+  esac
+done
+case "$provenance" in
+  "${head} "*" match") ;;
+  *) fail "running callosum did not report build ${head:0:7} on the placed image (got: ${provenance:-nothing})" ;;
+esac
+ck module status callosum | grep -q "running, healthy" || fail "callosum is not running healthy"
+echo "deploy-local: running build ${head:0:7}, schema $(echo "$provenance" | cut -d' ' -f2), image matches"
+
+# The JSON status carries no pid; the human status line does ("pid N · started").
+pid="$(ck module status callosum | sed -n 's/^ *pid \([0-9][0-9]*\) .*/\1/p' | head -1)"
+[ -n "$pid" ] || fail "could not read callosum's pid"
+
+# The check that hardening works on the running process, not only on the file:
+# a debugger attach from this shell must be refused. On a binary without
+# hardened runtime it succeeds silently under Developer Mode.
+if lldb --batch -p "$pid" -o "process detach" >/tmp/deploy-local-lldb.$$ 2>&1 \
+  && grep -q "Process ${pid} stopped" /tmp/deploy-local-lldb.$$; then
+  rm -f /tmp/deploy-local-lldb.$$
+  fail "a debugger attached to callosum (pid ${pid}); hardened runtime is not in effect"
+fi
+rm -f /tmp/deploy-local-lldb.$$
+echo "deploy-local: debugger attach to pid ${pid} refused"
+
+counts="$(sqlite3 "$store" "SELECT (SELECT COUNT(*) FROM roster), (SELECT COUNT(*) FROM dedup_ledger WHERE state = 'admitted')")"
+echo "deploy-local: roster rows and admitted ledger rows: ${counts}"
+echo "deploy-local: done"
