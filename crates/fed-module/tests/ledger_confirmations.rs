@@ -205,11 +205,19 @@ fn range_only_prune_preserves_orphan_and_floor_and_survives_restart() {
         store
             .ledger_lookup_capped(PEER, &effect(INC, 7), 1024)
             .unwrap(),
-        CappedLedgerAnswer::Expired
+        CappedLedgerAnswer::Confirmed
     );
     assert_eq!(
         store.ledger_lookup(PEER, &effect(INC, 5)).unwrap(),
         LedgerAnswer::NotFound {
+            ledger_complete: false
+        }
+    );
+    assert_eq!(
+        store
+            .ledger_lookup_capped(PEER, &effect(INC, 5), 1024)
+            .unwrap(),
+        CappedLedgerAnswer::NotFound {
             ledger_complete: false
         }
     );

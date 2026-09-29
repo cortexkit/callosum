@@ -14017,7 +14017,8 @@ fn effect_status_answer(
             ),
             Vec::new(),
         ),
-        Ok(CappedLedgerAnswer::Expired) => (
+        // Until v2 session gating is wired, every session needs the legacy expired answer; v2 will emit confirmed.
+        Ok(CappedLedgerAnswer::Confirmed) | Ok(CappedLedgerAnswer::Expired) => (
             effect_status_result_header(
                 &effect.incarnation,
                 effect.seq,
@@ -25281,6 +25282,48 @@ mod tests {
             )
             .unwrap();
         let (header_json, body) = effect_status_answer(&store, peer_fp, &expired, 100);
+        assert!(body.is_empty());
+        assert!(matches!(
+            parse_header(&header_json).unwrap(),
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::Expired,
+                ledger_complete: true,
+                ..
+            }
+        ));
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn effect_status_answer_substitutes_expired_for_confirmed_on_legacy_sessions() {
+        let dir = temp_dir("effect-status-confirmed-legacy");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-status";
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq: 7,
+        };
+        store.ledger_admit(peer_fp, &effect, 0, None).unwrap();
+        store
+            .ledger_record(peer_fp, &effect, "response", b"settled", 0)
+            .unwrap();
+        store
+            .ledger_apply_confirmed_ranges(
+                peer_fp,
+                &[fed_core::frame::ConfirmedRange {
+                    incarnation: effect.incarnation.clone(),
+                    from: 7,
+                    to: 7,
+                }],
+            )
+            .unwrap();
+        store.ledger_prune_due(peer_fp, 100, 100).unwrap();
+        assert_eq!(
+            store.ledger_lookup_capped(peer_fp, &effect, 4096).unwrap(),
+            CappedLedgerAnswer::Confirmed
+        );
+        let (header_json, body) = effect_status_answer(&store, peer_fp, &effect, 4096);
         assert!(body.is_empty());
         assert!(matches!(
             parse_header(&header_json).unwrap(),
