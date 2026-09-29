@@ -85,6 +85,7 @@ pub trait SurfaceDispatch: Send + Sync + 'static {
         module: &str,
         name: &str,
         verified: bool,
+        static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool;
 }
@@ -103,9 +104,10 @@ impl SurfaceDispatch for ToolSurface {
         module: &str,
         name: &str,
         verified: bool,
+        static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
-        peer.exposes_tool(module, name, verified, org_grant_exposure)
+        peer.exposes_tool(module, name, verified, static_expose, org_grant_exposure)
     }
 }
 
@@ -123,9 +125,10 @@ impl SurfaceDispatch for ManagementSurface {
         module: &str,
         name: &str,
         verified: bool,
+        static_expose: &[ExposeEntry],
         org_grant_exposure: Option<&[ExposeEntry]>,
     ) -> bool {
-        peer.exposes_operation(module, name, verified, org_grant_exposure)
+        peer.exposes_operation(module, name, verified, static_expose, org_grant_exposure)
     }
 }
 
@@ -1227,6 +1230,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         };
         if !peer.configured_module(
             &call.module,
+            &call.authority_snapshot.static_expose,
             call.authority_snapshot.org_grant_exposure.as_deref(),
         ) {
             return Some(
@@ -1261,6 +1265,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             &call.module,
             &canonical.name,
             call.authority_snapshot.effective_verified,
+            &call.authority_snapshot.static_expose,
             call.authority_snapshot.org_grant_exposure.as_deref(),
         ) {
             return Some(
@@ -3655,9 +3660,10 @@ mod tests {
         let json = format!(
             r#"{{
               "device_key_path": "/tmp/fed.key",
+              "expose_profiles": {{"test": {{"expose": [ {entries} ]}}}},
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
-                   "expose": [ {entries} ],
+                   "expose_profile": "test",
                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
               ]
             }}"#
@@ -3677,6 +3683,10 @@ mod tests {
         DispatchAuthoritySnapshot {
             effective_verified: true,
             org_grant_exposure: None,
+            static_expose: Arc::from([ExposeEntry::Tool {
+                module: "stub".into(),
+                tool: "stub_echo".into(),
+            }]),
             exposure_indeterminate: false,
             session_generation: 1,
             authority_generation: 0,
@@ -4797,7 +4807,7 @@ mod tests {
         let (store, dir) = temp_store("unverified-refuse");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        assert!(peer.exposed_modules(false, None).is_empty());
+        assert!(peer.exposed_modules(false, &peer.expose, None).is_empty());
         let mut unverified_call = call(1, "stub", "stub_echo");
         unverified_call.authority_snapshot.effective_verified = false;
         fwd.on_call(peer, unverified_call).await;
@@ -6767,6 +6777,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authority_static_exposure_overrides_disagreeing_boot_peer_at_both_gates() {
+        let configured = test_peer();
+        let empty = profile_with_expose("");
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("snapshot-static-gates");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+
+        let mut module_denied = call(1, "stub", "stub_echo");
+        module_denied.authority_snapshot.static_expose = Arc::from([]);
+        fwd.on_call(&configured.peers[0], module_denied).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_unknown_module");
+
+        let mut surface_denied = call(2, "stub", "stub_echo");
+        surface_denied.authority_snapshot.static_expose = Arc::from([ExposeEntry::Tool {
+            module: "stub".into(),
+            tool: "other".into(),
+        }]);
+        fwd.on_call(&configured.peers[0], surface_denied).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+
+        fwd.on_call(&empty.peers[0], call(3, "stub", "stub_echo"))
+            .await;
+        let _ = rx.recv().await.expect("snapshot exposure reaches dispatch");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn cross_axis_confusion_refuses_management_calls_with_tool_exposure_only() {
         let profile = profile_with_expose(r#"{ "module": "m", "tool": "x" }"#);
         let peer = &profile.peers[0];
@@ -6774,7 +6813,9 @@ mod tests {
         let (store, dir) = temp_store("axis-mgmt");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        fwd.on_call(peer, management_call(1, "m", "x")).await;
+        let mut request = management_call(1, "m", "x");
+        request.authority_snapshot.static_expose = peer.expose.clone().into();
+        fwd.on_call(peer, request).await;
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
@@ -6788,7 +6829,9 @@ mod tests {
         let (store, dir) = temp_store("axis-tool");
         let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
 
-        fwd.on_call(peer, call(1, "m", "x")).await;
+        let mut request = call(1, "m", "x");
+        request.authority_snapshot.static_expose = peer.expose.clone().into();
+        fwd.on_call(peer, request).await;
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();

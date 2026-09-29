@@ -360,7 +360,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     .consumes(vec![
         subc_protocol::manifest::ConsumerRole::ToolClient { of: vec![] },
         subc_protocol::manifest::ConsumerRole::ServiceClient {
-            of: vec!["claustrum".to_string()],
+            of: fed_core::profile::CONSUMED_SERVICES.iter().map(|name| (*name).to_string()).collect(),
         },
     ])
     .build()
@@ -458,7 +458,11 @@ async fn run_module() -> Result<Stop, String> {
     let profile_raw = migrate_profile_legacy_verified(&store, &profile_raw, &profile_path)?;
     let profile =
         Profile::parse(&profile_raw, keypair.public()).map_err(|e| format!("profile: {e}"))?;
-    health.set_profile(PathBuf::from(&profile_path), profile_raw.as_bytes());
+    health.set_profile(
+        PathBuf::from(&profile_path),
+        profile_raw.as_bytes(),
+        keypair.public(),
+    );
     health.set_rendezvous(if profile.rendezvous.is_some() {
         RendezvousHealth::Unreachable
     } else {
@@ -530,6 +534,7 @@ async fn run_module() -> Result<Stop, String> {
     // The roster replay is the authority barrier: every durable row is
     // published into each in-memory admission before the WAN socket binds.
     let (runtimes, router, rendezvous_runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    health.install_exposure_applier(Arc::clone(&rendezvous_runtime));
     *handler_state
         .peer_keys
         .lock()
@@ -1190,6 +1195,22 @@ mod tests {
     #[test]
     fn local_manifest_consumes_claustrum_without_requiring_it() {
         let manifest = local_manifest("callosum");
+        let declared = manifest
+            .consumes
+            .iter()
+            .find_map(|role| match role {
+                subc_protocol::manifest::ConsumerRole::ServiceClient { of } => Some(of.as_slice()),
+                _ => None,
+            })
+            .expect("service client declaration");
+        assert_eq!(declared, fed_core::profile::CONSUMED_SERVICES);
+        let phone_modules = (0..32).map(|_| "prefrontal-core");
+        for module in phone_modules {
+            assert!(
+                !declared.iter().any(|consumed| consumed == module),
+                "phone exposure cannot target a consumed service: {module}"
+            );
+        }
         assert!(
             manifest.consumes.iter().any(|role| matches!(
                 role,

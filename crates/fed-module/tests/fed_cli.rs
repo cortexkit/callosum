@@ -1884,6 +1884,13 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     ]);
 
     assert_eq!(fingerprint(&a_profile), a_fp);
+    for path in [&a_profile, &b_profile] {
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        document["expose_profiles"] = serde_json::json!({"shared": {"expose": []}});
+        document["peers"][0]["expose_profile"] = serde_json::json!("shared");
+        std::fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    }
 
     let code_a = stdout(&[
         "verify-code",
@@ -1901,12 +1908,12 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     initialize_store(&a_store);
     initialize_store(&b_store);
 
-    let refused = run(&[
+    run_ok(&[
         "expose",
         "add",
         a_profile.to_str().unwrap(),
-        "--peer",
-        "box-b",
+        "--profile",
+        "shared",
         "--module",
         "stub",
         "--tool",
@@ -1914,8 +1921,14 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
         "--store",
         a_store.to_str().unwrap(),
     ]);
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("unverified"));
+    let unverified = load_profile(&a_profile);
+    assert!(!unverified.peers[0].exposes_tool(
+        "stub",
+        "stub_echo",
+        false,
+        &unverified.peers[0].expose,
+        None
+    ));
 
     run_ok(&[
         "pair",
@@ -1965,22 +1978,9 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     run_ok(&[
         "expose",
         "add",
-        a_profile.to_str().unwrap(),
-        "--peer",
-        "box-b",
-        "--module",
-        "stub",
-        "--tool",
-        "stub_echo",
-        "--store",
-        a_store.to_str().unwrap(),
-    ]);
-    run_ok(&[
-        "expose",
-        "add",
         b_profile.to_str().unwrap(),
-        "--peer",
-        "box-a",
+        "--profile",
+        "shared",
         "--module",
         "stub",
         "--tool",
@@ -1991,11 +1991,11 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
 
     let a_profile = load_profile(&a_profile);
     let a_peer = &a_profile.peers[0];
-    assert!(a_peer.exposes_tool("stub", "stub_echo", true, None));
+    assert!(a_peer.exposes_tool("stub", "stub_echo", true, &a_peer.expose, None));
 
     let b_profile = load_profile(&b_profile);
     let b_peer = &b_profile.peers[0];
-    assert!(b_peer.exposes_tool("stub", "stub_echo", true, None));
+    assert!(b_peer.exposes_tool("stub", "stub_echo", true, &b_peer.expose, None));
 }
 
 #[test]

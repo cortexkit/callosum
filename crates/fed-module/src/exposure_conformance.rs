@@ -260,6 +260,7 @@ fn assert_crash(
     let observation_snapshot = DispatchAuthoritySnapshot {
         effective_verified: true,
         org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
+        static_expose: static_expose.to_vec().into(),
         exposure_indeterminate: false,
         session_generation: 0,
         authority_generation: 0,
@@ -437,6 +438,7 @@ async fn run_vector(vector: &TransitionVector) {
         other => panic!("{} unsupported event {other}", vector.name),
     };
     let (root, store, admission, peer) = seed_authority(vector);
+    admission.state.lock().unwrap().static_expose = static_expose.clone().into();
     let before = admission.authority_snapshot();
     let d0 = effective_from_snapshot(&before, &static_expose);
     let latch: Vec<_> = d0
@@ -491,7 +493,7 @@ async fn run_vector(vector: &TransitionVector) {
     }
 
     let result = admission
-        .reconcile_exposure(claims_for(vector), &static_expose)
+        .reconcile_exposure(claims_for(vector))
         .await;
     assert!(result, "{} reconcile failed", vector.name);
     let final_snapshot = admission.authority_snapshot();
@@ -540,6 +542,7 @@ async fn run_vector(vector: &TransitionVector) {
             let request_snapshot = DispatchAuthoritySnapshot {
                 effective_verified: true,
                 org_grant_exposure: Some(observation.in_memory_effective.clone().into()),
+                static_expose: static_expose.to_vec().into(),
                 exposure_indeterminate: false,
                 session_generation: 0,
                 authority_generation: 0,
@@ -573,7 +576,7 @@ async fn run_vector(vector: &TransitionVector) {
         let before_generation = contrast_admission.authority_snapshot().exposure_generation;
         assert!(
             contrast_admission
-                .reconcile_exposure(MemberExposureClaims::from_claim(None, true), &static_expose)
+                .reconcile_exposure(MemberExposureClaims::from_claim(None, true))
                 .await
         );
         let contrast_snapshot = contrast_admission.authority_snapshot();
