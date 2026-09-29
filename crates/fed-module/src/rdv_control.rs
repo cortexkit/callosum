@@ -4,8 +4,6 @@
 //! add candidates or tombstone a peer, but a control-plane failure must not
 //! touch the data-plane SessionDriver or its staleness reaper.
 
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, fs,
@@ -2764,9 +2762,11 @@ struct Ipv6AddressFlagsByInterface {
 /// supervisor launch nonce removed from its environment. The nonce is a bearer
 /// credential: any process holding it can open a daemon connection as
 /// `reserved:callosum`, so nothing callosum spawns may inherit it, even a
-/// system tool that would never use it.
-pub(crate) fn system_tool_command(absolute_path: &str) -> Command {
-    let mut command = Command::new(absolute_path);
+/// system tool that would never use it. Only macOS code spawns tools today;
+/// the test gate keeps the helper and its test compiling on every platform.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(absolute_path);
     command.env_remove("SUBC_LAUNCH_NONCE");
     command
 }
