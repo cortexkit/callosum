@@ -1,0 +1,100 @@
+//! Serving-side list reply packing with a per-frame body materialisation budget.
+
+use cortexkit_store::StoreError;
+use fed_core::{
+    frame::{CallFrameKind, EffectRef, EffectStatusKind, EffectStatusListItem},
+    session::{effect_status_list_result_frame, OutboundFrame},
+};
+
+use crate::store::{CappedLedgerAnswer, CappedLedgerBody};
+
+/// Pack answers in request order without reading more than one frame's worth of
+/// outcome bodies. The caller supplies the ledger lookup so the same budget is
+/// enforced by the store's capped SQL projection and by in-memory fixtures.
+/// A lookup error (including a corrupt recorded kind) aborts the whole reply;
+/// the handler must send a whole-reply busy result instead of partial answers.
+pub fn pack_effect_status_list(
+    query_id: u64,
+    ledger_epoch: &str,
+    effects: &[EffectRef],
+    negotiated_cap: u64,
+    mut lookup: impl FnMut(&EffectRef, u64) -> Result<CappedLedgerAnswer, StoreError>,
+) -> Result<OutboundFrame, StoreError> {
+    let mut entries = Vec::with_capacity(effects.len());
+    let mut remaining = negotiated_cap;
+    for effect in effects {
+        let (item, bytes) = match lookup(effect, remaining)? {
+            CappedLedgerAnswer::Recorded { kind, body } => {
+                let k = match kind.as_str() {
+                    "response" => CallFrameKind::Response,
+                    "error" => CallFrameKind::Error,
+                    _ => {
+                        return Err(StoreError::Backend(format!(
+                            "invalid recorded kind: {kind}"
+                        )))
+                    }
+                };
+                let (bytes, body_omitted, body_deferred) = match body {
+                    CappedLedgerBody::Present(bytes) => {
+                        let len = bytes.len() as u64;
+                        if len > remaining {
+                            return Err(StoreError::Backend(
+                                "capped ledger lookup returned a body above its cap".into(),
+                            ));
+                        }
+                        remaining -= len;
+                        (bytes, false, false)
+                    }
+                    CappedLedgerBody::Omitted { body_len } => (
+                        Vec::new(),
+                        body_len > negotiated_cap,
+                        body_len <= negotiated_cap,
+                    ),
+                };
+                (
+                    EffectStatusListItem {
+                        effect: effect.clone(),
+                        status: EffectStatusKind::Recorded,
+                        ledger_complete: true,
+                        k: Some(k),
+                        body_omitted,
+                        body_deferred,
+                        body_len: bytes.len() as u64,
+                    },
+                    bytes,
+                )
+            }
+            CappedLedgerAnswer::NotFound { ledger_complete } => (
+                EffectStatusListItem {
+                    effect: effect.clone(),
+                    status: EffectStatusKind::NotFound,
+                    ledger_complete,
+                    k: None,
+                    body_omitted: false,
+                    body_deferred: false,
+                    body_len: 0,
+                },
+                Vec::new(),
+            ),
+            CappedLedgerAnswer::Expired => (
+                EffectStatusListItem {
+                    effect: effect.clone(),
+                    status: EffectStatusKind::Expired,
+                    ledger_complete: true,
+                    k: None,
+                    body_omitted: false,
+                    body_deferred: false,
+                    body_len: 0,
+                },
+                Vec::new(),
+            ),
+        };
+        entries.push((item, bytes));
+    }
+    Ok(effect_status_list_result_frame(
+        query_id,
+        ledger_epoch,
+        Some(&entries),
+        negotiated_cap,
+    ))
+}
