@@ -73,7 +73,8 @@ use fed_core::{
         effect_status_result_header, exchange_hello_announcing, send_bye_bounded,
         send_hello_refusal_bye, ByeSendError, CatalogCredit, CatalogCreditPool,
         CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionClosed, SessionDriver, SessionEvent, SessionHandle, RECIPIENT_TOMBSTONED_BYE,
+        SessionClosed, SessionDriver, SessionEvent, SessionHandle, FEATURE_EFFECTS_V1,
+        FEATURE_EFFECTS_V2, FEATURE_MGMT_V1, RECIPIENT_TOMBSTONED_BYE,
         SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
@@ -11486,6 +11487,19 @@ impl ConnectionManager {
             }
         };
 
+        // One line per completed hello, so an operator can match a peer's own
+        // record of a session (by time and fingerprint) to what this side
+        // settled. The features are the ones the runtime acts on, not the raw
+        // lists either hello carried.
+        tracing::info!(target: "runtime",
+            "hello with {} ({}) settled features [{}]; attempt ours={} theirs={}",
+            peer.name,
+            &peer.public_key.fingerprint()[..8],
+            settled_features(&negotiated).join(", "),
+            raw.local_attempt_id.as_deref().unwrap_or("-"),
+            negotiated.peer_connection_attempt_id.as_deref().unwrap_or("-"),
+        );
+
         if !self.runtime.admission.new_session_allowed() {
             return None;
         }
@@ -12612,6 +12626,23 @@ fn dormant_reconnect_recovery_mode(
         // A new epoch must classify old rows ambiguous before fresh traffic starts.
         ActivationRecovery::SynchronousReconnect
     }
+}
+
+/// The features a session runs with, derived exactly as the runtime decides
+/// them. effects-v2 is listed only when effects-v1 is too, because the
+/// runtime treats v2 without v1 as not negotiated (fed-wire §6).
+fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static str> {
+    let mut features = Vec::new();
+    if negotiated.peer_supports_mgmt() {
+        features.push(FEATURE_MGMT_V1);
+    }
+    if negotiated.peer_supports_effects() {
+        features.push(FEATURE_EFFECTS_V1);
+    }
+    if negotiated.peer_supports_effects_v2() {
+        features.push(FEATURE_EFFECTS_V2);
+    }
+    features
 }
 
 /// Record a closing `bye` that did not reach the peer. The session is closing
@@ -22926,6 +22957,22 @@ mod tests {
             peer_connection_attempt_id: None,
             peer_announcement: HelloAnnouncement::default(),
         }
+    }
+
+    #[test]
+    fn settled_features_lists_v2_only_alongside_v1() {
+        let with = |features: &[&str]| {
+            let mut negotiated = negotiated_for_incarnation(INC_B);
+            negotiated.peer_features = features.iter().map(|f| (*f).to_string()).collect();
+            settled_features(&negotiated)
+        };
+        assert_eq!(
+            with(&[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2]),
+            vec![FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2]
+        );
+        assert_eq!(with(&[FEATURE_EFFECTS_V1]), vec![FEATURE_EFFECTS_V1]);
+        // v2 without v1 is not negotiated, so the log must not claim it.
+        assert_eq!(with(&[FEATURE_EFFECTS_V2]), Vec::<&str>::new());
     }
 
     fn outbound_catalog(generation: u64) -> OutboundFrame {
