@@ -444,6 +444,24 @@ fn referencing_peers<'a>(profile: &'a Profile, name: &str) -> Vec<&'a fed_core::
     peers
 }
 
+// Validate the roster read path even when no peer references an exposure profile.
+fn ensure_roster_readable(path: &Path) -> Result<(), CliError> {
+    let conn = rusqlite::Connection::open(path).map_err(|e| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("read roster authority failed: open fed store: {e}"),
+        )
+    })?;
+    conn.prepare("SELECT provenance FROM roster LIMIT 0")
+        .map_err(|e| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("read roster authority failed: read roster authority: {e}"),
+            )
+        })?;
+    Ok(())
+}
+
 fn peer_verification_statuses(
     store: Option<PathBuf>,
     peers: &[&fed_core::profile::Peer],
@@ -455,12 +473,7 @@ fn peer_verification_statuses(
             format!("{command} requires --store <store-path> or {FED_STORE_PATH_ENV}"),
         )
     })?;
-    // Probe even when no peer references the profile: an unusable store must not permit a write.
-    if peers.is_empty() {
-        roster_cli_effective_verified(&store, "").map_err(|e| {
-            CliError::new(EXIT_FAILURE, format!("read roster authority failed: {e}"))
-        })?;
-    }
+    ensure_roster_readable(&store)?;
     peers
         .iter()
         .map(|peer| {
@@ -1962,6 +1975,25 @@ mod tests {
 
         assert_eq!(fs::read(&path).unwrap(), expected);
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn roster_readability_checks_schema_without_a_peer_key() {
+        let path = std::env::temp_dir().join(format!(
+            "fed-cli-roster-schema-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(ensure_roster_readable(&path).is_err());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE roster (peer_pubkey_hex TEXT, provenance TEXT)")
+            .unwrap();
+        drop(conn);
+        ensure_roster_readable(&path).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
