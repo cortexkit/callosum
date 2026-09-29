@@ -50,7 +50,7 @@ pub const SUPPORTED_VERSIONS: &[u64] = &[1];
 pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
 pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
 pub const FEATURE_EFFECTS_V2: &str = "effects-v2";
-pub const SUPPORTED_FEATURES: &[&str] = &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1];
+pub const SUPPORTED_FEATURES: &[&str] = &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2];
 
 /// The recipient peer was tombstoned; the sender remains healthy.
 pub const RECIPIENT_TOMBSTONED_BYE: &str = "fed_tombstoned";
@@ -2411,6 +2411,47 @@ mod tests {
             .await;
             assert!(!ours.peer_supports_effects_v2());
             assert!(!theirs.peer_supports_effects_v2());
+        }
+    }
+
+    /// Advertising effects-v2 must not change what an older peer sees: our
+    /// hello differs from the pre-v2 hello only in its feature list, and a
+    /// peer that lists effects-v1 alone still negotiates exactly effects-v1.
+    #[tokio::test]
+    async fn supported_features_leave_a_v1_only_peer_unchanged() {
+        assert!(SUPPORTED_FEATURES.contains(&FEATURE_EFFECTS_V2));
+        let before_v2 = [FEATURE_MGMT_V1, FEATURE_EFFECTS_V1];
+        let ours = params_with_features("alice", INC_A, SUPPORTED_FEATURES);
+        let legacy = params_with_features("alice", INC_A, &before_v2);
+        let announce = HelloAnnouncement::default();
+        let mut ours_json: serde_json::Value =
+            serde_json::from_slice(&encode_hello(&ours, &announce)).unwrap();
+        let mut legacy_json: serde_json::Value =
+            serde_json::from_slice(&encode_hello(&legacy, &announce)).unwrap();
+        assert_eq!(
+            ours_json["features"],
+            serde_json::json!([FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2])
+        );
+        ours_json.as_object_mut().unwrap().remove("features");
+        legacy_json.as_object_mut().unwrap().remove("features");
+        assert_eq!(ours_json, legacy_json);
+
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((_, _, ours), (_, _, theirs)) = establish_pair_with_params(
+                carrier,
+                params_with_features("alice", INC_A, SUPPORTED_FEATURES),
+                params_with_features("bob", INC_B, &before_v2),
+            )
+            .await;
+            // The older peer's view of us: effects-v2 is filtered out because
+            // its own hello did not list it, leaving the pre-v2 feature set.
+            assert_eq!(theirs.peer_features, before_v2);
+            assert!(theirs.peer_supports_effects());
+            assert!(!theirs.peer_supports_effects_v2());
+            // Our view of the older peer: effects-v1 only.
+            assert_eq!(ours.peer_features, before_v2);
+            assert!(ours.peer_supports_effects());
+            assert!(!ours.peer_supports_effects_v2());
         }
     }
 

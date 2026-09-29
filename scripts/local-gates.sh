@@ -43,7 +43,8 @@ if [[ "${1:-}" == "--e2e" ]]; then
         --test fed_wire_conformance_refusals \
         --test fed_wire_conformance_surface \
         --test fed_wire_conformance_dedup \
-        --test fed_wire_conformance_budget -- --ignored
+        --test fed_wire_conformance_budget \
+        --test fed_wire_conformance_effects_v2 -- --ignored
     echo "RUN   fed_wire_conformance_origin_smoke -- --ignored"
     run_gate fed_wire_conformance_origin_smoke-ignored cargo test --locked -p fed-module \
         --test fed_wire_conformance_origin_smoke -- --ignored
