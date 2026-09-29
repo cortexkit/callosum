@@ -682,3 +682,227 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
     );
     assert!(written[0].0 < bye && bye < written[1].0 && written[1].0 < written[2].0);
 }
+
+/// The successor queries the peer about an unanswered mutation before writing
+/// the next mutation, so the peer does not reject it as an out-of-order sequence.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_rotation_inflight_predecessor_reconciles_before_successor_call() {
+    let fixture = Fixture::start(&["effects-v1"]).await;
+    fixture.catalog(1, vec![entry(false)]);
+    let mut first_consumer = fixture.consumer().await;
+    let first_route = route_open(&mut first_consumer, &fixture.module, 1).await;
+    let mut second_consumer = fixture.consumer().await;
+    let second_route = route_open(&mut second_consumer, &fixture.module, 11).await;
+    fixture.peer.script_call(ServeAction::Silence);
+    let first =
+        tokio::spawn(async move { tool_call(&mut first_consumer, first_route, 2, "write").await });
+    let log = next_call(&fixture.peer, "vector", 1).await;
+    let first_effect = calls(&log, "vector")[0].2.clone();
+    fixture.peer.script_status(
+        first_effect.clone(),
+        ServeAction::EffectStatusResult {
+            status: fed_core::frame::EffectStatusKind::Recorded,
+            kind: Some(fed_core::frame::CallFrameKind::Response),
+            body_omitted: false,
+            ledger_complete: true,
+            body: Some(json!({"content":[], "isError":false})),
+        },
+    );
+    fixture.peer.script_call(ServeAction::Response(
+        json!({"content":[], "isError":false}),
+    ));
+    fixture.peer.rekey(fixture.session);
+    let closed = fixture
+        .peer
+        .wait_for(T * 5, |log| {
+            log.iter()
+                .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        })
+        .await;
+    assert!(
+        !closed
+            .iter()
+            .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello)),
+        "successor already established before the gap call"
+    );
+    let retiring = fixture.session;
+    let peer = &fixture.peer;
+    let (second, successor) = tokio::join!(
+        async {
+            tokio::time::timeout(
+                T * 12,
+                tool_call(&mut second_consumer, second_route, 12, "write"),
+            )
+            .await
+            .expect("successor mutation timed out")
+        },
+        async move {
+            let log = peer
+                .wait_for(T * 12, |log| {
+                    log.iter()
+                        .any(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
+                })
+                .await;
+            let id = log
+                .iter()
+                .find(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
+                .unwrap()
+                .session_id;
+            peer.catalog(id, 1, &json!({"modules": [entry(false)]}));
+            id
+        }
+    );
+    assert_eq!(
+        second.header.ty,
+        FrameType::Response,
+        "post-rekey mutation: {}",
+        String::from_utf8_lossy(&second.body)
+    );
+    let first = tokio::time::timeout(T * 12, first)
+        .await
+        .expect("old consumer hung")
+        .unwrap();
+    assert_eq!(
+        first.header.ty,
+        FrameType::Response,
+        "reconciled predecessor: {}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let log = fixture.peer.wait_for(T * 5, |log| calls(log, "vector").len() >= 2
+        && log.iter().any(|r| r.session_id == successor && matches!(&r.event,
+            WireEvent::Received(frame) if matches!(&frame.header, FedHeader::EffectStatus { effect } if effect == &first_effect)))).await;
+    let calls = calls(&log, "vector");
+    assert_eq!(calls.len(), 2, "no replay or extra write");
+    assert_eq!(calls[0].1, retiring);
+    assert_eq!(calls[1].1, successor);
+    let recovery = log.iter().position(|r| r.session_id == successor && matches!(&r.event,
+        WireEvent::Received(frame) if matches!(&frame.header, FedHeader::EffectStatus { effect } if effect == &first_effect))).unwrap();
+    assert!(
+        recovery < calls[1].0,
+        "successor minted before predecessor recovery"
+    );
+    assert!(!String::from_utf8_lossy(&second.body).contains("fed_seq_fenced"));
+}
+
+/// The peer does not record pure-call outcomes for recovery. When its session
+/// closes without a response, the consumer's error identifies the lost call by
+/// incarnation and sequence and is not followed by another response.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_rotation_open_pure_call_discloses_effect_once() {
+    let fixture = Fixture::start(&[]).await;
+    fixture.catalog(1, vec![entry(true)]);
+    let mut consumer = fixture.consumer().await;
+    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    fixture.peer.script_call(ServeAction::Silence);
+    let request = subc_protocol::frame::Frame::build(
+        FrameType::Request,
+        subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+        route.0,
+        route.1,
+        2,
+        serde_json::to_vec(&json!({"name":"write", "arguments":{}})).unwrap(),
+    )
+    .unwrap();
+    subc_transport::write_frame(&mut consumer, &request)
+        .await
+        .unwrap();
+    let log = next_call(&fixture.peer, "vector", 1).await;
+    let effect = calls(&log, "vector")[0].2.clone();
+    fixture.peer.rekey(fixture.session);
+    let terminal = common::read_frame_timeout(&mut consumer).await;
+    assert_eq!(error_code(&terminal), "fed_partition");
+    let message = String::from_utf8_lossy(&terminal.body);
+    assert!(
+        message.contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+        "partition terminal must identify the uncertain effect: {message}"
+    );
+    fixture
+        .peer
+        .wait_for(T * 5, |log| {
+            log.iter()
+                .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        })
+        .await;
+    assert!(
+        tokio::time::timeout(T * 2, subc_transport::read_frame(&mut consumer))
+            .await
+            .is_err(),
+        "pure call received a second terminal after the close"
+    );
+}
+
+/// A pure call issued after session 1's EOF and before session 2's hello is
+/// written only on session 2. Its exported route needs no fresh route.open.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_rotation_gap_pure_call_uses_successor() {
+    let fixture = Fixture::start(&[]).await;
+    fixture.catalog(1, vec![entry(true)]);
+    let mut consumer = fixture.consumer().await;
+    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    fixture.peer.rekey(fixture.session);
+    let closed = fixture
+        .peer
+        .wait_for(T * 5, |log| {
+            log.iter()
+                .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        })
+        .await;
+    assert!(
+        !closed
+            .iter()
+            .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello)),
+        "the successor opened before the gap call"
+    );
+    fixture.peer.script_call(ServeAction::Response(
+        json!({"content":[], "isError":false}),
+    ));
+    let retiring = fixture.session;
+    let peer = &fixture.peer;
+    let (terminal, successor) = tokio::join!(
+        async {
+            tokio::time::timeout(T * 12, tool_call(&mut consumer, route, 2, "write"))
+                .await
+                .expect("gap pure call timed out")
+        },
+        async move {
+            let log = peer
+                .wait_for(T * 12, |log| {
+                    log.iter()
+                        .any(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
+                })
+                .await;
+            let id = log
+                .iter()
+                .find(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
+                .unwrap()
+                .session_id;
+            peer.catalog(id, 1, &json!({"modules": [entry(true)]}));
+            id
+        }
+    );
+    assert_eq!(
+        terminal.header.ty,
+        FrameType::Response,
+        "gap call returned: {}",
+        String::from_utf8_lossy(&terminal.body)
+    );
+    let log = fixture
+        .peer
+        .wait_for(T * 5, |log| !calls(log, "vector").is_empty())
+        .await;
+    let observed = calls(&log, "vector");
+    assert_eq!(observed.len(), 1, "pure gap call must be written once");
+    assert_eq!(
+        observed[0].1, successor,
+        "pure gap call wrote on the retired session"
+    );
+    assert!(
+        log.iter()
+            .position(|r| r.session_id == retiring && matches!(r.event, WireEvent::Eof))
+            .unwrap()
+            < observed[0].0
+    );
+}
