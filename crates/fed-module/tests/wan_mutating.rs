@@ -300,7 +300,7 @@ async fn wait_for_response(
                 }
             }
             SessionEvent::CatalogFrame { .. }
-            | SessionEvent::Watermark(_)
+            | SessionEvent::Keepalive { .. }
             | SessionEvent::RekeyDue { .. } => {}
             SessionEvent::Closed(reason) => {
                 panic!("session closed before recorded replay: {reason:?}")
@@ -319,7 +319,7 @@ async fn wait_for_close(events: &mut mpsc::Receiver<SessionEvent>) -> CloseReaso
             SessionEvent::Closed(reason) => return reason,
             SessionEvent::Frame(_)
             | SessionEvent::CatalogFrame { .. }
-            | SessionEvent::Watermark(_)
+            | SessionEvent::Keepalive { .. }
             | SessionEvent::RekeyDue { .. } => {}
         }
     }

@@ -217,11 +217,17 @@ async fn next_call(peer: &ListeningPeer, id: u64) -> EffectRef {
     call(&log, id).unwrap()
 }
 
-async fn partitioned_call(rig: &Rig) -> EffectRef {
+/// `before_partition` runs once the call is on the wire and before the partition
+/// starts. Anything the next session depends on (its hello, scripted status
+/// answers) must be set there: the origin redials about a second after the
+/// partition closes the session, so state set after this returns can arrive
+/// after the redial has already happened.
+async fn partitioned_call(rig: &Rig, before_partition: impl FnOnce(&EffectRef)) -> EffectRef {
     let (mut stream, route) = consumer(rig).await;
     let task = tokio::spawn(async move { tool_call(&mut stream, route, 102, "write").await });
     let id = first_session(&rig.peer).await;
     let effect = next_call(&rig.peer, id).await;
+    before_partition(&effect);
     rig.peer.partition(id);
     rig.peer
         .wait_for(T * 12, |l| {
@@ -250,7 +256,7 @@ fn not_found() -> ServeAction {
 
 async fn settled_anchor(peer: &ListeningPeer, id: u64, effect: &EffectRef) {
     peer.wait_for(T * 2, |l| l.iter().any(|r| r.session_id == id && matches!(&r.event,
-        WireEvent::Received(frame) if matches!(&frame.header, FedHeader::Keepalive { confirmed_watermark: Some(w) } if w == effect)))).await;
+        WireEvent::Received(frame) if matches!(&frame.header, FedHeader::Keepalive { confirmed_watermark: Some(w), .. } if w == effect)))).await;
 }
 
 /// MUTATION: in recovery.rs, settle a new-epoch complete NotFound as not_sent;
@@ -259,10 +265,12 @@ async fn settled_anchor(peer: &ListeningPeer, id: u64, effect: &EffectRef) {
 #[ignore = "builds sibling daemon and exercises loopback federation"]
 async fn origin_14c_1_epoch_honesty() {
     let rig = setup("origin-epoch").await;
-    let effect = partitioned_call(&rig).await;
     let fresh = uuid::Uuid::new_v4().to_string();
-    rig.peer.next_hello(hello(fresh.clone()));
-    rig.peer.script_status(effect.clone(), not_found());
+    let effect = partitioned_call(&rig, |effect| {
+        rig.peer.next_hello(hello(fresh.clone()));
+        rig.peer.script_status(effect.clone(), not_found());
+    })
+    .await;
     let id = redial(&rig.peer, 1).await;
     rig.peer
         .wait_for(T * 5, |l| {

@@ -375,7 +375,7 @@ impl GatewayMacResolver for NativeGatewayMacResolver {
 
 #[cfg(target_os = "macos")]
 fn native_gateway_mac(gateway: Ipv4Addr) -> Result<[u8; 6], String> {
-    let output = std::process::Command::new("arp")
+    let output = crate::rdv_control::system_tool_command("/usr/sbin/arp")
         .args(["-n", &gateway.to_string()])
         .output()
         .map_err(|error| format!("could not run arp: {error}"))?;
