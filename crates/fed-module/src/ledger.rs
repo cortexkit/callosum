@@ -274,9 +274,12 @@ impl LedgerAdmission {
                     ),
                 },
             },
-            Ok(LedgerAnswer::NotFound {
-                ledger_complete: false,
-            }) => AdmissionDecision::Refuse {
+            Ok(
+                LedgerAnswer::Confirmed
+                | LedgerAnswer::NotFound {
+                    ledger_complete: false,
+                },
+            ) => AdmissionDecision::Refuse {
                 code: "fed_seq_fenced",
                 message: "effect id already exists in the serving ledger".to_string(),
             },

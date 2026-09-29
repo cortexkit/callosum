@@ -1,8 +1,11 @@
 # fed-wire test vectors
 
-`headers.jsonl` pins every peer-protocol header a fed-wire implementation must
-parse, with exact field names and contracted terminal codes, generated from the
-production builders in `crates/fed-core/src/session.rs`.
+`headers.jsonl` pins the original fed-wire §8.8 peer-protocol headers, including
+exact field names and terminal response codes. `effects-v2.jsonl` pins headers
+for batched effect-status queries and replies, confirmed results, and
+confirmation ranges on calls and keepalives. Both are generated from the
+production builders in `crates/fed-core/src/session.rs`. External consumers
+can pin the effects-v2 vectors by git tag `fed-wire-vectors/effects-v2-r1`.
 
 `module-error-relay.jsonl` pins the reserved-prefix exception: a module's
 attempted `fed_busy` error and the serving relay's `executor_error` terminal.
@@ -44,9 +47,11 @@ runs each through the real hello exchange; regenerate with the ignored
 `print_generated_hello_identity_vectors` test and commit its output.
 
 `headers.jsonl` is consumed by `crates/fed-core/tests/rdv_wire.rs`
-(`fed_wire_header_vectors_pin_every_field_name`), which rebuilds each header
-through the production path and asserts byte-equality, so drift in either
-direction fails.
+(`fed_wire_header_vectors_pin_every_field_name`, pinned at 17 headers, 5 of
+which carry the terminal kind field `k`). `effects-v2.jsonl` has its own loader
+in the same test file (`fed_wire_effects_v2_vectors_pin_item_fields_and_query_ids`, pinned at 6
+headers). Both rebuild each header through the production path and assert
+byte-equality, so drift in either direction fails.
 
 ## Why this directory exists
 
@@ -63,9 +68,16 @@ So the fixture has to pin the *names*, not only the shapes.
 
 ## Adding a vector
 
-Add a header to `headers.jsonl` and to the `built` map in the consumer, then
-bump the pinned count. The count is asserted deliberately: a truncated or
-partially written file must fail loudly rather than silently testing less.
+Add a legacy header to `headers.jsonl` and to the `built` map in
+`fed_wire_header_vectors_pin_every_field_name`, then bump its pinned count.
+For an effects-v2 header, update the production-builder cases in
+`effects_v2_vectors`, run the ignored `print_generated_effects_v2_vectors`
+test to regenerate `effects-v2.jsonl`, and bump its own count in
+`fed_wire_effects_v2_vectors_pin_item_fields_and_query_ids`. The counts are
+asserted deliberately: a truncated or partially written file must fail loudly
+rather than silently testing less. Consumers vendor effects-v2 vectors at
+`fed-wire-vectors/effects-v2-r1`.
+
 Terminal code entries must use `bye_header`, the same builder used by the live
 session driver; do not hand-author a parallel wire shape. For a relay vector,
 run its ignored production-path generator and commit that output rather than

@@ -4170,12 +4170,10 @@ mod tests {
 
         let initiator = DeviceKeypair::generate().unwrap().public();
         let loser_candidate = SessionCandidate {
-            is_rekey_replacement: false,
             connection_attempt_id_hex: Some("0000000000000000000000000000000b".to_string()),
             initiator_pubkey: initiator,
         };
         let winner_candidate = SessionCandidate {
-            is_rekey_replacement: false,
             connection_attempt_id_hex: Some("0000000000000000000000000000000a".to_string()),
             initiator_pubkey: initiator,
         };

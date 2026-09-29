@@ -29,8 +29,9 @@ use tokio::{
 
 use crate::{
     frame::{
-        encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
-        FrameAssembler, FrameError, HelloAnnouncement, MAX_CATALOG_BODY_BYTES,
+        encode_frame, CallFrameKind, CallSurface, ConfirmedRange, EffectRef, EffectStatusKind,
+        EffectStatusListItem, FedFrame, FedHeader, FrameAssembler, FrameError, HelloAnnouncement,
+        MAX_CATALOG_BODY_BYTES,
     },
     transport::{
         read_outer_record, write_outer_record, write_preframed_outer_record, NoiseSession,
@@ -48,6 +49,7 @@ pub const SUPPORTED_VERSIONS: &[u64] = &[1];
 
 pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
 pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
+pub const FEATURE_EFFECTS_V2: &str = "effects-v2";
 pub const SUPPORTED_FEATURES: &[&str] = &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1];
 
 /// The recipient peer was tombstoned; the sender remains healthy.
@@ -89,6 +91,14 @@ impl NegotiatedSession {
         self.peer_features
             .iter()
             .any(|feature| feature == FEATURE_EFFECTS_V1)
+    }
+
+    pub fn peer_supports_effects_v2(&self) -> bool {
+        self.peer_supports_effects()
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == FEATURE_EFFECTS_V2)
     }
 }
 
@@ -272,8 +282,13 @@ pub enum SessionEvent {
         frame: FedFrame,
         credit: CatalogCredit,
     },
-    /// A consumed keepalive carried a confirmed settlement watermark.
-    Watermark(EffectRef),
+    /// A consumed keepalive carried settlement confirmations for the runtime.
+    Keepalive {
+        confirmed_watermark: Option<EffectRef>,
+        confirmed_effects: Vec<ConfirmedRange>,
+    },
+    /// The send counter or initiator session age calls for rotation; the session remains open.
+    RekeyDue { triggered_at: Instant },
     /// The session closed. Terminal: no further events follow.
     Closed(CloseReason),
 }
@@ -293,9 +308,6 @@ pub enum CloseReason {
     Transport { what: String },
     /// The composition layer asked us to close (we sent `bye` with the code).
     LocalBye { code: String },
-    /// Our own send counter crossed the rekey threshold (responder side asks
-    /// the dialer to rekey via `fed_rekey_needed`; dialer side re-dials).
-    RekeyNeeded,
 }
 
 /// Commands the composition layer sends into the driver.
@@ -489,7 +501,16 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
             peer_keepalive_interval_ms: theirs.keepalive_interval_ms,
             peer_incarnation: theirs.incarnation,
             peer_ledger_epoch: theirs.ledger_epoch,
-            peer_features: theirs.features,
+            peer_features: theirs
+                .features
+                .iter()
+                .filter(|feature| {
+                    *feature != FEATURE_EFFECTS_V2
+                        || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
+                            && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2))
+                })
+                .cloned()
+                .collect(),
             peer_connection_attempt_id: theirs.connection_attempt_id,
             peer_announcement,
         });
@@ -809,8 +830,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             Duration::from_millis(self.negotiated.peer_keepalive_interval_ms.saturating_mul(3));
         let keepalive_every = Duration::from_millis(self.ours.keepalive_interval_ms);
 
-        let mut stale_at = Instant::now() + staleness_window;
-        let mut next_keepalive = Instant::now() + keepalive_every;
+        let handshake_completion = Instant::now();
+        let mut stale_at = handshake_completion + staleness_window;
+        let mut next_keepalive = handshake_completion + keepalive_every;
+        let mut rekey_at = if self.noise.is_initiator() {
+            handshake_completion + Duration::from_secs(24 * 60 * 60)
+        } else {
+            far_future()
+        };
+        let mut rekey_notified = false;
         // Assembly budget arms when a frame is partially buffered (§9).
         let mut assembly_deadline: Option<Instant> = None;
         let mut pending_catalog_credit: Option<CatalogCredit> = None;
@@ -847,6 +875,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 // records cannot starve these deadline checks under `biased`.
                 () = sleep_until(stale_at) => {
                     return CloseReason::Stale;
+                }
+
+                // Give the age deadline priority over continuously ready traffic.
+                () = sleep_until(rekey_at), if !rekey_notified => {
+                    rekey_at = far_future();
+                    rekey_notified = true;
+                    staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                 }
 
                 // Close a session whose partial frame never completed within the
@@ -992,8 +1027,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 return close_reason_from_outbound_write(error);
                             }
                             next_keepalive = Instant::now() + keepalive_every;
-                            if self.noise.needs_rekey() {
-                                return CloseReason::RekeyNeeded;
+                            if !rekey_notified && self.noise.needs_rekey() {
+                                rekey_notified = true;
+                                rekey_at = far_future();
+                                staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                             }
                         }
                         Some(SessionCommand::SetWatermark(watermark)) => {
@@ -1029,10 +1066,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         return close_reason_from_outbound_write(error);
                     }
                     next_keepalive = Instant::now() + keepalive_every;
-                    if self.noise.needs_rekey() {
-                        return CloseReason::RekeyNeeded;
+                    if !rekey_notified && self.noise.needs_rekey() {
+                        rekey_notified = true;
+                        rekey_at = far_future();
+                        staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                     }
                 }
+            }
+            if pending_event.is_none() {
+                pending_event = staged_events.pop_front();
             }
         }
     }
@@ -1050,10 +1092,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             }
             FedHeader::Keepalive {
                 confirmed_watermark,
-                ..
+                confirmed_effects,
             } => {
-                if let Some(watermark) = confirmed_watermark.clone() {
-                    Dispatch::Event(Box::new(SessionEvent::Watermark(watermark)))
+                if confirmed_watermark.is_some() || confirmed_effects.is_some() {
+                    Dispatch::Event(Box::new(SessionEvent::Keepalive {
+                        confirmed_watermark: confirmed_watermark.clone(),
+                        confirmed_effects: confirmed_effects.clone().unwrap_or_default(),
+                    }))
                 } else {
                     Dispatch::Continue
                 }
@@ -1254,6 +1299,13 @@ pub fn bye_header(code: &str, message: &str) -> Vec<u8> {
 
 /// Build a keepalive header.
 pub fn keepalive_header(confirmed_watermark: Option<&EffectRef>) -> Vec<u8> {
+    keepalive_header_with_confirmations(confirmed_watermark, &[])
+}
+
+pub fn keepalive_header_with_confirmations(
+    confirmed_watermark: Option<&EffectRef>,
+    confirmed_effects: &[ConfirmedRange],
+) -> Vec<u8> {
     let mut obj = serde_json::Map::new();
     obj.insert("type".into(), serde_json::Value::String("keepalive".into()));
     if let Some(watermark) = confirmed_watermark {
@@ -1262,6 +1314,7 @@ pub fn keepalive_header(confirmed_watermark: Option<&EffectRef>) -> Vec<u8> {
             effect_json(&watermark.incarnation, watermark.seq),
         );
     }
+    insert_confirmed_effects(&mut obj, confirmed_effects);
     serde_json::to_vec(&serde_json::Value::Object(obj))
         .expect("keepalive header serialization cannot fail")
 }
@@ -1286,6 +1339,30 @@ pub fn call_header(
     confirmed_watermark: Option<&EffectRef>,
     deadline_ms: u64,
 ) -> Vec<u8> {
+    call_header_with_confirmations(
+        incarnation,
+        seq,
+        module,
+        surface,
+        mutating,
+        confirmed_watermark,
+        &[],
+        deadline_ms,
+    )
+}
+
+// Keep the seven-argument call_header wrapper so existing callers still compile.
+#[allow(clippy::too_many_arguments)]
+pub fn call_header_with_confirmations(
+    incarnation: &str,
+    seq: u64,
+    module: &str,
+    surface: Option<&CallSurface>,
+    mutating: Option<bool>,
+    confirmed_watermark: Option<&EffectRef>,
+    confirmed_effects: &[ConfirmedRange],
+    deadline_ms: u64,
+) -> Vec<u8> {
     let mut obj = serde_json::Map::new();
     obj.insert("type".into(), serde_json::Value::String("call".into()));
     obj.insert("effect".into(), effect_json(incarnation, seq));
@@ -1308,12 +1385,28 @@ pub fn call_header(
             effect_json(&watermark.incarnation, watermark.seq),
         );
     }
+    insert_confirmed_effects(&mut obj, confirmed_effects);
     obj.insert(
         "deadline_ms".into(),
         serde_json::Value::Number(deadline_ms.into()),
     );
     serde_json::to_vec(&serde_json::Value::Object(obj))
         .expect("call header serialization cannot fail")
+}
+
+fn insert_confirmed_effects(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    ranges: &[ConfirmedRange],
+) {
+    if !ranges.is_empty() {
+        assert!(
+            ranges.len() <= 64,
+            "confirmed_effects exceeds the wire limit"
+        );
+        obj.insert("confirmed_effects".into(), serde_json::Value::Array(ranges.iter().map(|range| {
+            serde_json::json!({ "incarnation": range.incarnation, "from": range.from, "to": range.to })
+        }).collect()));
+    }
 }
 
 /// Build a call_frame header.
@@ -1357,6 +1450,16 @@ pub fn effect_status_header(incarnation: &str, seq: u64) -> Vec<u8> {
         "effect": { "incarnation": incarnation, "seq": seq },
     }))
     .expect("effect_status header serialization cannot fail")
+}
+
+/// Build a list query without altering the legacy single-ID request format.
+pub fn effect_status_list_header(query_id: u64, effects: &[EffectRef]) -> Vec<u8> {
+    assert!(!effects.is_empty() && effects.len() <= 32);
+    serde_json::to_vec(&serde_json::json!({
+        "type": "effect_status_list",
+        "query_id": query_id,
+        "effects": effects.iter().map(|effect| effect_json(&effect.incarnation, effect.seq)).collect::<Vec<_>>(),
+    })).expect("list query serialization cannot fail")
 }
 
 /// Build an effect_status_result header.
@@ -1409,6 +1512,72 @@ pub fn effect_status_result_header(
     );
     serde_json::to_vec(&serde_json::Value::Object(obj))
         .expect("effect_status_result header serialization cannot fail")
+}
+
+/// Build one list result, or a whole-reply busy result if any body exceeds the
+/// negotiated limit. `None` means the query could not be served at all.
+pub fn effect_status_list_result_frame(
+    query_id: u64,
+    ledger_epoch: &str,
+    entries: Option<&[(EffectStatusListItem, Vec<u8>)]>,
+    max_body_bytes: u64,
+) -> OutboundFrame {
+    assert!(!ledger_epoch.is_empty(), "ledger_epoch must not be empty");
+    let mut body = Vec::new();
+    let mut items = Vec::new();
+    if let Some(entries) = entries {
+        assert!(!entries.is_empty() && entries.len() <= 32);
+        for (item, bytes) in entries {
+            assert_ne!(item.status, EffectStatusKind::Busy);
+            assert_eq!(item.k.is_some(), item.status == EffectStatusKind::Recorded);
+            assert!(!item.body_omitted || !item.body_deferred);
+            assert!(
+                item.status == EffectStatusKind::Recorded
+                    || !item.body_omitted && !item.body_deferred
+            );
+            assert!(item.status != EffectStatusKind::Confirmed || item.ledger_complete);
+            assert!(item.status == EffectStatusKind::Recorded || bytes.is_empty());
+            assert!(!(item.body_omitted || item.body_deferred) || bytes.is_empty());
+            let mut item = item.clone();
+            item.body_len = bytes.len() as u64;
+            items.push(serde_json::json!({
+                "effect": effect_json(&item.effect.incarnation, item.effect.seq),
+                "status": item.status.as_str(),
+                "ledger_complete": item.ledger_complete,
+                "body_len": item.body_len,
+            }));
+            let obj = items.last_mut().unwrap().as_object_mut().unwrap();
+            if let Some(k) = item.k {
+                assert!(k.is_terminal());
+                obj.insert("k".into(), serde_json::json!(k.as_str()));
+            }
+            if item.body_omitted {
+                obj.insert("body_omitted".into(), serde_json::json!(true));
+            }
+            if item.body_deferred {
+                obj.insert("body_deferred".into(), serde_json::json!(true));
+            }
+            body.extend_from_slice(bytes);
+        }
+    }
+    let busy = entries.is_none() || body.len() as u64 > max_body_bytes;
+    if busy {
+        body.clear();
+        items.clear();
+    }
+    let mut header = serde_json::json!({
+        "type": "effect_status_list_result",
+        "query_id": query_id,
+        "ledger_epoch": ledger_epoch,
+        "items": items,
+    });
+    if busy {
+        header["busy"] = serde_json::json!(true);
+    }
+    OutboundFrame {
+        header_json: serde_json::to_vec(&header).expect("list result serialization cannot fail"),
+        body,
+    }
 }
 
 fn effect_json(incarnation: &str, seq: u64) -> serde_json::Value {
@@ -2204,6 +2373,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn effects_v2_requires_both_features_in_both_hellos() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            for peer_features in [
+                vec![FEATURE_EFFECTS_V2],
+                vec![FEATURE_EFFECTS_V1],
+                vec![FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2],
+            ] {
+                let ((_, _, ours), (_, _, theirs)) = establish_pair_with_params(
+                    carrier,
+                    params_with_features("alice", INC_A, &[FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2]),
+                    params_with_features("bob", INC_B, &peer_features),
+                )
+                .await;
+                let both = peer_features.len() == 2;
+                assert_eq!(
+                    ours.peer_supports_effects(),
+                    peer_features.contains(&FEATURE_EFFECTS_V1)
+                );
+                assert_eq!(ours.peer_supports_effects_v2(), both);
+                assert_eq!(
+                    theirs.peer_supports_effects_v2(),
+                    peer_features.contains(&FEATURE_EFFECTS_V2)
+                );
+                assert_eq!(
+                    ours.peer_features
+                        .iter()
+                        .any(|feature| feature == FEATURE_EFFECTS_V2),
+                    both
+                );
+            }
+            let ((_, _, ours), (_, _, theirs)) = establish_pair_with_params(
+                carrier,
+                params_with_features("alice", INC_A, &[FEATURE_EFFECTS_V1]),
+                params_with_features("bob", INC_B, &[FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2]),
+            )
+            .await;
+            assert!(!ours.peer_supports_effects_v2());
+            assert!(!theirs.peer_supports_effects_v2());
+        }
+    }
+
+    #[tokio::test]
     async fn hello_helpers_detect_mgmt_and_ignore_unknown_features() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((_, _, ra), (_, _, rb)) = establish_pair_with_params(
@@ -2457,6 +2668,200 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rekey_message_threshold_notifies_both_roles_once_without_closing() {
+        for initiator in [true, false] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(CarrierKind::Tcp).await;
+            let (stream, noise, negotiated, peer) = if initiator {
+                (sa, na, ra, (sb, nb, rb))
+            } else {
+                (sb, nb, rb, (sa, na, ra))
+            };
+            let rekey_after = noise.messages_sent() + 1;
+            let noise = noise.with_rekey_after(rekey_after);
+            let ours = if initiator {
+                params("alice", INC_A)
+            } else {
+                params("bob", INC_B)
+            };
+            let (driver, handle, mut events) = SessionDriver::new(stream, noise, negotiated, ours);
+            let task = tokio::spawn(driver.run());
+            let _peer = peer;
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::RekeyDue { .. })
+            ));
+            assert!(!handle.is_closed());
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(events.try_recv().is_err(), "rekey notice must be one-shot");
+            handle.bye("fed_rekey").await.unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::Closed(CloseReason::LocalBye { .. }))
+            ));
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rekey_notice_deadline_stays_anchored_while_event_delivery_is_backpressured() {
+        let ((stream, noise, negotiated), (mut peer_stream, mut peer_noise, _)) =
+            establish_pair(CarrierKind::Tcp).await;
+        let rekey_after = noise.messages_sent() + 1;
+        let (driver, handle, mut events) = SessionDriver::new(
+            stream,
+            noise.with_rekey_after(rekey_after),
+            negotiated,
+            params("alice", INC_A),
+        );
+        for _ in 0..CHANNEL_DEPTH {
+            driver
+                .events
+                .try_send(SessionEvent::Keepalive {
+                    confirmed_watermark: Some(EffectRef {
+                        incarnation: INC_A.to_string(),
+                        seq: 1,
+                    }),
+                    confirmed_effects: Vec::new(),
+                })
+                .unwrap();
+        }
+        let task = tokio::spawn(driver.run());
+        let started = Instant::now();
+        handle
+            .send(OutboundFrame {
+                header_json: keepalive_header(None),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        noise_recv(&mut peer_stream, &mut peer_noise, &mut received)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        for _ in 0..CHANNEL_DEPTH {
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::Keepalive { .. })
+            ));
+        }
+        let triggered_at = match events.recv().await {
+            Some(SessionEvent::RekeyDue { triggered_at }) => triggered_at,
+            other => panic!("expected rekey notice after backlog, got {other:?}"),
+        };
+        let budget = Duration::from_secs(2);
+        assert!(
+            triggered_at + budget <= started + budget + Duration::from_millis(100),
+            "drain deadline must start at trigger, not delayed delivery"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_keepalive_crossing_rekey_threshold_notifies_once() {
+        let ((sa, na, ra), peer) = establish_pair(CarrierKind::Tcp).await;
+        let rekey_after = na.messages_sent() + 1;
+        let (driver, handle, mut events) = SessionDriver::new(
+            sa,
+            na.with_rekey_after(rekey_after),
+            ra,
+            params("alice", INC_A),
+        );
+        let task = tokio::spawn(driver.run());
+        let _peer = peer;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            events.recv().await,
+            Some(SessionEvent::RekeyDue { .. })
+        ));
+        assert!(!handle.is_closed());
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loaded_initiator_age_deadline_notifies_before_ready_traffic() {
+        let mut alice = params("alice", INC_A);
+        let mut bob = params("bob", INC_B);
+        alice.keepalive_interval_ms = 60 * 1000;
+        bob.keepalive_interval_ms = 60 * 1000;
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+        let ours = alice;
+        let (driver, handle, mut events) = SessionDriver::new(sa, na, ra, ours);
+        let task = tokio::spawn(driver.run());
+        tokio::task::yield_now().await;
+        for _ in 0..(24 * 60 - 1) {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            send_test_frame(&mut sb, &mut nb, br#"{"type":"keepalive"}"#, &[])
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(events.try_recv().is_err());
+        }
+        // Both input and command arms remain ready when the deadline becomes due.
+        for _ in 0..100 {
+            send_test_frame(&mut sb, &mut nb, br#"{"type":"keepalive"}"#, &[])
+                .await
+                .unwrap();
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::RekeyDue { .. })
+        ));
+        assert!(!handle.is_closed());
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn responder_age_does_not_trigger_rekey() {
+        let mut alice = params("alice", INC_A);
+        let mut bob = params("bob", INC_B);
+        alice.keepalive_interval_ms = 60 * 1000;
+        bob.keepalive_interval_ms = 60 * 1000;
+        let ((mut sa, mut na, _ra), (sb, nb, rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice, bob.clone()).await;
+        let ours = bob;
+        let (driver, handle, mut events) = SessionDriver::new(sb, nb, rb, ours);
+        let task = tokio::spawn(driver.run());
+        tokio::task::yield_now().await;
+        for _ in 0..(24 * 60 + 1) {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            send_test_frame(&mut sa, &mut na, br#"{"type":"keepalive"}"#, &[])
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert!(events.try_recv().is_err());
+        assert!(!handle.is_closed());
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn keepalives_maintain_the_session_and_are_consumed() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
@@ -2548,8 +2953,55 @@ mod tests {
                 .expect("watermark event should arrive")
                 .unwrap()
             {
-                SessionEvent::Watermark(seen) => assert_eq!(seen, watermark),
+                SessionEvent::Keepalive {
+                    confirmed_watermark,
+                    confirmed_effects,
+                } => {
+                    assert_eq!(confirmed_watermark, Some(watermark));
+                    assert!(confirmed_effects.is_empty());
+                }
                 other => panic!("expected watermark event, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_only_keepalive_surfaces_both_fields_together() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+            let (db, hb, _eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(da.run());
+            tokio::spawn(db.run());
+            let range = ConfirmedRange {
+                incarnation: INC_A.to_string(),
+                from: 0,
+                to: 0,
+            };
+            hb.send(OutboundFrame {
+                header_json: serde_json::to_vec(&serde_json::json!({
+                    "type": "keepalive", "confirmed_effects": [{
+                        "incarnation": range.incarnation, "from": range.from, "to": range.to
+                    }]
+                }))
+                .unwrap(),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+            match tokio::time::timeout(Duration::from_secs(2), ea.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                SessionEvent::Keepalive {
+                    confirmed_watermark,
+                    confirmed_effects,
+                } => {
+                    assert_eq!(confirmed_watermark, None);
+                    assert_eq!(confirmed_effects, vec![range]);
+                }
+                other => panic!("expected confirmation-only keepalive, got {other:?}"),
             }
         }
     }
@@ -2999,6 +3451,34 @@ mod tests {
                 &f.header,
                 FedHeader::Bye { code, .. } if code == "fed_protocol_violation"
             )));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_confirmation_ranges_use_existing_violation_bye() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
+            let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair(carrier).await;
+            let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+            tokio::spawn(db.run());
+            let malformed = encode_frame(
+                &serde_json::to_vec(&serde_json::json!({
+                    "type": "keepalive", "confirmed_effects": [{
+                        "incarnation": INC_A, "from": 2, "to": 1
+                    }]
+                }))
+                .unwrap(),
+                &[],
+            );
+            send_plaintext(&mut sa, &mut na, &malformed).await.unwrap();
+            assert!(matches!(
+                eb.recv().await.unwrap(),
+                SessionEvent::Closed(CloseReason::Violation { .. })
+            ));
+            let mut plaintext = Vec::new();
+            noise_recv(&mut sa, &mut na, &mut plaintext).await.unwrap();
+            let mut asm = FrameAssembler::new(1024);
+            let frames = asm.feed(&plaintext).unwrap();
+            assert!(frames.iter().any(|f| matches!(&f.header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")));
         }
     }
 

@@ -303,6 +303,7 @@ pub struct NoiseSession {
     /// Whether we were the Noise initiator (drives §2.1/§3.5 precedence rules).
     initiator: bool,
     messages_sent: u64,
+    rekey_after: u64,
 }
 
 impl fmt::Debug for NoiseSession {
@@ -330,8 +331,15 @@ impl NoiseSession {
         self.messages_sent
     }
 
+    /// Set the message count at which this engine asks its owner to rotate.
+    /// The nonce exhaustion backstop is independent of this notification threshold.
+    pub fn with_rekey_after(mut self, rekey_after: u64) -> Self {
+        self.rekey_after = rekey_after;
+        self
+    }
+
     pub fn needs_rekey(&self) -> bool {
-        self.messages_sent >= REKEY_AFTER_MESSAGES
+        self.messages_sent >= self.rekey_after
     }
 
     /// Encrypt one plaintext chunk (≤ MAX_PLAINTEXT) into one outer-record
@@ -582,6 +590,7 @@ fn finish(
         peer_static,
         initiator,
         messages_sent: 0,
+        rekey_after: REKEY_AFTER_MESSAGES,
     })
 }
 

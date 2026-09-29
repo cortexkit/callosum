@@ -26,9 +26,14 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
+        // A process-wide counter keeps two directories apart even when they
+        // share a tag and the clock (whole microseconds on macOS) reads the
+        // same value for tests running in parallel.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "fed-n1-facts-{tag}-{}-{}",
+            "fed-n1-facts-{tag}-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
