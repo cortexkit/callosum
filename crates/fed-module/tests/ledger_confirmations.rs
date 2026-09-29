@@ -13,9 +13,15 @@ fn effect(incarnation: &str, seq: u64) -> EffectRef {
 }
 
 fn fixture() -> (FedStore, std::path::PathBuf, StorageDescriptor) {
+    // The counter keeps two fixtures in one test process apart. The clock
+    // alone does not: macOS reports it in whole microseconds, so tests running
+    // in parallel can read the same value and share a store directory, and the
+    // second then fails to take the store lease.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "fed-confirmations-{}-{}",
+        "fed-confirmations-{}-{}-{}",
         std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
