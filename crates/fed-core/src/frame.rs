@@ -1598,6 +1598,7 @@ mod tests {
                 surface,
                 mutating,
                 confirmed_watermark,
+                confirmed_effects,
                 deadline_ms,
             } => {
                 assert_eq!(effect.incarnation, "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42");
@@ -1606,6 +1607,7 @@ mod tests {
                 assert_eq!(surface, &CallSurface::Tool);
                 assert_eq!(mutating, &None);
                 assert_eq!(confirmed_watermark, &None);
+                assert_eq!(confirmed_effects, &None);
                 assert_eq!(*deadline_ms, 300_000);
             }
             other => panic!("expected call header, got {other:?}"),
