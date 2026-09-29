@@ -78,7 +78,18 @@ case "$provenance" in
   "${head} "*" match") ;;
   *) fail "running callosum did not report build ${head:0:7} on the placed image (got: ${provenance:-nothing})" ;;
 esac
-ck module status callosum | grep -q "running, healthy" || fail "callosum is not running healthy"
+# Health reads "unknown" until the supervisor's first probe after the
+# restart, so wait for a verdict; a degraded or failing one ends the deploy.
+health=""
+while [ $SECONDS -lt $deadline ]; do
+  health="$(ck module status callosum | sed -n '1s/.* — //p')"
+  case "$health" in
+    "running, healthy") break ;;
+    *degraded*|*failing*) fail "callosum reports '${health}' after the restart" ;;
+  esac
+  sleep 3
+done
+[ "$health" = "running, healthy" ] || fail "callosum did not report healthy in time (last: ${health:-nothing})"
 echo "deploy-local: running build ${head:0:7}, schema $(echo "$provenance" | cut -d' ' -f2), image matches"
 
 # The JSON status carries no pid; the human status line does ("pid N · started").
