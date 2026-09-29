@@ -306,8 +306,8 @@ fn status_of(frame: &FedFrame) -> (EffectStatusKind, Option<CallFrameKind>, bool
 ///
 /// Arm 2: a peer listing `effects-v2` alone negotiates neither feature on
 /// the serving side. effects-v1 absent: a call that omits `mutating` is
-/// answered, where an effects-v1 session closes on it (§14b 2's
-/// missing-mutating arm). effects-v2 absent: a list query closes the session
+/// answered, whereas an effects-v1 session is closed by a call that omits
+/// it (fed-wire §14b 2). effects-v2 absent: a list query closes the session
 /// with `fed_protocol_violation`.
 ///
 /// MUTATION: remove `FEATURE_EFFECTS_V2` from `SUPPORTED_FEATURES`; arm 1's
