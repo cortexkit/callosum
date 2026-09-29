@@ -4068,6 +4068,7 @@ pub enum CappedLedgerAnswer {
         ledger_complete: bool,
     },
     Expired,
+    Confirmed,
 }
 
 struct CappedLedgerSqlRow {
@@ -8697,31 +8698,7 @@ impl FedStore {
                 None
             };
 
-            let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?;
-            if meta
-                .as_ref()
-                .and_then(|meta| meta.expired_floor_seq)
-                .is_some_and(|floor| effect.seq <= floor)
-            {
-                return Ok(LedgerAnswer::Expired);
-            }
-
-            if matches!(state.as_deref(), Some("admitted")) {
-                return Ok(LedgerAnswer::NotFound {
-                    ledger_complete: false,
-                });
-            }
-
-            if confirmed_range_contains(conn, peer_fp, &effect.incarnation, effect.seq)? {
-                return Ok(LedgerAnswer::Confirmed);
-            }
-
-            // A plain miss is complete within the current on-disk epoch. Callers
-            // that need cross-restart honesty must compare `ledger_epoch()` too:
-            // a recreated store has no local evidence for the prior epoch's rows.
-            Ok(LedgerAnswer::NotFound {
-                ledger_complete: true,
-            })
+            lookup_unrecorded_ledger_answer(conn, peer_fp, effect, state.as_deref())
         })
     }
 
@@ -8855,30 +8832,16 @@ impl FedStore {
                 None
             };
 
-            let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?;
-            if meta
-                .as_ref()
-                .and_then(|meta| meta.expired_floor_seq)
-                .is_some_and(|floor| effect.seq <= floor)
-            {
-                return Ok(CappedLedgerAnswer::Expired);
-            }
-
-            if matches!(state.as_deref(), Some("admitted")) {
-                return Ok(CappedLedgerAnswer::NotFound {
-                    ledger_complete: false,
-                });
-            }
-
-            // The existing capped lookup serves legacy sessions; a range hit
-            // substitutes expired because their wire vocabulary lacks confirmed.
-            if confirmed_range_contains(conn, peer_fp, &effect.incarnation, effect.seq)? {
-                return Ok(CappedLedgerAnswer::Expired);
-            }
-
-            Ok(CappedLedgerAnswer::NotFound {
-                ledger_complete: true,
-            })
+            Ok(
+                match lookup_unrecorded_ledger_answer(conn, peer_fp, effect, state.as_deref())? {
+                    LedgerAnswer::NotFound { ledger_complete } => {
+                        CappedLedgerAnswer::NotFound { ledger_complete }
+                    }
+                    LedgerAnswer::Expired => CappedLedgerAnswer::Expired,
+                    LedgerAnswer::Confirmed => CappedLedgerAnswer::Confirmed,
+                    LedgerAnswer::Recorded { .. } => unreachable!("recorded rows returned above"),
+                },
+            )
         })
     }
 
@@ -12884,6 +12847,38 @@ fn accrue_ledger_reachable_time(
     )
 }
 
+/// Classify an answer after both lookup paths have ruled out a recorded row.
+/// Keeping floor, orphan and range precedence here prevents a capped query from
+/// turning a confirmed outcome into a complete miss.
+fn lookup_unrecorded_ledger_answer(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    effect: &EffectRef,
+    state: Option<&str>,
+) -> rusqlite::Result<LedgerAnswer> {
+    let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?;
+    if meta
+        .as_ref()
+        .and_then(|meta| meta.expired_floor_seq)
+        .is_some_and(|floor| effect.seq <= floor)
+    {
+        return Ok(LedgerAnswer::Expired);
+    }
+    if state == Some("admitted") {
+        return Ok(LedgerAnswer::NotFound {
+            ledger_complete: false,
+        });
+    }
+    if confirmed_range_contains(conn, peer_fp, &effect.incarnation, effect.seq)? {
+        return Ok(LedgerAnswer::Confirmed);
+    }
+    // A plain miss is complete only within this on-disk epoch; callers needing
+    // cross-restart honesty also compare the ledger epoch.
+    Ok(LedgerAnswer::NotFound {
+        ledger_complete: true,
+    })
+}
+
 fn query_ledger_meta(
     conn: &rusqlite::Connection,
     peer_fp: &str,
@@ -15211,6 +15206,57 @@ mod tests {
             "the capped and uncapped lookups must agree when the body is in cap"
         );
 
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn capped_lookup_keeps_range_pruned_rows_confirmed_and_orphans_incomplete() {
+        let dir = temp_dir("ledger-capped-confirmed");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-capped-confirmed";
+        let incarnation = "11111111-1111-4111-8111-111111111111";
+        let orphan = EffectRef {
+            incarnation: incarnation.into(),
+            seq: 5,
+        };
+        let recorded = EffectRef {
+            incarnation: incarnation.into(),
+            seq: 7,
+        };
+        store.ledger_admit(peer, &orphan, 0, None).unwrap();
+        store.ledger_admit(peer, &recorded, 0, None).unwrap();
+        store
+            .ledger_record(peer, &recorded, "response", b"ok", 0)
+            .unwrap();
+        store
+            .ledger_apply_confirmed_ranges(
+                peer,
+                &[fed_core::frame::ConfirmedRange {
+                    incarnation: incarnation.into(),
+                    from: 5,
+                    to: 7,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            store.ledger_lookup_capped(peer, &recorded, 4096).unwrap(),
+            CappedLedgerAnswer::Recorded {
+                kind: "response".into(),
+                body: CappedLedgerBody::Present(b"ok".to_vec()),
+            }
+        );
+        store.ledger_prune_due(peer, 100, 100).unwrap();
+        assert_eq!(
+            store.ledger_lookup_capped(peer, &recorded, 4096).unwrap(),
+            CappedLedgerAnswer::Confirmed
+        );
+        assert_eq!(
+            store.ledger_lookup_capped(peer, &orphan, 4096).unwrap(),
+            CappedLedgerAnswer::NotFound {
+                ledger_complete: false,
+            }
+        );
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }

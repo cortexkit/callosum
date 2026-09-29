@@ -158,7 +158,7 @@ fn deferred_reask_fits_singly_but_over_cap_is_omitted_both_ways() {
 }
 
 #[test]
-fn absent_expired_and_orphan_items_have_no_body_or_kind() {
+fn absent_expired_confirmed_and_orphan_items_have_no_body_or_kind() {
     let answers = [
         CappedLedgerAnswer::NotFound {
             ledger_complete: false,
@@ -167,8 +167,9 @@ fn absent_expired_and_orphan_items_have_no_body_or_kind() {
             ledger_complete: true,
         },
         CappedLedgerAnswer::Expired,
+        CappedLedgerAnswer::Confirmed,
     ];
-    let frame = pack_effect_status_list(1, "epoch", &effects(3), 4096, |effect, _| {
+    let frame = pack_effect_status_list(1, "epoch", &effects(4), 4096, |effect, _| {
         Ok(answers[effect.seq as usize - 1].clone())
     })
     .unwrap();
@@ -183,6 +184,12 @@ fn absent_expired_and_orphan_items_have_no_body_or_kind() {
     assert_eq!(json["items"][0]["ledger_complete"], false);
     assert_eq!(json["items"][1]["ledger_complete"], true);
     assert_eq!(json["items"][2]["ledger_complete"], true);
+    assert_eq!(json["items"][3]["status"], "confirmed");
+    assert_eq!(json["items"][3]["ledger_complete"], true);
+    assert!(matches!(
+        parse_header(&frame.header_json),
+        Ok(FedHeader::EffectStatusListResult { .. })
+    ));
 }
 
 #[test]

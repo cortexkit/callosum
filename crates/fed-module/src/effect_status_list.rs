@@ -76,6 +76,18 @@ pub fn pack_effect_status_list(
                 },
                 Vec::new(),
             ),
+            CappedLedgerAnswer::Confirmed => (
+                EffectStatusListItem {
+                    effect: effect.clone(),
+                    status: EffectStatusKind::Confirmed,
+                    ledger_complete: true,
+                    k: None,
+                    body_omitted: false,
+                    body_deferred: false,
+                    body_len: 0,
+                },
+                Vec::new(),
+            ),
             CappedLedgerAnswer::Expired => (
                 EffectStatusListItem {
                     effect: effect.clone(),
