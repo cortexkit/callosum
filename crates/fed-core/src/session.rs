@@ -274,6 +274,8 @@ pub enum SessionEvent {
     },
     /// A consumed keepalive carried a confirmed settlement watermark.
     Watermark(EffectRef),
+    /// The send counter or initiator session age calls for rotation; the session remains open.
+    RekeyDue,
     /// The session closed. Terminal: no further events follow.
     Closed(CloseReason),
 }
@@ -293,9 +295,6 @@ pub enum CloseReason {
     Transport { what: String },
     /// The composition layer asked us to close (we sent `bye` with the code).
     LocalBye { code: String },
-    /// Our own send counter crossed the rekey threshold (responder side asks
-    /// the dialer to rekey via `fed_rekey_needed`; dialer side re-dials).
-    RekeyNeeded,
 }
 
 /// Commands the composition layer sends into the driver.
@@ -809,8 +808,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             Duration::from_millis(self.negotiated.peer_keepalive_interval_ms.saturating_mul(3));
         let keepalive_every = Duration::from_millis(self.ours.keepalive_interval_ms);
 
-        let mut stale_at = Instant::now() + staleness_window;
-        let mut next_keepalive = Instant::now() + keepalive_every;
+        let handshake_completion = Instant::now();
+        let mut stale_at = handshake_completion + staleness_window;
+        let mut next_keepalive = handshake_completion + keepalive_every;
+        let mut rekey_at = if self.noise.is_initiator() {
+            handshake_completion + Duration::from_secs(24 * 60 * 60)
+        } else {
+            far_future()
+        };
+        let mut rekey_notified = false;
         // Assembly budget arms when a frame is partially buffered (§9).
         let mut assembly_deadline: Option<Instant> = None;
         let mut pending_catalog_credit: Option<CatalogCredit> = None;
@@ -847,6 +853,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 // records cannot starve these deadline checks under `biased`.
                 () = sleep_until(stale_at) => {
                     return CloseReason::Stale;
+                }
+
+                // Give the age deadline priority over continuously ready traffic.
+                () = sleep_until(rekey_at), if !rekey_notified => {
+                    rekey_at = far_future();
+                    rekey_notified = true;
+                    staged_events.push_back(SessionEvent::RekeyDue);
                 }
 
                 // Close a session whose partial frame never completed within the
@@ -992,8 +1005,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 return close_reason_from_outbound_write(error);
                             }
                             next_keepalive = Instant::now() + keepalive_every;
-                            if self.noise.needs_rekey() {
-                                return CloseReason::RekeyNeeded;
+                            if !rekey_notified && self.noise.needs_rekey() {
+                                rekey_notified = true;
+                                rekey_at = far_future();
+                                staged_events.push_back(SessionEvent::RekeyDue);
                             }
                         }
                         Some(SessionCommand::SetWatermark(watermark)) => {
@@ -1029,10 +1044,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         return close_reason_from_outbound_write(error);
                     }
                     next_keepalive = Instant::now() + keepalive_every;
-                    if self.noise.needs_rekey() {
-                        return CloseReason::RekeyNeeded;
+                    if !rekey_notified && self.noise.needs_rekey() {
+                        rekey_notified = true;
+                        rekey_at = far_future();
+                        staged_events.push_back(SessionEvent::RekeyDue);
                     }
                 }
+            }
+            if pending_event.is_none() {
+                pending_event = staged_events.pop_front();
             }
         }
     }
@@ -2453,6 +2473,135 @@ mod tests {
         }
         assert!(matches!(events.recv().await, Some(SessionEvent::Closed(_))));
         driver_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rekey_message_threshold_notifies_both_roles_once_without_closing() {
+        for initiator in [true, false] {
+            let ((sa, na, ra), (sb, nb, rb)) = establish_pair(CarrierKind::Tcp).await;
+            let (stream, noise, negotiated, peer) = if initiator {
+                (sa, na, ra, (sb, nb, rb))
+            } else {
+                (sb, nb, rb, (sa, na, ra))
+            };
+            let rekey_after = noise.messages_sent() + 1;
+            let noise = noise.with_rekey_after(rekey_after);
+            let ours = if initiator {
+                params("alice", INC_A)
+            } else {
+                params("bob", INC_B)
+            };
+            let (driver, handle, mut events) = SessionDriver::new(stream, noise, negotiated, ours);
+            let task = tokio::spawn(driver.run());
+            let _peer = peer;
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(events.recv().await, Some(SessionEvent::RekeyDue)));
+            assert!(!handle.is_closed());
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(events.try_recv().is_err(), "rekey notice must be one-shot");
+            handle.bye("fed_rekey").await.unwrap();
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::Closed(CloseReason::LocalBye { .. }))
+            ));
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_keepalive_crossing_rekey_threshold_notifies_once() {
+        let ((sa, na, ra), peer) = establish_pair(CarrierKind::Tcp).await;
+        let rekey_after = na.messages_sent() + 1;
+        let (driver, handle, mut events) = SessionDriver::new(
+            sa,
+            na.with_rekey_after(rekey_after),
+            ra,
+            params("alice", INC_A),
+        );
+        let task = tokio::spawn(driver.run());
+        let _peer = peer;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(events.recv().await, Some(SessionEvent::RekeyDue)));
+        assert!(!handle.is_closed());
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loaded_initiator_age_deadline_notifies_before_ready_traffic() {
+        let mut alice = params("alice", INC_A);
+        let mut bob = params("bob", INC_B);
+        alice.keepalive_interval_ms = 60 * 1000;
+        bob.keepalive_interval_ms = 60 * 1000;
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+        let ours = alice;
+        let (driver, handle, mut events) = SessionDriver::new(sa, na, ra, ours);
+        let task = tokio::spawn(driver.run());
+        tokio::task::yield_now().await;
+        for _ in 0..(24 * 60 - 1) {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            send_test_frame(&mut sb, &mut nb, br#"{"type":"keepalive"}"#, &[])
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(events.try_recv().is_err());
+        }
+        // Both input and command arms remain ready when the deadline becomes due.
+        for _ in 0..100 {
+            send_test_frame(&mut sb, &mut nb, br#"{"type":"keepalive"}"#, &[])
+                .await
+                .unwrap();
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::RekeyDue)));
+        assert!(!handle.is_closed());
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn responder_age_does_not_trigger_rekey() {
+        let mut alice = params("alice", INC_A);
+        let mut bob = params("bob", INC_B);
+        alice.keepalive_interval_ms = 60 * 1000;
+        bob.keepalive_interval_ms = 60 * 1000;
+        let ((mut sa, mut na, _ra), (sb, nb, rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice, bob.clone()).await;
+        let ours = bob;
+        let (driver, handle, mut events) = SessionDriver::new(sb, nb, rb, ours);
+        let task = tokio::spawn(driver.run());
+        tokio::task::yield_now().await;
+        for _ in 0..(24 * 60 + 1) {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            send_test_frame(&mut sa, &mut na, br#"{"type":"keepalive"}"#, &[])
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert!(events.try_recv().is_err());
+        assert!(!handle.is_closed());
+        task.abort();
     }
 
     #[tokio::test]
