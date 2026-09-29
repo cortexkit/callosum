@@ -4,8 +4,6 @@
 //! add candidates or tombstone a peer, but a control-plane failure must not
 //! touch the data-plane SessionDriver or its staleness reaper.
 
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, fs,
@@ -2760,9 +2758,22 @@ struct Ipv6AddressFlagsByInterface {
     temporary: HashMap<String, HashSet<IpAddr>>,
 }
 
+/// A command for a fixed system binary, by absolute path, with the module's
+/// supervisor launch nonce removed from its environment. The nonce is a bearer
+/// credential: any process holding it can open a daemon connection as
+/// `reserved:callosum`, so nothing callosum spawns may inherit it, even a
+/// system tool that would never use it. Only macOS code spawns tools today;
+/// the test gate keeps the helper and its test compiling on every platform.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(absolute_path);
+    command.env_remove("SUBC_LAUNCH_NONCE");
+    command
+}
+
 #[cfg(target_os = "macos")]
 fn ipv6_address_flags_by_interface() -> Result<Ipv6AddressFlagsByInterface, String> {
-    let output = Command::new("/sbin/ifconfig")
+    let output = system_tool_command("/sbin/ifconfig")
         .arg("-a")
         .output()
         .map_err(|error| format!("run /sbin/ifconfig: {error}"))?;
@@ -9602,5 +9613,17 @@ mod tests {
         );
 
         finish_candidate_keepalive_session(harness).await;
+    }
+
+    #[test]
+    fn system_tools_never_inherit_the_launch_nonce() {
+        let command = super::system_tool_command("/sbin/ifconfig");
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "SUBC_LAUNCH_NONCE" && value.is_none()),
+            "the launch nonce must be removed from a spawned system tool's environment"
+        );
+        assert_eq!(command.get_program(), "/sbin/ifconfig");
     }
 }

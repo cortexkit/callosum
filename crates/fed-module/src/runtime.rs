@@ -89,6 +89,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::listener_rate::{admit_inbound, SourceLimits, SourceSlot};
 pub(crate) use crate::store::ExposureProvenance;
 use crate::store::{RosterCasCommit, RosterRetryCommit};
 
@@ -5066,22 +5067,32 @@ fn default_synthetic_bind_identity() -> BindIdentityConfig {
     }
 }
 
-enum ListenerHandshakeError {
+pub(crate) enum ListenerHandshakeError {
     Preface(std::io::Error),
+    /// The source has spent its msg1 tokens; the connection is closed unanswered.
+    RateLimited,
     Transport(fed_core::transport::TransportError),
 }
 
-async fn inspect_listener_stream(
+pub(crate) async fn inspect_listener_stream(
     mut stream: TcpStream,
     keypair: &DeviceKeypair,
     pins: &[PublicKey],
     probe_watch: &ProbeWatch,
+    source_slot: &SourceSlot,
 ) -> Result<Option<(PrefixedStream<TcpStream>, NoiseSession)>, ListenerHandshakeError> {
     let mut preface = [0u8; PROBE_PREFACE_BYTES];
     stream
         .read_exact(&mut preface)
         .await
         .map_err(ListenerHandshakeError::Preface)?;
+    // The first record has arrived (a handshake msg1, or a reachability
+    // probe's preface): charge it to the source's fed-wire §11 msg1 rate here,
+    // not at accept, so a connection that sends nothing costs nothing, and
+    // before any Noise work is spent on an over-rate source.
+    if !source_slot.charge_msg1(tokio::time::Instant::now()) {
+        return Err(ListenerHandshakeError::RateLimited);
+    }
     if probe_watch.match_preface(&preface) {
         return Ok(None);
     }
@@ -5092,12 +5103,35 @@ async fn inspect_listener_stream(
     Ok(Some((stream, session)))
 }
 
+/// Process-wide cap on inbound connections in their preface/handshake phase.
+pub(crate) const LISTENER_HALF_OPEN_CAP: usize = 32;
+/// Per-source cap on connections in their preface/handshake phase. This, not
+/// the msg1 rate, is what stops one source parking silent connections in
+/// every process-wide slot. 8 leaves room for a phone dialer that TCP-probes
+/// up to 5 candidate addresses in parallel.
+pub(crate) const LISTENER_SOURCE_HALF_OPEN_CAP: u32 = 8;
+/// Sustained handshake rate allowed per source: fed-wire §11 "msg1 rate
+/// limit: 6/min, burst 12 per source IP", enforced by the responder when the
+/// first record arrives.
+pub(crate) const MSG1_RATE_PER_MINUTE: u32 = 6;
+/// msg1s a source may send back to back before the per-minute rate applies
+/// (fed-wire §11).
+pub(crate) const MSG1_RATE_BURST: u32 = 12;
+/// Most sources the listener tracks at once. Each entry is a few dozen bytes,
+/// so 4096 entries stay well under a megabyte, while far exceeding the number
+/// of distinct hosts a single device legitimately hears from within the two
+/// minutes an exhausted bucket takes to refill. At the cap a new source is
+/// refused (see `listener_rate`).
+pub(crate) const MSG1_SOURCE_TABLE_CAP: usize = 4096;
+
 /// The WAN listener: accept → probe attribution → handshake (pinned keys) → route to peer.
 ///
 /// Handshake failures and attributed probes close without sending a wire
 /// response, as required by the transport protocol. Each accept runs in its own
 /// task so a slow-loris preface or handshake cannot block the accept loop; one
-/// timeout and the global half-open cap bound both.
+/// timeout and the global half-open cap bound both. Before the global cap, each
+/// source is held to its own half-open cap so one source cannot occupy every
+/// slot, and each first record is charged to the fed-wire §11 msg1 rate.
 pub async fn run_listener(
     listener: TcpListener,
     keypair: Arc<DeviceKeypair>,
@@ -5106,7 +5140,13 @@ pub async fn run_listener(
     probe_watch: ProbeWatch,
     shutdown: CancellationToken,
 ) {
-    let half_open = Arc::new(tokio::sync::Semaphore::new(32));
+    let half_open = Arc::new(tokio::sync::Semaphore::new(LISTENER_HALF_OPEN_CAP));
+    let source_limits = SourceLimits::new(
+        LISTENER_SOURCE_HALF_OPEN_CAP,
+        MSG1_RATE_PER_MINUTE,
+        MSG1_RATE_BURST,
+        MSG1_SOURCE_TABLE_CAP,
+    );
     loop {
         let accepted = tokio::select! {
             r = listener.accept() => r,
@@ -5115,17 +5155,26 @@ pub async fn run_listener(
         let Ok((stream, addr)) = accepted else {
             continue;
         };
-        // Interactive data plane: never trade latency for coalescing.
-        let _ = stream.set_nodelay(true);
-        let Ok(permit) = Arc::clone(&half_open).try_acquire_owned() else {
-            // Over the half-open cap: close immediately (§3.4).
+        // Over the source's or the process-wide half-open cap: the stream is
+        // dropped unread and unanswered (fed-wire §3.4).
+        let Some((stream, source_slot, permit)) = admit_inbound(
+            stream,
+            addr.ip(),
+            &source_limits,
+            &half_open,
+            tokio::time::Instant::now(),
+        ) else {
             continue;
         };
+        // Interactive data plane: never trade latency for coalescing.
+        let _ = stream.set_nodelay(true);
         let keypair = Arc::clone(&keypair);
         let static_pins = pinned.clone();
         let router = Arc::clone(&router);
         let probe_watch = probe_watch.clone();
         tokio::spawn(async move {
+            // The process-wide permit and `source_slot` are both released when
+            // this task ends: routed, failed, timed out or closed.
             let _permit = permit;
             let mut all_pins = static_pins;
             for key in router.pinned_keys() {
@@ -5135,7 +5184,7 @@ pub async fn run_listener(
             }
             let result = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
-                inspect_listener_stream(stream, &keypair, &all_pins, &probe_watch),
+                inspect_listener_stream(stream, &keypair, &all_pins, &probe_watch, &source_slot),
             )
             .await;
             // PIN-layer refusals and attributed probes intentionally send no wire
@@ -5161,6 +5210,9 @@ pub async fn run_listener(
                 Ok(Err(ListenerHandshakeError::Preface(error))) => {
                     tracing::debug!(target: "runtime", "inbound handshake failed from {addr}: {error}");
                 }
+                // Silent like the half-open caps: a line per refusal would let
+                // a flooding source write to the log at its own rate.
+                Ok(Err(ListenerHandshakeError::RateLimited)) => {}
                 Err(_) => {
                     tracing::debug!(target: "runtime", "inbound handshake timed out from {addr}");
                 }
@@ -13333,6 +13385,7 @@ impl PeerSession {
                 mutating,
                 confirmed_watermark,
                 deadline_ms,
+                ..
             } => {
                 debug_assert!(catalog_credit.is_none());
                 drop(catalog_credit);
@@ -13508,6 +13561,10 @@ impl PeerSession {
             }
             FedHeader::Hello(_) | FedHeader::Keepalive { .. } | FedHeader::Bye { .. } => {
                 unreachable!("session driver consumes control frames")
+            }
+            // List frames require negotiated effects-v2; this build has not advertised it yet.
+            FedHeader::EffectStatusList { .. } | FedHeader::EffectStatusListResult { .. } => {
+                return self.begin_protocol_close().await;
             }
             FedHeader::Unknown { .. } => {}
         }
@@ -17414,9 +17471,11 @@ mod tests {
                 match frame.header {
                     FedHeader::Keepalive {
                         confirmed_watermark: Some(watermark),
+                        ..
                     } if watermark == *expected => return,
                     FedHeader::Keepalive {
                         confirmed_watermark: None,
+                        ..
                     } => continue,
                     other => panic!(
                         "expected keepalive publishing {}:{}, got {other:?}",
@@ -17933,6 +17992,7 @@ mod tests {
                 surface: CallSurface::Tool,
                 mutating: Some(mutating),
                 confirmed_watermark: Some(confirmed_watermark),
+                confirmed_effects: None,
                 deadline_ms: 30_000,
             },
             body: call_body("mutate"),
@@ -18890,6 +18950,7 @@ mod tests {
                 surface: CallSurface::Tool,
                 mutating: Some(false),
                 confirmed_watermark: None,
+                confirmed_effects: None,
                 deadline_ms: 30_000,
             },
             body: vec![b'x'; body_len],

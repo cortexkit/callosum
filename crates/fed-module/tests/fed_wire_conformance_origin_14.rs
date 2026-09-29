@@ -432,7 +432,7 @@ async fn settled_call(
     // Wait for an origin keepalive confirming this effect before inspecting
     // its durable settlement; the consumer terminal alone may arrive first.
     fixture.peer.wait_for(T * 2, |log| log.iter().any(|r| r.session_id == fixture.session && matches!(&r.event,
-        WireEvent::Received(f) if matches!(&f.header, FedHeader::Keepalive { confirmed_watermark: Some(mark) } if mark == &effect)))).await;
+        WireEvent::Received(f) if matches!(&f.header, FedHeader::Keepalive { confirmed_watermark: Some(mark), .. } if mark == &effect)))).await;
     effect
 }
 
@@ -738,6 +738,7 @@ async fn origin_4_3_keepalive_loss_watermark() {
             WireEvent::Received(f) if r.session_id == fixture.session => match &f.header {
                 FedHeader::Keepalive {
                     confirmed_watermark,
+                    ..
                 } => Some(confirmed_watermark),
                 _ => None,
             },

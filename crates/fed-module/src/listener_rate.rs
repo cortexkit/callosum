@@ -1,0 +1,625 @@
+//! Per-source limits on inbound federation connections.
+//!
+//! Two separate limits apply to each source (see [`source_key`]):
+//!
+//! - **Half-open concurrency.** At accept, before the process-wide half-open
+//!   permit and before any byte is read, a source may hold at most a fixed
+//!   number of connections that have not yet finished (or failed) their
+//!   handshake. This is what stops one source from parking silent connections
+//!   in every shared half-open slot and starving other peers' handshakes.
+//! - **msg1 rate** (fed-wire §11: 6/min, burst 12). A token is charged only
+//!   when the listener has read the connection's first record, i.e. its
+//!   handshake msg1 (or a reachability-probe preface). A connection that opens
+//!   and closes without sending anything costs no token, so a dialer that
+//!   TCP-probes several candidate addresses in parallel and then handshakes on
+//!   one pays for one handshake, not for every probe.
+//!
+//! Every refusal closes the connection with zero bytes written and nothing
+//! logged: pre-authentication replies are forbidden (fed-wire I2), and a
+//! per-refusal log line would hand a flooder a log amplifier. This matches the
+//! process-wide half-open cap, which also refuses silently.
+//!
+//! Time is `tokio::time::Instant` so that tests running under tokio's paused
+//! clock observe the same refill schedule production does.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
+
+/// One source's msg1 token bucket. Tokens are whole handshakes; `refilled_at`
+/// is the instant from which the next token accrues.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: u32,
+    refilled_at: Instant,
+}
+
+impl Bucket {
+    /// Credit every whole refill interval elapsed since `refilled_at`, capped
+    /// at `burst`. A partial interval is kept (by advancing `refilled_at` only
+    /// by the intervals credited) so that polling never loses refill time.
+    fn refill(&mut self, now: Instant, interval: Duration, burst: u32) {
+        if self.tokens >= burst {
+            // A full bucket accrues nothing; the next token is earned from the
+            // moment one is spent, not from when the bucket last filled.
+            self.refilled_at = now;
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.refilled_at);
+        let gained = elapsed.as_nanos() / interval.as_nanos().max(1);
+        if gained == 0 {
+            return;
+        }
+        let total = u128::from(self.tokens) + gained;
+        if total >= u128::from(burst) {
+            self.tokens = burst;
+            self.refilled_at = now;
+        } else {
+            // `total < burst`, so `gained` fits in a u32.
+            self.tokens = total as u32;
+            self.refilled_at += interval * gained as u32;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Entry {
+    /// Connections from this source currently between accept and the end of
+    /// their handshake.
+    half_open: u32,
+    bucket: Bucket,
+}
+
+#[derive(Debug)]
+struct Table {
+    entries: HashMap<IpAddr, Entry>,
+    max_half_open: u32,
+    burst: u32,
+    interval: Duration,
+    max_sources: usize,
+}
+
+impl Table {
+    /// An entry carries no state once nothing from it is half-open and its
+    /// bucket has refilled to full: dropping it forgets nothing.
+    fn evict_stateless(&mut self, now: Instant) {
+        let (interval, burst) = (self.interval, self.burst);
+        self.entries.retain(|_, entry| {
+            entry.bucket.refill(now, interval, burst);
+            entry.half_open > 0 || entry.bucket.tokens < burst
+        });
+    }
+}
+
+/// Per-source half-open cap and msg1 token buckets, shared by the accept loop
+/// and the per-connection handshake tasks.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceLimits {
+    table: Arc<Mutex<Table>>,
+}
+
+fn lock(table: &Mutex<Table>) -> MutexGuard<'_, Table> {
+    // Every critical section is a few arithmetic updates that cannot leave the
+    // table inconsistent, so a poisoned lock is still safe to use.
+    table
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl SourceLimits {
+    /// Limits allowing each source `max_half_open` concurrent half-open
+    /// connections and `burst` msg1s at once, refilled at `per_minute` per
+    /// minute, tracking at most `max_sources` sources at a time.
+    pub(crate) fn new(max_half_open: u32, per_minute: u32, burst: u32, max_sources: usize) -> Self {
+        assert!(max_half_open > 0 && per_minute > 0 && burst > 0 && max_sources > 0);
+        Self {
+            table: Arc::new(Mutex::new(Table {
+                entries: HashMap::new(),
+                max_half_open,
+                burst,
+                interval: Duration::from_secs(60) / per_minute,
+                max_sources,
+            })),
+        }
+    }
+
+    /// Reserve one half-open slot for a connection from `source`. Returns
+    /// `None` when the source already holds its maximum, or when it is a
+    /// source not yet tracked and the table is full of sources that still
+    /// carry state. The slot is released when the returned value is dropped.
+    pub(crate) fn try_open(&self, source: IpAddr, now: Instant) -> Option<SourceSlot> {
+        let key = source_key(source);
+        let mut table = lock(&self.table);
+        if !table.entries.contains_key(&key) {
+            if table.entries.len() >= table.max_sources {
+                table.evict_stateless(now);
+            }
+            if table.entries.len() >= table.max_sources {
+                // Every tracked source still carries state. Refuse the new
+                // source rather than evict one: evicting would let a spray of
+                // fresh addresses reset a real flooder's bucket, while refusing
+                // keeps memory bounded and fails closed until a bucket refills.
+                return None;
+            }
+            let burst = table.burst;
+            table.entries.insert(
+                key,
+                Entry {
+                    half_open: 0,
+                    bucket: Bucket {
+                        tokens: burst,
+                        refilled_at: now,
+                    },
+                },
+            );
+        }
+        let max_half_open = table.max_half_open;
+        let entry = table
+            .entries
+            .get_mut(&key)
+            .expect("entry for this source was just ensured");
+        if entry.half_open >= max_half_open {
+            return None;
+        }
+        entry.half_open += 1;
+        Some(SourceSlot {
+            table: Arc::clone(&self.table),
+            key,
+        })
+    }
+
+    #[cfg(test)]
+    fn tracked_sources(&self) -> usize {
+        lock(&self.table).entries.len()
+    }
+
+    #[cfg(test)]
+    fn half_open(&self, source: IpAddr) -> u32 {
+        lock(&self.table)
+            .entries
+            .get(&source_key(source))
+            .map_or(0, |entry| entry.half_open)
+    }
+
+    #[cfg(test)]
+    fn tokens(&self, source: IpAddr, now: Instant) -> Option<u32> {
+        let mut table = lock(&self.table);
+        let (interval, burst) = (table.interval, table.burst);
+        table.entries.get_mut(&source_key(source)).map(|entry| {
+            entry.bucket.refill(now, interval, burst);
+            entry.bucket.tokens
+        })
+    }
+}
+
+/// One connection's hold on its source's half-open allowance. While it is
+/// alive its source's entry cannot be evicted, so charging through it always
+/// finds the source's bucket.
+#[derive(Debug)]
+pub(crate) struct SourceSlot {
+    table: Arc<Mutex<Table>>,
+    key: IpAddr,
+}
+
+impl SourceSlot {
+    /// Charge one msg1 token to this connection's source at `now`. Returns
+    /// false when the source has none left and the connection must be closed
+    /// without answering.
+    pub(crate) fn charge_msg1(&self, now: Instant) -> bool {
+        let mut table = lock(&self.table);
+        let (interval, burst) = (table.interval, table.burst);
+        let Some(entry) = table.entries.get_mut(&self.key) else {
+            // Unreachable while this slot is alive; refusing is the safe answer.
+            return false;
+        };
+        entry.bucket.refill(now, interval, burst);
+        if entry.bucket.tokens == 0 {
+            return false;
+        }
+        entry.bucket.tokens -= 1;
+        true
+    }
+}
+
+impl Drop for SourceSlot {
+    fn drop(&mut self) {
+        if let Some(entry) = lock(&self.table).entries.get_mut(&self.key) {
+            entry.half_open = entry.half_open.saturating_sub(1);
+        }
+    }
+}
+
+/// The key a connection source is limited under.
+///
+/// IPv4 addresses are keyed individually. IPv6 addresses are keyed by their
+/// /64 prefix: a single host is routinely assigned a whole /64 (and rotates
+/// privacy addresses inside it), so keying by full address would let one
+/// source mint an unlimited number of fresh keys. An IPv4-mapped IPv6 address
+/// (`::ffff:a.b.c.d`, as seen on a dual-stack socket) is the IPv4 host it
+/// names and shares that host's key.
+pub(crate) fn source_key(source: IpAddr) -> IpAddr {
+    match source {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+                IpAddr::V6(Ipv6Addr::from(prefix))
+            }
+        },
+    }
+}
+
+/// Admission for one accepted inbound connection: the source's half-open
+/// allowance first, then a process-wide half-open permit. No msg1 token is
+/// charged here; that happens when the first record is read.
+///
+/// On refusal the stream is dropped here, closing it with zero bytes written
+/// and nothing logged, and any slot or permit taken is released.
+pub(crate) fn admit_inbound<S>(
+    stream: S,
+    source: IpAddr,
+    limits: &SourceLimits,
+    half_open: &Arc<Semaphore>,
+    now: Instant,
+) -> Option<(S, SourceSlot, OwnedSemaphorePermit)> {
+    let slot = limits.try_open(source, now)?;
+    let permit = Arc::clone(half_open).try_acquire_owned().ok()?;
+    Some((stream, slot, permit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reachability::{ProbeWatch, PROBE_PREFACE_BYTES};
+    use crate::runtime::{
+        inspect_listener_stream, ListenerHandshakeError, LISTENER_HALF_OPEN_CAP,
+        LISTENER_SOURCE_HALF_OPEN_CAP, MSG1_RATE_BURST, MSG1_RATE_PER_MINUTE,
+        MSG1_SOURCE_TABLE_CAP,
+    };
+    use fed_core::identity::DeviceKeypair;
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn production_limits() -> SourceLimits {
+        SourceLimits::new(
+            LISTENER_SOURCE_HALF_OPEN_CAP,
+            MSG1_RATE_PER_MINUTE,
+            MSG1_RATE_BURST,
+            MSG1_SOURCE_TABLE_CAP,
+        )
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn v6(text: &str) -> IpAddr {
+        text.parse().expect("test IPv6 literal")
+    }
+
+    /// Charge `count` msg1s to `source` through one short-lived slot.
+    fn charge(limits: &SourceLimits, source: IpAddr, count: u32, now: Instant) -> u32 {
+        let slot = limits.try_open(source, now).expect("slot for charging");
+        (0..count).filter(|_| slot.charge_msg1(now)).count() as u32
+    }
+
+    /// At most 8 connections from one source may be half-open at once; the
+    /// 9th is refused, another source is unaffected, and a finished
+    /// connection frees its slot.
+    #[tokio::test(start_paused = true)]
+    async fn half_open_cap_is_per_source() {
+        assert_eq!(LISTENER_SOURCE_HALF_OPEN_CAP, 8);
+        let limits = production_limits();
+        let now = Instant::now();
+        let a = v4(198, 51, 100, 1);
+        let b = v4(198, 51, 100, 2);
+
+        let mut held: Vec<SourceSlot> = (1..=8)
+            .map(|n| {
+                limits
+                    .try_open(a, now)
+                    .unwrap_or_else(|| panic!("half-open connection {n} is within the cap"))
+            })
+            .collect();
+        assert!(limits.try_open(a, now).is_none(), "the 9th is refused");
+        assert!(
+            limits.try_open(b, now).is_some(),
+            "another source is unaffected"
+        );
+
+        held.pop();
+        assert_eq!(
+            limits.half_open(a),
+            7,
+            "a finished connection frees its slot"
+        );
+        assert!(limits.try_open(a, now).is_some());
+    }
+
+    /// fed-wire §11: burst 12 msg1s, then one per 10 s (6/min), and one
+    /// source's exhaustion does not touch another's bucket.
+    #[tokio::test(start_paused = true)]
+    async fn msg1_burst_then_refill_per_source() {
+        assert_eq!((MSG1_RATE_PER_MINUTE, MSG1_RATE_BURST), (6, 12));
+        let limits = production_limits();
+        let a = v4(198, 51, 100, 1);
+        let b = v4(198, 51, 100, 2);
+        let slot = limits.try_open(a, Instant::now()).unwrap();
+
+        for attempt in 1..=12 {
+            assert!(
+                slot.charge_msg1(Instant::now()),
+                "msg1 {attempt} is within the burst"
+            );
+        }
+        assert!(
+            !slot.charge_msg1(Instant::now()),
+            "13th msg1 exceeds the burst"
+        );
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(
+            !slot.charge_msg1(Instant::now()),
+            "no token before the 10 s refill interval"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(slot.charge_msg1(Instant::now()), "one token after 10 s");
+        assert!(!slot.charge_msg1(Instant::now()), "only one token per 10 s");
+
+        assert_eq!(
+            charge(&limits, b, 13, Instant::now()),
+            12,
+            "second source has its own full burst"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ipv6_is_keyed_by_slash_64_and_mapped_v4_by_its_v4_address() {
+        let now = Instant::now();
+
+        // Same /64: exhausting one address exhausts its neighbour.
+        let limits = production_limits();
+        assert_eq!(charge(&limits, v6("2001:db8:1:2::1"), 12, now), 12);
+        assert_eq!(
+            charge(&limits, v6("2001:db8:1:2:ffff:ffff:ffff:ffff"), 1, now),
+            0,
+            "an address in the same /64 shares the bucket"
+        );
+        // A different /64 is a different source.
+        assert_eq!(
+            charge(&limits, v6("2001:db8:1:3::1"), 1, now),
+            1,
+            "an address in another /64 has its own bucket"
+        );
+        // Half-open slots are shared across the /64 too.
+        let _held: Vec<_> = (0..8)
+            .map(|i| {
+                limits
+                    .try_open(v6(&format!("2001:db8:9:9::{i}")), now)
+                    .unwrap()
+            })
+            .collect();
+        assert!(
+            limits.try_open(v6("2001:db8:9:9::ff"), now).is_none(),
+            "the /64 shares one half-open allowance"
+        );
+
+        // IPv4-mapped IPv6 shares its IPv4 address's bucket.
+        let limits = production_limits();
+        assert_eq!(charge(&limits, v4(203, 0, 113, 9), 12, now), 12);
+        assert_eq!(
+            charge(&limits, v6("::ffff:203.0.113.9"), 1, now),
+            0,
+            "IPv4-mapped IPv6 is keyed as its IPv4 address"
+        );
+    }
+
+    /// At the cap, only an entry with nothing half-open and a full bucket is
+    /// evicted to admit a new source; when none qualifies, a new source is
+    /// refused and the table does not grow.
+    #[tokio::test(start_paused = true)]
+    async fn table_is_bounded_evicting_only_stateless_entries() {
+        let limits = production_limits();
+        let key = |i: usize| IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i as u32));
+
+        // Source 0 holds a connection open with a full bucket; source 1 spent
+        // one token; every other source spent its whole burst.
+        let start = Instant::now();
+        let held = limits.try_open(key(0), start).unwrap();
+        assert_eq!(charge(&limits, key(1), 1, start), 1);
+        for i in 2..MSG1_SOURCE_TABLE_CAP {
+            assert_eq!(
+                charge(&limits, key(i), MSG1_RATE_BURST, start),
+                MSG1_RATE_BURST
+            );
+        }
+        assert_eq!(limits.tracked_sources(), MSG1_SOURCE_TABLE_CAP);
+
+        // Nothing is stateless yet, so a new source is refused.
+        let newcomer = key(MSG1_SOURCE_TABLE_CAP);
+        assert!(
+            limits.try_open(newcomer, start).is_none(),
+            "a new source is refused when no tracked entry is stateless"
+        );
+        assert_eq!(limits.tracked_sources(), MSG1_SOURCE_TABLE_CAP);
+
+        // After one refill interval source 1 is full and idle, so it alone may
+        // be evicted; source 0 is full but still has a connection open.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let later = Instant::now();
+        // Keep the newcomer's connection open so it is not itself stateless.
+        let _newcomer_slot = limits
+            .try_open(newcomer, later)
+            .expect("the stateless entry is evicted to admit a new source");
+        assert_eq!(limits.tracked_sources(), MSG1_SOURCE_TABLE_CAP);
+        assert!(
+            limits
+                .try_open(key(MSG1_SOURCE_TABLE_CAP + 1), later)
+                .is_none(),
+            "entries with an open connection or a short bucket are not evicted"
+        );
+        assert!(
+            held.charge_msg1(later),
+            "the open connection's source kept its entry"
+        );
+        // The exhausted flooders kept their state: one token after 10 s, not
+        // a fresh burst.
+        assert_eq!(charge(&limits, key(2), 2, later), 1);
+    }
+
+    /// A connected loopback pair: the accepted server-side stream and the
+    /// client that dialled it.
+    async fn accepted_pair(listener: &TcpListener) -> (TcpStream, TcpStream) {
+        let addr = listener.local_addr().expect("local addr");
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (accepted.expect("accept").0, client.expect("connect"))
+    }
+
+    async fn assert_closed_with_zero_bytes(client: &mut TcpStream) {
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("refused connection is closed promptly")
+            .expect("read after refusal");
+        assert_eq!(read, 0, "refused connection wrote {read} bytes");
+    }
+
+    /// The listener's first-record path charges msg1 tokens, not the TCP
+    /// accept: 20 connect-and-close probes leave the whole burst, 12 msg1s
+    /// then reach the handshake, and the 13th is closed with zero bytes before
+    /// the handshake runs. The source is injected through the slot because
+    /// only 127.0.0.1 is configured on macOS loopback by default.
+    #[tokio::test]
+    async fn connect_and_close_probes_cost_no_msg1_token() {
+        let limits = production_limits();
+        let source = v4(192, 0, 2, 7);
+        let keypair = DeviceKeypair::generate().unwrap();
+        let watch = ProbeWatch::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inspect = |stream, slot: SourceSlot| {
+            let keypair = &keypair;
+            let watch = &watch;
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    inspect_listener_stream(stream, keypair, &[], watch, &slot),
+                )
+                .await
+                .expect("inspection finishes")
+            }
+        };
+
+        for _ in 0..20 {
+            let (server, client) = accepted_pair(&listener).await;
+            drop(client);
+            let slot = limits.try_open(source, Instant::now()).unwrap();
+            let result = inspect(server, slot).await;
+            assert!(matches!(result, Err(ListenerHandshakeError::Preface(_))));
+        }
+        assert_eq!(limits.tokens(source, Instant::now()), Some(MSG1_RATE_BURST));
+
+        // A first record that is not a valid msg1 fails inside the handshake,
+        // which proves it got past the rate check.
+        let first_record = [0x5au8; PROBE_PREFACE_BYTES];
+        for n in 1..=MSG1_RATE_BURST {
+            let (server, mut client) = accepted_pair(&listener).await;
+            client.write_all(&first_record).await.unwrap();
+            client.shutdown().await.unwrap();
+            let slot = limits.try_open(source, Instant::now()).unwrap();
+            let result = inspect(server, slot).await;
+            assert!(
+                matches!(result, Err(ListenerHandshakeError::Transport(_))),
+                "msg1 {n} reaches the handshake"
+            );
+        }
+
+        let (server, mut client) = accepted_pair(&listener).await;
+        client.write_all(&first_record).await.unwrap();
+        client.shutdown().await.unwrap();
+        let slot = limits.try_open(source, Instant::now()).unwrap();
+        let result = inspect(server, slot).await;
+        assert!(
+            matches!(result, Err(ListenerHandshakeError::RateLimited)),
+            "the 13th msg1 is refused before the handshake"
+        );
+        assert_closed_with_zero_bytes(&mut client).await;
+    }
+
+    /// A connection over its source's half-open cap is closed with zero bytes
+    /// written and consumes neither a process-wide permit nor a msg1 token;
+    /// one refused by the process-wide cap gives its source slot back.
+    #[tokio::test]
+    async fn over_cap_connection_takes_no_permit_and_no_token() {
+        let now = Instant::now();
+        let limits = production_limits();
+        let half_open = Arc::new(Semaphore::new(LISTENER_HALF_OPEN_CAP));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = v4(192, 0, 2, 44);
+
+        let mut admitted = Vec::new();
+        for _ in 0..LISTENER_SOURCE_HALF_OPEN_CAP {
+            let (server, client) = accepted_pair(&listener).await;
+            let admission = admit_inbound(server, source, &limits, &half_open, now)
+                .expect("within the per-source cap");
+            admitted.push((admission, client));
+        }
+        let cap = LISTENER_SOURCE_HALF_OPEN_CAP as usize;
+        assert_eq!(half_open.available_permits(), LISTENER_HALF_OPEN_CAP - cap);
+
+        let (server, mut client) = accepted_pair(&listener).await;
+        assert!(
+            admit_inbound(server, source, &limits, &half_open, now).is_none(),
+            "the connection over the per-source cap is refused"
+        );
+        assert_eq!(
+            half_open.available_permits(),
+            LISTENER_HALF_OPEN_CAP - cap,
+            "the refused connection holds no process-wide permit"
+        );
+        assert_eq!(
+            limits.tokens(source, now),
+            Some(MSG1_RATE_BURST),
+            "no msg1 token is charged at accept"
+        );
+        assert_closed_with_zero_bytes(&mut client).await;
+
+        // With every process-wide permit held, a fresh source is refused and
+        // its slot is released rather than leaked.
+        let held = Arc::clone(&half_open)
+            .try_acquire_many_owned((LISTENER_HALF_OPEN_CAP - cap) as u32)
+            .unwrap();
+        let other = v4(192, 0, 2, 45);
+        let (server, mut client) = accepted_pair(&listener).await;
+        assert!(admit_inbound(server, other, &limits, &half_open, now).is_none());
+        assert_eq!(limits.half_open(other), 0);
+        assert_closed_with_zero_bytes(&mut client).await;
+        drop(held);
+    }
+
+    /// The tests above exercise `admit_inbound` and `inspect_listener_stream`;
+    /// this pins that the production accept loop actually goes through the
+    /// admission, rather than taking a half-open permit on its own.
+    #[test]
+    fn run_listener_admits_through_the_source_limits() {
+        let source = include_str!("runtime.rs");
+        let start = source
+            .find("pub async fn run_listener(")
+            .expect("run_listener is defined in runtime.rs");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("run_listener body ends")];
+        assert!(
+            body.contains("admit_inbound("),
+            "run_listener must admit connections through admit_inbound"
+        );
+        assert!(
+            !body.contains("try_acquire"),
+            "run_listener must not take a half-open permit outside admit_inbound"
+        );
+    }
+}
