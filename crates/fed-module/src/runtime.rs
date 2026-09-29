@@ -12179,7 +12179,7 @@ impl StartupEventQueue {
             SessionEvent::Frame(frame) | SessionEvent::CatalogFrame { frame, .. } => {
                 u64::try_from(frame.body.len()).unwrap_or(u64::MAX)
             }
-            SessionEvent::Watermark(_) | SessionEvent::Closed(_) => 0,
+            SessionEvent::Keepalive { .. } | SessionEvent::Closed(_) => 0,
         }
     }
 
@@ -12898,8 +12898,8 @@ impl PeerSession {
                             buffered.notify_waiters();
                         }
                     }
-                    Some(SessionEvent::Watermark(watermark)) => {
-                        if let Err(overflow) = buffered_events.try_push(SessionEvent::Watermark(watermark)) {
+                    Some(event @ SessionEvent::Keepalive { .. }) => {
+                        if let Err(overflow) = buffered_events.try_push(event) {
                             return Some(self.startup_buffer_overflow(
                                 buffered_events,
                                 &barrier.pending_status,
@@ -13082,8 +13082,11 @@ impl PeerSession {
                     .await;
                 None
             }
-            Some(SessionEvent::Watermark(_)) if *state == PeerSessionState::Closing => None,
-            Some(SessionEvent::Watermark(watermark)) => {
+            Some(SessionEvent::Keepalive { .. }) if *state == PeerSessionState::Closing => None,
+            Some(SessionEvent::Keepalive {
+                confirmed_watermark,
+                confirmed_effects: _,
+            }) => {
                 let admitted = self
                     .link
                     .admission
@@ -13098,7 +13101,9 @@ impl PeerSession {
                         code: "fed_admission_fenced".to_string(),
                     });
                 };
-                retention.note_watermark(&watermark);
+                if let Some(watermark) = confirmed_watermark {
+                    retention.note_watermark(&watermark);
+                }
                 None
             }
             Some(SessionEvent::Closed(reason)) => {
@@ -17357,7 +17362,7 @@ mod tests {
                                 }
                             }
                         }
-                        SessionEvent::CatalogFrame { .. } | SessionEvent::Watermark(_) => {}
+                        SessionEvent::CatalogFrame { .. } | SessionEvent::Keepalive { .. } => {}
                         SessionEvent::Closed(_) => {
                             let mut pending = outbound.lock().await;
                             let effects = std::mem::take(&mut *pending);
@@ -18035,7 +18040,10 @@ mod tests {
 
         assert!(session
             .handle_session_event(
-                Some(SessionEvent::Watermark(watermark)),
+                Some(SessionEvent::Keepalive {
+                    confirmed_watermark: Some(watermark),
+                    confirmed_effects: Vec::new()
+                }),
                 &forwarder,
                 &retention,
                 &mut incoming,
@@ -19048,9 +19056,17 @@ mod tests {
             seq: 2,
         };
 
-        assert!(queue.try_push(SessionEvent::Watermark(first)).is_ok());
+        assert!(queue
+            .try_push(SessionEvent::Keepalive {
+                confirmed_watermark: Some(first),
+                confirmed_effects: Vec::new()
+            })
+            .is_ok());
         assert_eq!(
-            queue.try_push(SessionEvent::Watermark(second)),
+            queue.try_push(SessionEvent::Keepalive {
+                confirmed_watermark: Some(second),
+                confirmed_effects: Vec::new()
+            }),
             Err(StartupBufferOverflow::EventCount)
         );
         assert_eq!(queue.events.len(), 1);
@@ -21545,7 +21561,7 @@ mod tests {
                     }
                     Some(SessionEvent::Frame(_))
                     | Some(SessionEvent::CatalogFrame { .. })
-                    | Some(SessionEvent::Watermark(_)) => {}
+                    | Some(SessionEvent::Keepalive { .. }) => {}
                     None => {
                         driver_task.await.unwrap();
                         return CloseReason::Transport {
@@ -26801,10 +26817,13 @@ mod tests {
         let producer = tokio::spawn(async move {
             let mut seq = 1_u64;
             loop {
-                let event = SessionEvent::Watermark(EffectRef {
-                    incarnation: INC_B.to_string(),
-                    seq,
-                });
+                let event = SessionEvent::Keepalive {
+                    confirmed_watermark: Some(EffectRef {
+                        incarnation: INC_B.to_string(),
+                        seq,
+                    }),
+                    confirmed_effects: Vec::new(),
+                };
                 if event_tx.send(event).await.is_err() {
                     break;
                 }
@@ -26890,10 +26909,13 @@ mod tests {
                 release: output_release_rx,
             });
             event_tx
-                .try_send(SessionEvent::Watermark(EffectRef {
-                    incarnation: INC_B.to_string(),
-                    seq: round + 1,
-                }))
+                .try_send(SessionEvent::Keepalive {
+                    confirmed_watermark: Some(EffectRef {
+                        incarnation: INC_B.to_string(),
+                        seq: round + 1,
+                    }),
+                    confirmed_effects: Vec::new(),
+                })
                 .unwrap();
             output_tx
                 .try_send(OutboundCallFrame {

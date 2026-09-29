@@ -891,7 +891,7 @@ mod tests {
                             }
                         }
                     }
-                    SessionEvent::CatalogFrame { .. } | SessionEvent::Watermark(_) => {}
+                    SessionEvent::CatalogFrame { .. } | SessionEvent::Keepalive { .. } => {}
                     SessionEvent::Closed(_) => {
                         pending.lock().await.clear();
                         break;
