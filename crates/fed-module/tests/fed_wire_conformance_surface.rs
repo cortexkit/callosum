@@ -704,7 +704,7 @@ async fn serving_14c_18_sender_suppression() {
     eprintln!("sender suppression: G1 = {g1}");
 
     let mut profile: Value = serde_json::from_slice(&std::fs::read(&rig.profile).unwrap()).unwrap();
-    profile["peers"][0]["expose"] = tools
+    profile["expose_profiles"]["scripted_peer"]["expose"] = tools
         .iter()
         .map(|tool| json!({"module": "stub", "tool": tool}))
         .collect();

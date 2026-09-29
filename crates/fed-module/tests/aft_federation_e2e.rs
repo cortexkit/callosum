@@ -242,11 +242,12 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
         serde_json::to_vec_pretty(&json!({
             "device_key_path": serving_key,
             "listen_addr": format!("127.0.0.1:{fed_port}"),
+            "expose_profiles": {"serving": {"expose": [ { "module": "aft", "tool": "read" } ]}},
             "peers": [{
                 "name": "origin",
                 "public_key_hex": origin_pub,
                 "verified": true,
-                "expose": [ { "module": "aft", "tool": "read" } ],
+                "expose_profile": "serving",
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
                     "project_root": serving_project,

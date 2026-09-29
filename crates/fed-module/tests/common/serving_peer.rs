@@ -122,7 +122,7 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
         "name": "scripted-peer",
         "public_key_hex": peer_pub,
         "verified": true,
-        "expose": expose,
+        "expose_profile": "scripted_peer",
         "keepalive_interval_ms": 1000,
         "bind_identity": {
             "project_root": serving_root,
@@ -137,7 +137,7 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
         assert!(
             !matches!(
                 key.as_str(),
-                "public_key_hex" | "verified" | "expose" | "bind_identity"
+                "public_key_hex" | "verified" | "expose" | "expose_profile" | "bind_identity"
             ),
             "peer identity and exposure must use the rig's dedicated inputs"
         );
@@ -164,6 +164,7 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
         serde_json::to_vec_pretty(&json!({
             "device_key_path": serving_key,
             "listen_addr": listen_addr,
+            "expose_profiles": {"scripted_peer": {"expose": expose}},
             "peers": peers
         }))
         .unwrap(),

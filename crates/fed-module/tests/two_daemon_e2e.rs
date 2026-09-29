@@ -141,21 +141,22 @@ async fn start_fed_rig() -> FedRig {
     let fed_port = reserve_port().await;
     let stub_events = keys_dir.join("stub-events.jsonl");
 
-    // SERVING profile: listen, expose ONLY stub_echo to the origin peer.
+    // The serving peer can call stub_echo and modeflip:write.
     let serving_profile = keys_dir.join("serving-profile.json");
     std::fs::write(
         &serving_profile,
         serde_json::to_vec_pretty(&json!({
             "device_key_path": serving_key,
             "listen_addr": format!("127.0.0.1:{fed_port}"),
+            "expose_profiles": {"serving": {"expose": [
+                { "module": "stub", "tool": "stub_echo" },
+                { "module": "modeflip", "tool": "write" }
+            ]}},
             "peers": [{
                 "name": "origin",
                 "public_key_hex": origin_pub,
                 "verified": true,
-                "expose": [
-                    { "module": "stub", "tool": "stub_echo" },
-                    { "module": "modeflip", "tool": "write" }
-                ],
+                "expose_profile": "serving",
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
                     "project_root": serving_root,
