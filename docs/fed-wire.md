@@ -568,7 +568,7 @@ Settlement (any of recorded/not_sent/ambiguous) advances the origin's settlement
 | settled-effect dedup ring per peer | 4096 entries, in-memory | serving |
 | deadline_ms | ≤ 3 600 000 | serving |
 | session rekey | 2^32 sent msgs per side or 24 h age | message trigger: either side (responder signals `fed_rekey_needed`); age trigger: dialer only |
-| rotation drain deadline from trigger | `ledger_dispatch_max_ms + DRAIN_SETTLE_BUDGET_MS` | both (§3.5) |
+| rotation drain deadline from trigger | `ledger_dispatch_max_ms + DRAIN_SETTLE_BUDGET_MS` (1 s) | both (§3.5) |
 
 Post-auth resource protection is primarily per-peer and typed (`fed_busy`, `fed_body_too_large`, catalog Class-A violations); a receiver-local aggregate layer (cross-peer re-export budget, process-wide catalog-parse bound — §7.2 Class B) sits above it and refuses locally WITHOUT attributing a peer protocol violation. Pre-auth protection is silent (I2).
 
