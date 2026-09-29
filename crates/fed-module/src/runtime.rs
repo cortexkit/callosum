@@ -13466,7 +13466,9 @@ impl PeerSession {
                 confirmed_watermark,
                 confirmed_effects,
             }) => {
-                if !confirmed_effects.is_empty() && !self.negotiated.peer_supports_effects_v2() {
+                // The field's presence, empty or not, is the violation (fed-wire §6):
+                // a peer that did not negotiate effects-v2 must not send it at all.
+                if confirmed_effects.is_some() && !self.negotiated.peer_supports_effects_v2() {
                     *state = self.begin_protocol_close().await;
                     return None;
                 }
@@ -13484,10 +13486,10 @@ impl PeerSession {
                         code: "fed_admission_fenced".to_string(),
                     });
                 };
-                if !confirmed_effects.is_empty() {
+                if let Some(ranges) = confirmed_effects.filter(|ranges| !ranges.is_empty()) {
                     if let Err(error) = self.shared.store.ledger_apply_confirmed_ranges(
                         &self.peer().public_key.fingerprint(),
-                        &confirmed_effects,
+                        &ranges,
                     ) {
                         tracing::error!(target: "runtime", "confirmation apply failed: {error}");
                     }
@@ -18616,7 +18618,7 @@ mod tests {
             .handle_session_event(
                 Some(SessionEvent::Keepalive {
                     confirmed_watermark: Some(watermark),
-                    confirmed_effects: Vec::new()
+                    confirmed_effects: None
                 }),
                 &forwarder,
                 &retention,
@@ -19634,13 +19636,13 @@ mod tests {
         assert!(queue
             .try_push(SessionEvent::Keepalive {
                 confirmed_watermark: Some(first),
-                confirmed_effects: Vec::new()
+                confirmed_effects: None
             })
             .is_ok());
         assert_eq!(
             queue.try_push(SessionEvent::Keepalive {
                 confirmed_watermark: Some(second),
-                confirmed_effects: Vec::new()
+                confirmed_effects: None
             }),
             Err(StartupBufferOverflow::EventCount)
         );
@@ -28196,7 +28198,7 @@ mod tests {
                         incarnation: INC_B.to_string(),
                         seq,
                     }),
-                    confirmed_effects: Vec::new(),
+                    confirmed_effects: None,
                 };
                 if event_tx.send(event).await.is_err() {
                     break;
@@ -28288,7 +28290,7 @@ mod tests {
                         incarnation: INC_B.to_string(),
                         seq: round + 1,
                     }),
-                    confirmed_effects: Vec::new(),
+                    confirmed_effects: None,
                 })
                 .unwrap();
             output_tx

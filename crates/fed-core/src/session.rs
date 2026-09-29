@@ -285,7 +285,7 @@ pub enum SessionEvent {
     /// A consumed keepalive carried settlement confirmations for the runtime.
     Keepalive {
         confirmed_watermark: Option<EffectRef>,
-        confirmed_effects: Vec<ConfirmedRange>,
+        confirmed_effects: Option<Vec<ConfirmedRange>>,
     },
     /// The send counter or initiator session age calls for rotation; the session remains open.
     RekeyDue { triggered_at: Instant },
@@ -1097,7 +1097,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 if confirmed_watermark.is_some() || confirmed_effects.is_some() {
                     Dispatch::Event(Box::new(SessionEvent::Keepalive {
                         confirmed_watermark: confirmed_watermark.clone(),
-                        confirmed_effects: confirmed_effects.clone().unwrap_or_default(),
+                        confirmed_effects: confirmed_effects.clone(),
                     }))
                 } else {
                     Dispatch::Continue
@@ -2735,7 +2735,7 @@ mod tests {
                         incarnation: INC_A.to_string(),
                         seq: 1,
                     }),
-                    confirmed_effects: Vec::new(),
+                    confirmed_effects: None,
                 })
                 .unwrap();
         }
@@ -2958,7 +2958,7 @@ mod tests {
                     confirmed_effects,
                 } => {
                     assert_eq!(confirmed_watermark, Some(watermark));
-                    assert!(confirmed_effects.is_empty());
+                    assert_eq!(confirmed_effects, None);
                 }
                 other => panic!("expected watermark event, got {other:?}"),
             }
@@ -2999,7 +2999,7 @@ mod tests {
                     confirmed_effects,
                 } => {
                     assert_eq!(confirmed_watermark, None);
-                    assert_eq!(confirmed_effects, vec![range]);
+                    assert_eq!(confirmed_effects, Some(vec![range]));
                 }
                 other => panic!("expected confirmation-only keepalive, got {other:?}"),
             }

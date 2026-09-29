@@ -341,7 +341,7 @@ async fn keepalive_confirmations_require_v2_and_admission() {
         let event = || {
             Some(SessionEvent::Keepalive {
                 confirmed_watermark: None,
-                confirmed_effects: vec![range.clone()],
+                confirmed_effects: Some(vec![range.clone()]),
             })
         };
         let close = session
@@ -378,6 +378,33 @@ async fn keepalive_confirmations_require_v2_and_admission() {
         drop(session);
         harness.cleanup();
     }
+
+    // On a session without effects-v2 the field's presence is the violation,
+    // not its contents: an empty `confirmed_effects` array closes the session
+    // the same way a populated one does (fed-wire §6).
+    let mut harness = Harness::new(&[fed_core::session::FEATURE_EFFECTS_V1]).await;
+    let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+    let mut state = PeerSessionState::Active;
+    let close = session
+        .handle_session_event(
+            Some(SessionEvent::Keepalive {
+                confirmed_watermark: None,
+                confirmed_effects: Some(vec![]),
+            }),
+            &forwarder,
+            &retention,
+            &mut incoming,
+            &mut state,
+            None,
+        )
+        .await;
+    assert!(close.is_none());
+    assert_eq!(state, PeerSessionState::Closing);
+    assert!(
+        matches!(harness.next_peer_non_keepalive().await.header, FedHeader::Bye { ref code, .. } if code == "fed_protocol_violation")
+    );
+    drop(session);
+    harness.cleanup();
 }
 
 #[tokio::test]
@@ -472,7 +499,7 @@ async fn unsolicited_v2_list_result_is_ignored_and_keepalive_still_arrives() {
         .handle_session_event(
             Some(SessionEvent::Keepalive {
                 confirmed_watermark: None,
-                confirmed_effects: vec![]
+                confirmed_effects: Some(vec![])
             }),
             &forwarder,
             &retention,
