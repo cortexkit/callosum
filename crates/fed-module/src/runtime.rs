@@ -13333,6 +13333,7 @@ impl PeerSession {
                 mutating,
                 confirmed_watermark,
                 deadline_ms,
+                ..
             } => {
                 debug_assert!(catalog_credit.is_none());
                 drop(catalog_credit);
@@ -13508,6 +13509,10 @@ impl PeerSession {
             }
             FedHeader::Hello(_) | FedHeader::Keepalive { .. } | FedHeader::Bye { .. } => {
                 unreachable!("session driver consumes control frames")
+            }
+            // List frames require negotiated effects-v2; this build has not advertised it yet.
+            FedHeader::EffectStatusList { .. } | FedHeader::EffectStatusListResult { .. } => {
+                return self.begin_protocol_close().await;
             }
             FedHeader::Unknown { .. } => {}
         }
@@ -17414,9 +17419,11 @@ mod tests {
                 match frame.header {
                     FedHeader::Keepalive {
                         confirmed_watermark: Some(watermark),
+                        ..
                     } if watermark == *expected => return,
                     FedHeader::Keepalive {
                         confirmed_watermark: None,
+                        ..
                     } => continue,
                     other => panic!(
                         "expected keepalive publishing {}:{}, got {other:?}",
@@ -17933,6 +17940,7 @@ mod tests {
                 surface: CallSurface::Tool,
                 mutating: Some(mutating),
                 confirmed_watermark: Some(confirmed_watermark),
+                confirmed_effects: None,
                 deadline_ms: 30_000,
             },
             body: call_body("mutate"),
@@ -18890,6 +18898,7 @@ mod tests {
                 surface: CallSurface::Tool,
                 mutating: Some(false),
                 confirmed_watermark: None,
+                confirmed_effects: None,
                 deadline_ms: 30_000,
             },
             body: vec![b'x'; body_len],

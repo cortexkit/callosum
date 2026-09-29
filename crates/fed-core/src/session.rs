@@ -1050,6 +1050,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             }
             FedHeader::Keepalive {
                 confirmed_watermark,
+                ..
             } => {
                 if let Some(watermark) = confirmed_watermark.clone() {
                     Dispatch::Event(Box::new(SessionEvent::Watermark(watermark)))
@@ -2521,6 +2522,7 @@ mod tests {
                 frames.remove(0).header,
                 FedHeader::Keepalive {
                     confirmed_watermark: Some(watermark),
+                    confirmed_effects: None,
                 }
             );
         }
