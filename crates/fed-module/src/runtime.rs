@@ -1173,11 +1173,26 @@ impl VaultOwnKeyRecord {
         let mut last_failure = self.last_failure.lock().unwrap_or_else(|p| p.into_inner());
         match read {
             Ok(record) => {
-                *self.current.write().unwrap_or_else(|p| p.into_inner()) = Some(record);
+                let version = record.keys().get(MSGSIG_KIND).map(|key| key.version);
+                let previous = self
+                    .current
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .replace(record);
+                // Log when the record starts being announced (the first read
+                // after startup, or the first after a failure), never on the
+                // periodic re-read. Without it a successful vault read leaves
+                // no trace, and "no failure logged" can't tell a working read
+                // from a read that never ran.
                 if last_failure.take().is_some() {
                     tracing::info!(target: "runtime",
                         "this machine's {MSGSIG_KIND} key is readable from the vault again; \
-                         announcing it"
+                         announcing it (version {version:?})"
+                    );
+                } else if previous.is_none() {
+                    tracing::info!(target: "runtime",
+                        "read this machine's {MSGSIG_KIND} key from the vault; announcing it \
+                         (version {version:?})"
                     );
                 }
             }
@@ -38139,6 +38154,51 @@ mod n1_identity_tests {
         vault.set(Some(("ABCD", serde_json::json!(7))));
         source.refresh(&vault).await;
         assert_eq!(source.current(), None);
+    }
+
+    /// A successful read is logged once when the record starts being
+    /// announced, and again only after a failure; a periodic re-read of the
+    /// same record is silent. The start line is what shows, on a live daemon,
+    /// that the vault read worked at all.
+    #[tokio::test]
+    async fn announcing_the_own_key_record_is_logged_once_per_start() {
+        use std::io::Write;
+        #[derive(Clone)]
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = LogWriter(Arc::clone(&output));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        let _scope = tracing::subscriber::set_default(subscriber);
+        let first_start = "read this machine's msgsig_ed25519 key from the vault";
+        let recovery = "readable from the vault again";
+
+        let source = VaultOwnKeyRecord::default();
+        let vault = FakeVault::serving("abcd", serde_json::json!(7));
+        source.refresh(&vault).await;
+        source.refresh(&vault).await;
+        vault.set(None);
+        source.refresh(&vault).await;
+        vault.set(Some(("abcd", serde_json::json!(7))));
+        source.refresh(&vault).await;
+        source.refresh(&vault).await;
+
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert_eq!(logs.matches(first_start).count(), 1, "{logs}");
+        assert_eq!(logs.matches(recovery).count(), 1, "{logs}");
+        assert!(logs.contains("(version Some(7))"), "{logs}");
     }
 
     // -----------------------------------------------------------------------
