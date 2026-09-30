@@ -103,6 +103,30 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
     peer_knobs: Value,
     extra_peer_names: &[&str],
 ) -> (ServingPeerRig, Vec<ExtraPeer>) {
+    start_rig(expose, stub_env, peer_knobs, extra_peer_names, json!({})).await
+}
+
+/// As `start_serving_peer_rig`, and also sets daemon-side settings on the
+/// `callosum` module entry of subc.jsonc (for example `drain_timeout_ms` or
+/// `health`). The program, env and reservation stay rig-owned.
+pub(crate) async fn start_serving_peer_rig_with_callosum_settings(
+    expose: Vec<Value>,
+    stub_env: Value,
+    peer_knobs: Value,
+    callosum_settings: Value,
+) -> ServingPeerRig {
+    start_rig(expose, stub_env, peer_knobs, &[], callosum_settings)
+        .await
+        .0
+}
+
+async fn start_rig(
+    expose: Vec<Value>,
+    stub_env: Value,
+    peer_knobs: Value,
+    extra_peer_names: &[&str],
+    callosum_settings: Value,
+) -> (ServingPeerRig, Vec<ExtraPeer>) {
     let subc = build_subc_binary("ck-subc");
     let stub = build_subc_binary("fake-aft-stub");
     let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
@@ -181,17 +205,31 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
         );
         env[key] = value.clone();
     }
+    let mut callosum = json!({
+        "program": fed_module,
+        "env": { "FED_PROFILE": profile },
+        "reserved": true,
+        "reserved_prefixes": ["fed:"]
+    });
+    for (key, value) in callosum_settings
+        .as_object()
+        .expect("callosum settings must be an object")
+    {
+        assert!(
+            !matches!(
+                key.as_str(),
+                "program" | "env" | "reserved" | "reserved_prefixes"
+            ),
+            "callosum's program, env and reservation belong to the rig"
+        );
+        callosum[key] = value.clone();
+    }
     let daemon_config = json!({
         "version": 1,
         "storage": { "backend": "sqlite" },
         "modules": {
             "stub": { "program": stub, "env": env },
-            "callosum": {
-                "program": fed_module,
-                "env": { "FED_PROFILE": profile },
-                "reserved": true,
-                "reserved_prefixes": ["fed:"]
-            }
+            "callosum": callosum
         }
     });
     let daemon = start_daemon(&subc, "fed-conformance-serving", daemon_config.clone()).await;

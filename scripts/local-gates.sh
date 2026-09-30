@@ -9,9 +9,9 @@
 # master. Each gate here is checked by its own exit status.
 #
 # Usage: scripts/local-gates.sh [--e2e]
-#   --e2e  also run the ignored two-daemon, identity-read, and fed-wire
-#          serving and origin conformance rigs, which build and spawn ck-subc
-#          from ../subconscious.
+#   --e2e  also run the ignored two-daemon, identity-read, serving-drain, and
+#          fed-wire serving and origin conformance rigs, which build and spawn
+#          ck-subc from ../subconscious.
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -44,7 +44,8 @@ if [[ "${1:-}" == "--e2e" ]]; then
         --test fed_wire_conformance_surface \
         --test fed_wire_conformance_dedup \
         --test fed_wire_conformance_budget \
-        --test fed_wire_conformance_effects_v2 -- --ignored
+        --test fed_wire_conformance_effects_v2 \
+        --test serving_drain_e2e -- --ignored
     echo "RUN   fed_wire_conformance_origin_smoke -- --ignored"
     run_gate fed_wire_conformance_origin_smoke-ignored cargo test --locked -p fed-module \
         --test fed_wire_conformance_origin_smoke -- --ignored
