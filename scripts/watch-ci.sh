@@ -56,6 +56,50 @@ EVENT="${WATCH_CI_EVENT:-push}"
 # knobs exist so tests can drive the resolver without waiting out that budget.
 RESOLVE_ATTEMPTS="${WATCH_CI_RESOLVE_ATTEMPTS:-40}"
 RESOLVE_SLEEP="${WATCH_CI_RESOLVE_SLEEP:-15}"
+POLL_SLEEP="${WATCH_CI_POLL_SLEEP:-45}"
+HEARTBEAT="${WATCH_CI_HEARTBEAT:-}"
+HEARTBEAT_TMP=""
+SLEEP_PID=""
+
+watcher_start_time() {
+  ps -p "$$" -o lstart= 2>/dev/null | awk '{$1=$1; print}'
+}
+WATCHER_START="$(watcher_start_time)"
+
+cleanup_watch() {
+  if [ -n "$SLEEP_PID" ]; then
+    kill "$SLEEP_PID" 2>/dev/null || true
+    wait "$SLEEP_PID" 2>/dev/null || true
+  fi
+  [ -z "$HEARTBEAT_TMP" ] || rm -f "$HEARTBEAT_TMP"
+  [ -z "$HEARTBEAT" ] || rm -f "$HEARTBEAT"
+}
+trap cleanup_watch EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+write_heartbeat() {
+  [ -n "$HEARTBEAT" ] || return 0
+  HEARTBEAT_TMP="$HEARTBEAT.tmp.$$"
+  {
+    printf 'pid=%s\n' "$$"
+    printf 'start=%s\n' "$WATCHER_START"
+    printf 'updated=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  } > "$HEARTBEAT_TMP"
+  mv "$HEARTBEAT_TMP" "$HEARTBEAT"
+  HEARTBEAT_TMP=""
+}
+
+watch_sleep() {
+  sleep "$1" &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID"
+  sleep_rc=$?
+  SLEEP_PID=""
+  return "$sleep_rc"
+}
+
 ARG="${1:-}"
 RID=""
 WATCH_SHA=""
@@ -103,7 +147,7 @@ if [ -z "$RID" ]; then
       --json databaseId,headSha \
       --jq ".[] | select(.headSha==\"$WATCH_SHA\") | .databaseId" | head -1)
     [ -n "$RID" ] && break
-    sleep "$RESOLVE_SLEEP"
+    watch_sleep "$RESOLVE_SLEEP"
   done
   if [ -z "$RID" ]; then
     echo "no $WORKFLOW run (event=$EVENT) appeared for $WATCH_SHA" >&2
@@ -120,14 +164,17 @@ if [ -n "$RUN_URL" ] && [ "$RUN_URL" != "null" ]; then
 fi
 
 while true; do
+  write_heartbeat
   STATUS=$("$OPERATOR_GH" run view "$RID" --repo "$REPO" --json status --jq '.status' 2>/dev/null || echo poll-error)
   # Advisory (continue-on-error) jobs read 'failure' at the job level but do
   # not gate the run: 'Bash permission e2e (Windows)' in PR mode
-  # (_unit-suite.yml strict=false) and 'OpenCode 2 (Linux Docker)' until its
-  # matrix is green and the check is required. Fail-fast must not fire on
-  # them; the run-level conclusion check below remains authoritative.
+  # (_unit-suite.yml strict=false). 'OpenCode 2 (Linux Docker)' is NOT
+  # advisory: it has been a required check on main since 2026-09-22, so a
+  # red there must fail the train here rather than surface as a refused
+  # landing. Fail-fast must not fire on advisory jobs; the run-level
+  # conclusion check below remains authoritative.
   FAILED_JOB=$("$OPERATOR_GH" run view "$RID" --repo "$REPO" --json jobs \
-    --jq '[.jobs[] | select(.conclusion=="failure") | select(.name | test("Bash permission|OpenCode 2 \\(Linux Docker\\)") | not)][0] | if . == null then "" else .name + "|" + (.databaseId|tostring) end' 2>/dev/null || echo "")
+    --jq '[.jobs[] | select(.conclusion=="failure") | select(.name | test("Bash permission") | not)][0] | if . == null then "" else .name + "|" + (.databaseId|tostring) end' 2>/dev/null || echo "")
 
   if [ -n "$FAILED_JOB" ] && [ "$FAILED_JOB" != "null" ]; then
     NAME="${FAILED_JOB%%|*}"; JID="${FAILED_JOB##*|}"
@@ -137,7 +184,8 @@ while true; do
     if [ "${WATCH_CI_SETTLE:-0}" = "1" ]; then
       echo "settling: waiting for run completion so a rerun is accepted"
       while [ "$("$OPERATOR_GH" run view "$RID" --repo "$REPO" --json status --jq '.status' 2>/dev/null || echo poll-error)" != "completed" ]; do
-        sleep 45
+        write_heartbeat
+        watch_sleep "$POLL_SLEEP"
       done
     fi
     exit 1
@@ -150,12 +198,12 @@ while true; do
       exit 0
     fi
     # An advisory job cancelled at its own time cap makes the RUN read
-    # 'cancelled' while every gating job passed (train 114 round 2: only
-    # 'OpenCode 2 (Linux Docker)' was cancelled and main's 25 required checks
-    # were all green). The sha is landable then, so the verdict is the set of
-    # non-advisory jobs, not the run's summary conclusion.
+    # 'cancelled' while every gating job passed. The sha is landable then, so
+    # the verdict is the set of non-advisory jobs, not the run's summary
+    # conclusion. (Train 114 round 2 hit this with 'OpenCode 2 (Linux
+    # Docker)', which was advisory then and is required now.)
     GATING_BAD=$("$OPERATOR_GH" run view "$RID" --repo "$REPO" --json jobs \
-      --jq '[.jobs[] | select(.conclusion!="success" and .conclusion!="skipped") | select(.name | test("Bash permission|OpenCode 2 \\(Linux Docker\\)") | not) | .name] | join("; ")')
+      --jq '[.jobs[] | select(.conclusion!="success" and .conclusion!="skipped") | select(.name | test("Bash permission") | not) | .name] | join("; ")')
     if [ -z "$GATING_BAD" ]; then
       echo "CI_DONE run=$RID conclusion=$CONC advisory_only=1"
       exit 0
@@ -164,5 +212,5 @@ while true; do
     exit 1
   fi
 
-  sleep 45
+  watch_sleep "$POLL_SLEEP"
 done
