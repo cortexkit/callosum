@@ -386,9 +386,10 @@ async fn a_restart_drains_a_held_mutating_call_and_refuses_new_calls() {
         "the held effect is not recorded yet: {during:?}"
     );
 
-    // Release the held call inside the drain budget. Only the Busy gauge can
-    // have kept callosum alive this long: the daemon forwards nothing to
-    // callosum that it could count itself.
+    // Release the held call inside the drain budget. The daemon counts only
+    // requests it forwarded TO callosum, and the held call runs the other way
+    // (callosum called the fixture on the peer's behalf), so only the Busy
+    // gauge can have kept callosum's drain open until now.
     let released_at = Instant::now();
     assert!(
         released_at < restart_sent + DRAIN_BUDGET,
@@ -426,8 +427,9 @@ async fn a_restart_drains_a_held_mutating_call_and_refuses_new_calls() {
     );
     restart.await.expect("restart task");
 
-    // The replacement process answers from the same ledger: the held call
-    // settled `recorded`, and the refused one left nothing behind.
+    // The replacement callosum process reads the same on-disk serving ledger.
+    // Its effect_status answers show the held call settled `recorded` and the
+    // refused call left no row.
     supervisor.wait_for_replacement(original_pid).await;
     wait_for_listener(&rig.listen_addr).await;
     let mut successor = dial_effects(&rig, effects_hello(INCARNATION, 16 * 1024 * 1024)).await;

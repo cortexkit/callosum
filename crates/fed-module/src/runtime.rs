@@ -1094,10 +1094,10 @@ pub struct HealthState {
     /// place that builds one.
     own_key_record: std::sync::RwLock<Arc<dyn OwnKeyRecordSource>>,
     identity_alerts: std::sync::Mutex<IdentityAlerts>,
-    /// The drain latch and ledgered in-flight gauge. Kept here for the same
-    /// reason as the key record source: the module handler that hears the
-    /// daemon's drain notice and every peer runtime's forwarder already share
-    /// this value.
+    /// The drain latch and ledgered in-flight gauge. They live here because
+    /// both of their users already hold this value: the module handler that
+    /// hears the daemon's drain notice, and every peer runtime, whose
+    /// forwarders check the latch and count toward the gauge.
     serving_drain: Arc<crate::forwarder::ServingDrain>,
     #[cfg(test)]
     sender_catalog_suppression_log_events: AtomicU64,

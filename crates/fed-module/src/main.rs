@@ -285,14 +285,14 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
 /// (nothing read it, so nothing failed); a declaration that can only be false
 /// is left absent rather than fenced.
 fn local_manifest(module_id: &str) -> ModuleManifest {
-    // Capabilities stay at the builder's None default. The one self-signal is
-    // `Busy`, anchored to the `ledgered_in_flight` health gauge: while a
-    // peer's mutating call is between ledger admission and its recorded
-    // outcome, the daemon's drain (restart, reload, disable, or its own
-    // shutdown) waits for that outcome instead of cutting the call and leaving
-    // it to reconciliation. The recorded outcome is delivered even if the
-    // peer's session is gone by then, because `effect_status` answers it
-    // later, which is what makes this work worth holding a drain for.
+    // No `capabilities` block is declared (the builder leaves it None). The
+    // one self-signal is `Busy`, anchored to the `ledgered_in_flight` health
+    // gauge: while a peer's mutating call is between ledger admission and its
+    // recorded outcome, the daemon's drain (restart, reload, disable, or its
+    // own shutdown) waits for that outcome instead of stopping the module
+    // mid-call and leaving the call to reconciliation. Waiting is worth it
+    // even when the peer's session has gone meanwhile: the outcome is in the
+    // ledger, and the peer's `effect_status` query reads it from there.
     let self_signals = vec![SelfSignalDeclaration {
         name: "ledgered_dispatch".to_string(),
         kind: SelfSignalKind::Busy,
@@ -1236,8 +1236,8 @@ mod tests {
 
     /// The local manifest declares exactly one self-signal, `Busy`, anchored
     /// to the `ledgered_in_flight` health gauge. Without it the daemon's drain
-    /// does not wait for a peer's admitted mutating call and cuts it, so
-    /// removing the declaration or renaming the gauge reddens here.
+    /// does not wait for a peer's admitted mutating call and cuts it. This
+    /// test fails if the declaration is removed or the gauge renamed.
     #[test]
     fn local_manifest_declares_busy_anchored_to_the_ledgered_in_flight_gauge() {
         let manifest = local_manifest("callosum");

@@ -106,9 +106,10 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
     start_rig(expose, stub_env, peer_knobs, extra_peer_names, json!({})).await
 }
 
-/// As `start_serving_peer_rig`, and also sets daemon-side settings on the
-/// `callosum` module entry of subc.jsonc (for example `drain_timeout_ms` or
-/// `health`). The program, env and reservation stay rig-owned.
+/// Starts the same serving daemon as `start_serving_peer_rig`, and also sets
+/// daemon-side settings on the `callosum` module entry of subc.jsonc (for
+/// example `drain_timeout_ms` or `health`). The rig still supplies that
+/// entry's program, env and reservation; the settings may not override them.
 pub(crate) async fn start_serving_peer_rig_with_callosum_settings(
     expose: Vec<Value>,
     stub_env: Value,

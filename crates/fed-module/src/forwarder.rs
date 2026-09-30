@@ -1485,19 +1485,22 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let admission_task = tokio::task::spawn_blocking(move || {
                     let mut failure_guard =
                         PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
-                    // After the daemon's drain notice no new call may start. The
-                    // refusal is taken HERE, at the execution-slot step, rather
-                    // than before the ledger is consulted: the ledger first answers
-                    // an exact re-send of a recorded effect with its recorded
-                    // terminal and a re-send of an admitted one with
-                    // `fed_seq_fenced` (docs/fed-wire.md §8.7 steps 1-3), and a
-                    // `fed_busy` in their place would tell the origin that an
-                    // executed mutation was never sent. A refused slot is
-                    // answered `fed_busy` with no admitted row -- the same
-                    // zero-dispatch `fed_busy` the session-rotation drain sends
-                    // (docs/fed-wire.md §3.5, §8.7 step 5) -- and the origin's
-                    // classifier (`ledgered_terminal_disposition` in runtime.rs)
-                    // settles `fed_busy` as `not_sent`, proof of non-execution.
+                    // After the daemon's drain notice no new call may start, so
+                    // no execution slot is granted. The check sits in the slot
+                    // step, not before the ledger transaction, because the ledger
+                    // must still see an effect it already knows: a re-send of a
+                    // recorded effect gets its recorded terminal, and a re-send of
+                    // an admitted one gets `fed_seq_fenced` ("may have run";
+                    // docs/fed-wire.md §8.7 steps 1-3). Refusing those with
+                    // `fed_busy` instead would tell the calling machine that a
+                    // mutation which did run was never sent.
+                    //
+                    // A refused slot makes the ledger answer `fed_busy` and write
+                    // no row, so nothing was dispatched: the same answer the
+                    // session-rotation drain gives a new call (docs/fed-wire.md
+                    // §3.5, §8.7 step 5). The calling machine's classifier
+                    // (`ledgered_terminal_disposition` in runtime.rs) settles
+                    // `fed_busy` as `not_sent`, proof that the call never ran.
                     let mut acquire = || {
                         !drain.is_draining()
                             && execution_budget
@@ -1710,9 +1713,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                             message: "effect id already used".to_string(),
                         });
                     }
-                    // A pure call is refused at the same execution-slot step as a
-                    // ledgered one; see the ledgered admission above for why the
-                    // drain refusal is `fed_busy` and why it sits here.
+                    // After the drain notice a pure call gets no execution slot
+                    // either. It is answered `fed_busy` before any dispatch, the
+                    // refusal the calling machine reads as "never ran", at the
+                    // same step as the ledgered refusal above.
                     if self.drain.is_draining() {
                         break 'admission Err(AdmissionDecision::Refuse {
                             code: "fed_busy",
@@ -7881,7 +7885,8 @@ mod tests {
                 0,
                 "a drain refusal must leave no ledger row for seq {seq}"
             );
-            // The refusal is audited like every other pre-dispatch refusal.
+            // The drain refusal writes the same `fed_busy` audit row as any
+            // other refusal made before dispatch.
             assert_eq!(audit_decisions(&dir, &effect(seq)), vec!["fed_busy"]);
         }
         assert_eq!(
