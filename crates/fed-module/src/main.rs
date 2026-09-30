@@ -389,6 +389,12 @@ fn record_daemon_machine_id(
 }
 
 async fn run_module() -> Result<Stop, String> {
+    // Read the supervisor's launch nonce before anything else in serve mode.
+    // When the daemon passes it over a pipe, the descriptor stays inheritable
+    // until this first read, so a child spawned earlier would inherit it. The
+    // SDK caches the value; its HELLO and route opens reuse it. A read error is
+    // left for the SDK's HELLO to report, where it ends registration by name.
+    let _ = subc_client_rs::launch_nonce();
     let connection_file = parse_subc_arg().ok_or("missing --subc <connection-file>")?;
     let module_id = std::env::var("SUBC_MODULE_ID")
         .ok()

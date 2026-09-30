@@ -2762,12 +2762,15 @@ struct Ipv6AddressFlagsByInterface {
 /// supervisor launch nonce removed from its environment. The nonce is a bearer
 /// credential: any process holding it can open a daemon connection as
 /// `reserved:callosum`, so nothing callosum spawns may inherit it, even a
-/// system tool that would never use it. Only macOS code spawns tools today;
-/// the test gate keeps the helper and its test compiling on every platform.
+/// system tool that would never use it. The descriptor variable goes too: once
+/// the nonce has been read the pipe it names is closed, so a child would only
+/// inherit a dangling number. Only macOS code spawns tools today; the test gate
+/// keeps the helper and its test compiling on every platform.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command {
     let mut command = std::process::Command::new(absolute_path);
     command.env_remove("SUBC_LAUNCH_NONCE");
+    command.env_remove("SUBC_LAUNCH_NONCE_FD");
     command
 }
 
@@ -9623,6 +9626,12 @@ mod tests {
                 .get_envs()
                 .any(|(key, value)| key == "SUBC_LAUNCH_NONCE" && value.is_none()),
             "the launch nonce must be removed from a spawned system tool's environment"
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "SUBC_LAUNCH_NONCE_FD" && value.is_none()),
+            "the launch-nonce descriptor variable must be removed from a spawned system tool's environment"
         );
         assert_eq!(command.get_program(), "/sbin/ifconfig");
     }
