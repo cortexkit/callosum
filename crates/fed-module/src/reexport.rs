@@ -250,6 +250,22 @@ mod tests {
         );
     }
 
+    /// A self-signal attests a runtime behavior of the process that registers
+    /// it. A re-export is served by this process on behalf of a remote module,
+    /// so declaring the local `Busy` signal (or any other) here would claim a
+    /// behavior of the remote. The local manifest declares `Busy`; this one
+    /// must stay without self-signals.
+    #[test]
+    fn reexport_manifest_declares_no_self_signals() {
+        let manifest = reexport_manifest("aabbccdd", &tool_module());
+        assert!(manifest.self_signals.is_none());
+        let wire = serde_json::to_value(&manifest).unwrap();
+        assert!(
+            wire.get("self_signals").is_none_or(|value| value.is_null()),
+            "self_signals must be absent on the wire: {wire}"
+        );
+    }
+
     fn tool_module() -> RemoteModule {
         RemoteModule {
             module_id: "aft".to_string(),

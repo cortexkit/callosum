@@ -20,7 +20,7 @@ use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
 use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
-use fed_module::forwarder::PEER_KEYS_READ_OPERATION;
+use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
 use fed_module::rdv_control::{
     load_credential, spawn_control_client, spawn_local_candidate_advertiser,
 };
@@ -39,7 +39,7 @@ use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCt
 use subc_protocol::manifest::{
     build_provenance_from_source, BuildGitShaAbsenceReason, BuildGitShaSource, Concurrency,
     GitTreeState, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
-    TrustTier,
+    SelfSignalDeclaration, SelfSignalEffect, SelfSignalKind, SignalAnchor, TrustTier,
 };
 use subc_protocol::MachineId;
 use tokio_util::sync::CancellationToken;
@@ -285,9 +285,25 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
 /// (nothing read it, so nothing failed); a declaration that can only be false
 /// is left absent rather than fenced.
 fn local_manifest(module_id: &str) -> ModuleManifest {
-    // Capabilities and self_signals stay at the builder's None defaults. This
-    // module declares no self-signals, and an empty block would carry the same
-    // meaning with more bytes.
+    // Capabilities stay at the builder's None default. The one self-signal is
+    // `Busy`, anchored to the `ledgered_in_flight` health gauge: while a
+    // peer's mutating call is between ledger admission and its recorded
+    // outcome, the daemon's drain (restart, reload, disable, or its own
+    // shutdown) waits for that outcome instead of cutting the call and leaving
+    // it to reconciliation. The recorded outcome is delivered even if the
+    // peer's session is gone by then, because `effect_status` answers it
+    // later, which is what makes this work worth holding a drain for.
+    let self_signals = vec![SelfSignalDeclaration {
+        name: "ledgered_dispatch".to_string(),
+        kind: SelfSignalKind::Busy,
+        effect: SelfSignalEffect::Observe,
+        anchored_to: SignalAnchor::HealthGauges {
+            gauges: vec![LEDGERED_IN_FLIGHT_GAUGE.to_string()],
+        },
+        cadence: None,
+        domain: None,
+        note: None,
+    }];
     let revision = env!("CK_CALLOSUM_BUILD_GIT_SHA");
     let build_git_sha_source = match env!("CK_CALLOSUM_BUILD_TREE_STATE") {
         "clean" => BuildGitShaSource::Git {
@@ -322,6 +338,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .trust_tier(Some(TrustTier::FirstParty))
         .provenance(Some(provenance))
+        .self_signals(Some(self_signals))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
     .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![
@@ -810,6 +827,28 @@ impl ModuleHandler for FedModuleHandler {
             metrics: Some(self.state.health.snapshot()),
         }
     }
+
+    /// The daemon is about to stop this module. Close serving admission so no
+    /// new peer call starts; calls already admitted keep running, and the
+    /// `ledgered_in_flight` gauge in `health` keeps the drain open until the
+    /// mutating ones among them have recorded their outcome.
+    async fn on_draining(
+        &self,
+        reason: subc_client_rs::RouteCloseReason,
+        deadline: std::time::SystemTime,
+    ) {
+        let drain = self.state.health.serving_drain();
+        if drain.begin_draining() {
+            let deadline_unix_ms = deadline
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis());
+            tracing::info!(target: "callosum",
+                "drain notice from the daemon ({reason:?}, deadline {deadline_unix_ms} unix ms): \
+                 refusing new peer calls; {} admitted mutating call(s) still to record",
+                drain.ledgered_in_flight()
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1193,6 +1232,80 @@ mod tests {
             wire.get("bindings").is_none_or(|v| v.is_null()),
             "bindings must be absent on the wire: {wire}"
         );
+    }
+
+    /// The local manifest declares exactly one self-signal, `Busy`, anchored
+    /// to the `ledgered_in_flight` health gauge. Without it the daemon's drain
+    /// does not wait for a peer's admitted mutating call and cuts it, so
+    /// removing the declaration or renaming the gauge reddens here.
+    #[test]
+    fn local_manifest_declares_busy_anchored_to_the_ledgered_in_flight_gauge() {
+        let manifest = local_manifest("callosum");
+        let signals = manifest
+            .self_signals
+            .as_ref()
+            .expect("the local manifest must declare its Busy self-signal");
+        assert_eq!(signals.len(), 1, "{signals:?}");
+        assert_eq!(signals[0].kind, SelfSignalKind::Busy);
+        assert_eq!(
+            signals[0].anchored_to,
+            SignalAnchor::HealthGauges {
+                gauges: vec!["ledgered_in_flight".to_string()],
+            }
+        );
+        assert_eq!(LEDGERED_IN_FLIGHT_GAUGE, "ledgered_in_flight");
+    }
+
+    fn test_handler() -> FedModuleHandler {
+        FedModuleHandler {
+            state: Arc::new(FedModuleHandlerState {
+                storage_tx: std::sync::Mutex::new(None),
+                store: std::sync::Mutex::new(None),
+                push_device_reader: std::sync::Mutex::new(None),
+                device_keypair: std::sync::Mutex::new(None),
+                peer_keys: std::sync::Mutex::new(None),
+                health: Arc::new(HealthState::default()),
+            }),
+        }
+    }
+
+    /// The daemon sums each declared Busy gauge from the top level of the
+    /// health metrics as an unsigned integer, and treats a missing or
+    /// non-integer value as busy for the whole drain. Every gauge the manifest
+    /// declares must therefore be reported that way.
+    #[tokio::test]
+    async fn health_reports_every_declared_busy_gauge_as_a_top_level_integer() {
+        let handler = test_handler();
+        let report = handler.health().await;
+        let metrics = report.metrics.expect("health reports metrics");
+        let manifest = local_manifest("callosum");
+        for signal in manifest.self_signals.iter().flatten() {
+            let SignalAnchor::HealthGauges { gauges } = &signal.anchored_to else {
+                panic!("Busy must be anchored to health gauges: {signal:?}");
+            };
+            for gauge in gauges {
+                assert_eq!(
+                    metrics[gauge].as_u64(),
+                    Some(0),
+                    "declared gauge {gauge} missing or not an integer: {metrics}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_drain_notice_sets_the_serving_drain_latch() {
+        let handler = test_handler();
+        assert!(!handler.state.health.serving_drain().is_draining());
+        handler
+            .on_draining(
+                subc_client_rs::RouteCloseReason::Restart,
+                std::time::SystemTime::now() + Duration::from_secs(30),
+            )
+            .await;
+        assert!(handler.state.health.serving_drain().is_draining());
+        let metrics = handler.health().await.metrics.unwrap();
+        assert_eq!(metrics["draining"], true);
     }
 
     /// The manifest names claustrum as a service it consumes and declares no

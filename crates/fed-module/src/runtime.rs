@@ -1094,6 +1094,11 @@ pub struct HealthState {
     /// place that builds one.
     own_key_record: std::sync::RwLock<Arc<dyn OwnKeyRecordSource>>,
     identity_alerts: std::sync::Mutex<IdentityAlerts>,
+    /// The drain latch and ledgered in-flight gauge. Kept here for the same
+    /// reason as the key record source: the module handler that hears the
+    /// daemon's drain notice and every peer runtime's forwarder already share
+    /// this value.
+    serving_drain: Arc<crate::forwarder::ServingDrain>,
     #[cfg(test)]
     sender_catalog_suppression_log_events: AtomicU64,
 }
@@ -1257,6 +1262,7 @@ impl Default for HealthState {
             unverified_offers_dropped: AtomicU64::new(0),
             own_key_record: std::sync::RwLock::new(Arc::new(NoOwnKeyRecord)),
             identity_alerts: std::sync::Mutex::new(IdentityAlerts::default()),
+            serving_drain: crate::forwarder::ServingDrain::new(),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
         }
@@ -1320,6 +1326,11 @@ pub struct PeerHealthEntry {
 }
 
 impl HealthState {
+    /// The process's serving drain state (see [`crate::forwarder::ServingDrain`]).
+    pub fn serving_drain(&self) -> &Arc<crate::forwarder::ServingDrain> {
+        &self.serving_drain
+    }
+
     pub fn set(&self, peer_name: &str, tunnel: impl Into<String>) {
         self.set_with_deadline(peer_name, tunnel, None, None);
     }
@@ -1804,7 +1815,13 @@ impl HealthState {
             .clone();
         let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
         let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
+        // `ledgered_in_flight` is the Busy gauge the manifest declares. The
+        // daemon reads each declared gauge as an unsigned integer at the top
+        // level of this object and waits for it to read 0 before it ends a
+        // drain, so it must stay a top-level number under exactly this name.
         serde_json::json!({
+            "ledgered_in_flight": self.serving_drain.ledgered_in_flight(),
+            "draining": self.serving_drain.is_draining(),
             "peers": peers.clone(),
             "profile": profile,
             "rendezvous": rendezvous,
@@ -13183,7 +13200,8 @@ impl PeerSession {
             Some(Arc::clone(&self.link.admission)),
             catalog_rx.clone(),
             fwd_out_tx,
-        );
+        )
+        .with_serving_drain(Arc::clone(self.shared.health.serving_drain()));
         #[cfg(test)]
         let forwarder =
             forwarder.with_output_attempt_order(Arc::clone(&self.forwarder_output_attempt_order));
