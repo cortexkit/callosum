@@ -907,7 +907,14 @@ mod tests {
         HelloParams {
             max_body_bytes: 16 * 1024 * 1024,
             max_in_flight: 64,
-            keepalive_interval_ms: 1_000,
+            // The longest interval hello allows. The harness's scripted peer
+            // only reads status queries and never sends a keepalive, so with a
+            // short interval the origin driver's keepalive (sent every
+            // interval) or its staleness reap (three intervals) cut into any
+            // test slowed down by a loaded host: the peer reads a keepalive
+            // where it expects a query, or sees EOF. At 60 s neither fires in
+            // a test's lifetime; none of these tests is about keepalive.
+            keepalive_interval_ms: fed_core::profile::MAX_KEEPALIVE_MS,
             incarnation: incarnation.to_string(),
             ledger_epoch: format!("ledger-{name}"),
             device_name: name.to_string(),
