@@ -29,8 +29,8 @@ use std::{
 };
 
 use crate::common::{
-    catalog_modules, connect_consumer, control_rpc, fed_init, read_frame_timeout, start_daemon,
-    unique_temp_dir, DaemonRig,
+    catalog_modules, connect_consumer, control_rpc, fed_init, read_frame_timeout, reserve_port,
+    start_daemon, unique_temp_dir, DaemonRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
@@ -162,13 +162,6 @@ fn build_quota_binary() -> PathBuf {
     let bin = target_dir.join("debug/ck-quota");
     assert!(bin.exists(), "ck-quota missing at {}", bin.display());
     bin
-}
-
-async fn reserve_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
 }
 
 struct SyntheticServer {

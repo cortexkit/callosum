@@ -23,22 +23,18 @@
 
 use std::{
     collections::BTreeMap,
-    net::Ipv4Addr,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use crate::common::{
-    catalog_modules, connect_consumer, control_rpc, fed_init, read_frame_timeout, start_daemon,
-    unique_temp_dir, DaemonRig,
+    catalog_modules, connect_consumer, control_rpc, fed_init, read_frame_timeout, reserve_port,
+    start_daemon, unique_temp_dir, DaemonRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
 use subc_transport::write_frame;
-use tokio::{
-    net::{TcpListener, TcpStream},
-    time::Instant,
-};
+use tokio::{net::TcpStream, time::Instant};
 
 const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 const AFT_REL: &str = "../../../aft";
@@ -93,13 +89,6 @@ fn build_aft_binary() -> PathBuf {
     let bin = target_dir.join("debug/aft");
     assert!(bin.exists(), "aft missing at {}", bin.display());
     bin
-}
-
-async fn reserve_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
 }
 
 async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration) {
