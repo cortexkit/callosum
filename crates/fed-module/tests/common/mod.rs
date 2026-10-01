@@ -5,6 +5,7 @@
 //! that build the AFT or quota provider repositories use longer setup and read
 //! deadlines than loopback tests; sharing a module must not shorten them.
 
+pub(crate) mod binary_cache;
 pub(crate) mod conformance;
 pub(crate) mod conformance_peer;
 pub(crate) mod modeflip;
@@ -182,23 +183,37 @@ pub(crate) async fn wait_for_listener(listen_addr: &str, setup_timeout: Duration
 }
 
 pub(crate) fn subconscious_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    if let Some(root) = std::env::var_os("SUBCONSCIOUS_ROOT") {
+        return PathBuf::from(root)
+            .canonicalize()
+            .expect("SUBCONSCIOUS_ROOT must point at the subconscious repo");
+    }
+    if let Ok(root) = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../subconscious")
         .canonicalize()
-        .expect("sibling ../subconscious repo must exist")
+    {
+        return root;
+    }
+    // Linked worktrees live away from the sibling repositories; resolve their original checkout.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if let Ok(raw) = std::fs::read_to_string(repo.join(".git")) {
+        if let Some(gitdir) = raw.strip_prefix("gitdir: ") {
+            for ancestor in Path::new(gitdir.trim()).ancestors() {
+                if ancestor.file_name().is_some_and(|name| name == ".git") {
+                    if let Some(siblings) = ancestor.parent().and_then(Path::parent) {
+                        if let Ok(root) = siblings.join("subconscious").canonicalize() {
+                            return root;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    panic!("sibling ../subconscious repo must exist, or set SUBCONSCIOUS_ROOT")
 }
 
 pub(crate) fn build_subc_binary(name: &str) -> PathBuf {
-    let root = subconscious_root();
-    let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args(["build", "--bin", name])
-        .status()
-        .unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
-    assert!(status.success(), "building {name} failed");
-    let bin = root.join("target/debug").join(name);
-    assert!(bin.exists(), "{name} missing at {}", bin.display());
-    bin
+    binary_cache::build_binary(&subconscious_root(), None, name)
 }
 
 /// Reserve a free loopback port for a daemon to bind later.
