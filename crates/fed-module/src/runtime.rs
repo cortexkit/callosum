@@ -12784,7 +12784,7 @@ impl StartupBufferBudget {
 
     fn try_reserve(&self, body_bytes: u64) -> bool {
         self.retained_body_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(body_bytes)
                     .filter(|total| *total <= self.byte_limit)
@@ -12797,7 +12797,7 @@ impl StartupBufferBudget {
             return;
         }
         self.retained_body_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_sub(body_bytes)
             })
             .expect("startup buffer aggregate accounting underflow");
@@ -14004,7 +14004,7 @@ impl PeerSession {
             self.snapshot_send_attempts.fetch_add(1, Ordering::Relaxed);
             if self
                 .snapshot_send_failures
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                     remaining.checked_sub(1)
                 })
                 .is_ok()
