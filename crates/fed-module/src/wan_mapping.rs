@@ -52,6 +52,17 @@ pub enum MappingState {
     UnreachableFromProbeVantage { cached_until: u64 },
 }
 
+/// The reachability portion of the daemon health snapshot: the last verdict
+/// the mapping controller reached in this process. `expires_unix_ms` is present
+/// only when that verdict was read from the per-network cache rather than
+/// freshly probed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct WanReachabilityReport {
+    pub verdict: WanReachabilityVerdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_unix_ms: Option<u64>,
+}
+
 /// An operating-system interface and subnet that reach the discovered gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundInterface {
@@ -356,82 +367,32 @@ where
     }
 }
 
-#[async_trait]
-pub(crate) trait GatewayMacResolver: Send + Sync {
-    async fn gateway_mac(&self, gateway: Ipv4Addr) -> Result<[u8; 6], String>;
-}
+/// Domain tag for the network fingerprint. Version 1 also hashed the gateway's
+/// MAC address; version 2 drops it. Rows written under version 1 can never
+/// match a version 2 key, so they are simply never read again and age out
+/// within the 24-hour verdict TTL. No migration is needed.
+const NETWORK_FINGERPRINT_DOMAIN: &[u8] = b"cortexkit-wan-reachability-v2\0";
 
-#[derive(Default)]
-pub(crate) struct NativeGatewayMacResolver;
-
-#[async_trait]
-impl GatewayMacResolver for NativeGatewayMacResolver {
-    async fn gateway_mac(&self, gateway: Ipv4Addr) -> Result<[u8; 6], String> {
-        tokio::task::spawn_blocking(move || native_gateway_mac(gateway))
-            .await
-            .map_err(|error| format!("gateway MAC lookup task failed: {error}"))?
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn native_gateway_mac(gateway: Ipv4Addr) -> Result<[u8; 6], String> {
-    let output = crate::rdv_control::system_tool_command("/usr/sbin/arp")
-        .args(["-n", &gateway.to_string()])
-        .output()
-        .map_err(|error| format!("could not run arp: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("arp did not contain gateway {gateway}"));
-    }
-    parse_mac_from_text(&String::from_utf8_lossy(&output.stdout))
-        .ok_or_else(|| format!("arp did not report a MAC for gateway {gateway}"))
-}
-
-#[cfg(target_os = "linux")]
-fn native_gateway_mac(gateway: Ipv4Addr) -> Result<[u8; 6], String> {
-    let table = std::fs::read_to_string("/proc/net/arp")
-        .map_err(|error| format!("could not read /proc/net/arp: {error}"))?;
-    let gateway = gateway.to_string();
-    table
-        .lines()
-        .skip(1)
-        .find_map(|line| {
-            let columns: Vec<_> = line.split_whitespace().collect();
-            (columns.first().copied() == Some(gateway.as_str()))
-                .then(|| columns.get(3).and_then(|value| parse_mac(value)))
-                .flatten()
-        })
-        .ok_or_else(|| format!("ARP table did not report a MAC for gateway {gateway}"))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn native_gateway_mac(gateway: Ipv4Addr) -> Result<[u8; 6], String> {
-    Err(format!(
-        "gateway MAC lookup is unsupported for gateway {gateway} on this operating system"
-    ))
-}
-
-#[cfg(target_os = "macos")]
-fn parse_mac_from_text(text: &str) -> Option<[u8; 6]> {
-    text.split_whitespace().find_map(parse_mac)
-}
-
-fn parse_mac(value: &str) -> Option<[u8; 6]> {
-    let mut bytes = [0u8; 6];
-    let mut parts = value.split(':');
-    for byte in &mut bytes {
-        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
-    }
-    parts.next().is_none().then_some(bytes)
-}
-
-fn network_fingerprint(
-    gateway_mac: [u8; 6],
-    interface: &BoundInterface,
-    echoed_ip: Ipv4Addr,
-) -> [u8; 32] {
+/// Key under which a network's reachability verdict is cached: the bound
+/// interface name, its subnet and prefix length, and the public IPv4 address
+/// the rendezvous echo observed.
+///
+/// The gateway's MAC address is deliberately not part of the key. On macOS 27
+/// an ordinary process cannot read it (`arp` reports no entry and
+/// `ipconfig getsummary` redacts the router), so a key that needed it could
+/// never be formed and no verdict was ever cached. Using the MAC only when a
+/// lookup happens to work would give one network two different keys.
+///
+/// The trade: networks that share an interface, a subnet and a public address
+/// share a verdict. Behind carrier NAT that is correct, since all of them are
+/// unreachable on that address. Two Wi-Fi networks on one router with the same
+/// subnet, only one of them with UPnP, can wrongly share an "unreachable"
+/// verdict for up to 24 hours. That costs a relayed path instead of a direct
+/// one, never a dead published address, because only "unreachable" verdicts
+/// are read back from the cache; a reachable network is probed every time.
+fn network_fingerprint(interface: &BoundInterface, echoed_ip: Ipv4Addr) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cortexkit-wan-reachability-v1\0");
-    hasher.update(&gateway_mac);
+    hasher.update(NETWORK_FINGERPRINT_DOMAIN);
     hasher.update(&(interface.name.len() as u64).to_be_bytes());
     hasher.update(interface.name.as_bytes());
     hasher.update(&interface.subnet.octets());
@@ -440,52 +401,22 @@ fn network_fingerprint(
     *hasher.finalize().as_bytes()
 }
 
-#[async_trait]
 pub(crate) trait ReachabilityMemory: Send + Sync {
-    async fn fingerprint(
-        &self,
-        interface: &BoundInterface,
-        echoed_ip: Ipv4Addr,
-    ) -> Option<[u8; 32]>;
     fn verdict(&self, fingerprint: &[u8; 32]) -> Result<Option<WanReachabilityVerdictRow>, String>;
     fn record(&self, row: &WanReachabilityVerdictRow) -> Result<(), String>;
 }
 
-pub(crate) struct StoredReachabilityMemory<R = NativeGatewayMacResolver> {
-    resolver: R,
+pub(crate) struct StoredReachabilityMemory {
     store: Arc<FedStore>,
 }
 
 impl StoredReachabilityMemory {
     pub(crate) fn new(store: Arc<FedStore>) -> Self {
-        Self {
-            resolver: NativeGatewayMacResolver,
-            store,
-        }
+        Self { store }
     }
 }
 
-#[async_trait]
-impl<R> ReachabilityMemory for StoredReachabilityMemory<R>
-where
-    R: GatewayMacResolver,
-{
-    async fn fingerprint(
-        &self,
-        interface: &BoundInterface,
-        echoed_ip: Ipv4Addr,
-    ) -> Option<[u8; 32]> {
-        match self.resolver.gateway_mac(interface.gateway_ip).await {
-            Ok(mac) => Some(network_fingerprint(mac, interface, echoed_ip)),
-            Err(error) => {
-                tracing::debug!(target: "wan-mapping",
-                    "gateway MAC unavailable; WAN reachability verdict will not be cached: {error}"
-                );
-                None
-            }
-        }
-    }
-
+impl ReachabilityMemory for StoredReachabilityMemory {
     fn verdict(&self, fingerprint: &[u8; 32]) -> Result<Option<WanReachabilityVerdictRow>, String> {
         self.store
             .wan_reachability_verdict(fingerprint)
@@ -638,7 +569,7 @@ pub(crate) struct PortMappingController<C, E, M> {
     last_echo_at: Option<Instant>,
     lost_retry_delay: Duration,
     ever_held: bool,
-    last_verdict: Option<WanReachabilityVerdict>,
+    last_verdict: Option<WanReachabilityReport>,
     monotonic_origin: Instant,
     unix_origin_ms: u64,
 }
@@ -714,6 +645,10 @@ where
 
     pub(crate) fn state(&self) -> &MappingState {
         &self.state
+    }
+
+    pub(crate) fn reachability(&self) -> Option<WanReachabilityReport> {
+        self.last_verdict
     }
 
     pub(crate) fn candidate(&self) -> Option<PublicCandidate> {
@@ -875,22 +810,19 @@ where
         observed_ip: Ipv4Addr,
     ) -> MappingUpdate {
         let unix_ms = self.unix_ms(now);
-        let fingerprint = self.memory.fingerprint(&interface, observed_ip).await;
-        if let Some(fingerprint) = fingerprint {
-            match self.memory.verdict(&fingerprint) {
-                Ok(Some(row))
-                    if row.verdict == WanReachabilityVerdict::UnreachableFromProbeVantage
-                        && row.expires_unix_ms > unix_ms =>
-                {
-                    self.last_verdict = Some(row.verdict);
-                    return self
-                        .mark_unreachable(now, previous, row.expires_unix_ms, false)
-                        .await;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::debug!(target: "wan-mapping", "WAN reachability verdict lookup failed; probing instead: {error}")
-                }
+        let fingerprint = network_fingerprint(&interface, observed_ip);
+        match self.memory.verdict(&fingerprint) {
+            Ok(Some(row))
+                if row.verdict == WanReachabilityVerdict::UnreachableFromProbeVantage
+                    && row.expires_unix_ms > unix_ms =>
+            {
+                return self
+                    .mark_unreachable(now, previous, row.expires_unix_ms, false)
+                    .await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::debug!(target: "wan-mapping", "WAN reachability verdict lookup failed; probing instead: {error}")
             }
         }
 
@@ -929,19 +861,20 @@ where
         } else {
             WanReachabilityVerdict::UnreachableFromProbeVantage
         };
-        self.last_verdict = Some(verdict);
-        if let Some(fingerprint) = fingerprint {
-            let row = WanReachabilityVerdictRow {
-                fingerprint,
-                verdict,
-                observed_ip: observed_ip.to_string(),
-                port: external_port,
-                verified_unix_ms: unix_ms,
-                expires_unix_ms,
-            };
-            if let Err(error) = self.memory.record(&row) {
-                tracing::debug!(target: "wan-mapping", "could not store WAN reachability verdict: {error}");
-            }
+        self.last_verdict = Some(WanReachabilityReport {
+            verdict,
+            expires_unix_ms: None,
+        });
+        let row = WanReachabilityVerdictRow {
+            fingerprint,
+            verdict,
+            observed_ip: observed_ip.to_string(),
+            port: external_port,
+            verified_unix_ms: unix_ms,
+            expires_unix_ms,
+        };
+        if let Err(error) = self.memory.record(&row) {
+            tracing::debug!(target: "wan-mapping", "could not store WAN reachability verdict: {error}");
         }
 
         if knocked {
@@ -971,7 +904,10 @@ where
             }
         }
         self.echoed_ip = None;
-        self.last_verdict = Some(WanReachabilityVerdict::UnreachableFromProbeVantage);
+        self.last_verdict = Some(WanReachabilityReport {
+            verdict: WanReachabilityVerdict::UnreachableFromProbeVantage,
+            expires_unix_ms: (!freshly_probed).then_some(cached_until),
+        });
         let remaining_ms = cached_until.saturating_sub(self.unix_ms(now));
         self.retry_at = now + Duration::from_millis(remaining_ms);
         self.state = MappingState::UnreachableFromProbeVantage { cached_until };
@@ -1014,7 +950,9 @@ where
         self.lost_retry_delay = (retry_delay * 2).min(MAPPING_RETRY_AFTER);
         self.state = MappingState::Lost {
             reason,
-            degraded: self.last_verdict == Some(WanReachabilityVerdict::Reachable),
+            degraded: self
+                .last_verdict
+                .is_some_and(|report| report.verdict == WanReachabilityVerdict::Reachable),
         };
         MappingUpdate {
             candidate_changed: true,
@@ -1187,35 +1125,13 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct FakeMemory {
-        mac: Mutex<Option<[u8; 6]>>,
         rows: Mutex<HashMap<[u8; 32], WanReachabilityVerdictRow>>,
         lookups: Mutex<Vec<[u8; 32]>>,
     }
 
-    impl Default for FakeMemory {
-        fn default() -> Self {
-            Self {
-                mac: Mutex::new(Some([0x10, 0x20, 0x30, 0x40, 0x50, 0x60])),
-                rows: Mutex::new(HashMap::new()),
-                lookups: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[async_trait]
     impl ReachabilityMemory for FakeMemory {
-        async fn fingerprint(
-            &self,
-            interface: &BoundInterface,
-            echoed_ip: Ipv4Addr,
-        ) -> Option<[u8; 32]> {
-            self.mac
-                .lock()
-                .unwrap()
-                .map(|mac| network_fingerprint(mac, interface, echoed_ip))
-        }
-
         fn verdict(
             &self,
             fingerprint: &[u8; 32],
@@ -1463,11 +1379,7 @@ mod tests {
     }
 
     fn default_fingerprint() -> [u8; 32] {
-        network_fingerprint(
-            [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
-            &interface(),
-            Ipv4Addr::new(8, 8, 8, 8),
-        )
+        network_fingerprint(&interface(), Ipv4Addr::new(8, 8, 8, 8))
     }
 
     #[tokio::test]
@@ -1560,7 +1472,7 @@ mod tests {
         expired.refresh(now, Some(ip([192, 168, 3, 4]))).await;
         assert_eq!(expired.echo.probes.lock().unwrap().len(), 1);
 
-        for component in ["mac", "iface", "subnet", "echoed_ip"] {
+        for component in ["iface", "subnet", "prefix", "echoed_ip"] {
             let reply = if component == "echoed_ip" {
                 ip([9, 9, 9, 9])
             } else {
@@ -1576,15 +1488,15 @@ mod tests {
                 ),
             );
             match component {
-                "mac" => {
-                    *mapping.memory.mac.lock().unwrap() = Some([1, 2, 3, 4, 5, 6]);
-                }
                 "iface" => {
                     mapping.client.bound_interface.as_mut().unwrap().name = "en7".to_string();
                 }
                 "subnet" => {
                     mapping.client.bound_interface.as_mut().unwrap().subnet =
                         Ipv4Addr::new(192, 168, 4, 0);
+                }
+                "prefix" => {
+                    mapping.client.bound_interface.as_mut().unwrap().prefix_len = 23;
                 }
                 "echoed_ip" => {}
                 _ => unreachable!(),
@@ -1599,16 +1511,164 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn unreadable_gateway_mac_is_never_cached_and_each_startup_probes() {
+    fn temp_store(tag: &str) -> (std::path::PathBuf, Arc<FedStore>) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fed-wan-mapping-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FedStore::open(&cortexkit_store::StorageDescriptor {
+            module_id: "fed-wan-mapping-test".to_string(),
+            storage_namespace: tag.to_string(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        (dir, Arc::new(store))
+    }
+
+    fn stored_controller(
+        store: &Arc<FedStore>,
+        knocks: impl IntoIterator<Item = bool>,
+        now: Instant,
+        unix_ms: u64,
+    ) -> PortMappingController<FakeIgd, FakeEcho, StoredReachabilityMemory> {
+        let watch = ProbeWatch::default();
+        let echo = FakeEcho::new([Ok(ip([8, 8, 8, 8]))], watch.clone());
+        echo.set_knocks(knocks);
+        PortMappingController::new_with_unix_ms(
+            FakeIgd::default(),
+            echo,
+            StoredReachabilityMemory::new(Arc::clone(store)),
+            watch,
+            7841,
+            now,
+            unix_ms,
+        )
+    }
+
+    /// The production memory, backed by a real store, caches an unreachable
+    /// verdict with nothing but the interface, subnet and echoed address to go
+    /// on: no gateway MAC is looked up anywhere. The next echo cycle on the same
+    /// network (here a fresh controller, as after a daemon restart) reads that
+    /// row and does not probe again.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_verdict_is_cached_without_a_gateway_mac_and_skips_the_next_probe() {
+        let (dir, store) = temp_store("no-mac-cache");
         let now = Instant::now();
-        for _startup in 0..2 {
-            let mut mapping = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
-            *mapping.memory.mac.lock().unwrap() = None;
-            mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
-            assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
-            assert!(mapping.memory.rows.lock().unwrap().is_empty());
-        }
+        let unix_ms = 1_789_000_000_000;
+
+        let mut first = stored_controller(&store, [false], now, unix_ms);
+        first.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        assert_eq!(first.echo.probes.lock().unwrap().len(), 1);
+        let row = store
+            .wan_reachability_verdict(&default_fingerprint())
+            .unwrap()
+            .expect("an unreachable probe must store a verdict row");
+        assert_eq!(
+            row.verdict,
+            WanReachabilityVerdict::UnreachableFromProbeVantage
+        );
+
+        let later = now + Duration::from_secs(60 * 60);
+        let mut second = stored_controller(&store, [], later, unix_ms + 60 * 60 * 1000);
+        second.refresh(later, Some(ip([192, 168, 3, 4]))).await;
+        let probes = first.echo.probes.lock().unwrap().len()
+            + second.echo.probes.lock().unwrap().len();
+        assert_eq!(probes, 1, "the cached verdict must replace the second probe");
+        assert_eq!(
+            second.state(),
+            &MappingState::UnreachableFromProbeVantage {
+                cached_until: row.expires_unix_ms
+            }
+        );
+        assert_eq!(second.client.deleted, vec![7841]);
+
+        drop((first, second, store));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Only "unreachable" is ever trusted from the cache. An unexpired
+    /// "reachable" row must not stand in for a probe, or a network that stopped
+    /// forwarding would keep publishing a dead address.
+    #[tokio::test(start_paused = true)]
+    async fn cached_reachable_verdict_is_never_trusted_and_the_probe_still_runs() {
+        let now = Instant::now();
+        let current_unix_ms = 1_789_000_000_000;
+        let mut mapping = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+        mapping.memory.rows.lock().unwrap().insert(
+            default_fingerprint(),
+            verdict_row(
+                default_fingerprint(),
+                WanReachabilityVerdict::Reachable,
+                current_unix_ms + 60_000,
+            ),
+        );
+        mapping.echo.set_knocks([false]);
+        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
+        assert_eq!(mapping.candidate(), None);
+        assert!(matches!(
+            mapping.state(),
+            MappingState::UnreachableFromProbeVantage { .. }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_snapshot_reports_the_last_reachability_verdict() {
+        let health = crate::runtime::HealthState::default();
+        assert_eq!(
+            health.snapshot().get("wan_reachability"),
+            Some(&serde_json::Value::Null),
+            "before any probe the verdict is reported as null"
+        );
+        let now = Instant::now();
+        let current_unix_ms = 1_789_000_000_000;
+
+        let mut reachable = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+        reachable.echo.set_knocks([true]);
+        reachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        health.set_wan_port_mapping(reachable.state().clone(), reachable.reachability());
+        assert_eq!(
+            health.snapshot()["wan_reachability"],
+            serde_json::json!({ "verdict": "reachable" })
+        );
+
+        let mut fresh = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+        fresh.echo.set_knocks([false]);
+        fresh.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        health.set_wan_port_mapping(fresh.state().clone(), fresh.reachability());
+        assert_eq!(
+            health.snapshot()["wan_reachability"],
+            serde_json::json!({ "verdict": "unreachable_from_probe_vantage" }),
+            "a freshly probed verdict did not come from the cache"
+        );
+
+        let mut cached = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
+        cached.memory.rows.lock().unwrap().insert(
+            default_fingerprint(),
+            verdict_row(
+                default_fingerprint(),
+                WanReachabilityVerdict::UnreachableFromProbeVantage,
+                current_unix_ms + 60_000,
+            ),
+        );
+        cached.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        health.set_wan_port_mapping(cached.state().clone(), cached.reachability());
+        assert_eq!(
+            health.snapshot()["wan_reachability"],
+            serde_json::json!({
+                "verdict": "unreachable_from_probe_vantage",
+                "expires_unix_ms": current_unix_ms + 60_000,
+            })
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1681,27 +1741,55 @@ mod tests {
     }
 
     #[test]
-    fn every_fingerprint_component_changes_the_key() {
+    fn fingerprint_is_stable_and_every_component_changes_the_key() {
         let base_interface = interface();
-        let mac = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
-        let base = network_fingerprint(mac, &base_interface, Ipv4Addr::new(8, 8, 8, 8));
+        let echoed = Ipv4Addr::new(8, 8, 8, 8);
+        let base = network_fingerprint(&base_interface, echoed);
+        assert_eq!(network_fingerprint(&interface(), echoed), base);
 
         let mut changed_interface = base_interface.clone();
         changed_interface.name = "en7".to_string();
         let mut changed_subnet = base_interface.clone();
         changed_subnet.subnet = Ipv4Addr::new(192, 168, 4, 0);
-        for changed in [
-            network_fingerprint(
-                [1, 2, 3, 4, 5, 6],
-                &base_interface,
-                Ipv4Addr::new(8, 8, 8, 8),
+        let mut changed_prefix = base_interface.clone();
+        changed_prefix.prefix_len = 23;
+        for (component, changed) in [
+            ("interface", network_fingerprint(&changed_interface, echoed)),
+            ("subnet", network_fingerprint(&changed_subnet, echoed)),
+            ("prefix", network_fingerprint(&changed_prefix, echoed)),
+            (
+                "echoed ip",
+                network_fingerprint(&base_interface, Ipv4Addr::new(9, 9, 9, 9)),
             ),
-            network_fingerprint(mac, &changed_interface, Ipv4Addr::new(8, 8, 8, 8)),
-            network_fingerprint(mac, &changed_subnet, Ipv4Addr::new(8, 8, 8, 8)),
-            network_fingerprint(mac, &base_interface, Ipv4Addr::new(9, 9, 9, 9)),
         ] {
-            assert_ne!(changed, base);
+            assert_ne!(changed, base, "changing the {component} must change the key");
         }
+    }
+
+    /// Pins the domain tag and the hashed byte layout: a key computed under any
+    /// other tag (including the version 1 tag that also hashed the gateway MAC)
+    /// cannot equal this digest.
+    #[test]
+    fn fingerprint_digest_is_pinned_to_the_v2_domain_tag() {
+        let key = network_fingerprint(&interface(), Ipv4Addr::new(203, 0, 113, 47));
+        // The hashed bytes written out by hand: the tag
+        // "cortexkit-wan-reachability-v2\0", the interface name length as a
+        // big-endian u64 and the name "en0", subnet 192.168.3.0, prefix 24,
+        // and the echoed address 203.0.113.47.
+        let layout = hex::decode(concat!(
+            "636f727465786b69742d77616e2d72656163686162696c6974792d763200",
+            "0000000000000003",
+            "656e30",
+            "c0a80300",
+            "18",
+            "cb00712f",
+        ))
+        .unwrap();
+        assert_eq!(key, *blake3::hash(&layout).as_bytes());
+        assert_eq!(
+            hex::encode(key),
+            "d37bb070d30cbef0a6391d24badd625695b900526d7c343b3c5e38a04af8c1cc"
+        );
     }
 
     #[derive(Default)]

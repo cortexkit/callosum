@@ -2485,7 +2485,9 @@ async fn refresh_local_candidates_with_mapping<M>(
                 let update = mapping
                     .refresh(Instant::now(), mapping_internal_ip(&candidates))
                     .await;
-                shared.health.set_wan_port_mapping(mapping.state().clone());
+                shared
+                    .health
+                    .set_wan_port_mapping(mapping.state().clone(), mapping.reachability());
                 if let Some(candidate) = mapping.candidate() {
                     candidates.public_candidates.push(candidate);
                 }

@@ -1084,7 +1084,12 @@ pub struct HealthState {
     profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
-    wan_port_mapping: std::sync::Mutex<crate::wan_mapping::MappingState>,
+    /// The mapping state and the last reachability verdict, written together
+    /// from the same mapping-controller step.
+    wan_port_mapping: std::sync::Mutex<(
+        crate::wan_mapping::MappingState,
+        Option<crate::wan_mapping::WanReachabilityReport>,
+    )>,
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,
@@ -1256,7 +1261,10 @@ impl Default for HealthState {
             profile: std::sync::Mutex::new(None),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
-            wan_port_mapping: std::sync::Mutex::new(crate::wan_mapping::MappingState::Unsupported),
+            wan_port_mapping: std::sync::Mutex::new((
+                crate::wan_mapping::MappingState::Unsupported,
+                None,
+            )),
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
@@ -1618,11 +1626,15 @@ impl HealthState {
             .unwrap_or_else(|p| p.into_inner()) = status;
     }
 
-    pub fn set_wan_port_mapping(&self, state: crate::wan_mapping::MappingState) {
+    pub fn set_wan_port_mapping(
+        &self,
+        state: crate::wan_mapping::MappingState,
+        reachability: Option<crate::wan_mapping::WanReachabilityReport>,
+    ) {
         *self
             .wan_port_mapping
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = state;
+            .unwrap_or_else(|p| p.into_inner()) = (state, reachability);
     }
 
     fn set_last_successful_poll_ms(&self, timestamp_ms: u64) {
@@ -1808,7 +1820,7 @@ impl HealthState {
             .candidate_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let wan_port_mapping = self
+        let (wan_port_mapping, wan_reachability) = self
             .wan_port_mapping
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1827,6 +1839,7 @@ impl HealthState {
             "rendezvous": rendezvous,
             "candidate_publication": candidate_publication,
             "wan_port_mapping": wan_port_mapping,
+            "wan_reachability": wan_reachability,
             "last_successful_poll_ms": last_successful_poll_ms,
             "unverified_offers_dropped": unverified_offers_dropped,
             "identity": self.identity_alerts_snapshot(),
@@ -1878,10 +1891,10 @@ impl HealthState {
             CandidatePublicationHealth::CannotEnumerate
         );
         let wan_port_mapping_down = matches!(
-            *self
-                .wan_port_mapping
+            self.wan_port_mapping
                 .lock()
-                .unwrap_or_else(|p| p.into_inner()),
+                .unwrap_or_else(|p| p.into_inner())
+                .0,
             crate::wan_mapping::MappingState::Lost { degraded: true, .. }
         );
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
@@ -23267,28 +23280,38 @@ mod tests {
     #[test]
     fn unreachable_and_never_worked_loss_are_informational_but_reachable_loss_is_degraded() {
         let health = HealthState::default();
-        health.set_wan_port_mapping(crate::wan_mapping::MappingState::Gated {
-            reason: "echo unavailable".to_string(),
-        });
+        health.set_wan_port_mapping(
+            crate::wan_mapping::MappingState::Gated {
+                reason: "echo unavailable".to_string(),
+            },
+            None,
+        );
         assert_eq!(health.status(), (false, false));
 
         health.set_wan_port_mapping(
             crate::wan_mapping::MappingState::UnreachableFromProbeVantage {
                 cached_until: 1_789_086_400_000,
             },
+            None,
         );
         assert_eq!(health.status(), (false, false));
 
-        health.set_wan_port_mapping(crate::wan_mapping::MappingState::Lost {
-            reason: "a mapping that never worked was lost".to_string(),
-            degraded: false,
-        });
+        health.set_wan_port_mapping(
+            crate::wan_mapping::MappingState::Lost {
+                reason: "a mapping that never worked was lost".to_string(),
+                degraded: false,
+            },
+            None,
+        );
         assert_eq!(health.status(), (false, false));
 
-        health.set_wan_port_mapping(crate::wan_mapping::MappingState::Lost {
-            reason: "a verified mapping was lost".to_string(),
-            degraded: true,
-        });
+        health.set_wan_port_mapping(
+            crate::wan_mapping::MappingState::Lost {
+                reason: "a verified mapping was lost".to_string(),
+                degraded: true,
+            },
+            None,
+        );
         assert_eq!(health.status(), (false, true));
     }
 

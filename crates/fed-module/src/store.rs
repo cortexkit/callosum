@@ -2873,8 +2873,10 @@ pub struct JoinAckOutboxRow {
     pub requested_at_ms: u64,
 }
 
-/// Daemon-authoritative outcome of an external WAN reachability probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Daemon-authoritative outcome of an external WAN reachability probe. It
+/// serializes to the same names it is stored under, for the health snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WanReachabilityVerdict {
     Reachable,
     UnreachableFromProbeVantage,
