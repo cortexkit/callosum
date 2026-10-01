@@ -37,6 +37,10 @@ const PROBE_WINDOW: Duration = Duration::from_secs(5);
 const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAPPING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const IGD_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// SSDP runs over UDP, so a single search can go unanswered even when a router
+/// is present. Discovery is only reported as failed after this many searches.
+const IGD_DISCOVERY_ATTEMPTS: u32 = 3;
+const IGD_DISCOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const IGD_MAPPING_DESCRIPTION: &str = "cortexkit-callosum";
 const GENERIC_MAPPING_SCAN_LIMIT: u32 = 128;
 
@@ -441,6 +445,12 @@ pub(crate) trait IgdPortMapper: Send {
         lease: Duration,
     ) -> Result<u16, String>;
     async fn delete_tcp(&mut self, external_port: u16) -> Result<(), String>;
+    /// After a renewal moved to another port, delete the entry at the old port
+    /// if it is ours. Best effort: never fails.
+    async fn release_moved_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr);
+    /// Delete our other entries for `internal_addr`, keeping only
+    /// `kept_external_port`. Best effort: never fails.
+    async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr);
     async fn external_ip(&mut self) -> Result<IpAddr, String>;
     fn bound_interface(&self) -> Result<BoundInterface, String>;
 }
@@ -472,6 +482,15 @@ struct ExistingTcpEntry {
     description: String,
 }
 
+/// One TCP row of the router's generic port-mapping list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedTcpEntry {
+    external_port: u16,
+    internal_client: String,
+    internal_port: u16,
+    description: String,
+}
+
 /// The raw router requests that [`map_tcp_keeping_port`] is built from, so the
 /// same-port renewal recovery can run against a scripted router in tests.
 #[async_trait]
@@ -490,8 +509,9 @@ trait IgdRouterOps: Send + Sync {
     /// The TCP mapping the router lists at `external_port`, if any.
     async fn tcp_entry_at(&self, external_port: u16) -> Result<Option<ExistingTcpEntry>, String>;
     async fn remove_port(&self, external_port: u16) -> Result<(), String>;
-    /// The external port the router actually assigned to our mapping of `internal_addr`.
-    async fn assigned_port(&self, internal_addr: SocketAddr) -> Result<u16, String>;
+    /// The TCP rows of the generic port-mapping list, in router order, reading
+    /// at most [`GENERIC_MAPPING_SCAN_LIMIT`] rows.
+    async fn list_tcp_entries(&self) -> Result<Vec<ListedTcpEntry>, String>;
 }
 
 #[async_trait]
@@ -561,21 +581,74 @@ impl IgdRouterOps for igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
             .map_err(|error| error.to_string())
     }
 
-    async fn assigned_port(&self, internal_addr: SocketAddr) -> Result<u16, String> {
+    async fn list_tcp_entries(&self) -> Result<Vec<ListedTcpEntry>, String> {
+        let mut entries = Vec::new();
         for index in 0..GENERIC_MAPPING_SCAN_LIMIT {
+            // The router answers an index past the end of its list with an error.
             let Ok(entry) = self.get_generic_port_mapping_entry(index).await else {
                 break;
             };
-            if entry.protocol == igd_next::PortMappingProtocol::TCP
-                && entry.internal_port == internal_addr.port()
-                && entry.internal_client == internal_addr.ip().to_string()
-                && entry.port_mapping_description == IGD_MAPPING_DESCRIPTION
-            {
-                return Ok(entry.external_port);
+            if entry.protocol == igd_next::PortMappingProtocol::TCP {
+                entries.push(ListedTcpEntry {
+                    external_port: entry.external_port,
+                    internal_client: entry.internal_client,
+                    internal_port: entry.internal_port,
+                    description: entry.port_mapping_description,
+                });
             }
         }
-        Err("IGD did not expose the assigned port for the requested mapping".to_string())
+        Ok(entries)
     }
+}
+
+/// Whether a listed mapping belongs to this host (same internal client) and to
+/// callosum (same description). The internal port is deliberately not part of
+/// this rule: routers report it inconsistently, and an entry with our client
+/// and description is ours.
+fn is_own_entry(internal_client: &str, description: &str, internal_addr: SocketAddr) -> bool {
+    internal_client == internal_addr.ip().to_string() && description == IGD_MAPPING_DESCRIPTION
+}
+
+/// Whether a generic-list row maps an external port to exactly `internal_addr`
+/// for callosum.
+fn maps_to_us(entry: &ListedTcpEntry, internal_addr: SocketAddr) -> bool {
+    entry.internal_port == internal_addr.port()
+        && is_own_entry(&entry.internal_client, &entry.description, internal_addr)
+}
+
+/// Choose the external port the router assigned to our mapping of
+/// `internal_addr` after it accepted a request for `requested_external_port`.
+///
+/// The list can still hold our entries from earlier processes or earlier
+/// renewals, at other external ports, until their leases expire. Those are not
+/// the lease we just set, so the row at the requested port wins. Only when no
+/// such row is listed (a router that silently remapped the request) does the
+/// first row mapping to us count.
+fn pick_assigned_port(
+    entries: &[ListedTcpEntry],
+    internal_addr: SocketAddr,
+    requested_external_port: u16,
+) -> Option<u16> {
+    let mut ours = entries
+        .iter()
+        .filter(|entry| maps_to_us(entry, internal_addr));
+    let first = ours.clone().next()?.external_port;
+    Some(
+        ours.find(|entry| entry.external_port == requested_external_port)
+            .map_or(first, |entry| entry.external_port),
+    )
+}
+
+/// The external port the router actually assigned to our mapping of
+/// `internal_addr` after accepting `requested_external_port`.
+async fn assigned_port<R: IgdRouterOps + ?Sized>(
+    router: &R,
+    internal_addr: SocketAddr,
+    requested_external_port: u16,
+) -> Result<u16, String> {
+    let entries = router.list_tcp_entries().await?;
+    pick_assigned_port(&entries, internal_addr, requested_external_port)
+        .ok_or_else(|| "IGD did not expose the assigned port for the requested mapping".to_string())
 }
 
 /// What happened when we tried to reclaim a conflicting entry at our own port.
@@ -589,9 +662,7 @@ enum ReclaimOutcome {
 
 /// When a router refuses to re-add the port we already hold, the conflicting
 /// entry is often our own. Delete it and add it again, but only after checking
-/// that it belongs to this host (same internal client) and to callosum (same
-/// description). The internal port is deliberately not compared: routers report
-/// it inconsistently, and an entry with our client and description is ours.
+/// that it is ours by [`is_own_entry`].
 async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
     router: &R,
     external_port: u16,
@@ -611,8 +682,7 @@ async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
             ))
         }
     };
-    let our_client = internal_addr.ip().to_string();
-    if entry.internal_client != our_client || entry.description != IGD_MAPPING_DESCRIPTION {
+    if !is_own_entry(&entry.internal_client, &entry.description, internal_addr) {
         return ReclaimOutcome::NotReclaimed(format!(
             "the entry at port {external_port} belongs to {} ({:?}), not to us",
             entry.internal_client, entry.description
@@ -627,7 +697,9 @@ async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
         .add_port(external_port, internal_addr, lease_seconds)
         .await
     {
-        Ok(()) => ReclaimOutcome::ReAdded(router.assigned_port(internal_addr).await),
+        Ok(()) => {
+            ReclaimOutcome::ReAdded(assigned_port(router, internal_addr, external_port).await)
+        }
         Err(error) => ReclaimOutcome::NotReclaimed(format!(
             "re-adding port {external_port} after deleting our entry failed: {error}"
         )),
@@ -648,7 +720,7 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         .add_port(requested_external_port, internal_addr, lease_seconds)
         .await
     {
-        Ok(()) => return router.assigned_port(internal_addr).await,
+        Ok(()) => return assigned_port(router, internal_addr, requested_external_port).await,
         Err(refusal) => refusal,
     };
     let reclaim_failure = match &refusal {
@@ -690,6 +762,68 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
             Err(format!(
                 "{not_kept}; router-assigned fallback failed: {assigned_error}"
             ))
+        }
+    }
+}
+
+/// Delete the entry at `old_external_port` after a renewal moved our mapping to
+/// another port, so the router does not keep forwarding a port we no longer
+/// publish until its lease runs out. The entry is only deleted when it is ours
+/// by [`is_own_entry`]; anything else at that port is left alone. Failures are
+/// logged and otherwise ignored: the entry still expires with its lease.
+async fn release_moved_entry<R: IgdRouterOps + ?Sized>(
+    router: &R,
+    old_external_port: u16,
+    internal_addr: SocketAddr,
+) {
+    let entry = match router.tcp_entry_at(old_external_port).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::debug!(target: "wan-mapping",
+                "could not read the entry at old port {old_external_port}: {error}"
+            );
+            return;
+        }
+    };
+    if !is_own_entry(&entry.internal_client, &entry.description, internal_addr) {
+        return;
+    }
+    if let Err(error) = router.remove_port(old_external_port).await {
+        tracing::debug!(target: "wan-mapping",
+            "could not delete our entry at old port {old_external_port}: {error}"
+        );
+    }
+}
+
+/// Delete our entries for `internal_addr` at any external port other than
+/// `kept_external_port`. They are left behind by earlier processes on this
+/// host (a restart does not delete them) and would otherwise keep forwarding
+/// until their leases expire. Only rows that map to exactly `internal_addr`
+/// with our description are touched. Failures are logged and otherwise ignored.
+async fn remove_stale_own_entries<R: IgdRouterOps + ?Sized>(
+    router: &R,
+    kept_external_port: u16,
+    internal_addr: SocketAddr,
+) {
+    let entries = match router.list_tcp_entries().await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::debug!(target: "wan-mapping", "could not list mappings for cleanup: {error}");
+            return;
+        }
+    };
+    for entry in entries {
+        if entry.external_port == kept_external_port || !maps_to_us(&entry, internal_addr) {
+            continue;
+        }
+        match router.remove_port(entry.external_port).await {
+            Ok(()) => tracing::debug!(target: "wan-mapping",
+                "deleted our stale mapping at port {}", entry.external_port
+            ),
+            Err(error) => tracing::debug!(target: "wan-mapping",
+                "could not delete our stale mapping at port {}: {error}", entry.external_port
+            ),
         }
     }
 }
@@ -748,6 +882,18 @@ impl IgdPortMapper for NativeIgdPortMapper {
             .map_err(|error| error.to_string())
     }
 
+    async fn release_moved_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
+        if let Ok(gateway) = self.gateway() {
+            release_moved_entry(gateway, old_external_port, internal_addr).await;
+        }
+    }
+
+    async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr) {
+        if let Ok(gateway) = self.gateway() {
+            remove_stale_own_entries(gateway, kept_external_port, internal_addr).await;
+        }
+    }
+
     async fn external_ip(&mut self) -> Result<IpAddr, String> {
         self.gateway()?
             .get_external_ip()
@@ -778,6 +924,9 @@ pub(crate) struct PortMappingController<C, E, M> {
     last_echo_at: Option<Instant>,
     lost_retry_delay: Duration,
     ever_held: bool,
+    /// Whether the last discovery attempt failed, so a network without UPnP
+    /// logs its failure once instead of at every retry.
+    discovery_failing: bool,
     last_verdict: Option<WanReachabilityReport>,
     monotonic_origin: Instant,
     unix_origin_ms: u64,
@@ -837,6 +986,7 @@ where
             last_echo_at: None,
             lost_retry_delay: LOST_RETRY_INITIAL,
             ever_held: false,
+            discovery_failing: false,
             last_verdict: None,
             monotonic_origin: now,
             unix_origin_ms,
@@ -909,6 +1059,11 @@ where
             {
                 Ok(external_port) => {
                     let port_changed = external_port != requested_port;
+                    if port_changed {
+                        self.client
+                            .release_moved_tcp(requested_port, internal_addr)
+                            .await;
+                    }
                     self.held = Some(HeldMapping {
                         internal_ip,
                         external_port,
@@ -937,10 +1092,20 @@ where
         internal_addr: SocketAddr,
         replaced_mapping: bool,
     ) -> MappingUpdate {
-        if let Err(error) = self.client.discover().await {
-            tracing::debug!(target: "wan-mapping",
-                "UPnP-IGD discovery unavailable: {error}; retrying no sooner than 30 minutes"
-            );
+        if let Err(error) = self.discover_with_retries().await {
+            // Log at info only when discovery starts failing (the first failure
+            // after startup, or after a working discovery); a network with no
+            // UPnP router would otherwise log this at every retry.
+            if self.discovery_failing {
+                tracing::debug!(target: "wan-mapping",
+                    "UPnP-IGD discovery still unavailable: {error}; retrying no sooner than 30 minutes"
+                );
+            } else {
+                tracing::info!(target: "wan-mapping",
+                    "UPnP-IGD discovery unavailable after {IGD_DISCOVERY_ATTEMPTS} attempts: {error}; retrying no sooner than 30 minutes"
+                );
+            }
+            self.discovery_failing = true;
             self.retry_at = now + MAPPING_RETRY_AFTER;
             if self.ever_held || replaced_mapping {
                 return self.withdraw(now, format!("IGD discovery failed: {error}"));
@@ -948,12 +1113,16 @@ where
             self.state = MappingState::Unsupported;
             return MappingUpdate::UNCHANGED;
         }
+        self.discovery_failing = false;
         match self
             .client
             .map_tcp(self.listen_port, internal_addr, MAPPING_LEASE)
             .await
         {
             Ok(external_port) => {
+                self.client
+                    .remove_stale_tcp(external_port, internal_addr)
+                    .await;
                 if let Ok(router_external_ip) = self.client.external_ip().await {
                     tracing::debug!(target: "wan-mapping",
                         "UPnP-IGD reports external address {router_external_ip}; using interface-bound echo for candidate composition"
@@ -976,6 +1145,26 @@ where
                     self.state = MappingState::Unsupported;
                     MappingUpdate::UNCHANGED
                 }
+            }
+        }
+    }
+
+    /// Search for the IGD up to [`IGD_DISCOVERY_ATTEMPTS`] times, about
+    /// [`IGD_DISCOVERY_RETRY_DELAY`] apart, and return the last error if every
+    /// search went unanswered.
+    async fn discover_with_retries(&mut self) -> Result<(), String> {
+        let mut attempt = 1;
+        loop {
+            match self.client.discover().await {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt < IGD_DISCOVERY_ATTEMPTS => {
+                    tracing::debug!(target: "wan-mapping",
+                        "UPnP-IGD discovery attempt {attempt} of {IGD_DISCOVERY_ATTEMPTS} failed: {error}"
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(IGD_DISCOVERY_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1207,43 +1396,72 @@ mod tests {
         bound_interface: Result<BoundInterface, String>,
         requested: Vec<(u16, SocketAddr)>,
         deleted: Vec<u16>,
+        discover_calls: u32,
         /// When set, `map_tcp` runs the production port-keeping logic against this
         /// scripted router instead of answering from `mappings`.
         router: Option<FakeRouter>,
     }
 
-    /// A scripted router for `map_tcp_keeping_port`. Unscripted adds succeed, and
-    /// the assigned port is the last port a successful add asked for.
+    /// A scripted router for `map_tcp_keeping_port`. Unscripted adds succeed.
+    /// `listed` is the generic port-mapping list: a successful add replaces the
+    /// row at its port with ours and appends it, so rows scripted up front are
+    /// listed before it. `entry_at` answers `tcp_entry_at` separately, so a test
+    /// can script who holds a port the router refuses. A successful remove
+    /// drops the port from both.
     struct FakeRouter {
         add_results: Mutex<VecDeque<Result<(), PreferredPortRefusal>>>,
-        entry: Option<ExistingTcpEntry>,
+        entry_at: Mutex<HashMap<u16, ExistingTcpEntry>>,
         remove_result: Result<(), String>,
         any_port_result: Result<u16, String>,
         added: Mutex<Vec<u16>>,
         removed: Mutex<Vec<u16>>,
         any_port_calls: Mutex<u32>,
-        assigned: Mutex<Option<u16>>,
+        listed: Mutex<Vec<ListedTcpEntry>>,
     }
 
     impl FakeRouter {
-        /// A router that accepts the first mapping, then refuses the same-port
-        /// renewal with 718 and lists `entry` at that port.
-        fn refusing_same_port_renewal(entry: ExistingTcpEntry) -> Self {
+        /// A router that accepts every add and lists `listed` before anything
+        /// the test adds.
+        fn listing(listed: impl IntoIterator<Item = ListedTcpEntry>) -> Self {
             Self {
-                add_results: Mutex::new(VecDeque::from([
-                    Ok(()),
-                    Err(PreferredPortRefusal::Conflict(
-                        "718 ConflictInMappingEntry".into(),
-                    )),
-                ])),
-                entry: Some(entry),
+                add_results: Mutex::new(VecDeque::new()),
+                entry_at: Mutex::new(HashMap::new()),
                 remove_result: Ok(()),
                 any_port_result: Ok(61214),
                 added: Mutex::new(Vec::new()),
                 removed: Mutex::new(Vec::new()),
                 any_port_calls: Mutex::new(0),
-                assigned: Mutex::new(None),
+                listed: Mutex::new(listed.into_iter().collect()),
             }
+        }
+
+        /// A router that accepts the first mapping, then refuses the same-port
+        /// renewal with `refusal` and holds `entry` at that port.
+        fn refusing_renewal_with(refusal: PreferredPortRefusal, entry: ExistingTcpEntry) -> Self {
+            let router = Self::listing([]);
+            *router.add_results.lock().unwrap() = VecDeque::from([Ok(()), Err(refusal)]);
+            router.entry_at.lock().unwrap().insert(7841, entry);
+            router
+        }
+
+        /// A router that accepts the first mapping, then refuses the same-port
+        /// renewal with 718 and holds `entry` at that port.
+        fn refusing_same_port_renewal(entry: ExistingTcpEntry) -> Self {
+            Self::refusing_renewal_with(
+                PreferredPortRefusal::Conflict("718 ConflictInMappingEntry".into()),
+                entry,
+            )
+        }
+
+        fn list_ours(&self, external_port: u16, internal_addr: SocketAddr) {
+            let mut listed = self.listed.lock().unwrap();
+            listed.retain(|entry| entry.external_port != external_port);
+            listed.push(ListedTcpEntry {
+                external_port,
+                internal_client: internal_addr.ip().to_string(),
+                internal_port: internal_addr.port(),
+                description: IGD_MAPPING_DESCRIPTION.to_string(),
+            });
         }
     }
 
@@ -1252,7 +1470,7 @@ mod tests {
         async fn add_port(
             &self,
             external_port: u16,
-            _internal_addr: SocketAddr,
+            internal_addr: SocketAddr,
             _lease_seconds: u32,
         ) -> Result<(), PreferredPortRefusal> {
             self.added.lock().unwrap().push(external_port);
@@ -1263,34 +1481,44 @@ mod tests {
                 .pop_front()
                 .unwrap_or(Ok(()));
             if result.is_ok() {
-                *self.assigned.lock().unwrap() = Some(external_port);
+                self.list_ours(external_port, internal_addr);
             }
             result
         }
 
         async fn add_any_port(
             &self,
-            _internal_addr: SocketAddr,
+            internal_addr: SocketAddr,
             _lease_seconds: u32,
         ) -> Result<u16, String> {
             *self.any_port_calls.lock().unwrap() += 1;
+            if let Ok(port) = self.any_port_result {
+                self.list_ours(port, internal_addr);
+            }
             self.any_port_result.clone()
         }
 
         async fn tcp_entry_at(
             &self,
-            _external_port: u16,
+            external_port: u16,
         ) -> Result<Option<ExistingTcpEntry>, String> {
-            Ok(self.entry.clone())
+            Ok(self.entry_at.lock().unwrap().get(&external_port).cloned())
         }
 
         async fn remove_port(&self, external_port: u16) -> Result<(), String> {
             self.removed.lock().unwrap().push(external_port);
+            if self.remove_result.is_ok() {
+                self.entry_at.lock().unwrap().remove(&external_port);
+                self.listed
+                    .lock()
+                    .unwrap()
+                    .retain(|entry| entry.external_port != external_port);
+            }
             self.remove_result.clone()
         }
 
-        async fn assigned_port(&self, _internal_addr: SocketAddr) -> Result<u16, String> {
-            (*self.assigned.lock().unwrap()).ok_or_else(|| "no mapping was added".to_string())
+        async fn list_tcp_entries(&self) -> Result<Vec<ListedTcpEntry>, String> {
+            Ok(self.listed.lock().unwrap().clone())
         }
     }
 
@@ -1303,6 +1531,7 @@ mod tests {
                 bound_interface: Ok(interface()),
                 requested: Vec::new(),
                 deleted: Vec::new(),
+                discover_calls: 0,
                 router: None,
             }
         }
@@ -1311,6 +1540,7 @@ mod tests {
     #[async_trait]
     impl IgdPortMapper for FakeIgd {
         async fn discover(&mut self) -> Result<(), String> {
+            self.discover_calls += 1;
             self.discoveries.pop_front().unwrap_or(Ok(()))
         }
 
@@ -1334,6 +1564,18 @@ mod tests {
         async fn delete_tcp(&mut self, external_port: u16) -> Result<(), String> {
             self.deleted.push(external_port);
             Ok(())
+        }
+
+        async fn release_moved_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
+            if let Some(router) = self.router.as_ref() {
+                release_moved_entry(router, old_external_port, internal_addr).await;
+            }
+        }
+
+        async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr) {
+            if let Some(router) = self.router.as_ref() {
+                remove_stale_own_entries(router, kept_external_port, internal_addr).await;
+            }
         }
 
         async fn external_ip(&mut self) -> Result<IpAddr, String> {
@@ -1666,13 +1908,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn discovery_failure_is_unsupported_and_retries_only_after_thirty_minutes() {
         let now = Instant::now();
+        // Every search of the first refresh goes unanswered; the next one succeeds.
         let fake = FakeIgd {
-            discoveries: VecDeque::from([Err("no IGD".into()), Ok(())]),
+            discoveries: VecDeque::from([
+                Err("no IGD".into()),
+                Err("no IGD".into()),
+                Err("no IGD".into()),
+                Ok(()),
+            ]),
             ..Default::default()
         };
         let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
         mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
         assert_eq!(mapping.state(), &MappingState::Unsupported);
+        assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS);
+        assert_eq!(mapping.retry_at, now + MAPPING_RETRY_AFTER);
         mapping
             .refresh(
                 now + MAPPING_RETRY_AFTER - Duration::from_secs(1),
@@ -1684,6 +1934,147 @@ mod tests {
             .refresh(now + MAPPING_RETRY_AFTER, Some(ip([192, 168, 3, 4])))
             .await;
         assert_eq!(mapping.client.requested.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_answered_on_the_third_search_maps_instead_of_backing_off() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            discoveries: VecDeque::from([
+                Err("No response within timeout".into()),
+                Err("No response within timeout".into()),
+                Ok(()),
+            ]),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        assert_eq!(
+            mapping.state(),
+            &MappingState::Mapped {
+                external_port: 7841
+            }
+        );
+        assert_eq!(mapping.client.discover_calls, 3);
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    }
+
+    fn listed(external_port: u16, internal: &str, description: &str) -> ListedTcpEntry {
+        let internal: SocketAddr = internal.parse().unwrap();
+        ListedTcpEntry {
+            external_port,
+            internal_client: internal.ip().to_string(),
+            internal_port: internal.port(),
+            description: description.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn assigned_port_prefers_the_requested_port_over_stale_entries_listed_first() {
+        let ours = "192.168.3.4:7841";
+        let router = FakeRouter::listing([
+            listed(36198, ours, IGD_MAPPING_DESCRIPTION),
+            listed(38004, ours, IGD_MAPPING_DESCRIPTION),
+            listed(43288, ours, IGD_MAPPING_DESCRIPTION),
+        ]);
+        let assigned =
+            map_tcp_keeping_port(&router, 7841, ours.parse().unwrap(), MAPPING_LEASE).await;
+        assert_eq!(assigned, Ok(7841));
+    }
+
+    #[test]
+    fn assigned_port_falls_back_to_our_first_entry_when_the_router_remapped() {
+        let internal_addr: SocketAddr = "192.168.3.4:7841".parse().unwrap();
+        let entries = [
+            listed(30000, "192.168.3.77:7841", IGD_MAPPING_DESCRIPTION),
+            listed(30001, "192.168.3.4:7841", "some-other-app"),
+            listed(30002, "192.168.3.4:7999", IGD_MAPPING_DESCRIPTION),
+            listed(25845, "192.168.3.4:7841", IGD_MAPPING_DESCRIPTION),
+            listed(25846, "192.168.3.4:7841", IGD_MAPPING_DESCRIPTION),
+        ];
+        assert_eq!(
+            pick_assigned_port(&entries, internal_addr, 7841),
+            Some(25845)
+        );
+        assert_eq!(pick_assigned_port(&entries[..3], internal_addr, 7841), None);
+    }
+
+    #[tokio::test]
+    async fn renewal_that_moves_ports_deletes_only_our_entry_at_the_old_port() {
+        let cases = [
+            (own_entry(), vec![7841]),
+            (
+                ExistingTcpEntry {
+                    internal_client: "192.168.3.77".to_string(),
+                    description: IGD_MAPPING_DESCRIPTION.to_string(),
+                },
+                vec![],
+            ),
+            (
+                ExistingTcpEntry {
+                    internal_client: "192.168.3.4".to_string(),
+                    description: "some-other-app".to_string(),
+                },
+                vec![],
+            ),
+        ];
+        for (entry, expected_removed) in cases {
+            // A refusal other than 718 skips the same-port reclaim, so the old
+            // entry is still listed when the renewal lands on another port.
+            let router = FakeRouter::refusing_renewal_with(
+                PreferredPortRefusal::Other("725 OnlyPermanentLeasesSupported".into()),
+                entry.clone(),
+            );
+            let (mapping, candidate_changed) = renew_against(router).await;
+            assert!(candidate_changed, "{entry:?}");
+            assert_eq!(
+                mapping.state(),
+                &MappingState::Mapped {
+                    external_port: 61214
+                },
+                "{entry:?}"
+            );
+            let router = scripted_router(&mapping);
+            assert_eq!(
+                *router.removed.lock().unwrap(),
+                expected_removed,
+                "{entry:?}"
+            );
+            assert!(mapping.client.deleted.is_empty(), "{entry:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_acquire_removes_our_stale_entries_and_leaves_foreign_ones() {
+        let now = Instant::now();
+        let ours = "192.168.3.4:7841";
+        let foreign = [
+            listed(40000, "192.168.3.77:7841", IGD_MAPPING_DESCRIPTION),
+            listed(40001, ours, "some-other-app"),
+            listed(40002, "192.168.3.4:7999", IGD_MAPPING_DESCRIPTION),
+        ];
+        let mut table = vec![
+            listed(36198, ours, IGD_MAPPING_DESCRIPTION),
+            listed(38004, ours, IGD_MAPPING_DESCRIPTION),
+        ];
+        table.extend(foreign.iter().cloned());
+        let fake = FakeIgd {
+            router: Some(FakeRouter::listing(table)),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        assert_eq!(
+            mapping.state(),
+            &MappingState::Mapped {
+                external_port: 7841
+            }
+        );
+        let router = scripted_router(&mapping);
+        assert_eq!(*router.removed.lock().unwrap(), vec![36198, 38004]);
+        let mut remaining = foreign.to_vec();
+        remaining.push(listed(7841, ours, IGD_MAPPING_DESCRIPTION));
+        assert_eq!(*router.listed.lock().unwrap(), remaining);
     }
 
     #[tokio::test]
