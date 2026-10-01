@@ -2,17 +2,15 @@
 //! Serving-side surface and catalog vectors of `docs/fed-wire.md` §14b
 //! (items 1 and 2) and §14c (items 16, 17 and 18), driven by the dial-only
 //! scripted peer against one real daemon. Run with:
-//! `cargo test -p fed-module --test fed_wire_conformance_surface -- --ignored --nocapture`
+//! `cargo test -p fed-module --test it -- fed_wire_conformance_surface:: --ignored --nocapture`
 //!
 //! Every assertion names its evidence channel: channel 1 is what the peer
 //! reads on the wire, channel 2a is the stub's `tool_call` event journal.
 
-mod common;
-
 use std::time::Duration;
 
-use common::conformance_peer::{ConformancePeer, ReadOutcome};
-use common::{
+use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
+use crate::common::{
     catalog_modules,
     conformance::serving::{
         self, assert_not_duplicate_after_visible_close, close_session, error_code, next_snapshot,
@@ -73,6 +71,8 @@ async fn rig_with_tools(tools: &str, expose: Vec<Value>, peer_knobs: Value) -> S
             "FAKE_AFT_TOOLCALL_RESULT": STUB_RESULT
         }),
         peer_knobs,
+        SETUP_TIMEOUT,
+        READ_TIMEOUT,
     )
     .await
 }
@@ -273,7 +273,7 @@ async fn serving_14b_1_surface_discrimination() {
             "FAKE_AFT_EVENTS_PATH": rig.stub_events.with_file_name("mgmt-events.jsonl"),
         }
     });
-    rig.respawn().await;
+    rig.respawn(SETUP_TIMEOUT, READ_TIMEOUT).await;
     let incarnation = "b1b1b1b1-b1b1-41b1-81b1-b1b1b1b1b1b1";
     let (mut peer, _, _) = dial_established(&rig, hello_params(incarnation, &["mgmt-v1"])).await;
     assert!(
@@ -709,7 +709,7 @@ async fn serving_14c_18_sender_suppression() {
         .map(|tool| json!({"module": "stub", "tool": tool}))
         .collect();
     std::fs::write(&rig.profile, serde_json::to_vec_pretty(&profile).unwrap()).unwrap();
-    rig.respawn().await;
+    rig.respawn(SETUP_TIMEOUT, READ_TIMEOUT).await;
 
     // Readiness: the respawned daemon's local catalog lists all 257 tools.
     let connection_file = rig.daemon.as_ref().unwrap().connection_file.clone();
@@ -718,7 +718,7 @@ async fn serving_14c_18_sender_suppression() {
     let mut corr = 0u64;
     loop {
         corr += 1;
-        let modules = catalog_modules(&mut consumer, corr).await;
+        let modules = catalog_modules(&mut consumer, corr, READ_TIMEOUT).await;
         let registered = modules
             .iter()
             .find(|module| module["module_id"] == "stub")

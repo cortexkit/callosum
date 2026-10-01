@@ -14,7 +14,7 @@
 //!   FED_WAN_EXPECT   — expected stub_echo result text
 //!
 //! Run: FED_WAN_CONN=... FED_WAN_MODULE=... FED_WAN_EXPECT=... \
-//!      cargo test -p fed-module --test wan_acceptance -- --ignored --nocapture
+//!      cargo test -p fed-module --test it -- wan_acceptance:: --ignored --nocapture
 
 use std::{path::Path, time::Duration};
 

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Serving-side drain against one real daemon: `supervisor.restart` of
 //! callosum while a peer's mutating call is executing. Run with:
-//! `cargo test -p fed-module --test serving_drain_e2e -- --ignored --nocapture`
+//! `cargo test -p fed-module --test it -- serving_drain_e2e:: --ignored --nocapture`
 //!
 //! Before the daemon stops a module it sends `module.draining`. Callosum then
 //! refuses every new peer call with a zero-dispatch `fed_busy`, and reports
@@ -14,14 +14,12 @@
 //! callosum's log, a frame on the wire, a push from the daemon, the
 //! supervisor's census -- never a bare sleep standing in for an event.
 
-mod common;
-
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use common::{
+use crate::common::{
     conformance::{
         effects::{
             dial_effects, effect, effects_hello, error_code, pump_until, send_modeflip,
@@ -42,7 +40,7 @@ use subc_protocol::{
 use subc_transport::{read_frame, write_frame};
 use tokio::{net::TcpStream, time::Instant};
 
-use common::conformance::serving::{READ_TIMEOUT, SETUP_TIMEOUT};
+use crate::common::conformance::serving::{READ_TIMEOUT, SETUP_TIMEOUT};
 
 const INCARNATION: &str = "d7d7d7d7-d7d7-47d7-87d7-d7d7d7d7d7d7";
 
@@ -101,7 +99,7 @@ impl Supervisor {
 
     async fn rpc(&mut self, body: Value) -> Value {
         self.corr += 1;
-        let frame = control_rpc(&mut self.stream, self.corr, body.clone()).await;
+        let frame = control_rpc(&mut self.stream, self.corr, body.clone(), READ_TIMEOUT).await;
         assert_eq!(
             frame.header.ty,
             FrameType::Response,
@@ -161,6 +159,7 @@ async fn watch_callosum_routes(daemon: &DaemonRig) -> TcpStream {
         &mut stream,
         1,
         json!({ "op": "route.open", "target": target, "identity": identity }),
+        READ_TIMEOUT,
     )
     .await;
     assert_eq!(
@@ -273,6 +272,8 @@ async fn drain_rig() -> (ServingPeerRig, modeflip::Registration) {
             // soon after the gauge falls.
             "health": { "cadence_ms": 200, "deadline_ms": 1000 },
         }),
+        SETUP_TIMEOUT,
+        READ_TIMEOUT,
     )
     .await;
     // Pure in the local catalog: the serving side ledgers by the caller's
@@ -431,7 +432,7 @@ async fn a_restart_drains_a_held_mutating_call_and_refuses_new_calls() {
     // Its effect_status answers show the held call settled `recorded` and the
     // refused call left no row.
     supervisor.wait_for_replacement(original_pid).await;
-    wait_for_listener(&rig.listen_addr).await;
+    wait_for_listener(&rig.listen_addr, SETUP_TIMEOUT).await;
     let mut successor = dial_effects(&rig, effects_hello(INCARNATION, 16 * 1024 * 1024)).await;
     let mut successor_log = Vec::new();
     successor.effect_status(1).await;

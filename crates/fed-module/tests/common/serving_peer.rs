@@ -30,27 +30,42 @@ impl ServingPeerRig {
     /// Reuse the store and device key after rewriting `profile` if necessary.
     /// The existing daemon's exit and replacement connection are checked by
     /// `start_daemon_in`; the fed listener is polled separately.
-    pub(crate) async fn respawn(&mut self) {
+    pub(crate) async fn respawn(&mut self, setup_timeout: Duration, read_timeout: Duration) {
         let previous = self.daemon.take().expect("serving daemon available");
         let rig = previous.rig.clone();
         self.daemon = Some(
-            start_daemon_in(&self.subc, rig, Some(previous), self.daemon_config.clone()).await,
+            start_daemon_in(
+                &self.subc,
+                rig,
+                Some(previous),
+                self.daemon_config.clone(),
+                setup_timeout,
+            )
+            .await,
         );
-        wait_for_listener(&self.listen_addr).await;
-        wait_for_stub(self.daemon.as_ref().expect("serving daemon")).await;
+        wait_for_listener(&self.listen_addr, setup_timeout).await;
+        wait_for_stub(
+            self.daemon.as_ref().expect("serving daemon"),
+            setup_timeout,
+            read_timeout,
+        )
+        .await;
     }
 }
 
-async fn wait_for_stub(daemon: &DaemonRig) {
-    let deadline = Instant::now() + crate::SETUP_TIMEOUT;
+async fn wait_for_stub(daemon: &DaemonRig, setup_timeout: Duration, read_timeout: Duration) {
+    let deadline = Instant::now() + setup_timeout;
     let mut stream = connect_consumer(&daemon.connection_file).await;
     let mut corr = 1;
     loop {
         // The listener can accept before the separately supervised stub registers;
         // dialing then captures an empty catalog in the session's first snapshot.
-        let modules = tokio::time::timeout_at(deadline.into(), catalog_modules(&mut stream, corr))
-            .await
-            .expect("stub did not register within setup timeout");
+        let modules = tokio::time::timeout_at(
+            deadline.into(),
+            catalog_modules(&mut stream, corr, read_timeout),
+        )
+        .await
+        .expect("stub did not register within setup timeout");
         if modules.iter().any(|module| module["module_id"] == "stub") {
             return;
         }
@@ -88,10 +103,19 @@ pub(crate) async fn start_serving_peer_rig(
     expose: Vec<Value>,
     stub_env: Value,
     peer_knobs: Value,
+    setup_timeout: Duration,
+    read_timeout: Duration,
 ) -> ServingPeerRig {
-    start_serving_peer_rig_with_extra_peers(expose, stub_env, peer_knobs, &[])
-        .await
-        .0
+    start_serving_peer_rig_with_extra_peers(
+        expose,
+        stub_env,
+        peer_knobs,
+        &[],
+        setup_timeout,
+        read_timeout,
+    )
+    .await
+    .0
 }
 
 /// As `start_serving_peer_rig`, and also pins one further verified peer per
@@ -102,8 +126,19 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
     stub_env: Value,
     peer_knobs: Value,
     extra_peer_names: &[&str],
+    setup_timeout: Duration,
+    read_timeout: Duration,
 ) -> (ServingPeerRig, Vec<ExtraPeer>) {
-    start_rig(expose, stub_env, peer_knobs, extra_peer_names, json!({})).await
+    start_rig(
+        expose,
+        stub_env,
+        peer_knobs,
+        extra_peer_names,
+        json!({}),
+        setup_timeout,
+        read_timeout,
+    )
+    .await
 }
 
 /// Starts the same serving daemon as `start_serving_peer_rig`, and also sets
@@ -115,10 +150,20 @@ pub(crate) async fn start_serving_peer_rig_with_callosum_settings(
     stub_env: Value,
     peer_knobs: Value,
     callosum_settings: Value,
+    setup_timeout: Duration,
+    read_timeout: Duration,
 ) -> ServingPeerRig {
-    start_rig(expose, stub_env, peer_knobs, &[], callosum_settings)
-        .await
-        .0
+    start_rig(
+        expose,
+        stub_env,
+        peer_knobs,
+        &[],
+        callosum_settings,
+        setup_timeout,
+        read_timeout,
+    )
+    .await
+    .0
 }
 
 async fn start_rig(
@@ -127,6 +172,8 @@ async fn start_rig(
     peer_knobs: Value,
     extra_peer_names: &[&str],
     callosum_settings: Value,
+    setup_timeout: Duration,
+    read_timeout: Duration,
 ) -> (ServingPeerRig, Vec<ExtraPeer>) {
     let subc = build_subc_binary("ck-subc");
     let stub = build_subc_binary("fake-aft-stub");
@@ -233,9 +280,15 @@ async fn start_rig(
             "callosum": callosum
         }
     });
-    let daemon = start_daemon(&subc, "fed-conformance-serving", daemon_config.clone()).await;
-    wait_for_listener(&listen_addr).await;
-    wait_for_stub(&daemon).await;
+    let daemon = start_daemon(
+        &subc,
+        "fed-conformance-serving",
+        daemon_config.clone(),
+        setup_timeout,
+    )
+    .await;
+    wait_for_listener(&listen_addr, setup_timeout).await;
+    wait_for_stub(&daemon, setup_timeout, read_timeout).await;
     let rig = ServingPeerRig {
         daemon: Some(daemon),
         listen_addr,

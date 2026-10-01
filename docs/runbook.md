@@ -264,7 +264,7 @@ Then run the acceptance driver from the origin machine:
 FED_WAN_CONN=<origin runtime dir>/subc-connection.json \
 FED_WAN_MODULE=fed:<serving-fp>:stub \
 FED_WAN_EXPECT=<expected stub result> \
-cargo test -p fed-module --test wan_acceptance -- --ignored --nocapture
+cargo test -p fed-module --test it -- wan_acceptance:: --ignored --nocapture
 ```
 
 It proves the exposed call, prints a 20-sample latency ledger, and asserts
@@ -329,7 +329,7 @@ a new effect scope, which is safe but discards duplicate-refusal memory).
 ## 9. WAN-mutating drill (phase 2, slice G)
 
 Proves exactly-once for a mutating tool (`aft edit`) across a real
-partition. Driver: `crates/fed-module/tests/wan_mutating.rs` (four
+partition. Driver: `crates/fed-module/tests/it/wan_mutating.rs` (four
 `#[ignore]` tests, run in this order). Rig setup is §2–4 with two
 changes: the serving daemon supervises real `aft` (not the stub) and the
 serving profile exposes `{"module":"aft","tool":"read"}` and

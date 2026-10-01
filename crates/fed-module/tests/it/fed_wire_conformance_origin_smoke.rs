@@ -2,12 +2,10 @@
 //! Origin-side listener smoke: OC is the local consumer result and OW is the
 //! scripted peer's session-stamped wire log.
 
-mod common;
-
 use std::time::Duration;
 
-use common::conformance_peer::{ListeningPeer, ServeAction, WireEvent};
-use common::{
+use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent};
+use crate::common::{
     catalog_modules, connect_consumer, fed_init, route_open, start_daemon, tool_call,
     unique_temp_dir,
 };
@@ -26,7 +24,7 @@ const T: Duration = Duration::from_millis(1000);
 #[tokio::test]
 #[ignore = "builds a sibling daemon and binds a loopback federation listener"]
 async fn origin_smoke_listening_role() {
-    let subc = common::build_subc_binary("ck-subc");
+    let subc = crate::common::build_subc_binary("ck-subc");
     let keys = unique_temp_dir("fed-origin-smoke-keys");
     std::fs::create_dir_all(&keys).unwrap();
     let origin_key = keys.join("origin.key");
@@ -85,6 +83,7 @@ async fn origin_smoke_listening_role() {
                 "reserved_prefixes": ["fed:"]
             }}
         }),
+        SETUP_TIMEOUT,
     )
     .await;
     let log = peer
@@ -124,9 +123,10 @@ async fn origin_smoke_listening_role() {
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     let mut corr = 1000;
     loop {
-        let modules = tokio::time::timeout_at(deadline, catalog_modules(&mut consumer, corr))
-            .await
-            .expect("OC catalog poll exceeded K=5T");
+        let modules =
+            tokio::time::timeout_at(deadline, catalog_modules(&mut consumer, corr, READ_TIMEOUT))
+                .await
+                .expect("OC catalog poll exceeded K=5T");
         if modules
             .iter()
             .any(|module| module["module_id"] == module_id)
@@ -144,8 +144,8 @@ async fn origin_smoke_listening_role() {
         "content": [{"type": "text", "text": "scripted-peer-answered"}],
         "isError": false
     })));
-    let route = route_open(&mut consumer, &module_id, 1).await;
-    let response = tool_call(&mut consumer, route, 2, "write").await;
+    let route = route_open(&mut consumer, &module_id, 1, READ_TIMEOUT).await;
+    let response = tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await;
     assert_eq!(
         response.header.ty,
         FrameType::Response,

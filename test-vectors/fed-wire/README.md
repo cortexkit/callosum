@@ -46,7 +46,7 @@ header parser refuses before any bound is checked.
 runs each through the real hello exchange; regenerate with the ignored
 `print_generated_hello_identity_vectors` test and commit its output.
 
-`headers.jsonl` is consumed by `crates/fed-core/tests/rdv_wire.rs`
+`headers.jsonl` is consumed by `crates/fed-core/tests/it/rdv_wire.rs`
 (`fed_wire_header_vectors_pin_every_field_name`, pinned at 17 headers, 5 of
 which carry the terminal kind field `k`). `effects-v2.jsonl` has its own loader
 in the same test file (`fed_wire_effects_v2_vectors_pin_item_fields_and_query_ids`, pinned at 6

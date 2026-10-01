@@ -3,7 +3,7 @@
 //! revocation vectors (fed-wire §14 7, §14 12, §14b 11, §14b 12, §14c 6,
 //! §14c 13, §14c 14, §14c 20) against one real serving daemon, driven by the
 //! dial-only `ConformancePeer`. Run with:
-//! `cargo test -p fed-module --test fed_wire_conformance_budget -- --ignored --nocapture`
+//! `cargo test -p fed-module --test it -- fed_wire_conformance_budget:: --ignored --nocapture`
 //!
 //! Evidence instruments (controls in `conformance_controls.md`):
 //! - channel 1 (wire): frames read through the C1 reader;
@@ -42,8 +42,6 @@
 //!   §14 12 teardown and GOODBYE arms (C16), are separate rows not shipped in
 //!   this file.
 
-mod common;
-
 use std::{
     path::Path,
     pin::Pin,
@@ -51,8 +49,8 @@ use std::{
     time::Duration,
 };
 
-use common::conformance_peer::{ConformancePeer, ReadOutcome};
-use common::{
+use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
+use crate::common::{
     conformance::{
         effects::{self, pump_until, CALL_DEADLINE_MS, KEEPALIVE_MS},
         serving::{
@@ -831,6 +829,8 @@ async fn serving_14_12_removed_key_redial() {
         stub_env(),
         json!({}),
         &["second-peer"],
+        SETUP_TIMEOUT,
+        READ_TIMEOUT,
     )
     .await;
     let second = &extras[0];
@@ -857,7 +857,7 @@ async fn serving_14_12_removed_key_redial() {
         .collect();
     assert_eq!(kept.len(), 1, "second peer entry in the profile");
     rewrite_peers(&rig.profile, kept);
-    rig.respawn().await;
+    rig.respawn(SETUP_TIMEOUT, READ_TIMEOUT).await;
 
     // (a)
     let tcp = TcpStream::connect(&rig.listen_addr)

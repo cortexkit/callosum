@@ -28,16 +28,14 @@
 //!
 //! `#[ignore]` by default: builds two sibling-workspace binaries and binds
 //! real loopback ports. Run with:
-//! `cargo test -p fed-module --test two_daemon_e2e -- --ignored --nocapture`
-
-mod common;
+//! `cargo test -p fed-module --test it -- two_daemon_e2e:: --ignored --nocapture`
 
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use common::{
+use crate::common::{
     build_subc_binary, catalog_modules, connect_consumer, control_rpc, count_origin_send_log_rows,
     fed_init, read_origin_store, recreate_origin_store, reserve_port, route_open, start_daemon,
     start_origin_rig, stub_event_count, tool_call, unique_temp_dir, wait_for_origin_migration,
@@ -58,11 +56,12 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 async fn reused_runtime_waits_for_replacement_connection() {
     let subc = build_subc_binary("ck-subc");
     let config = json!({ "version": 1, "modules": {} });
-    let mut first = start_daemon(&subc, "fed-reused-runtime", config.clone()).await;
+    let mut first = start_daemon(&subc, "fed-reused-runtime", config.clone(), SETUP_TIMEOUT).await;
     let stale = std::fs::read(&first.connection_file).expect("first descriptor");
     let rig_path = first.rig.clone();
     first.child.start_kill().expect("stop first daemon");
-    let second = common::start_daemon_in(&subc, rig_path, Some(first), config).await;
+    let second =
+        crate::common::start_daemon_in(&subc, rig_path, Some(first), config, SETUP_TIMEOUT).await;
     let replacement = std::fs::read(&second.connection_file).expect("replacement descriptor");
     assert_ne!(stale, replacement, "must not return the stale descriptor");
     let _consumer = connect_consumer(&second.connection_file).await;
@@ -72,7 +71,7 @@ async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration
     let deadline = Instant::now() + wait;
     let mut corr = 1000;
     loop {
-        let modules = catalog_modules(stream, corr).await;
+        let modules = catalog_modules(stream, corr, READ_TIMEOUT).await;
         if modules.iter().any(|m| m["module_id"] == module_id) {
             return;
         }
@@ -89,7 +88,7 @@ async fn wait_for_module_gone(stream: &mut TcpStream, module_id: &str, wait: Dur
     let deadline = Instant::now() + wait;
     let mut corr = 5000;
     loop {
-        let modules = catalog_modules(stream, corr).await;
+        let modules = catalog_modules(stream, corr, READ_TIMEOUT).await;
         if !modules.iter().any(|m| m["module_id"] == module_id) {
             return;
         }
@@ -219,9 +218,10 @@ async fn start_fed_rig() -> FedRig {
                 }
             }
         }),
+        SETUP_TIMEOUT,
     )
     .await;
-    common::wait_for_listener(&format!("127.0.0.1:{fed_port}")).await;
+    crate::common::wait_for_listener(&format!("127.0.0.1:{fed_port}"), SETUP_TIMEOUT).await;
 
     // ORIGIN daemon: fed-module only.
     let origin = start_daemon(
@@ -239,6 +239,7 @@ async fn start_fed_rig() -> FedRig {
                 }
             }
         }),
+        SETUP_TIMEOUT,
     )
     .await;
 
@@ -260,7 +261,7 @@ async fn wait_for_tool_mode(
     let deadline = Instant::now() + wait;
     let mut corr = 20_000;
     loop {
-        let modules = catalog_modules(stream, corr).await;
+        let modules = catalog_modules(stream, corr, READ_TIMEOUT).await;
         corr += 1;
         let observed = modules
             .iter()
@@ -296,10 +297,10 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
     // the serving catalog, registers the provider.
     wait_for_module(&mut consumer, &fed_id, SETUP_TIMEOUT).await;
 
-    let route = route_open(&mut consumer, &fed_id, 1).await;
+    let route = route_open(&mut consumer, &fed_id, 1, READ_TIMEOUT).await;
 
     // Exposed tool: full round trip through both daemons + the tunnel.
-    let frame = tool_call(&mut consumer, route, 2, "stub_echo").await;
+    let frame = tool_call(&mut consumer, route, 2, "stub_echo", READ_TIMEOUT).await;
     assert_eq!(
         frame.header.ty,
         FrameType::Response,
@@ -314,7 +315,7 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
 
     // Unexposed tool on the SAME re-exported module: typed refusal from the
     // serving fed-module...
-    let frame = tool_call(&mut consumer, route, 3, "stub_hidden").await;
+    let frame = tool_call(&mut consumer, route, 3, "stub_hidden", READ_TIMEOUT).await;
     assert_eq!(
         frame.header.ty,
         FrameType::Error,
@@ -339,20 +340,21 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
 async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log() {
     let rig = start_fed_rig().await;
     let modeflip =
-        common::modeflip::register(&rig.serving.connection_file, ExecutionMode::Pure, false).await;
+        crate::common::modeflip::register(&rig.serving.connection_file, ExecutionMode::Pure, false)
+            .await;
 
     let fed_id = format!("fed:{}:modeflip", rig.serving_fp);
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
     wait_for_tool_mode(&mut consumer, &fed_id, "pure", SETUP_TIMEOUT).await;
-    let reexport = catalog_modules(&mut consumer, 25_000)
+    let reexport = catalog_modules(&mut consumer, 25_000, READ_TIMEOUT)
         .await
         .into_iter()
         .find(|module| module["module_id"].as_str() == Some(fed_id.as_str()))
         .expect("re-export must remain in the origin catalog");
     assert_eq!(reexport["module_version"], "1.0.0");
 
-    let pure_route = route_open(&mut consumer, &fed_id, 30_000).await;
-    let pure = tool_call(&mut consumer, pure_route, 30_001, "write").await;
+    let pure_route = route_open(&mut consumer, &fed_id, 30_000, READ_TIMEOUT).await;
+    let pure = tool_call(&mut consumer, pure_route, 30_001, "write", READ_TIMEOUT).await;
     assert_eq!(pure.header.ty, FrameType::Response);
     assert_eq!(
         count_origin_send_log_rows(&rig.origin.rig, "modeflip"),
@@ -362,8 +364,8 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
 
     modeflip.catalog_update(ExecutionMode::Mutating).await;
     wait_for_tool_mode(&mut consumer, &fed_id, "mutating", SETUP_TIMEOUT).await;
-    let mutating_route = route_open(&mut consumer, &fed_id, 30_002).await;
-    let mutating = tool_call(&mut consumer, mutating_route, 30_003, "write").await;
+    let mutating_route = route_open(&mut consumer, &fed_id, 30_002, READ_TIMEOUT).await;
+    let mutating = tool_call(&mut consumer, mutating_route, 30_003, "write", READ_TIMEOUT).await;
     assert_eq!(mutating.header.ty, FrameType::Response);
 
     let deadline = Instant::now() + SETUP_TIMEOUT;
@@ -386,13 +388,16 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
 async fn modeflip_barrier_distinguishes_entered_from_completed() {
     let rig = start_fed_rig().await;
     let modeflip =
-        common::modeflip::register(&rig.serving.connection_file, ExecutionMode::Pure, true).await;
+        crate::common::modeflip::register(&rig.serving.connection_file, ExecutionMode::Pure, true)
+            .await;
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
     let fed_id = format!("fed:{}:modeflip", rig.serving_fp);
     wait_for_module(&mut consumer, &fed_id, SETUP_TIMEOUT).await;
-    let route = route_open(&mut consumer, &fed_id, 60_000).await;
-    let call = tokio::spawn(async move { tool_call(&mut consumer, route, 60_001, "write").await });
-    modeflip.journal.wait_entered().await;
+    let route = route_open(&mut consumer, &fed_id, 60_000, READ_TIMEOUT).await;
+    let call = tokio::spawn(async move {
+        tool_call(&mut consumer, route, 60_001, "write", READ_TIMEOUT).await
+    });
+    modeflip.journal.wait_entered(SETUP_TIMEOUT).await;
     assert_eq!(modeflip.journal.counts(), (1, 0));
     modeflip.journal.release();
     let terminal = call.await.expect("join modeflip call");
@@ -529,7 +534,7 @@ impl EndingProbe {
 
     async fn rpc(&mut self, body: Value) -> Value {
         self.corr += 1;
-        let frame = control_rpc(&mut self.stream, self.corr, body.clone()).await;
+        let frame = control_rpc(&mut self.stream, self.corr, body.clone(), READ_TIMEOUT).await;
         assert_eq!(
             frame.header.ty,
             FrameType::Response,
@@ -798,18 +803,32 @@ async fn scripted_origin_store_recreation_remigrates_peer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let scripted_peer_hello_body_cap = 16_777_216;
-    let origin = start_origin_rig(&subc, &peer_pub, &address, scripted_peer_hello_body_cap).await;
-    wait_for_origin_migration(&origin.profile).await;
-    let first_path = OriginRig::stop_retaining(origin.daemon).await;
+    let origin = start_origin_rig(
+        &subc,
+        &peer_pub,
+        &address,
+        scripted_peer_hello_body_cap,
+        SETUP_TIMEOUT,
+    )
+    .await;
+    wait_for_origin_migration(&origin.profile, SETUP_TIMEOUT).await;
+    let first_path = OriginRig::stop_retaining(origin.daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
     let first = read_origin_store(&first_path.join("data"));
     assert!(first.roster_keys.contains(&peer_pub));
     assert!(first.send_log.is_empty());
     assert!(first.peer_epoch_poison.is_empty());
-    let daemon = common::start_daemon_in(&subc, first_path, None, origin.config.clone()).await;
+    let daemon = crate::common::start_daemon_in(
+        &subc,
+        first_path,
+        None,
+        origin.config.clone(),
+        SETUP_TIMEOUT,
+    )
+    .await;
     let origin = OriginRig { daemon, ..origin };
-    let origin = recreate_origin_store(&subc, origin).await;
-    wait_for_origin_migration(&origin.profile).await;
-    let second_path = OriginRig::stop_retaining(origin.daemon).await;
+    let origin = recreate_origin_store(&subc, origin, SETUP_TIMEOUT, READ_TIMEOUT).await;
+    wait_for_origin_migration(&origin.profile, SETUP_TIMEOUT).await;
+    let second_path = OriginRig::stop_retaining(origin.daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
     let second = read_origin_store(&second_path.join("data"));
     assert_ne!(first.incarnation, second.incarnation);
     assert!(second.roster_keys.contains(&origin.peer_pub));

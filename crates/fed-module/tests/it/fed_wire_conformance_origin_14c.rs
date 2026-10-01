@@ -2,15 +2,13 @@
 //! §14c origin vectors: OC is the consumer terminal, OW the scripted peer's
 //! session-stamped wire record, OS the read-only store after the child exits.
 
-mod common;
-
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
-use common::{
+use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
+use crate::common::{
     catalog_modules, connect_consumer, fed_init, route_open, start_daemon_in,
     stop_daemon_retaining, tool_call, unique_temp_dir,
 };
@@ -32,7 +30,7 @@ struct Rig {
     epoch: String,
     module: String,
     peer: ListeningPeer,
-    daemon: common::DaemonRig,
+    daemon: crate::common::DaemonRig,
     config: Value,
 }
 
@@ -78,7 +76,7 @@ async fn first_session(peer: &ListeningPeer) -> u64 {
 }
 
 async fn setup(label: &str) -> Rig {
-    let bin = common::build_subc_binary("ck-subc");
+    let bin = crate::common::build_subc_binary("ck-subc");
     let keys = unique_temp_dir(label);
     std::fs::create_dir_all(&keys).unwrap();
     let origin_key = keys.join("origin.key");
@@ -100,7 +98,14 @@ async fn setup(label: &str) -> Rig {
     let config = json!({"version":1,"storage":{"backend":"sqlite"},
         "modules":{"callosum":{"program":env!("CARGO_BIN_EXE_ck-callosum"),
         "env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}});
-    let daemon = start_daemon_in(&bin, unique_temp_dir(label), None, config.clone()).await;
+    let daemon = start_daemon_in(
+        &bin,
+        unique_temp_dir(label),
+        None,
+        config.clone(),
+        SETUP_TIMEOUT,
+    )
+    .await;
     let id = first_session(&peer).await;
     peer.catalog(
         id,
@@ -123,16 +128,17 @@ async fn consumer(rig: &Rig) -> (TcpStream, (u16, u32)) {
     let mut stream = connect_consumer(&rig.daemon.connection_file).await;
     let until = Instant::now() + T * 5;
     loop {
-        let modules = tokio::time::timeout_at(until, catalog_modules(&mut stream, 100))
-            .await
-            .expect("catalog within 5T");
+        let modules =
+            tokio::time::timeout_at(until, catalog_modules(&mut stream, 100, READ_TIMEOUT))
+                .await
+                .expect("catalog within 5T");
         if modules.iter().any(|m| m["module_id"] == rig.module) {
             break;
         }
         assert!(Instant::now() < until, "re-export absent: {modules:?}");
         tokio::time::sleep_until((Instant::now() + T).min(until)).await;
     }
-    let route = route_open(&mut stream, &rig.module, 101).await;
+    let route = route_open(&mut stream, &rig.module, 101, READ_TIMEOUT).await;
     (stream, route)
 }
 
@@ -195,8 +201,8 @@ fn poison(db: &Connection, fp: &str, epoch: &str) -> i64 {
     .unwrap()
 }
 
-async fn stop(rig: common::DaemonRig) -> PathBuf {
-    stop_daemon_retaining(rig).await
+async fn stop(rig: crate::common::DaemonRig) -> PathBuf {
+    stop_daemon_retaining(rig, SETUP_TIMEOUT).await
 }
 
 async fn redial(peer: &ListeningPeer, after: u64) -> u64 {
@@ -224,7 +230,10 @@ async fn next_call(peer: &ListeningPeer, id: u64) -> EffectRef {
 /// after the redial has already happened.
 async fn partitioned_call(rig: &Rig, before_partition: impl FnOnce(&EffectRef)) -> EffectRef {
     let (mut stream, route) = consumer(rig).await;
-    let task = tokio::spawn(async move { tool_call(&mut stream, route, 102, "write").await });
+    let task =
+        tokio::spawn(
+            async move { tool_call(&mut stream, route, 102, "write", READ_TIMEOUT).await },
+        );
     let id = first_session(&rig.peer).await;
     let effect = next_call(&rig.peer, id).await;
     before_partition(&effect);
@@ -324,7 +333,10 @@ async fn advisory(omitted: bool) {
         ServeAction::Error("fed_cancelled".into())
     });
     let (mut stream, route) = consumer(&rig).await;
-    let task = tokio::spawn(async move { tool_call(&mut stream, route, 102, "write").await });
+    let task =
+        tokio::spawn(
+            async move { tool_call(&mut stream, route, 102, "write", READ_TIMEOUT).await },
+        );
     let effect = next_call(&rig.peer, id).await;
     let result = task.await.unwrap();
     oc(
@@ -371,7 +383,7 @@ async fn origin_14c_7_regression_tripwire() {
         json!({"content":[{"type":"text","text":"ok"}],"isError":false}),
     ));
     let (mut stream, route) = consumer(&rig).await;
-    let result = tool_call(&mut stream, route, 102, "write").await;
+    let result = tool_call(&mut stream, route, 102, "write", READ_TIMEOUT).await;
     assert_eq!(result.header.ty, FrameType::Response);
     let effect = next_call(&rig.peer, id).await;
     settled_anchor(&rig.peer, id, &effect).await;
@@ -383,7 +395,14 @@ async fn origin_14c_7_regression_tripwire() {
         .await;
     let path = stop(rig.daemon).await;
     assert_eq!(poison(&store(&path), &rig.peer_fp, &rig.epoch), 1);
-    rig.daemon = start_daemon_in(&rig.bin, path.clone(), None, rig.config.clone()).await;
+    rig.daemon = start_daemon_in(
+        &rig.bin,
+        path.clone(),
+        None,
+        rig.config.clone(),
+        SETUP_TIMEOUT,
+    )
+    .await;
     let restarted = redial(&rig.peer, redial_id).await;
     assert!(has_hello(&rig.peer.log(), restarted));
     let path = stop(rig.daemon).await;
@@ -401,7 +420,7 @@ async fn origin_14c_15_busy_settles_not_sent() {
     let id = first_session(&rig.peer).await;
     let (mut stream, route) = consumer(&rig).await;
     rig.peer.script_call(ServeAction::Error("fed_busy".into()));
-    let first = tool_call(&mut stream, route, 102, "write").await;
+    let first = tool_call(&mut stream, route, 102, "write", READ_TIMEOUT).await;
     let effect = next_call(&rig.peer, id).await;
     // Peer terminals are relayed without an effect suffix; only origin-authored
     // ambiguity errors add one (runtime.rs:15483-15499,15566).
@@ -411,7 +430,7 @@ async fn origin_14c_15_busy_settles_not_sent() {
     rig.peer.script_call(ServeAction::Response(
         json!({"content":[{"type":"text","text":"ok"}],"isError":false}),
     ));
-    let second = tool_call(&mut stream, route, 103, "write").await;
+    let second = tool_call(&mut stream, route, 103, "write", READ_TIMEOUT).await;
     assert_eq!(second.header.ty, FrameType::Response);
     let log = rig
         .peer

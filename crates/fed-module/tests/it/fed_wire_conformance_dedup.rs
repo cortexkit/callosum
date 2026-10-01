@@ -2,7 +2,7 @@
 //! Serving-side dedup and replay vectors (fed-wire §14 11, §14b 6, §14b 8's
 //! serving clause, §14c 12) against one real serving daemon, driven by the
 //! dial-only `ConformancePeer`. Run with:
-//! `cargo test -p fed-module --test fed_wire_conformance_dedup -- --ignored --nocapture`
+//! `cargo test -p fed-module --test it -- fed_wire_conformance_dedup:: --ignored --nocapture`
 //!
 //! Evidence instruments (see `conformance_controls.md` for C2, C3, C21, C22):
 //! - channel 1 (wire): frames read through the C1 reader;
@@ -25,15 +25,12 @@
 //! is the one reading all three texts agree on, and the recorded terminal for
 //! every settled re-send.
 
-mod common;
-
-use common::conformance_peer::{ConformancePeer, ReadOutcome};
-use common::{
+use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
+use crate::common::{
     conformance::{
         effects::{self, answered, error_code, pump_until, CALL_DEADLINE_MS},
         serving::{
-            assert_not_duplicate_after_visible_close, snapshot_or_close, READ_TIMEOUT,
-            SETUP_TIMEOUT, STUB_RESULT,
+            assert_not_duplicate_after_visible_close, snapshot_or_close, READ_TIMEOUT, STUB_RESULT,
         },
     },
     modeflip::Registration,
