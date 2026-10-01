@@ -924,8 +924,10 @@ pub(crate) struct PortMappingController<C, E, M> {
     last_echo_at: Option<Instant>,
     lost_retry_delay: Duration,
     ever_held: bool,
-    /// Whether the last discovery attempt failed, so a network without UPnP
-    /// logs its failure once instead of at every retry.
+    /// Whether the most recent discovery (all of its searches) failed. A
+    /// failure while this is already set is a continuing one and logs at debug;
+    /// only the failure that sets it logs at info, so a network without UPnP
+    /// does not log at every retry.
     discovery_failing: bool,
     last_verdict: Option<WanReachabilityReport>,
     monotonic_origin: Instant,
