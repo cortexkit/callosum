@@ -5426,14 +5426,30 @@ mod tests {
         session_loop_ready_rx.await.unwrap();
         tokio::time::pause();
         tokio::time::advance(CONTROL_PING_INTERVAL).await;
-        tokio::task::yield_now().await;
-        // Let the virtual runtime drive the client write through the TCP server.
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            first_ping_seen.load(Ordering::SeqCst),
-            "the heartbeat must send its first Ping after the configured interval"
-        );
+        // The Ping crosses a real loopback socket to the server task, and how many
+        // scheduler passes that takes depends on host load. Step paused time in small
+        // increments and yield each step so the I/O driver can deliver the frame.
+        // Stepping by hand keeps time from auto-advancing, and the total budget stays
+        // far below CONTROL_PONG_STALENESS so the client's staleness check cannot
+        // fire while this loop is still waiting for the first Ping.
+        const PING_WAIT_STEP: Duration = Duration::from_millis(10);
+        const PING_WAIT_STEPS: u32 = 200;
+        const {
+            assert!(
+                PING_WAIT_STEP.as_millis() * PING_WAIT_STEPS as u128
+                    <= CONTROL_PONG_STALENESS.as_millis() / 4
+            );
+        }
+        let mut ping_wait_steps = 0;
+        while !first_ping_seen.load(Ordering::SeqCst) {
+            assert!(
+                ping_wait_steps < PING_WAIT_STEPS,
+                "the heartbeat must send its first Ping after the configured interval"
+            );
+            tokio::time::advance(PING_WAIT_STEP).await;
+            tokio::task::yield_now().await;
+            ping_wait_steps += 1;
+        }
         tokio::time::advance(CONTROL_PONG_STALENESS).await;
         tokio::task::yield_now().await;
         assert_eq!(
