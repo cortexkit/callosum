@@ -29,8 +29,8 @@ use std::{
 };
 
 use crate::common::{
-    catalog_modules, connect_consumer, control_rpc, fed_init, read_frame_timeout, reserve_port,
-    start_daemon, unique_temp_dir, DaemonRig,
+    build_subc_binary, catalog_modules, connect_consumer, control_rpc, fed_init,
+    read_frame_timeout, reserve_port, start_daemon, unique_temp_dir, DaemonRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
@@ -42,7 +42,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 /// Directory the quota repo lives in, as a manifest-relative path and as a bare
 /// name. THESE ARE FILESYSTEM PATHS, and neither is the module id below or the
 /// binary this rig builds (`ck-quota`). All three move independently: the
@@ -127,41 +126,15 @@ fn sibling_repo_root(relative: &str, env_var: &str, repo_name: &str) -> PathBuf 
     panic!("sibling ../{repo_name} repo must exist, or set {env_var}");
 }
 
-fn subconscious_root() -> PathBuf {
-    sibling_repo_root(SUBCONSCIOUS_REL, "SUBCONSCIOUS_ROOT", "subconscious")
-}
-
 fn ai_provider_quota_root() -> PathBuf {
     sibling_repo_root(QUOTA_REPO_REL, "AI_PROVIDER_QUOTA_ROOT", QUOTA_REPO_DIR)
-}
-
-fn build_subc_binary(name: &str) -> PathBuf {
-    let root = subconscious_root();
-    let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args(["build", "--bin", name])
-        .status()
-        .unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
-    assert!(status.success(), "building {name} failed");
-    let bin = root.join("target/debug").join(name);
-    assert!(bin.exists(), "{name} missing at {}", bin.display());
-    bin
 }
 
 fn build_quota_binary() -> PathBuf {
     let root = ai_provider_quota_root();
     let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/quota-e2e-target");
     std::fs::create_dir_all(&target_dir).unwrap();
-    let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .args(["build", "--bin", "ck-quota"])
-        .status()
-        .unwrap_or_else(|e| panic!("run cargo build for ck-quota: {e}"));
-    assert!(status.success(), "building ck-quota failed");
-    let bin = target_dir.join("debug/ck-quota");
-    assert!(bin.exists(), "ck-quota missing at {}", bin.display());
-    bin
+    crate::common::binary_cache::build_binary(&root, Some(&target_dir), "ck-quota")
 }
 
 struct SyntheticServer {

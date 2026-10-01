@@ -28,27 +28,19 @@ use std::{
 };
 
 use crate::common::{
-    catalog_modules, connect_consumer, control_rpc, fed_init, read_frame_timeout, reserve_port,
-    start_daemon, unique_temp_dir, DaemonRig,
+    build_subc_binary, catalog_modules, connect_consumer, control_rpc, fed_init,
+    read_frame_timeout, reserve_port, start_daemon, unique_temp_dir, DaemonRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
 use subc_transport::write_frame;
 use tokio::{net::TcpStream, time::Instant};
 
-const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 const AFT_REL: &str = "../../../aft";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(90);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const LOW_ORIGIN_MAX_BODY_BYTES: u64 = 8192;
 const EXPOSED_TOOLS: &[&str] = &["read"];
-
-fn subconscious_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(SUBCONSCIOUS_REL)
-        .canonicalize()
-        .expect("sibling ../subconscious repo must exist")
-}
 
 fn aft_root() -> PathBuf {
     if let Some(root) = std::env::var_os("AFT_ROOT") {
@@ -62,33 +54,11 @@ fn aft_root() -> PathBuf {
         .expect("sibling ../aft repo must exist, or set AFT_ROOT")
 }
 
-fn build_subc_binary(name: &str) -> PathBuf {
-    let root = subconscious_root();
-    let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args(["build", "--bin", name])
-        .status()
-        .unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
-    assert!(status.success(), "building {name} failed");
-    let bin = root.join("target/debug").join(name);
-    assert!(bin.exists(), "{name} missing at {}", bin.display());
-    bin
-}
-
 fn build_aft_binary() -> PathBuf {
     let root = aft_root();
     let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/aft-e2e-target");
     std::fs::create_dir_all(&target_dir).unwrap();
-    let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .args(["build", "--bin", "aft"])
-        .status()
-        .unwrap_or_else(|e| panic!("run cargo build for aft: {e}"));
-    assert!(status.success(), "building aft failed");
-    let bin = target_dir.join("debug/aft");
-    assert!(bin.exists(), "aft missing at {}", bin.display());
-    bin
+    crate::common::binary_cache::build_binary(&root, Some(&target_dir), "aft")
 }
 
 async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration) {

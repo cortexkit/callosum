@@ -14,14 +14,11 @@
 
 mod common;
 
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use common::{
-    catalog_modules, connect_consumer, fed_init, start_daemon, unique_temp_dir, DaemonRig,
+    build_subc_binary, catalog_modules, connect_consumer, fed_init, start_daemon, unique_temp_dir,
+    DaemonRig,
 };
 use fed_core::identity::DeviceKeypair;
 use serde_json::{json, Value};
@@ -29,60 +26,8 @@ use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::time::Instant;
 
-const SUBCONSCIOUS_REL: &str = "../../../subconscious";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
-
-fn parent_repo_root_from_worktree() -> Option<PathBuf> {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dot_git = repo_root.join(".git");
-    if dot_git.is_dir() {
-        return Some(repo_root);
-    }
-    let raw = std::fs::read_to_string(dot_git).ok()?;
-    let gitdir = PathBuf::from(raw.strip_prefix("gitdir: ")?.trim());
-    for ancestor in gitdir.ancestors() {
-        if ancestor.file_name().is_some_and(|name| name == ".git") {
-            return ancestor.parent().map(Path::to_path_buf);
-        }
-    }
-    None
-}
-
-fn subconscious_root() -> PathBuf {
-    if let Some(root) = std::env::var_os("SUBCONSCIOUS_ROOT") {
-        return PathBuf::from(root)
-            .canonicalize()
-            .expect("SUBCONSCIOUS_ROOT must point at the subconscious repo");
-    }
-    if let Ok(root) = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(SUBCONSCIOUS_REL)
-        .canonicalize()
-    {
-        return root;
-    }
-    if let Some(parent_repo_root) = parent_repo_root_from_worktree() {
-        if let Some(siblings_root) = parent_repo_root.parent() {
-            if let Ok(root) = siblings_root.join("subconscious").canonicalize() {
-                return root;
-            }
-        }
-    }
-    panic!("sibling ../subconscious repo must exist, or set SUBCONSCIOUS_ROOT");
-}
-
-fn build_subc_binary(name: &str) -> PathBuf {
-    let root = subconscious_root();
-    let status = std::process::Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args(["build", "--bin", name])
-        .status()
-        .unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
-    assert!(status.success(), "building {name} failed");
-    let bin = root.join("target/debug").join(name);
-    assert!(bin.exists(), "{name} missing at {}", bin.display());
-    bin
-}
 
 async fn wait_for_module(stream: &mut tokio::net::TcpStream, module_id: &str) {
     let deadline = Instant::now() + SETUP_TIMEOUT;
