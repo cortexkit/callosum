@@ -2,7 +2,7 @@
 //! Serving-side effects-v2 vectors (fed-wire §6 features, §8.8 list form and
 //! confirmed ranges) against one real serving daemon, driven by the
 //! dial-only `ConformancePeer`. Run with:
-//! `cargo test -p fed-module --test fed_wire_conformance_effects_v2 -- --ignored --nocapture`
+//! `cargo test -p fed-module --test it -- fed_wire_conformance_effects_v2:: --ignored --nocapture`
 //!
 //! The shared conformance hello (`effects::effects_hello`) deliberately lists
 //! `effects-v1` only: it is the non-v2 oracle every other serving file uses.
@@ -19,12 +19,10 @@
 //! read and setup budgets, and the one wait for background retention is
 //! paced by the daemon's own keepalives.
 
-mod common;
-
 use std::collections::HashMap;
 
-use common::conformance_peer::{ConformancePeer, ReadOutcome};
-use common::{
+use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
+use crate::common::{
     conformance::{
         effects::{self, error_code, pump_until, CALL_DEADLINE_MS},
         serving::{

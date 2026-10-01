@@ -1,25 +1,11 @@
 #![allow(dead_code)]
-//! Daemon-rig scaffolding shared by the three federation e2e harnesses.
+//! Shared daemon setup and wire helpers for federation end-to-end tests.
 //!
-//! Cargo compiles this module separately into each test binary, so `dead_code`
-//! is expected: every rig uses a different subset, and an unused item here is
-//! not a signal.
-//!
-//! THIS MODULE READS TWO CONSTANTS FROM ITS INCLUDING RIG, and that is
-//! deliberate rather than an artefact of the extraction:
-//!
-//!   const SETUP_TIMEOUT: Duration   // how long to wait for a daemon to come up
-//!   const READ_TIMEOUT: Duration    // how long to wait for a single frame
-//!
-//! The rigs need different values -- the two that build sibling repositories
-//! wait 90s for setup where the loopback rig waits 30s -- so hoisting them here
-//! would silently impose one rig's timeout on the others, and the symptom would
-//! be an intermittent failure in whichever rig got the shorter budget. A rig
-//! that omits either constant fails to compile, which is the intended
-//! enforcement.
+//! Helpers that use timeouts require explicit budgets from the caller. Tests
+//! that build the AFT or quota provider repositories use longer setup and read
+//! deadlines than loopback tests; sharing a module must not shorten them.
 
 pub(crate) mod conformance;
-#[allow(clippy::duplicate_mod)] // The smoke binary also mounts this peer at its crate root.
 pub(crate) mod conformance_peer;
 pub(crate) mod modeflip;
 pub(crate) mod serving_peer;
@@ -65,15 +51,23 @@ impl Drop for DaemonRig {
     }
 }
 
-pub(crate) async fn start_daemon(subc_core: &Path, label: &str, subc_jsonc: Value) -> DaemonRig {
+pub(crate) async fn start_daemon(
+    subc_core: &Path,
+    label: &str,
+    subc_jsonc: Value,
+    setup_timeout: Duration,
+) -> DaemonRig {
     let rig = unique_temp_dir(label);
-    start_daemon_in(subc_core, rig, None, subc_jsonc).await
+    start_daemon_in(subc_core, rig, None, subc_jsonc, setup_timeout).await
 }
 
 /// Stop a daemon without deleting its rig, so callers can inspect or replace its data.
-pub(crate) async fn stop_daemon_retaining(mut previous: DaemonRig) -> PathBuf {
+pub(crate) async fn stop_daemon_retaining(
+    mut previous: DaemonRig,
+    setup_timeout: Duration,
+) -> PathBuf {
     previous.child.start_kill().expect("stop previous daemon");
-    tokio::time::timeout(super::SETUP_TIMEOUT, previous.child.wait())
+    tokio::time::timeout(setup_timeout, previous.child.wait())
         .await
         .expect("previous daemon did not exit within setup deadline")
         .expect("wait for previous daemon exit");
@@ -89,12 +83,12 @@ pub(crate) async fn start_daemon_in(
     rig: PathBuf,
     previous: Option<DaemonRig>,
     subc_jsonc: Value,
+    setup_timeout: Duration,
 ) -> DaemonRig {
-    let setup_timeout = super::SETUP_TIMEOUT;
     let deadline = Instant::now() + setup_timeout;
     if let Some(previous) = previous {
         assert_eq!(previous.rig, rig, "replacement must use the previous rig");
-        stop_daemon_retaining(previous).await;
+        stop_daemon_retaining(previous, setup_timeout).await;
     }
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
@@ -167,8 +161,8 @@ pub(crate) async fn start_daemon_in(
 }
 
 /// Poll a fed listener until TCP accepts connections, within the rig's setup budget.
-pub(crate) async fn wait_for_listener(listen_addr: &str) {
-    let deadline = Instant::now() + super::SETUP_TIMEOUT;
+pub(crate) async fn wait_for_listener(listen_addr: &str, setup_timeout: Duration) {
+    let deadline = Instant::now() + setup_timeout;
     loop {
         if let Ok(Ok(_)) = tokio::time::timeout_at(deadline, TcpStream::connect(listen_addr)).await
         {
@@ -262,8 +256,11 @@ pub(crate) async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
     stream
 }
 
-pub(crate) async fn read_frame_timeout(stream: &mut TcpStream) -> subc_protocol::frame::Frame {
-    tokio::time::timeout(super::READ_TIMEOUT, async {
+pub(crate) async fn read_frame_timeout(
+    stream: &mut TcpStream,
+    read_timeout: Duration,
+) -> subc_protocol::frame::Frame {
+    tokio::time::timeout(read_timeout, async {
         read_frame(stream)
             .await
             .unwrap()
@@ -277,6 +274,7 @@ pub(crate) async fn control_rpc(
     stream: &mut TcpStream,
     corr: u64,
     body: Value,
+    read_timeout: Duration,
 ) -> subc_protocol::frame::Frame {
     // Channel 0 (control) carries the reserved epoch 0.
     let frame = subc_protocol::frame::Frame::build(
@@ -290,7 +288,7 @@ pub(crate) async fn control_rpc(
     .unwrap();
     write_frame(stream, &frame).await.unwrap();
     loop {
-        let frame = read_frame_timeout(stream).await;
+        let frame = read_frame_timeout(stream, read_timeout).await;
         if frame.header.channel == 0
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
             && frame.header.corr == corr
@@ -300,15 +298,24 @@ pub(crate) async fn control_rpc(
     }
 }
 
-pub(crate) async fn catalog_modules(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
-    let frame = control_rpc(stream, corr, json!({ "op": "catalog.list" })).await;
+pub(crate) async fn catalog_modules(
+    stream: &mut TcpStream,
+    corr: u64,
+    read_timeout: Duration,
+) -> Vec<Value> {
+    let frame = control_rpc(stream, corr, json!({ "op": "catalog.list" }), read_timeout).await;
     assert_eq!(frame.header.ty, FrameType::Response);
     let value: Value = serde_json::from_slice(&frame.body).unwrap();
     value["modules"].as_array().cloned().unwrap_or_default()
 }
 
 /// Open a local tool-provider route on the consumer connection.
-pub(crate) async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u64) -> (u16, u32) {
+pub(crate) async fn route_open(
+    stream: &mut TcpStream,
+    module_id: &str,
+    corr: u64,
+    read_timeout: Duration,
+) -> (u16, u32) {
     let target = RouteTarget::ToolProvider {
         module_id: module_id.to_string(),
     };
@@ -319,6 +326,7 @@ pub(crate) async fn route_open(stream: &mut TcpStream, module_id: &str, corr: u6
         stream,
         corr,
         json!({ "op": "route.open", "target": target, "identity": identity }),
+        read_timeout,
     )
     .await;
     assert_eq!(
@@ -340,6 +348,7 @@ pub(crate) async fn tool_call(
     route: (u16, u32),
     corr: u64,
     name: &str,
+    read_timeout: Duration,
 ) -> subc_protocol::frame::Frame {
     let frame = subc_protocol::frame::Frame::build(
         FrameType::Request,
@@ -352,7 +361,7 @@ pub(crate) async fn tool_call(
     .unwrap();
     write_frame(stream, &frame).await.unwrap();
     loop {
-        let frame = read_frame_timeout(stream).await;
+        let frame = read_frame_timeout(stream, read_timeout).await;
         if frame.header.corr == corr
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
@@ -407,15 +416,20 @@ pub(crate) struct OriginRig {
 impl OriginRig {
     /// Wait for both the daemon and its supervised callosum to exit before
     /// inspecting or deleting the SQLite store that callosum owns.
-    pub(crate) async fn stop_retaining(daemon: DaemonRig) -> PathBuf {
+    pub(crate) async fn stop_retaining(
+        daemon: DaemonRig,
+        setup_timeout: Duration,
+        read_timeout: Duration,
+    ) -> PathBuf {
         let mut stream = connect_consumer(&daemon.connection_file).await;
-        let deadline = Instant::now() + super::SETUP_TIMEOUT;
+        let deadline = Instant::now() + setup_timeout;
         let mut corr = 90_001;
         let pid = loop {
             let frame = control_rpc(
                 &mut stream,
                 corr,
                 json!({ "op": "supervisor.spawn_snapshot" }),
+                read_timeout,
             )
             .await;
             assert_eq!(frame.header.ty, FrameType::Response, "supervisor snapshot");
@@ -435,8 +449,8 @@ impl OriginRig {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         drop(stream);
-        let rig = stop_daemon_retaining(daemon).await;
-        let deadline = Instant::now() + super::SETUP_TIMEOUT;
+        let rig = stop_daemon_retaining(daemon, setup_timeout).await;
+        let deadline = Instant::now() + setup_timeout;
         loop {
             let alive = std::process::Command::new("kill")
                 .args(["-0", &pid.to_string()])
@@ -463,6 +477,7 @@ pub(crate) async fn start_origin_rig(
     peer_pub: &str,
     peer_address: &str,
     body_cap: u64,
+    setup_timeout: Duration,
 ) -> OriginRig {
     let key_dir = unique_temp_dir("fed-scripted-origin-keys");
     std::fs::create_dir_all(&key_dir).unwrap();
@@ -502,7 +517,7 @@ pub(crate) async fn start_origin_rig(
             "reserved_prefixes": ["fed:"]
         }}
     });
-    let daemon = start_daemon(subc, "fed-scripted-origin", config.clone()).await;
+    let daemon = start_daemon(subc, "fed-scripted-origin", config.clone(), setup_timeout).await;
     OriginRig {
         daemon,
         config,
@@ -571,8 +586,8 @@ pub(crate) fn read_origin_store(root: &Path) -> OriginStore {
     visit(root).expect("origin fed store after child exit")
 }
 
-pub(crate) async fn wait_for_origin_migration(profile: &Path) {
-    let deadline = Instant::now() + super::SETUP_TIMEOUT;
+pub(crate) async fn wait_for_origin_migration(profile: &Path, setup_timeout: Duration) {
+    let deadline = Instant::now() + setup_timeout;
     loop {
         if let Ok(bytes) = std::fs::read(profile) {
             if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
@@ -589,7 +604,12 @@ pub(crate) async fn wait_for_origin_migration(profile: &Path) {
     }
 }
 
-pub(crate) async fn recreate_origin_store(subc: &Path, origin: OriginRig) -> OriginRig {
+pub(crate) async fn recreate_origin_store(
+    subc: &Path,
+    origin: OriginRig,
+    setup_timeout: Duration,
+    read_timeout: Duration,
+) -> OriginRig {
     let OriginRig {
         daemon,
         config,
@@ -597,13 +617,13 @@ pub(crate) async fn recreate_origin_store(subc: &Path, origin: OriginRig) -> Ori
         key_dir,
         peer_pub,
     } = origin;
-    let rig = OriginRig::stop_retaining(daemon).await;
+    let rig = OriginRig::stop_retaining(daemon, setup_timeout, read_timeout).await;
     std::fs::remove_dir_all(rig.join("data")).expect("remove origin store, retain device key");
     let mut profile_json: Value =
         serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
     profile_json["peers"][0]["verified"] = json!(true);
     std::fs::write(&profile, serde_json::to_vec_pretty(&profile_json).unwrap()).unwrap();
-    let daemon = start_daemon_in(subc, rig, None, config.clone()).await;
+    let daemon = start_daemon_in(subc, rig, None, config.clone(), setup_timeout).await;
     OriginRig {
         daemon,
         config,

@@ -131,7 +131,7 @@ jobs:
         run: cargo test --locked --workspace --all-targets
 
       - name: Two-daemon e2e (loopback)
-        run: cargo test --locked -p fed-module --test two_daemon_e2e -- --ignored --nocapture
+        run: 'cargo test --locked -p fed-module --test it -- --ignored --nocapture two_daemon_e2e::'
 
   workers:
     name: Workers (ubuntu)

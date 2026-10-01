@@ -36,7 +36,7 @@ enum Preflight {
 }
 
 fn vectors() -> Value {
-    let raw = include_str!("../../../test-vectors/room2-exposure-preflight.json");
+    let raw = include_str!("../../../../test-vectors/room2-exposure-preflight.json");
     serde_json::from_str(raw).expect("vendored preflight vectors must parse")
 }
 

@@ -19,10 +19,8 @@
 //! adding that checkout produces a job that panics on a missing sibling.
 //!
 //! Run locally with the sibling present:
-//!   cargo test -p fed-module --test quota_federation_e2e -- --ignored
+//!   cargo test -p fed-module --test it -- quota_federation_e2e:: --ignored
 //! or point `AI_PROVIDER_QUOTA_ROOT` at the repo.
-
-mod common;
 
 use std::{
     net::Ipv4Addr,
@@ -30,7 +28,7 @@ use std::{
     time::Duration,
 };
 
-use common::{
+use crate::common::{
     catalog_modules, connect_consumer, control_rpc, fed_init, read_frame_timeout, start_daemon,
     unique_temp_dir, DaemonRig,
 };
@@ -241,7 +239,7 @@ async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration
     let deadline = Instant::now() + wait;
     let mut corr = 1000;
     loop {
-        let modules = catalog_modules(stream, corr).await;
+        let modules = catalog_modules(stream, corr, READ_TIMEOUT).await;
         if modules.iter().any(|m| m["module_id"] == module_id) {
             return;
         }
@@ -269,6 +267,7 @@ async fn route_open_management(stream: &mut TcpStream, module_id: &str, corr: u6
         stream,
         corr,
         json!({ "op": "route.open", "target": target, "identity": identity }),
+        READ_TIMEOUT,
     )
     .await;
     assert_eq!(
@@ -301,7 +300,7 @@ async fn management_call(
     .unwrap();
     write_frame(stream, &frame).await.unwrap();
     loop {
-        let frame = read_frame_timeout(stream).await;
+        let frame = read_frame_timeout(stream, READ_TIMEOUT).await;
         if frame.header.corr == corr
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
@@ -501,6 +500,7 @@ async fn start_quota_rig() -> QuotaRig {
                 }
             }
         }),
+        SETUP_TIMEOUT,
     )
     .await;
 
@@ -519,6 +519,7 @@ async fn start_quota_rig() -> QuotaRig {
                 }
             }
         }),
+        SETUP_TIMEOUT,
     )
     .await;
 
@@ -543,8 +544,8 @@ async fn quota_management_surface_reexports_usage_get_and_preserves_schema() {
     let mut origin_consumer = connect_consumer(&rig.origin.connection_file).await;
     wait_for_module(&mut origin_consumer, &fed_id, SETUP_TIMEOUT).await;
 
-    let serving_modules = catalog_modules(&mut serving_consumer, 10).await;
-    let origin_modules = catalog_modules(&mut origin_consumer, 11).await;
+    let serving_modules = catalog_modules(&mut serving_consumer, 10, READ_TIMEOUT).await;
+    let origin_modules = catalog_modules(&mut origin_consumer, 11, READ_TIMEOUT).await;
 
     let serving_role = management_role(module_entry(&serving_modules, QUOTA_MODULE_ID));
     let origin_role = management_role(module_entry(&origin_modules, &fed_id));

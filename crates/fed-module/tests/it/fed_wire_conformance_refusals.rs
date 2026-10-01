@@ -2,15 +2,13 @@
 //! Serving-side refusal vectors of `docs/fed-wire.md` §14 (items 2, 3, 6, 8
 //! and 13), driven by the dial-only scripted peer against one real daemon.
 //! Run with:
-//! `cargo test -p fed-module --test fed_wire_conformance_refusals -- --ignored --nocapture`
+//! `cargo test -p fed-module --test it -- fed_wire_conformance_refusals:: --ignored --nocapture`
 //!
 //! Every assertion names its evidence channel: channel 1 is what the peer
 //! reads on the wire, channel 2a is the stub's `tool_call` event journal.
 
-mod common;
-
-use common::conformance_peer::{ConformancePeer, ReadOutcome};
-use common::{
+use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
+use crate::common::{
     conformance::serving::{
         self, assert_not_duplicate_after_visible_close, close_session, dial, error_code,
         next_snapshot, observe_closed, snapshot_or_close, terminal, tool_call, typed_close,
@@ -54,6 +52,8 @@ async fn rig(expose: Vec<Value>, peer_knobs: Value) -> ServingPeerRig {
             "FAKE_AFT_TOOLCALL_RESULT": STUB_RESULT
         }),
         peer_knobs,
+        SETUP_TIMEOUT,
+        READ_TIMEOUT,
     )
     .await
 }

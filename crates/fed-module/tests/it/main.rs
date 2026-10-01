@@ -1,0 +1,32 @@
+#[path = "../common/mod.rs"]
+mod common;
+
+mod aft_federation_e2e;
+// Renaming the included child module would change test paths beyond the suite prefix.
+#[allow(clippy::module_inception)]
+mod build_script;
+mod effect_status_list_packing;
+mod fed_cli;
+mod fed_wire_conformance_budget;
+mod fed_wire_conformance_dedup;
+mod fed_wire_conformance_effects_v2;
+mod fed_wire_conformance_origin_14;
+mod fed_wire_conformance_origin_14b;
+mod fed_wire_conformance_origin_14c;
+mod fed_wire_conformance_origin_smoke;
+mod fed_wire_conformance_refusals;
+mod fed_wire_conformance_smoke;
+mod fed_wire_conformance_surface;
+mod launch_nonce_readers;
+mod ledger_confirmations;
+mod n1_ceremony_binding;
+mod n1_session_facts;
+mod n1_structural_guards;
+mod quota_federation_e2e;
+mod r2_structural_guards;
+mod rdv_acceptance;
+mod room2_exposure_preflight;
+mod serving_drain_e2e;
+mod two_daemon_e2e;
+mod wan_acceptance;
+mod wan_mutating;

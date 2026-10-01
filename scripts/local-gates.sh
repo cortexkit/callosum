@@ -37,27 +37,29 @@ run_gate clippy cargo clippy --locked --workspace --all-targets -- -D warnings
 run_gate test cargo test --locked --workspace
 run_gate vendored-ids python3 test-vectors/scan-vendored-ids.py
 if [[ "${1:-}" == "--e2e" ]]; then
-    run_gate e2e cargo test --locked -p fed-module --test two_daemon_e2e \
-        --test identity_read_e2e \
-        --test fed_wire_conformance_smoke \
-        --test fed_wire_conformance_refusals \
-        --test fed_wire_conformance_surface \
-        --test fed_wire_conformance_dedup \
-        --test fed_wire_conformance_budget \
-        --test fed_wire_conformance_effects_v2 \
-        --test serving_drain_e2e -- --ignored
+    run_e2e() {
+        cargo test --locked -p fed-module --test it -- --ignored two_daemon_e2e:: || return
+        cargo test --locked -p fed-module --test identity_read_e2e -- --ignored || return
+        local suite
+        for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
+            fed_wire_conformance_surface fed_wire_conformance_dedup \
+            fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e; do
+            cargo test --locked -p fed-module --test it -- --ignored "${suite}::" || return
+        done
+    }
+    run_gate e2e run_e2e
     echo "RUN   fed_wire_conformance_origin_smoke -- --ignored"
     run_gate fed_wire_conformance_origin_smoke-ignored cargo test --locked -p fed-module \
-        --test fed_wire_conformance_origin_smoke -- --ignored
+        --test it -- --ignored fed_wire_conformance_origin_smoke::
     echo "RUN   fed_wire_conformance_origin_14 -- --ignored"
     run_gate fed_wire_conformance_origin_14-ignored cargo test --locked -p fed-module \
-        --test fed_wire_conformance_origin_14 -- --ignored
+        --test it -- --ignored fed_wire_conformance_origin_14::
     echo "RUN   fed_wire_conformance_origin_14b -- --ignored"
     run_gate fed_wire_conformance_origin_14b-ignored cargo test --locked -p fed-module \
-        --test fed_wire_conformance_origin_14b -- --ignored
+        --test it -- --ignored fed_wire_conformance_origin_14b::
     echo "RUN   fed_wire_conformance_origin_14c -- --ignored"
     run_gate fed_wire_conformance_origin_14c-ignored cargo test --locked -p fed-module \
-        --test fed_wire_conformance_origin_14c -- --ignored
+        --test it -- --ignored fed_wire_conformance_origin_14c::
 fi
 
 if ((${#failed[@]})); then

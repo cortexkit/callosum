@@ -23,9 +23,9 @@ impl Journal {
             .add_permits(1);
     }
 
-    pub(crate) async fn wait_entered(&self) {
+    pub(crate) async fn wait_entered(&self, setup_timeout: Duration) {
         let mut events = self.events.subscribe();
-        tokio::time::timeout(super::super::SETUP_TIMEOUT, async {
+        tokio::time::timeout(setup_timeout, async {
             while events.borrow_and_update().0 == 0 {
                 events.changed().await.expect("journal closed");
             }

@@ -9,7 +9,7 @@
 //! Each test is env-driven and ignored by default because it touches the live
 //! rig.
 //!
-//! Run: cargo test -p fed-module --test wan_mutating -- --ignored --nocapture
+//! Run: cargo test -p fed-module --test it -- wan_mutating:: --ignored --nocapture
 
 use std::{path::Path, time::Duration};
 

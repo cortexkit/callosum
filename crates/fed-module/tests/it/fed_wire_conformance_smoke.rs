@@ -1,14 +1,12 @@
 #![forbid(unsafe_code)]
 //! One serving daemon and a dial-only peer. Run with:
-//! `cargo test -p fed-module --test fed_wire_conformance_smoke -- --ignored --nocapture`
+//! `cargo test -p fed-module --test it -- fed_wire_conformance_smoke:: --ignored --nocapture`
 
-mod common;
-#[path = "common/conformance_peer.rs"]
-mod conformance_peer;
+use crate::common::conformance_peer;
 
 use std::time::Duration;
 
-use common::{serving_peer::start_serving_peer_rig, stub_event_count};
+use crate::common::{serving_peer::start_serving_peer_rig, stub_event_count};
 use conformance_peer::{ConformancePeer, ReadOutcome};
 use fed_core::{
     frame::{CallFrameKind, FedHeader},
@@ -32,6 +30,8 @@ async fn serving_smoke_handshake_and_exposed_call() {
             "FAKE_AFT_TOOLCALL_RESULT": "serving-stub-answered"
         }),
         json!({}),
+        SETUP_TIMEOUT,
+        READ_TIMEOUT,
     )
     .await;
 

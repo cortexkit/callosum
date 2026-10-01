@@ -254,6 +254,8 @@ pub(crate) mod effects {
                 "FAKE_AFT_TOOLCALL_RESULT": super::serving::STUB_RESULT
             }),
             peer_knobs,
+            super::serving::SETUP_TIMEOUT,
+            super::serving::READ_TIMEOUT,
         )
         .await;
         // Register the fixture as Pure. The serving side ledgers by the

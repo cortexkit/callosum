@@ -88,7 +88,7 @@ async fn wait_for_module(stream: &mut tokio::net::TcpStream, module_id: &str) {
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let mut corr = 1000;
     loop {
-        let modules = catalog_modules(stream, corr).await;
+        let modules = catalog_modules(stream, corr, READ_TIMEOUT).await;
         if modules
             .iter()
             .any(|module| module["module_id"] == module_id)
@@ -146,6 +146,7 @@ async fn start_identity_rig() -> IdentityRig {
                 }
             }
         }),
+        SETUP_TIMEOUT,
     )
     .await;
 

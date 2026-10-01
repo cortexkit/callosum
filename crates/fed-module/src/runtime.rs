@@ -26246,7 +26246,7 @@ mod tests {
         use super::*;
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/serving_effects_v2.rs"
+            "/tests/it/serving_effects_v2.rs"
         ));
         serving_effects_v2_tests!();
     }

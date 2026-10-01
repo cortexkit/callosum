@@ -2,12 +2,10 @@
 //! Origin-side observations use three channels: the local consumer result
 //! (OC), the session-stamped peer wire log (OW), and the stopped origin store (OS).
 
-mod common;
-
 use std::{path::PathBuf, time::Duration};
 
-use common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
-use common::{
+use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
+use crate::common::{
     catalog_modules, connect_consumer, count_origin_send_log_rows, fed_init, route_open,
     start_daemon, start_daemon_in, tool_call, unique_temp_dir, wait_for_origin_migration,
     OriginRig,
@@ -34,7 +32,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new(body_cap: u64) -> Self {
-        let subc = common::build_subc_binary("ck-subc");
+        let subc = crate::common::build_subc_binary("ck-subc");
         let keys = unique_temp_dir("fed-origin-14-keys");
         std::fs::create_dir_all(&keys).unwrap();
         let origin_key = keys.join("origin.key");
@@ -78,7 +76,7 @@ impl Fixture {
                 "reserved_prefixes": ["fed:"]
             }}
         });
-        let daemon = start_daemon(&subc, "fed-origin-14", config.clone()).await;
+        let daemon = start_daemon(&subc, "fed-origin-14", config.clone(), SETUP_TIMEOUT).await;
         let origin = OriginRig {
             daemon,
             config,
@@ -96,7 +94,7 @@ impl Fixture {
             .find(|r| matches!(r.event, WireEvent::Hello))
             .unwrap()
             .session_id;
-        wait_for_origin_migration(&origin.profile).await;
+        wait_for_origin_migration(&origin.profile, SETUP_TIMEOUT).await;
         Self {
             subc,
             peer,
@@ -115,9 +113,12 @@ impl Fixture {
         let mut consumer = connect_consumer(&self.origin.daemon.connection_file).await;
         let mut corr = 1000;
         loop {
-            let modules = tokio::time::timeout_at(deadline, catalog_modules(&mut consumer, corr))
-                .await
-                .expect("OC catalog poll exceeded K=5T");
+            let modules = tokio::time::timeout_at(
+                deadline,
+                catalog_modules(&mut consumer, corr, READ_TIMEOUT),
+            )
+            .await
+            .expect("OC catalog poll exceeded K=5T");
             if modules.iter().any(|m| m["module_id"] == self.module_id) {
                 return consumer;
             }
@@ -145,7 +146,7 @@ impl Fixture {
             key_dir,
             peer_pub,
         } = origin;
-        let root = OriginRig::stop_retaining(daemon).await;
+        let root = OriginRig::stop_retaining(daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
         if recreate {
             std::fs::remove_dir_all(root.join("data")).expect("replace only the origin store");
             let mut profile_json: Value =
@@ -153,7 +154,7 @@ impl Fixture {
             profile_json["peers"][0]["verified"] = json!(true);
             std::fs::write(&profile, serde_json::to_vec_pretty(&profile_json).unwrap()).unwrap();
         }
-        let daemon = start_daemon_in(&subc, root, None, config.clone()).await;
+        let daemon = start_daemon_in(&subc, root, None, config.clone(), SETUP_TIMEOUT).await;
         let log = peer
             .wait_for(SETUP_TIMEOUT, |log| {
                 log.iter()
@@ -165,7 +166,7 @@ impl Fixture {
             .find(|r| r.session_id > old_session && matches!(r.event, WireEvent::Hello))
             .unwrap()
             .session_id;
-        wait_for_origin_migration(&profile).await;
+        wait_for_origin_migration(&profile, SETUP_TIMEOUT).await;
         Self {
             subc,
             peer,
@@ -182,7 +183,7 @@ impl Fixture {
     }
 
     async fn stop(self) -> (PathBuf, PathBuf) {
-        let root = OriginRig::stop_retaining(self.origin.daemon).await;
+        let root = OriginRig::stop_retaining(self.origin.daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
         (root, self.origin.key_dir)
     }
 }
@@ -212,7 +213,7 @@ async fn origin_3_1_reexport() {
     let mut consumer = fixture
         .catalog(vec![ListeningPeer::catalog_entry("n", true, false)])
         .await;
-    let modules = catalog_modules(&mut consumer, 2000).await;
+    let modules = catalog_modules(&mut consumer, 2000, READ_TIMEOUT).await;
     let missing = fixture.module_id.replace(":n", ":m");
     assert!(modules.iter().any(|m| m["module_id"] == fixture.module_id));
     assert!(
@@ -220,9 +221,12 @@ async fn origin_3_1_reexport() {
         "OC: M was not advertised: {modules:?}"
     );
     fixture.peer.script_call(answer());
-    let route = route_open(&mut consumer, &fixture.module_id, 1).await;
+    let route = route_open(&mut consumer, &fixture.module_id, 1, READ_TIMEOUT).await;
     assert_eq!(
-        tool_call(&mut consumer, route, 2, "write").await.header.ty,
+        tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT)
+            .await
+            .header
+            .ty,
         FrameType::Response
     );
     let log = fixture
@@ -254,8 +258,8 @@ async fn origin_5_1_deterministic() {
         .at;
     tokio::time::sleep_until(first + T * 5).await;
     fixture.peer.script_call(answer());
-    let route = route_open(&mut consumer, &fixture.module_id, 1).await;
-    let response = tool_call(&mut consumer, route, 2, "write").await;
+    let route = route_open(&mut consumer, &fixture.module_id, 1, READ_TIMEOUT).await;
+    let response = tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await;
     assert_eq!(
         response.header.ty,
         FrameType::Response,
@@ -302,7 +306,7 @@ async fn origin_6_1_local_without_transmission() {
     let mut consumer = fixture
         .catalog(vec![ListeningPeer::catalog_entry("n", true, false)])
         .await;
-    let route = route_open(&mut consumer, &fixture.module_id, 1).await;
+    let route = route_open(&mut consumer, &fixture.module_id, 1, READ_TIMEOUT).await;
     // The live-store counts are committed observations: intent is fsynced
     // before the corresponding call frame reaches the peer (fed-wire §8.5).
     let before = count_origin_send_log_rows(&fixture.origin.daemon.rig.join("data"), "n");
@@ -387,7 +391,7 @@ async fn consumer_call(
     .unwrap();
     write_frame(stream, &request).await.unwrap();
     loop {
-        let frame = common::read_frame_timeout(stream).await;
+        let frame = crate::common::read_frame_timeout(stream, READ_TIMEOUT).await;
         if frame.header.corr == corr
             && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
         {
@@ -406,9 +410,9 @@ async fn settled_call(
     consumer: &mut tokio::net::TcpStream,
     corr: u64,
 ) -> EffectRef {
-    let route = route_open(consumer, &fixture.module_id, corr).await;
+    let route = route_open(consumer, &fixture.module_id, corr, READ_TIMEOUT).await;
     fixture.peer.script_call(answer());
-    let terminal = tool_call(consumer, route, corr + 1, "write").await;
+    let terminal = tool_call(consumer, route, corr + 1, "write", READ_TIMEOUT).await;
     assert_eq!(
         terminal.header.ty,
         FrameType::Response,
@@ -474,7 +478,7 @@ async fn origin_9_1_effect_id_discipline() {
     );
     drop(consumer);
     let (root, keys) = fixture.stop().await;
-    let store = common::read_origin_store(&root.join("data"));
+    let store = crate::common::read_origin_store(&root.join("data"));
     assert_eq!(
         store.incarnation, third.incarnation,
         "OS: recreated identity"
@@ -515,9 +519,12 @@ async fn origin_4_2_keepalive_loss_pure() {
             entry
         }])
         .await;
-    let route = route_open(&mut consumer, &fixture.module_id, 1).await;
+    let route = route_open(&mut consumer, &fixture.module_id, 1, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Silence);
-    let call = tokio::spawn(async move { tool_call(&mut consumer, route, 2, "write").await });
+    let call =
+        tokio::spawn(
+            async move { tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await },
+        );
     let log = fixture
         .peer
         .wait_for(T * 5, |log| !call_records(log).is_empty())
@@ -598,9 +605,12 @@ async fn origin_4_1_keepalive_loss_ledgered() {
     let mut consumer = fixture
         .catalog(vec![ListeningPeer::catalog_entry("n", true, false)])
         .await;
-    let route = route_open(&mut consumer, &fixture.module_id, 1).await;
+    let route = route_open(&mut consumer, &fixture.module_id, 1, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Silence);
-    let call = tokio::spawn(async move { tool_call(&mut consumer, route, 2, "write").await });
+    let call =
+        tokio::spawn(
+            async move { tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await },
+        );
     let log = fixture
         .peer
         .wait_for(T * 5, |log| !call_records(log).is_empty())
@@ -663,7 +673,7 @@ async fn origin_4_1_keepalive_loss_ledgered() {
     // and reading the origin store.
     fixture.peer.wait_for(SETUP_TIMEOUT, |log| log.iter().any(|r| r.session_id > fixture.session && matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::EffectStatus { effect: query } if query == &effect)))).await;
     let (root, keys) = fixture.stop().await;
-    let store = common::read_origin_store(&root.join("data"));
+    let store = crate::common::read_origin_store(&root.join("data"));
     assert!(
         store
             .send_log
@@ -690,9 +700,12 @@ async fn origin_4_3_keepalive_loss_watermark() {
         .await;
     let first = settled_call(&fixture, &mut consumer, 1).await;
     fixture.peer.script_status(first.clone(), settled_status());
-    let route = route_open(&mut consumer, &fixture.module_id, 10).await;
+    let route = route_open(&mut consumer, &fixture.module_id, 10, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Silence);
-    let call = tokio::spawn(async move { tool_call(&mut consumer, route, 11, "write").await });
+    let call =
+        tokio::spawn(
+            async move { tool_call(&mut consumer, route, 11, "write", READ_TIMEOUT).await },
+        );
     let log = fixture
         .peer
         .wait_for(T * 5, |log| call_records(log).len() == 2)
@@ -766,7 +779,7 @@ async fn origin_4_3_keepalive_loss_watermark() {
     );
     fixture.peer.wait_for(SETUP_TIMEOUT, |log| log.iter().any(|r| r.session_id > fixture.session && matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::EffectStatus { effect } if effect == &second)))).await;
     let (root, keys) = fixture.stop().await;
-    let store = common::read_origin_store(&root.join("data"));
+    let store = crate::common::read_origin_store(&root.join("data"));
     assert!(
         store
             .send_log

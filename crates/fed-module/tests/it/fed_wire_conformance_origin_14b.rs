@@ -2,12 +2,10 @@
 //! Origin §14b vectors. OC is the consumer terminal, OW the session-stamped
 //! listener log, and OS the read-only store after the daemon has exited.
 
-mod common;
-
 use std::{path::PathBuf, time::Duration};
 
-use common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
-use common::{
+use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
+use crate::common::{
     catalog_modules, connect_consumer, fed_init, read_origin_store, route_open, start_daemon,
     tool_call, unique_temp_dir, OriginRig,
 };
@@ -45,7 +43,7 @@ struct Fixture {
 
 impl Fixture {
     async fn start(features: &[&str]) -> Self {
-        let subc = common::build_subc_binary("ck-subc");
+        let subc = crate::common::build_subc_binary("ck-subc");
         let keys = unique_temp_dir("fed-origin-14b-keys");
         std::fs::create_dir_all(&keys).unwrap();
         let origin_key = keys.join("origin.key");
@@ -74,7 +72,7 @@ impl Fixture {
                 "reserved": true, "reserved_prefixes": ["fed:"]
             }}
         });
-        let daemon = start_daemon(&subc, "fed-origin-14b", config.clone()).await;
+        let daemon = start_daemon(&subc, "fed-origin-14b", config.clone(), SETUP_TIMEOUT).await;
         let log = peer
             .wait_for(SETUP_TIMEOUT, |log| {
                 log.iter().any(|r| matches!(r.event, WireEvent::Hello))
@@ -114,9 +112,10 @@ impl Fixture {
         let deadline = Instant::now() + T * 5;
         let mut corr = 20_000;
         loop {
-            let modules = tokio::time::timeout_at(deadline, catalog_modules(consumer, corr))
-                .await
-                .expect("catalog convergence K=5T");
+            let modules =
+                tokio::time::timeout_at(deadline, catalog_modules(consumer, corr, READ_TIMEOUT))
+                    .await
+                    .expect("catalog convergence K=5T");
             if let Some(entry) = modules.iter().find(|v| v["module_id"] == module) {
                 if present {
                     return entry.clone();
@@ -133,8 +132,8 @@ impl Fixture {
         }
     }
 
-    async fn stop(self) -> (PathBuf, common::OriginStore) {
-        let root = OriginRig::stop_retaining(self.origin.daemon).await;
+    async fn stop(self) -> (PathBuf, crate::common::OriginStore) {
+        let root = OriginRig::stop_retaining(self.origin.daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
         let store = read_origin_store(&root);
         (root, store)
     }
@@ -189,7 +188,7 @@ fn assert_effect_suffix(frame: &Frame) {
     assert!(body.contains("[effect:"), "OC lacks effect suffix: {body}");
 }
 
-fn state_for(store: &common::OriginStore, effect: &EffectRef) -> String {
+fn state_for(store: &crate::common::OriginStore, effect: &EffectRef) -> String {
     store
         .send_log
         .iter()
@@ -244,13 +243,13 @@ async fn origin_14b_3_effects_gating() {
         .push(json!({"name":"read", "execution_mode":"pure", "schema":{"type":"object"}}));
     fixture.catalog(1, vec![module]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
-    let refused = tool_call(&mut consumer, route, 2, "write").await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
+    let refused = tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await;
     assert_eq!(error_code(&refused), "fed_effects_unsupported");
     fixture.peer.script_call(ServeAction::Response(
         json!({"content":[], "isError":false}),
     ));
-    let allowed = tool_call(&mut consumer, route, 3, "read").await;
+    let allowed = tool_call(&mut consumer, route, 3, "read", READ_TIMEOUT).await;
     assert_eq!(allowed.header.ty, FrameType::Response);
     let log = next_call(&fixture.peer, "vector", 1).await;
     let observed = calls(&log, "vector");
@@ -277,11 +276,11 @@ async fn origin_14b_6_ambiguous_settlement() {
     let fixture = Fixture::start(&["effects-v1"]).await;
     fixture.catalog(1, vec![entry(false)]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     let mut effects = Vec::new();
     for (corr, code) in [(2, "fed_seq_fenced"), (3, "fed_outcome_expired")] {
         fixture.peer.script_call(ServeAction::Error(code.into()));
-        let response = tool_call(&mut consumer, route, corr, "write").await;
+        let response = tool_call(&mut consumer, route, corr, "write", READ_TIMEOUT).await;
         assert_eq!(error_code(&response), code);
         let log = next_call(&fixture.peer, "vector", effects.len() + 1).await;
         let effect = calls(&log, "vector").last().unwrap().2.clone();
@@ -302,13 +301,13 @@ async fn origin_14b_7_watermark_advance() {
     let fixture = Fixture::start(&["effects-v1"]).await;
     fixture.catalog(1, vec![entry(false)]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     let mut previous = None;
     for corr in [2, 3] {
         fixture.peer.script_call(ServeAction::Response(
             json!({"content":[], "isError":false}),
         ));
-        let response = tool_call(&mut consumer, route, corr, "write").await;
+        let response = tool_call(&mut consumer, route, corr, "write", READ_TIMEOUT).await;
         assert_eq!(response.header.ty, FrameType::Response);
         let log = next_call(&fixture.peer, "vector", (corr - 1) as usize).await;
         let call = calls(&log, "vector").last().unwrap().clone();
@@ -335,11 +334,11 @@ async fn origin_14b_11_peer_terminal_not_sent() {
     let fixture = Fixture::start(&["effects-v1"]).await;
     fixture.catalog(1, vec![entry(false)]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     fixture
         .peer
         .script_call(ServeAction::Error("fed_not_exposed".into()));
-    let response = tool_call(&mut consumer, route, 2, "write").await;
+    let response = tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await;
     assert_eq!(error_code(&response), "fed_not_exposed");
     // A peer's known not_sent terminal is relayed verbatim. The effect suffix
     // belongs to callosum's own ambiguous outcomes (docs/fed-wire.md:540,682;
@@ -373,9 +372,10 @@ async fn origin_14b_10_reclassification() {
     let mut corr = 30_000;
     loop {
         let mut poller = connect_consumer(&fixture.origin.daemon.connection_file).await;
-        let modules = tokio::time::timeout_at(deadline, catalog_modules(&mut poller, corr))
-            .await
-            .expect("replacement catalog K=5T");
+        let modules =
+            tokio::time::timeout_at(deadline, catalog_modules(&mut poller, corr, READ_TIMEOUT))
+                .await
+                .expect("replacement catalog K=5T");
         if let Some(after) = modules.iter().find(|m| m["module_id"] == fixture.module) {
             let roles = after["roles"].as_array().unwrap();
             if roles.iter().any(|r| r["operations"].is_array()) {
@@ -414,11 +414,11 @@ async fn origin_14b_10_tool_role_fidelity() {
         .any(|r| r["tools"]
             .as_array()
             .is_some_and(|tools| tools.iter().any(|t| t["execution_mode"] == "mutating"))));
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Response(
         json!({"content":[], "isError":false}),
     ));
-    let response = tool_call(&mut consumer, route, 2, "write").await;
+    let response = tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await;
     assert_eq!(response.header.ty, FrameType::Response);
     let log = next_call(&fixture.peer, "vector", 1).await;
     assert_eq!(calls(&log, "vector")[0].3, CallSurface::Tool);
@@ -432,9 +432,12 @@ async fn origin_14b_3_feature_downgrade() {
     let fixture = Fixture::start(&["effects-v1"]).await;
     fixture.catalog(1, vec![entry(false)]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Silence);
-    let pending = tokio::spawn(async move { tool_call(&mut consumer, route, 2, "write").await });
+    let pending =
+        tokio::spawn(
+            async move { tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await },
+        );
     let log = next_call(&fixture.peer, "vector", 1).await;
     let effect = calls(&log, "vector")[0].2.clone();
     let downgraded = hello(&[]);
@@ -490,12 +493,15 @@ async fn origin_14b_9_ledgered_deadline() {
     let fixture = Fixture::start(&["effects-v1"]).await;
     fixture.catalog(1, vec![entry(false)]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Silence);
     let started = Instant::now();
-    let response = tokio::time::timeout(READ_TIMEOUT, tool_call(&mut consumer, route, 2, "write"))
-        .await
-        .expect("OC must finish before the read budget");
+    let response = tokio::time::timeout(
+        READ_TIMEOUT,
+        tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT),
+    )
+    .await
+    .expect("OC must finish before the read budget");
     let elapsed = started.elapsed();
     assert_eq!(error_code(&response), "fed_deadline");
     assert_effect_suffix(&response);
@@ -531,11 +537,11 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
     let fixture = Fixture::start(&["effects-v1"]).await;
     fixture.catalog(1, vec![entry(false)]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Response(
         json!({"content":[], "isError":false}),
     ));
-    let first = tool_call(&mut consumer, route, 2, "write").await;
+    let first = tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await;
     assert_eq!(first.header.ty, FrameType::Response);
     let log = next_call(&fixture.peer, "vector", 1).await;
     let first_effect = calls(&log, "vector")[0].2.clone();
@@ -579,9 +585,12 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
     let retiring = fixture.session;
     let (second, successor_id) = tokio::join!(
         async {
-            tokio::time::timeout(T * 12, tool_call(&mut consumer, route, 3, "write"))
-                .await
-                .expect("rotation-window call did not complete after redial")
+            tokio::time::timeout(
+                T * 12,
+                tool_call(&mut consumer, route, 3, "write", READ_TIMEOUT),
+            )
+            .await
+            .expect("rotation-window call did not complete after redial")
         },
         async move {
             let log = peer
@@ -637,7 +646,7 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
 
     // The re-export survives the rotation: it is still listed, and a call on
     // the established successor runs through the same route.
-    let modules = catalog_modules(&mut consumer, 4).await;
+    let modules = catalog_modules(&mut consumer, 4, READ_TIMEOUT).await;
     assert!(
         modules
             .iter()
@@ -647,9 +656,12 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
     fixture.peer.script_call(ServeAction::Response(
         json!({"content":[], "isError":false}),
     ));
-    let third = tokio::time::timeout(T * 12, tool_call(&mut consumer, route, 5, "write"))
-        .await
-        .expect("call on the established successor did not complete");
+    let third = tokio::time::timeout(
+        T * 12,
+        tool_call(&mut consumer, route, 5, "write", READ_TIMEOUT),
+    )
+    .await
+    .expect("call on the established successor did not complete");
     assert_eq!(
         third.header.ty,
         FrameType::Response,
@@ -691,12 +703,13 @@ async fn origin_rotation_inflight_predecessor_reconciles_before_successor_call()
     let fixture = Fixture::start(&["effects-v1"]).await;
     fixture.catalog(1, vec![entry(false)]);
     let mut first_consumer = fixture.consumer().await;
-    let first_route = route_open(&mut first_consumer, &fixture.module, 1).await;
+    let first_route = route_open(&mut first_consumer, &fixture.module, 1, READ_TIMEOUT).await;
     let mut second_consumer = fixture.consumer().await;
-    let second_route = route_open(&mut second_consumer, &fixture.module, 11).await;
+    let second_route = route_open(&mut second_consumer, &fixture.module, 11, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Silence);
-    let first =
-        tokio::spawn(async move { tool_call(&mut first_consumer, first_route, 2, "write").await });
+    let first = tokio::spawn(async move {
+        tool_call(&mut first_consumer, first_route, 2, "write", READ_TIMEOUT).await
+    });
     let log = next_call(&fixture.peer, "vector", 1).await;
     let first_effect = calls(&log, "vector")[0].2.clone();
     fixture.peer.script_status(
@@ -732,7 +745,13 @@ async fn origin_rotation_inflight_predecessor_reconciles_before_successor_call()
         async {
             tokio::time::timeout(
                 T * 12,
-                tool_call(&mut second_consumer, second_route, 12, "write"),
+                tool_call(
+                    &mut second_consumer,
+                    second_route,
+                    12,
+                    "write",
+                    READ_TIMEOUT,
+                ),
             )
             .await
             .expect("successor mutation timed out")
@@ -794,7 +813,7 @@ async fn origin_rotation_open_pure_call_discloses_effect_once() {
     let fixture = Fixture::start(&[]).await;
     fixture.catalog(1, vec![entry(true)]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     fixture.peer.script_call(ServeAction::Silence);
     let request = subc_protocol::frame::Frame::build(
         FrameType::Request,
@@ -811,7 +830,7 @@ async fn origin_rotation_open_pure_call_discloses_effect_once() {
     let log = next_call(&fixture.peer, "vector", 1).await;
     let effect = calls(&log, "vector")[0].2.clone();
     fixture.peer.rekey(fixture.session);
-    let terminal = common::read_frame_timeout(&mut consumer).await;
+    let terminal = crate::common::read_frame_timeout(&mut consumer, READ_TIMEOUT).await;
     assert_eq!(error_code(&terminal), "fed_partition");
     let message = String::from_utf8_lossy(&terminal.body);
     assert!(
@@ -841,7 +860,7 @@ async fn origin_rotation_gap_pure_call_uses_successor() {
     let fixture = Fixture::start(&[]).await;
     fixture.catalog(1, vec![entry(true)]);
     let mut consumer = fixture.consumer().await;
-    let route = route_open(&mut consumer, &fixture.module, 1).await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
     fixture.peer.rekey(fixture.session);
     let closed = fixture
         .peer
@@ -863,9 +882,12 @@ async fn origin_rotation_gap_pure_call_uses_successor() {
     let peer = &fixture.peer;
     let (terminal, successor) = tokio::join!(
         async {
-            tokio::time::timeout(T * 12, tool_call(&mut consumer, route, 2, "write"))
-                .await
-                .expect("gap pure call timed out")
+            tokio::time::timeout(
+                T * 12,
+                tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT),
+            )
+            .await
+            .expect("gap pure call timed out")
         },
         async move {
             let log = peer
