@@ -56,3 +56,7 @@ fs2 = "0.4"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
+# The oldest compiler that builds this workspace: atomics use `try_update`,
+# stable since 1.99. Declared so an older toolchain fails with a version
+# message rather than an unexplained missing method.
+rust-version = "1.99"

@@ -2,6 +2,7 @@
 name = "fed-module"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 description = "The InterSUBC federation subc module: WAN endpoint (Noise IK), per-(peer, module) loopback re-export providers, exposure-gated tool-call forwarding. Wire contract: docs/fed-wire.md."
 
