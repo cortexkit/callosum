@@ -38,11 +38,12 @@ fn install(
     let digest = format!("{:x}", Sha256::digest(bytes));
     let destination = root.join(format!("{name}-{}", &digest[..16]));
     if destination.exists() {
-        // Mark it as recently used, so pruning keeps the builds rigs still run.
-        fs::File::options()
-            .write(true)
-            .open(&destination)?
-            .set_modified(std::time::SystemTime::now())?;
+        // Never open a cached binary for writing, not even to refresh its
+        // mtime. Doing that on every cache hit made daemons that other tests
+        // had just started from the same file fail to come up (most likely
+        // macOS revalidating the code signature of a vnode opened for write),
+        // and the failures went away once it was removed. So pruning goes by
+        // install time, not by last use.
         prune(root, name, &destination);
         return Ok(destination);
     }
@@ -102,7 +103,7 @@ fn prune(root: &Path, name: &str, current: &Path) {
         })
         .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
         .collect();
-    builds.sort_by(|a, b| b.0.cmp(&a.0));
+    builds.sort_by_key(|build| std::cmp::Reverse(build.0));
     for (_, path) in builds.into_iter().skip(KEEP_PER_NAME) {
         if path != current {
             let _ = fs::remove_file(path);
@@ -291,7 +292,8 @@ mod tests {
         let other = cache.join("other-0123456789abcdef");
         fs::write(&other, b"x").unwrap();
 
-        // Reusing the oldest build marks it recently used, so it survives.
+        // Reusing the oldest build returns it and keeps it (it is the entry
+        // being handed out), plus the three newest installs. Build 1 goes.
         fs::write(&source, "build 0").unwrap();
         assert_eq!(copy(&source, &cache), paths[0]);
 
@@ -299,8 +301,14 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
-        let expected: std::collections::BTreeSet<_> =
-            [paths[0].clone(), paths[3].clone(), paths[4].clone(), other].into();
+        let expected: std::collections::BTreeSet<_> = [
+            paths[0].clone(),
+            paths[2].clone(),
+            paths[3].clone(),
+            paths[4].clone(),
+            other,
+        ]
+        .into();
         assert_eq!(kept, expected);
     }
 
