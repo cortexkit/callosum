@@ -25,6 +25,7 @@ mod n1_structural_guards;
 mod quota_federation_e2e;
 mod r2_structural_guards;
 mod rdv_acceptance;
+mod rig_ports;
 mod room2_exposure_preflight;
 mod serving_drain_e2e;
 mod two_daemon_e2e;

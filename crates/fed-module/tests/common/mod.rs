@@ -11,10 +11,14 @@ pub(crate) mod modeflip;
 pub(crate) mod serving_peer;
 
 use std::{
+    collections::BTreeMap,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 
@@ -197,13 +201,120 @@ pub(crate) fn build_subc_binary(name: &str) -> PathBuf {
     bin
 }
 
+/// Reserve a free loopback port for a daemon to bind later.
+///
+/// The reservation briefly holds a listening socket on the port, and that
+/// socket can outlive this function. On macOS a new socket is made
+/// close-on-exec by a second system call after it is created, and Rust's
+/// process spawning does not close inherited descriptors, so a child that
+/// another test thread spawns in between (a cargo build, a keygen run, another
+/// rig's subc-core) inherits the socket. Once this function listens on it, the
+/// child keeps the port listening after our copy is dropped. The daemon then
+/// cannot bind the port, while the readiness probe and the first dial are
+/// accepted into the orphaned socket's queue and reset when the child exits.
+/// So after dropping the reservation, make sure nothing accepts on the port any
+/// more, and reserve another one if something does.
 pub(crate) async fn reserve_port() -> u16 {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+    reserve_port_with(|_| {}).await
+}
+
+/// As `reserve_port`; `before_release` runs while the reservation socket is
+/// still open, which lets a test hand it to a child process on purpose.
+pub(crate) async fn reserve_port_with(
+    mut before_release: impl FnMut(&tokio::net::TcpListener),
+) -> u16 {
+    const ATTEMPTS: usize = 16;
+    for _ in 0..ATTEMPTS {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        before_release(&listener);
+        drop(listener);
+        // Refused means no process holds the socket any more. Anything else,
+        // most often an accepted connection, means the port is not free.
+        match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => return port,
+            _ => continue,
+        }
+    }
+    panic!("no loopback port stayed free after its reservation in {ATTEMPTS} attempts");
+}
+
+/// The subc-core pid of the rig daemon that owns each fed listen port in this
+/// test process. Read only when a dial fails, to say whose listener answered.
+static RIG_LISTENERS: Mutex<BTreeMap<u16, u32>> = Mutex::new(BTreeMap::new());
+
+/// Record that `listen_addr` is served by the daemon whose subc-core is
+/// `subc_core_pid`. A respawned rig records its new daemon over the old one.
+pub(crate) fn record_rig_listener(listen_addr: &str, subc_core_pid: Option<u32>) {
+    let (Some(port), Some(pid)) = (port_of(listen_addr), subc_core_pid) else {
+        return;
+    };
+    RIG_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(port, pid);
+}
+
+fn port_of(address: &str) -> Option<u16> {
+    address.rsplit_once(':')?.1.parse().ok()
+}
+
+/// One line naming the processes listening on `address` and whether one of
+/// them is the module that this test's own rig daemon spawned (the fed
+/// listener belongs to ck-callosum, a direct child of the rig's subc-core).
+/// For failure messages only: it runs lsof and ps.
+pub(crate) fn describe_listener_owner(address: &str) -> String {
+    let Some(port) = port_of(address) else {
+        return format!("cannot parse a port from {address}");
+    };
+    let rig_pid = RIG_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&port)
+        .copied();
+    let listening = std::process::Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+        .output();
+    let pids: Vec<String> = match &listening {
+        Ok(output) => String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+        Err(error) => return format!("lsof for port {port} failed: {error}"),
+    };
+    let rig = match rig_pid {
+        Some(pid) => format!("this rig's subc-core is pid {pid}"),
+        None => "no rig in this process recorded this port".to_string(),
+    };
+    if pids.is_empty() {
+        return format!("nothing is listening on port {port}; {rig}");
+    }
+    let mut owned_by_rig = false;
+    let mut listeners = Vec::new();
+    for pid in &pids {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "ppid=,command=", "-p", pid])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        let parent = ps
+            .split_whitespace()
+            .next()
+            .and_then(|p| p.parse::<u32>().ok());
+        owned_by_rig |= rig_pid.is_some() && parent == rig_pid;
+        listeners.push(format!("pid {pid} (ppid and command: {ps})"));
+    }
+    let verdict = if owned_by_rig {
+        "one is this rig's daemon"
+    } else {
+        "NONE is this rig's daemon"
+    };
+    format!(
+        "listening on port {port}: {}; {verdict}; {rig}",
+        listeners.join(", ")
+    )
 }
 
 pub(crate) fn stub_event_count(path: &Path, kind: &str) -> usize {

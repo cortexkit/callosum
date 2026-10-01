@@ -47,9 +47,16 @@ impl ConformancePeer {
         let mut stream = TcpStream::connect(address).await.expect("fed TCP dial");
         let key = DeviceKeypair::load(key_path).expect("peer private key");
         let server_key = PublicKey::from_hex(server_key_hex).expect("pinned server public key");
-        let noise = initiate(&mut stream, &key, server_key)
-            .await
-            .expect("Noise IK initiator");
+        let noise = match initiate(&mut stream, &key, server_key).await {
+            Ok(noise) => noise,
+            // Name who answered the dial: a reset or close from a listener that
+            // is not this rig's daemon reads exactly like a daemon refusal.
+            Err(error) => panic!(
+                "Noise IK initiator: {error:?} (dialled {address} from {:?}; {})",
+                stream.local_addr(),
+                super::describe_listener_owner(address)
+            ),
+        };
         let next_keepalive = Instant::now() + Duration::from_millis(ours.keepalive_interval_ms);
         Self {
             stream,

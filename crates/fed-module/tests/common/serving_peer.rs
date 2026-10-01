@@ -8,8 +8,8 @@ use std::{
 use serde_json::{json, Value};
 
 use super::{
-    build_subc_binary, catalog_modules, connect_consumer, fed_init, reserve_port, start_daemon,
-    start_daemon_in, unique_temp_dir, wait_for_listener, DaemonRig,
+    build_subc_binary, catalog_modules, connect_consumer, fed_init, record_rig_listener,
+    reserve_port, start_daemon, start_daemon_in, unique_temp_dir, wait_for_listener, DaemonRig,
 };
 
 /// The daemon and its peer credentials have the same lifetime. Keep the
@@ -42,6 +42,10 @@ impl ServingPeerRig {
                 setup_timeout,
             )
             .await,
+        );
+        record_rig_listener(
+            &self.listen_addr,
+            self.daemon.as_ref().and_then(|daemon| daemon.child.id()),
         );
         wait_for_listener(&self.listen_addr, setup_timeout).await;
         wait_for_stub(
@@ -287,6 +291,7 @@ async fn start_rig(
         setup_timeout,
     )
     .await;
+    record_rig_listener(&listen_addr, daemon.child.id());
     wait_for_listener(&listen_addr, setup_timeout).await;
     wait_for_stub(&daemon, setup_timeout, read_timeout).await;
     let rig = ServingPeerRig {
