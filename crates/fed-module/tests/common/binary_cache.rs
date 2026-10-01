@@ -38,6 +38,12 @@ fn install(
     let digest = format!("{:x}", Sha256::digest(bytes));
     let destination = root.join(format!("{name}-{}", &digest[..16]));
     if destination.exists() {
+        // Mark it as recently used, so pruning keeps the builds rigs still run.
+        fs::File::options()
+            .write(true)
+            .open(&destination)?
+            .set_modified(std::time::SystemTime::now())?;
+        prune(root, name, &destination);
         return Ok(destination);
     }
     before_write();
@@ -61,12 +67,47 @@ fn install(
         file.set_permissions(permissions)?;
         drop(file);
         fs::rename(&temporary, &destination)?;
+        prune(root, name, &destination);
         Ok(destination)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// How many builds of one binary the cache keeps. Each change to the sibling
+/// repository is a new build (ck-subc is about 37 MB), so without a bound the
+/// cache grows by one entry per upstream change for as long as rigs run.
+const KEEP_PER_NAME: usize = 3;
+
+/// Delete all but the `KEEP_PER_NAME` most recently used builds of `name`,
+/// never `current`. Callers hold the build lock, so no other rig is installing
+/// into the cache meanwhile; a rig already running an older build keeps its
+/// open file, since deleting the path doesn't affect a running process.
+/// Failures are ignored: an entry left behind is only disk space.
+fn prune(root: &Path, name: &str, current: &Path) {
+    let prefix = format!("{name}-");
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut builds: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|file| file.strip_prefix(&prefix))
+                .is_some_and(|key| key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    builds.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in builds.into_iter().skip(KEEP_PER_NAME) {
+        if path != current {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> PathBuf {
@@ -223,6 +264,44 @@ mod tests {
             1,
             "no scratch files remain"
         );
+    }
+
+    #[test]
+    fn binary_cache_keeps_only_the_newest_builds_per_name() {
+        let (_dir, source, cache) = fixture();
+        fs::create_dir_all(&cache).unwrap();
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        // Place five aged builds directly, without `copy`, which would prune
+        // while the fixture is still being built.
+        let mut paths = Vec::new();
+        for n in 0..5u64 {
+            let content = format!("build {n}");
+            let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
+            let path = cache.join(format!("fixture-{}", &digest[..16]));
+            fs::write(&path, &content).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(n * 60))
+                .unwrap();
+            paths.push(path);
+        }
+        // An entry for another binary must never be pruned with this one.
+        let other = cache.join("other-0123456789abcdef");
+        fs::write(&other, b"x").unwrap();
+
+        // Reusing the oldest build marks it recently used, so it survives.
+        fs::write(&source, "build 0").unwrap();
+        assert_eq!(copy(&source, &cache), paths[0]);
+
+        let kept: std::collections::BTreeSet<_> = fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let expected: std::collections::BTreeSet<_> =
+            [paths[0].clone(), paths[3].clone(), paths[4].clone(), other].into();
+        assert_eq!(kept, expected);
     }
 
     #[test]
