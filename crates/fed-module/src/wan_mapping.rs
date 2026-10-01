@@ -1579,9 +1579,12 @@ mod tests {
         let later = now + Duration::from_secs(60 * 60);
         let mut second = stored_controller(&store, [], later, unix_ms + 60 * 60 * 1000);
         second.refresh(later, Some(ip([192, 168, 3, 4]))).await;
-        let probes = first.echo.probes.lock().unwrap().len()
-            + second.echo.probes.lock().unwrap().len();
-        assert_eq!(probes, 1, "the cached verdict must replace the second probe");
+        let probes =
+            first.echo.probes.lock().unwrap().len() + second.echo.probes.lock().unwrap().len();
+        assert_eq!(
+            probes, 1,
+            "the cached verdict must replace the second probe"
+        );
         assert_eq!(
             second.state(),
             &MappingState::UnreachableFromProbeVantage {
@@ -1762,7 +1765,10 @@ mod tests {
                 network_fingerprint(&base_interface, Ipv4Addr::new(9, 9, 9, 9)),
             ),
         ] {
-            assert_ne!(changed, base, "changing the {component} must change the key");
+            assert_ne!(
+                changed, base,
+                "changing the {component} must change the key"
+            );
         }
     }
 
