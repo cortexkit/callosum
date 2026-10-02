@@ -36,6 +36,14 @@ head="$(git rev-parse HEAD)"
 echo "deploy-local: building ${head:0:7}"
 cargo build --locked --release -p fed-module --bin ck-callosum
 
+# A release build strips debug info, but if the strip step fails (for example
+# when a rustc wrapper loses DYLD_* across a SIP-protected exec and
+# rust-objcopy cannot load libLLVM), cargo only warns and the build still
+# succeeds. The binary then carries debug-map (STABS) entries naming this
+# machine's build paths. Refuse it rather than ship it unnoticed.
+debug_map="$(nm -a target/release/ck-callosum | awk '$2 == "-"' | wc -l | tr -d ' ')"
+[ "$debug_map" = "0" ] || fail "release binary is unstripped (${debug_map} debug-map entries); the debug-info strip failed during the build. Fix the toolchain, or rebuild with CARGO_BUILD_RUSTC_WRAPPER=/opt/homebrew/bin/sccache"
+
 # Sign a copy beside the target, check it, then rename it into place, so the
 # daemon never sees a half-written or unsigned file at the placed path.
 staged="${bin_dir}/.ck-callosum.deploy.$$"
