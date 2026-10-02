@@ -50,7 +50,12 @@ pub(crate) struct DaemonRig {
 impl Drop for DaemonRig {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
-        if self.cleanup {
+        // A failing test keeps its rig: the daemon's and callosum's logs live
+        // under it, and they are the only record of why a session closed or
+        // a module did not come up.
+        if std::thread::panicking() {
+            eprintln!("test failed; daemon rig kept at {}", self.rig.display());
+        } else if self.cleanup {
             let _ = std::fs::remove_dir_all(&self.rig);
         }
     }
