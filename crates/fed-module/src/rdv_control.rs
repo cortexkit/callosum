@@ -65,6 +65,28 @@ const CONTROL_PING_INTERVAL: Duration = Duration::from_secs(30);
 const CONTROL_PONG_STALENESS: Duration = Duration::from_secs(10);
 const CONTROL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
+/// A session that stayed up this long was healthy, however it ended, so the
+/// reconnect after it starts again from `CONTROL_BACKOFF_INITIAL`. Two daemons
+/// sharing one device key evict each other (close 4002) as soon as the other
+/// reconnects, which is within the jittered cap (at most 72s), so their
+/// sessions never last this long and their backoff still climbs to the cap.
+const CONTROL_HEALTHY_SESSION: Duration = Duration::from_secs(300);
+
+/// The backoff to wait with after a control session ends.
+///
+/// A clean end (`Ok`) resets it. So does an error after a session that lasted
+/// at least `CONTROL_HEALTHY_SESSION`: without that, a reset connection after
+/// hours of healthy service waited as long as the last failure streak left
+/// the backoff, and on a long-running daemon that ratchets to the 60s cap and
+/// stays there, keeping the Mac out of the directory (and unreachable by
+/// relay) for about a minute after every network blip.
+fn backoff_after_session(current: Duration, ended_ok: bool, lasted: Duration) -> Duration {
+    if ended_ok || lasted >= CONTROL_HEALTHY_SESSION {
+        CONTROL_BACKOFF_INITIAL
+    } else {
+        current
+    }
+}
 const RDV_SUBPROTOCOL: &str = "rdv-v1";
 // How often the control loop re-enumerates local interfaces to detect an address
 // change (e.g. DHCP reassignment). The cadence is deliberately short (tens of
@@ -771,19 +793,20 @@ pub fn spawn_control_client(
             if shared.shutdown.is_cancelled() {
                 return;
             }
-            match run_control_session(
+            let session_started = tokio::time::Instant::now();
+            let outcome = run_control_session(
                 Arc::clone(&shared),
                 Arc::clone(&runtime),
                 &config,
                 &mut relay_requests,
                 &mut candidate_updates,
             )
-            .await
-            {
+            .await;
+            backoff = backoff_after_session(backoff, outcome.is_ok(), session_started.elapsed());
+            match outcome {
                 Ok(()) => {
                     deterministic_refusal.reset();
                     shared.health.set_rendezvous(RendezvousHealth::Unreachable);
-                    backoff = CONTROL_BACKOFF_INITIAL;
                 }
                 Err(ControlError::AccountKeyMismatch) => {
                     tracing::error!(target: "rdv-control",
@@ -3192,6 +3215,66 @@ mod tests {
         },
         subc::{CatalogClient, ConsumerDispatchShared},
     };
+
+    /// Replays the reconnect loop's backoff arithmetic (minus jitter) over a
+    /// series of session lengths, returning the base wait before each redial.
+    fn backoff_waits(sessions: &[(bool, Duration)]) -> Vec<Duration> {
+        let mut backoff = CONTROL_BACKOFF_INITIAL;
+        let mut waits = Vec::new();
+        for &(ended_ok, lasted) in sessions {
+            backoff = backoff_after_session(backoff, ended_ok, lasted);
+            waits.push(backoff);
+            backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
+        }
+        waits
+    }
+
+    #[test]
+    fn a_reset_after_a_long_healthy_session_redials_quickly() {
+        // A failure streak first, ratcheting the backoff up to the cap.
+        let mut sessions = vec![(false, Duration::from_secs(2)); 8];
+        // Then hours of healthy service that end in a network reset.
+        sessions.push((false, Duration::from_secs(3 * 3600)));
+        let waits = backoff_waits(&sessions);
+        assert_eq!(waits[7], CONTROL_BACKOFF_CAP, "the streak reaches the cap");
+        assert_eq!(
+            waits[8], CONTROL_BACKOFF_INITIAL,
+            "a reset after a long healthy session must not wait out the old streak"
+        );
+        // A clean end resets too.
+        assert_eq!(
+            backoff_after_session(CONTROL_BACKOFF_CAP, true, Duration::ZERO),
+            CONTROL_BACKOFF_INITIAL
+        );
+    }
+
+    #[test]
+    fn sessions_evicted_by_a_twin_daemon_still_back_off_to_the_cap() {
+        // Two daemons sharing a device key evict each other within the
+        // jittered cap, so each session is short and the backoff must keep
+        // climbing rather than reset into a hot loop.
+        let evicted = (false, CONTROL_BACKOFF_CAP.mul_f64(1.2));
+        let waits = backoff_waits(&[evicted; 10]);
+        assert_eq!(waits[0], CONTROL_BACKOFF_INITIAL);
+        assert!(
+            waits.windows(2).all(|w| w[1] >= w[0]),
+            "never resets: {waits:?}"
+        );
+        assert_eq!(*waits.last().unwrap(), CONTROL_BACKOFF_CAP);
+        // At the threshold itself the session counts as healthy.
+        assert_eq!(
+            backoff_after_session(CONTROL_BACKOFF_CAP, false, CONTROL_HEALTHY_SESSION),
+            CONTROL_BACKOFF_INITIAL
+        );
+        assert_eq!(
+            backoff_after_session(
+                CONTROL_BACKOFF_CAP,
+                false,
+                CONTROL_HEALTHY_SESSION - Duration::from_millis(1)
+            ),
+            CONTROL_BACKOFF_CAP
+        );
+    }
 
     /// Keep every raw WebSocket write in the primitive with the write timeout.
     /// An unbounded `.await` in a `select!` arm's body suspends that select and
