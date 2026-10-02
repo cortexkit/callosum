@@ -16532,7 +16532,7 @@ mod tests {
         profile::{DEFAULT_AUDIT_MAX_ROWS, DEFAULT_AUDIT_RETENTION_MS},
         rdv::DecimalString,
         session::{exchange_hello, FEATURE_EFFECTS_V1, FEATURE_MGMT_V1},
-        transport::{initiate, respond, NoiseSession, WsCarrier},
+        transport::{initiate, respond, NoiseSession, RecordReader, WsCarrier},
     };
     use serde_json::json;
 
@@ -17816,6 +17816,9 @@ mod tests {
     struct ActivationPeer {
         stream: DuplexStream,
         noise: NoiseSession,
+        /// Receives race a deadline, so a partly read record must outlive the
+        /// receive that timed out.
+        records: RecordReader,
         assembler: FrameAssembler,
         pending: VecDeque<FedFrame>,
     }
@@ -17831,7 +17834,8 @@ mod tests {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 timeout(
                     remaining,
-                    self.noise.recv_chunk(&mut self.stream, &mut plaintext),
+                    self.records
+                        .recv_chunk(&mut self.noise, &mut self.stream, &mut plaintext),
                 )
                 .await
                 .expect("activation peer frame timed out")
@@ -17876,7 +17880,8 @@ mod tests {
                 let mut plaintext = Vec::new();
                 match timeout(
                     remaining,
-                    self.noise.recv_chunk(&mut self.stream, &mut plaintext),
+                    self.records
+                        .recv_chunk(&mut self.noise, &mut self.stream, &mut plaintext),
                 )
                 .await
                 {
@@ -17932,6 +17937,9 @@ mod tests {
         negotiated: NegotiatedSession,
         peer_stream: DuplexStream,
         peer_noise: NoiseSession,
+        /// Peer-side receives race deadlines, so a partly read record must
+        /// outlive the receive that timed out.
+        peer_records: RecordReader,
         peer_assembler: FrameAssembler,
         peer_pending: VecDeque<FedFrame>,
         catalog_credit_pool: CatalogCreditPool,
@@ -18025,6 +18033,7 @@ mod tests {
                 negotiated: origin_negotiated,
                 peer_stream,
                 peer_noise,
+                peer_records: RecordReader::new(),
                 peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
                 peer_pending: VecDeque::new(),
                 catalog_credit_pool,
@@ -18325,8 +18334,11 @@ mod tests {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 timeout(
                     remaining,
-                    self.peer_noise
-                        .recv_chunk(&mut self.peer_stream, &mut plaintext),
+                    self.peer_records.recv_chunk(
+                        &mut self.peer_noise,
+                        &mut self.peer_stream,
+                        &mut plaintext,
+                    ),
                 )
                 .await
                 .expect("peer frame timed out")
@@ -18405,8 +18417,11 @@ mod tests {
                 let mut plaintext = Vec::new();
                 match timeout(
                     remaining,
-                    self.peer_noise
-                        .recv_chunk(&mut self.peer_stream, &mut plaintext),
+                    self.peer_records.recv_chunk(
+                        &mut self.peer_noise,
+                        &mut self.peer_stream,
+                        &mut plaintext,
+                    ),
                 )
                 .await
                 {
@@ -18445,8 +18460,11 @@ mod tests {
                 let mut plaintext = Vec::new();
                 match timeout(
                     remaining,
-                    self.peer_noise
-                        .recv_chunk(&mut self.peer_stream, &mut plaintext),
+                    self.peer_records.recv_chunk(
+                        &mut self.peer_noise,
+                        &mut self.peer_stream,
+                        &mut plaintext,
+                    ),
                 )
                 .await
                 {
@@ -22522,6 +22540,7 @@ mod tests {
         let mut peer_wire = ActivationPeer {
             stream: peer_two,
             noise: peer_two_noise,
+            records: RecordReader::new(),
             assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
             pending: VecDeque::new(),
         };
@@ -23819,6 +23838,7 @@ mod tests {
         let mut peer_wire = ActivationPeer {
             stream: peer_stream,
             noise: peer_noise,
+            records: RecordReader::new(),
             assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
             pending: VecDeque::new(),
         };

@@ -594,7 +594,7 @@ mod tests {
             effect_status_result_header, exchange_hello, HelloParams, SessionDriver, SessionEvent,
             FEATURE_EFFECTS_V1,
         },
-        transport::{initiate, respond, NoiseSession},
+        transport::{initiate, respond, NoiseSession, RecordReader},
     };
     use std::collections::VecDeque;
 
@@ -615,6 +615,9 @@ mod tests {
         admission: Arc<PeerAdmission>,
         peer_stream: DuplexStream,
         peer_noise: NoiseSession,
+        /// `respond_after_synthetic_rtt` times out peer receives and carries
+        /// on, so a partly read record must outlive the receive that timed out.
+        peer_records: RecordReader,
         peer_assembler: FrameAssembler,
         pump_task: tokio::task::JoinHandle<()>,
         driver_task: tokio::task::JoinHandle<()>,
@@ -667,6 +670,7 @@ mod tests {
                 admission,
                 peer_stream,
                 peer_noise,
+                peer_records: RecordReader::new(),
                 peer_assembler: FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize),
                 pump_task,
                 driver_task,
@@ -783,8 +787,11 @@ mod tests {
             let mut plaintext = Vec::new();
             timeout(
                 within,
-                self.peer_noise
-                    .recv_chunk(&mut self.peer_stream, &mut plaintext),
+                self.peer_records.recv_chunk(
+                    &mut self.peer_noise,
+                    &mut self.peer_stream,
+                    &mut plaintext,
+                ),
             )
             .await
             .expect("peer frame timed out")

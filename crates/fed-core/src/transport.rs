@@ -452,6 +452,14 @@ impl NoiseSession {
 
     /// Read and decrypt the next transport message, appending plaintext to
     /// `out`. Returns the plaintext length.
+    ///
+    /// This read is NOT cancel-safe. It keeps the partly read record in its
+    /// own future, so dropping that future (a losing `tokio::select!` arm, an
+    /// expired `tokio::time::timeout`) discards whatever bytes it already took
+    /// from `reader`. The next read then starts in the middle of a record and
+    /// the session is lost. Only await it to completion. To race a receive
+    /// against anything else, use [`RecordReader::recv_chunk`], which keeps
+    /// that progress across cancellation.
     pub async fn recv_chunk<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
@@ -753,6 +761,66 @@ impl OuterRecordReadState {
     #[cfg(test)]
     pub(crate) fn ciphertext_capacity(&self) -> usize {
         self.ciphertext.capacity()
+    }
+}
+
+/// Cancel-safe receive side of a [`NoiseSession`] over a byte stream.
+///
+/// Keep one `RecordReader` per session for as long as the session lives, and
+/// receive only through it. A partly read record is held here rather than in
+/// the receive future, so a `tokio::select!` or `tokio::time::timeout` may drop
+/// [`recv_chunk`](Self::recv_chunk) at any await point and the next call picks
+/// up where the dropped one stopped.
+pub struct RecordReader {
+    state: OuterRecordReadState,
+}
+
+impl RecordReader {
+    pub fn new() -> Self {
+        Self {
+            state: OuterRecordReadState::new(),
+        }
+    }
+
+    /// Read and decrypt the next transport message, appending plaintext to
+    /// `out`. Returns the plaintext length.
+    ///
+    /// Cancel-safe: if the future is dropped before it completes, `out` is
+    /// unchanged, no bytes taken from `reader` are lost, and the next call
+    /// continues the same record. The only await is the record read itself;
+    /// decryption and the hand-off to `out` happen after it without yielding,
+    /// so a cancelled call has never consumed a nonce. Any error is terminal
+    /// for the session, as with [`NoiseSession::recv_chunk`].
+    pub async fn recv_chunk<R: AsyncRead + Unpin>(
+        &mut self,
+        noise: &mut NoiseSession,
+        reader: &mut R,
+        out: &mut Vec<u8>,
+    ) -> Result<usize, TransportError> {
+        self.state.read_next(reader).await?;
+        let ciphertext = self.state.ciphertext();
+        let start = out.len();
+        out.resize(start + ciphertext.len(), 0);
+        let decrypted = noise.transport.read_message(ciphertext, &mut out[start..]);
+        // The whole record has been taken off the carrier whether or not it
+        // decrypts, so reset the read state to expect the next length prefix.
+        self.state.finish_record();
+        match decrypted {
+            Ok(len) => {
+                out.truncate(start + len);
+                Ok(len)
+            }
+            Err(error) => {
+                out.truncate(start);
+                Err(TransportError::noise(error))
+            }
+        }
+    }
+}
+
+impl Default for RecordReader {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1195,6 +1263,147 @@ mod tests {
             gate.release(record.len());
             assert_eq!(state.read_next(&mut reader).await.unwrap(), payload.len());
             assert_eq!(state.ciphertext(), payload, "boundary={boundary}");
+        }
+    }
+
+    /// Two encrypted records over a duplex whose sending half the test writes
+    /// raw bytes into, so it can stop partway through the first record.
+    struct CutRecordSetup {
+        receiver: NoiseSession,
+        writer: tokio::io::DuplexStream,
+        reader: tokio::io::DuplexStream,
+        first_plaintext: Vec<u8>,
+        first_record: Vec<u8>,
+        second_plaintext: Vec<u8>,
+        second_record: Vec<u8>,
+    }
+
+    async fn cut_record_setup() -> CutRecordSetup {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (init, resp, writer, reader) = establish(&alice, &bob, vec![alice.public()]).await;
+        let mut sender = init.unwrap();
+        let first_plaintext = (0..200)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let second_plaintext = b"the record after the cut".to_vec();
+        let mut first_record = Vec::new();
+        sender
+            .encrypt_outer_record_into(&first_plaintext, &mut first_record)
+            .unwrap();
+        let mut second_record = Vec::new();
+        sender
+            .encrypt_outer_record_into(&second_plaintext, &mut second_record)
+            .unwrap();
+        CutRecordSetup {
+            receiver: resp.unwrap(),
+            writer,
+            reader,
+            first_plaintext,
+            first_record,
+            second_plaintext,
+            second_record,
+        }
+    }
+
+    /// Cut points inside the length prefix, at its end, and inside the payload.
+    fn cut_points(record_len: usize) -> [usize; 6] {
+        [1, 3, 4, 5, record_len / 2, record_len - 1]
+    }
+
+    /// A receive cancelled after taking part of a record must not lose it.
+    ///
+    /// The receive is polled first in a biased `select!`, so it drains the
+    /// partial record from the duplex and parks; the always-ready arm then wins
+    /// and the receive future is dropped mid-record. The rest of the record and
+    /// a following one are then written, and both must decode exactly.
+    #[tokio::test]
+    async fn record_reader_keeps_a_record_cancelled_mid_read() {
+        let probe = cut_record_setup().await;
+        for cut in cut_points(probe.first_record.len()) {
+            let mut setup = cut_record_setup().await;
+            setup
+                .writer
+                .write_all(&setup.first_record[..cut])
+                .await
+                .unwrap();
+            let mut records = RecordReader::new();
+            let mut out = Vec::new();
+            tokio::select! {
+                biased;
+                result = records.recv_chunk(&mut setup.receiver, &mut setup.reader, &mut out) => {
+                    panic!("receive completed from a partial record at cut {cut}: {result:?}")
+                }
+                () = std::future::ready(()) => {}
+            }
+            assert!(out.is_empty(), "a cancelled receive must not touch out");
+
+            setup
+                .writer
+                .write_all(&setup.first_record[cut..])
+                .await
+                .unwrap();
+            setup.writer.write_all(&setup.second_record).await.unwrap();
+            // Closing the writer turns any lost byte into an error rather than
+            // a receive that waits forever for bytes that will never come.
+            drop(setup.writer);
+
+            let len = records
+                .recv_chunk(&mut setup.receiver, &mut setup.reader, &mut out)
+                .await
+                .unwrap_or_else(|error| panic!("cut {cut}: {error:?}"));
+            assert_eq!(len, setup.first_plaintext.len(), "cut {cut}");
+            assert_eq!(out, setup.first_plaintext, "cut {cut}");
+
+            out.clear();
+            records
+                .recv_chunk(&mut setup.receiver, &mut setup.reader, &mut out)
+                .await
+                .unwrap_or_else(|error| panic!("cut {cut}, next record: {error:?}"));
+            assert_eq!(out, setup.second_plaintext, "cut {cut}");
+        }
+    }
+
+    /// The same cancellation against [`NoiseSession::recv_chunk`] loses the
+    /// record, which is why test peers that race a receive must not use it.
+    /// It also shows the scenario above really does cancel mid-record.
+    #[tokio::test]
+    async fn noise_session_recv_chunk_loses_a_record_cancelled_mid_read() {
+        let probe = cut_record_setup().await;
+        for cut in cut_points(probe.first_record.len()) {
+            let mut setup = cut_record_setup().await;
+            setup
+                .writer
+                .write_all(&setup.first_record[..cut])
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            tokio::select! {
+                biased;
+                result = setup.receiver.recv_chunk(&mut setup.reader, &mut out) => {
+                    panic!("receive completed from a partial record at cut {cut}: {result:?}")
+                }
+                () = std::future::ready(()) => {}
+            }
+
+            setup
+                .writer
+                .write_all(&setup.first_record[cut..])
+                .await
+                .unwrap();
+            setup.writer.write_all(&setup.second_record).await.unwrap();
+            drop(setup.writer);
+
+            // The bytes taken before the cancel are gone, so this read starts
+            // inside the first record: a bogus length, a short read, or a
+            // failed decrypt, but never the first plaintext.
+            let result = setup.receiver.recv_chunk(&mut setup.reader, &mut out).await;
+            assert!(
+                result.is_err(),
+                "cut {cut}: expected the cancelled record to be lost, got {result:?} with {} bytes",
+                out.len()
+            );
+            assert!(out.is_empty(), "cut {cut}");
         }
     }
 

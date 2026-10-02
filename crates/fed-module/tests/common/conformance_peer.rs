@@ -12,7 +12,7 @@ use fed_core::{
         bye_header, call_header, catalog_header, effect_status_header, encode_hello,
         exchange_hello, keepalive_header, HelloParams, NegotiatedSession,
     },
-    transport::{initiate, NoiseSession},
+    transport::{initiate, NoiseSession, RecordReader},
 };
 use serde_json::Value;
 use tokio::{net::TcpStream, time::Instant};
@@ -28,6 +28,11 @@ pub(crate) enum ReadOutcome {
 pub(crate) struct ConformancePeer {
     stream: TcpStream,
     noise: NoiseSession,
+    /// Every receive after the hello exchange goes through this one reader.
+    /// `read` can cancel a receive when its deadline passes or a keepalive is
+    /// due, so the reader must outlive that receive to keep a partly read
+    /// record.
+    records: RecordReader,
     assembler: FrameAssembler,
     queued: VecDeque<FedFrame>,
     pub(crate) negotiated: Option<NegotiatedSession>,
@@ -61,6 +66,7 @@ impl ConformancePeer {
         Self {
             stream,
             noise,
+            records: RecordReader::new(),
             assembler: FrameAssembler::new(ours.max_body_bytes as usize),
             queued: VecDeque::new(),
             negotiated: None,
@@ -203,7 +209,7 @@ impl ConformancePeer {
             let mut plaintext = Vec::new();
             let received = if self.send_keepalives {
                 tokio::select! {
-                    result = tokio::time::timeout_at(deadline, self.noise.recv_chunk(&mut self.stream, &mut plaintext)) => result,
+                    result = tokio::time::timeout_at(deadline, self.records.recv_chunk(&mut self.noise, &mut self.stream, &mut plaintext)) => result,
                     _ = tokio::time::sleep_until(self.next_keepalive) => {
                         self.keepalive(None).await;
                         continue;
@@ -212,7 +218,8 @@ impl ConformancePeer {
             } else {
                 tokio::time::timeout_at(
                     deadline,
-                    self.noise.recv_chunk(&mut self.stream, &mut plaintext),
+                    self.records
+                        .recv_chunk(&mut self.noise, &mut self.stream, &mut plaintext),
                 )
                 .await
             };
@@ -626,6 +633,10 @@ async fn serve_session(
     let mut outgoing = FrameAssembler::new(hello.max_body_bytes as usize);
     let mut next_tick = Instant::now() + LISTENING_T;
     let mut partitioned = false;
+    // A tick or command can win the select below and cancel the pending
+    // receive. One reader kept across iterations retains any partly read
+    // record.
+    let mut records = RecordReader::new();
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(next_tick) => {
@@ -674,7 +685,7 @@ async fn serve_session(
             },
             result = async {
                 let mut plaintext = Vec::new();
-                let result = noise.recv_chunk(&mut stream, &mut plaintext).await;
+                let result = records.recv_chunk(&mut noise, &mut stream, &mut plaintext).await;
                 (result, plaintext)
             } => {
                 let (result, plaintext) = result;
