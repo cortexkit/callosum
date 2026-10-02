@@ -750,42 +750,62 @@ mod tests {
         ));
     }
 
-    fn visit(path: &Path, violations: &mut Vec<String>) {
+    /// The field access, assembled at run time so this file never contains it
+    /// literally and does not match its own scan.
+    fn verified_field() -> String {
+        ['.', 'v', 'e', 'r', 'i', 'f', 'i', 'e', 'd']
+            .into_iter()
+            .collect()
+    }
+
+    fn raw_verified_read(line: &str) -> bool {
+        line.contains(&verified_field())
+    }
+
+    /// Returns how many Rust files were scanned.
+    fn visit(path: &Path, violations: &mut Vec<String>) -> usize {
         let metadata = std::fs::metadata(path).expect("source tree metadata");
         if metadata.is_dir() {
+            let mut scanned = 0;
             for child in std::fs::read_dir(path).expect("source tree readable") {
-                visit(&child.expect("source tree entry").path(), violations);
+                scanned += visit(&child.expect("source tree entry").path(), violations);
             }
-            return;
+            return scanned;
         }
         if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
-            return;
+            return 0;
         }
         let source = std::fs::read_to_string(path).expect("Rust source readable");
-        let allowed_load_file =
-            path.ends_with("fed-core/src/profile.rs") || path.ends_with("fed-module/src/cli.rs");
-        if !allowed_load_file {
-            let field = ['.', 'v', 'e', 'r', 'i', 'f', 'i', 'e', 'd']
-                .into_iter()
-                .collect::<String>();
-            let peer_field = ["peer", field.as_str()].concat();
-            for (line_number, line) in source.lines().enumerate() {
-                if line.contains(&field) || line.contains(&peer_field) {
-                    violations.push(format!("{}:{}: {}", path.display(), line_number + 1, line));
-                }
+        for (line_number, line) in source.lines().enumerate() {
+            if raw_verified_read(line) {
+                violations.push(format!("{}:{}: {}", path.display(), line_number + 1, line));
             }
         }
+        1
     }
 
     #[test]
     fn source_tree_has_no_raw_peer_verified_reads() {
+        // Positive controls: an empty result proves nothing unless the scan
+        // read real files and its matcher still fires on a raw read.
+        let planted = format!("let trusted = peer{};", verified_field());
+        assert!(
+            raw_verified_read(&planted),
+            "the matcher no longer recognises a raw read"
+        );
+
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let workspace = manifest
             .parent()
             .expect("fed-module has a workspace parent");
         let mut violations = Vec::new();
-        visit(&workspace.join("fed-core/src"), &mut violations);
-        visit(&manifest.join("src"), &mut violations);
+        let core_files = visit(&workspace.join("fed-core/src"), &mut violations);
+        let module_files = visit(&manifest.join("src"), &mut violations);
+        assert!(
+            core_files >= 5 && module_files >= 10,
+            "the scan read too few files to mean anything: fed-core {core_files}, \
+             fed-module {module_files}"
+        );
         assert!(
             violations.is_empty(),
             "raw roster trust reads found:\n{}",
