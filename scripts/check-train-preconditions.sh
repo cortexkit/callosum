@@ -21,16 +21,11 @@ python3 - <<'EOF'
 import glob, sys, yaml
 
 DEFAULT_BRANCH = "master"
-failures = []
-# What was examined, printed on success: a parse that silently found zero
-# jobs or zero conditions would otherwise print the same reassuring line as a
-# healthy workflow, and a step that never ran (a matrix leg sourcing this
-# script under a different shell) prints nothing at all -- the count per leg
-# is what distinguishes the two.
-examined = []
 
-for path in sorted(glob.glob(".github/workflows/*.yml")):
-    doc = yaml.safe_load(open(path))
+
+def check(path, doc):
+    """Return (failures, examined-line) for one parsed workflow."""
+    failures = []
     on = doc.get(True, doc.get("on")) or {}
     push = on.get("push") if isinstance(on, dict) else None
     branches = (push or {}).get("branches") if isinstance(push, dict) else None
@@ -59,10 +54,65 @@ for path in sorted(glob.glob(".github/workflows/*.yml")):
     conditions_read = sum(
         1 + len(job.get("steps") or []) for job in (doc.get("jobs") or {}).values()
     )
-    examined.append(
+    return failures, (
         f"{path}: branches={branches} jobs={list((doc.get('jobs') or {}).keys())} "
         f"if-sites-read={conditions_read} concurrency.group={group!r}"
     )
+
+
+# Positive controls, run before the real workflows: a checker whose rules
+# stopped matching would report every real workflow as clean. Each planted
+# workflow breaks exactly one precondition and must be refused for that
+# reason; the clean one must pass. The folded `if: >-` case is the one a
+# line scan misses.
+CLEAN = """
+on:
+  push:
+    branches: [master, "train/**"]
+concurrency:
+  group: ci-${{ github.ref }}
+jobs:
+  test:
+    steps:
+      - run: true
+"""
+PLANTED = {
+    "lacks 'train/**'": CLEAN.replace(', "train/**"', ""),
+    f"lacks '{DEFAULT_BRANCH}'": CLEAN.replace("master, ", ""),
+    "job test job is path-dependent": CLEAN.replace(
+        "  test:\n", "  test:\n    if: github.ref == 'refs/heads/master'\n"
+    ),
+    "is path-dependent: \"github.event_name": CLEAN.replace(
+        "      - run: true\n",
+        "      - run: true\n        if: >-\n          github.event_name == 'push'\n",
+    ),
+    "does not key on github.ref": CLEAN.replace("ci-${{ github.ref }}", "ci"),
+}
+blind = []
+clean_failures, _ = check("planted:clean", yaml.safe_load(CLEAN))
+if clean_failures:
+    blind.append(f"clean control refused: {clean_failures}")
+for reason, text in PLANTED.items():
+    found, _ = check("planted", yaml.safe_load(text))
+    if not any(reason in f for f in found):
+        blind.append(f"planted violation not caught ({reason!r}); checker reported {found}")
+if blind:
+    print("train preconditions FAILED: the checker's own controls failed", file=sys.stderr)
+    for b in blind:
+        print(f"  {b}", file=sys.stderr)
+    sys.exit(1)
+
+failures = []
+# What was examined, printed on success: a parse that silently found zero
+# jobs or zero conditions would otherwise print the same reassuring line as a
+# healthy workflow, and a step that never ran (a matrix leg sourcing this
+# script under a different shell) prints nothing at all -- the count per leg
+# is what distinguishes the two.
+examined = []
+for path in sorted(glob.glob(".github/workflows/*.yml")):
+    found, line = check(path, yaml.safe_load(open(path)))
+    failures += found
+    examined.append(line)
 
 if failures:
     print("train preconditions FAILED:", file=sys.stderr)
