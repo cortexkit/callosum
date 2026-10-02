@@ -26,8 +26,8 @@ members = ["crates/fed-core", "crates/fed-module"]
 [workspace.dependencies]
 subc-protocol = "0.28"
 subc-transport = "0.9"
-subc-control = "0.26"
-subc-client-rs = "0.24"
+subc-control = "0.27"
+subc-client-rs = "0.25"
 cortexkit-store = { path = "../commons/crates/cortexkit-store" }
 cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
 # cortexkit-log writes the fleet-format dated log segments under the module's
