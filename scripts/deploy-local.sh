@@ -59,7 +59,10 @@ esac
 identifier="$(codesign -dv "$placed" 2>&1 | sed -n 's/^Identifier=//p')"
 [ "$identifier" = "ck-callosum" ] || fail "placed binary's signing identifier is '${identifier}', not ck-callosum"
 entitlements="$(codesign -d --entitlements - "$placed" 2>/dev/null || true)"
-if printf '%s' "$entitlements" | grep -q "get-task-allow"; then
+# Match in the shell, not with `printf | grep -q`: under pipefail, grep -q
+# exiting on the first match can kill printf with SIGPIPE, and the failed
+# pipeline would then read as "no match" and let the binary through.
+if [[ "$entitlements" == *get-task-allow* ]]; then
   fail "placed binary carries get-task-allow, which reopens debugger attach"
 fi
 echo "deploy-local: placed binary is hardened (flags: ${flags})"
