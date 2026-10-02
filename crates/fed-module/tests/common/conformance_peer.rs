@@ -495,10 +495,12 @@ impl ListeningPeer {
         }
     }
 
+    #[track_caller]
     pub(crate) fn send(&self, session_id: u64, header: Vec<u8>, body: Vec<u8>) {
         self.command(session_id, SessionCommand::Frame(header, body));
     }
 
+    #[track_caller]
     pub(crate) fn catalog(&self, session_id: u64, generation: u64, body: &Value) {
         self.send(
             session_id,
@@ -507,6 +509,7 @@ impl ListeningPeer {
         );
     }
 
+    #[track_caller]
     pub(crate) fn rekey(&self, session_id: u64) {
         self.send(
             session_id,
@@ -515,23 +518,28 @@ impl ListeningPeer {
         );
     }
 
+    #[track_caller]
     pub(crate) fn partition(&self, session_id: u64) {
         self.command(session_id, SessionCommand::Partition);
     }
 
+    #[track_caller]
     pub(crate) fn drop_stream(&self, session_id: u64) {
         self.command(session_id, SessionCommand::Drop);
     }
 
+    // Track the caller so a command to a session that has already closed
+    // panics at the test line that sent it, not at this helper.
+    #[track_caller]
     fn command(&self, id: u64, command: SessionCommand) {
-        self.state
-            .lock()
-            .unwrap()
-            .sessions
-            .get(&id)
-            .expect("open peer session")
-            .send(command)
-            .expect("session command");
+        let state = self.state.lock().unwrap();
+        let Some(session) = state.sessions.get(&id) else {
+            panic!(
+                "peer session {id} is no longer open (open sessions: {:?})",
+                state.sessions.keys().collect::<Vec<_>>()
+            );
+        };
+        session.send(command).expect("session command");
     }
 
     pub(crate) fn catalog_entry(id: &str, tool: bool, management: bool) -> Value {
