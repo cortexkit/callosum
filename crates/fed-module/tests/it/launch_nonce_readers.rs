@@ -82,6 +82,48 @@ fn names_the_nonce(line: &str) -> bool {
     NONCE_NAMES.iter().any(|name| line.contains(name))
 }
 
+/// How one production line is classified. The tree scan and the planted
+/// controls both go through this, so a classifier that stops recognising a
+/// read fails the controls rather than passing the scan for nothing.
+#[derive(Debug, PartialEq)]
+enum Line {
+    Other,
+    Strip,
+    DirectRead,
+}
+
+fn classify(line: &str) -> Line {
+    if is_comment(line) || !names_the_nonce(line) {
+        Line::Other
+    } else if line.contains("env_remove(") {
+        Line::Strip
+    } else {
+        Line::DirectRead
+    }
+}
+
+#[test]
+fn the_classifier_catches_planted_direct_reads() {
+    // Built at run time so this file holds no literal read of its own.
+    let var = ["SUBC_LAUNCH", "_NONCE"].concat();
+    let fd = ["SUBC_LAUNCH", "_NONCE_FD"].concat();
+    for planted in [
+        format!("let nonce = std::env::var(\"{var}\");"),
+        format!("let fd = std::env::var_os(\"{fd}\");"),
+        format!(
+            "let nonce = env::var(subc_os::{});",
+            ["LAUNCH", "_NONCE_ENV"].concat()
+        ),
+    ] {
+        assert_eq!(classify(&planted), Line::DirectRead, "missed: {planted}");
+    }
+    assert_eq!(
+        classify(&format!("cmd.env_remove(\"{var}\");")),
+        Line::Strip
+    );
+    assert_eq!(classify(&format!("// mentions {var}")), Line::Other);
+}
+
 #[test]
 fn no_shipped_source_reads_the_launch_nonce_directly() {
     let sources = production_sources();
@@ -108,19 +150,15 @@ fn no_shipped_source_reads_the_launch_nonce_directly() {
     let mut accessor_calls = Vec::new();
     for (path, lines) in &sources {
         for (number, line) in lines {
-            if is_comment(line) {
-                continue;
-            }
-            if line.contains("launch_nonce()") {
+            if !is_comment(line) && line.contains("launch_nonce()") {
                 accessor_calls.push(format!("{}:{number}", path.display()));
             }
-            if !names_the_nonce(line) {
-                continue;
-            }
-            if line.contains("env_remove(") {
-                strips += 1;
-            } else {
-                direct_reads.push(format!("{}:{number}: {}", path.display(), line.trim()));
+            match classify(line) {
+                Line::Other => {}
+                Line::Strip => strips += 1,
+                Line::DirectRead => {
+                    direct_reads.push(format!("{}:{number}: {}", path.display(), line.trim()))
+                }
             }
         }
     }
