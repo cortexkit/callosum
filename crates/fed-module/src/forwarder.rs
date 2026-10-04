@@ -2893,6 +2893,14 @@ pub fn canonicalize_call_body(body: &[u8]) -> Result<CanonicalCall, String> {
         Some(_) => return Err("body 'arguments' must be an object".to_string()),
         None => return Err("body must carry an 'arguments' object".to_string()),
     }
+    // Unknown fields pass through (fed-wire §8.3), but `preset` is a known
+    // field a peer must never set: the session's owner chooses it and its
+    // carrier forwards it, and a remote peer is neither. Stripping it instead
+    // would fail open, because the forwarded call is unscoped and a
+    // multi-preset provider gives such a call its local default.
+    if obj.contains_key("preset") {
+        return Err("body 'preset' is never accepted from a peer".to_string());
+    }
 
     let bytes = serde_json::to_vec(&doc).expect("re-serialization of parsed JSON cannot fail");
     Ok(CanonicalCall {
@@ -6724,6 +6732,11 @@ mod tests {
             (3, br#"{"name":"x","arguments":[]}"#.to_vec()), // non-object args
             (4, br#"{"name":"x","name":"y","arguments":{}}"#.to_vec()), // duplicate key
             (5, b"not json".to_vec()),
+            // A peer may not choose the provider's preset (fed-wire §8.3).
+            (
+                6,
+                br#"{"name":"stub_echo","arguments":{},"preset":"head"}"#.to_vec(),
+            ),
         ] {
             let mut c = call(seq, "stub", "stub_echo");
             c.body = body;
@@ -7795,6 +7808,26 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&canonical.bytes).unwrap();
         assert_eq!(doc["future_field"], serde_json::json!([1, 2]));
         assert_eq!(doc["progress_token"], "t");
+    }
+
+    #[test]
+    fn a_peer_supplied_preset_is_refused_not_stripped() {
+        let refused = canonicalize_call_body(
+            br#"{"name":"read","arguments":{"path":"x"},"preset":"reader"}"#,
+        )
+        .err()
+        .expect("a peer-supplied preset must be refused");
+        assert!(
+            refused.contains("preset"),
+            "the refusal names the field: {refused}"
+        );
+        // Positive control: the same call without it still canonicalizes.
+        let canonical =
+            canonicalize_call_body(br#"{"name":"read","arguments":{"path":"x"}}"#).unwrap();
+        assert_eq!(canonical.name, "read");
+        // Only the top-level field is the provider's preset; an argument that
+        // happens to be called `preset` belongs to the tool.
+        assert!(canonicalize_call_body(br#"{"name":"read","arguments":{"preset":"x"}}"#).is_ok());
     }
 
     // ---- serving drain: admission latch and the ledgered in-flight gauge ----
