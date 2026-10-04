@@ -929,6 +929,9 @@ pub(crate) struct PortMappingController<C, E, M> {
     /// only the failure that sets it logs at info, so a network without UPnP
     /// does not log at every retry.
     discovery_failing: bool,
+    /// Canonical LAN IP set on which discovery last failed. A changed set
+    /// invalidates that network's failure verdict without shortening backoff.
+    failed_discovery_lan_ips: Option<Vec<IpAddr>>,
     last_verdict: Option<WanReachabilityReport>,
     monotonic_origin: Instant,
     unix_origin_ms: u64,
@@ -989,6 +992,7 @@ where
             lost_retry_delay: LOST_RETRY_INITIAL,
             ever_held: false,
             discovery_failing: false,
+            failed_discovery_lan_ips: None,
             last_verdict: None,
             monotonic_origin: now,
             unix_origin_ms,
@@ -1026,17 +1030,16 @@ where
         })
     }
 
-    pub(crate) async fn refresh(
-        &mut self,
-        now: Instant,
-        internal_ip: Option<IpAddr>,
-    ) -> MappingUpdate {
-        let Some(internal_ip) = internal_ip else {
+    pub(crate) async fn refresh(&mut self, now: Instant, lan_ips: &[IpAddr]) -> MappingUpdate {
+        let Some(internal_ip) = lan_ips.iter().copied().find(IpAddr::is_ipv4) else {
             return self
                 .drop_stale_mapping(now, "no usable local LAN address")
                 .await;
         };
         let internal_addr = SocketAddr::new(internal_ip, self.listen_port);
+        let mut network_ips = lan_ips.to_vec();
+        network_ips.sort_unstable();
+        network_ips.dedup();
 
         if let Some(held) = self.held.as_ref() {
             if held.internal_ip != internal_ip {
@@ -1044,7 +1047,7 @@ where
                 let _ = self.client.delete_tcp(old_port).await;
                 self.held = None;
                 self.echoed_ip = None;
-                return self.acquire(now, internal_addr, true).await;
+                return self.acquire(now, internal_addr, true, network_ips).await;
             }
             if now < held.renew_at {
                 if matches!(self.state, MappingState::Gated { .. }) && now >= self.echo_retry_at {
@@ -1082,10 +1085,14 @@ where
             };
         }
 
-        if now < self.retry_at {
+        let network_changed = self
+            .failed_discovery_lan_ips
+            .as_ref()
+            .is_some_and(|failed_ips| *failed_ips != network_ips);
+        if now < self.retry_at && !network_changed {
             return MappingUpdate::UNCHANGED;
         }
-        self.acquire(now, internal_addr, false).await
+        self.acquire(now, internal_addr, false, network_ips).await
     }
 
     async fn acquire(
@@ -1093,6 +1100,7 @@ where
         now: Instant,
         internal_addr: SocketAddr,
         replaced_mapping: bool,
+        network_ips: Vec<IpAddr>,
     ) -> MappingUpdate {
         if let Err(error) = self.discover_with_retries().await {
             // Log at info only when discovery starts failing (the first failure
@@ -1108,6 +1116,7 @@ where
                 );
             }
             self.discovery_failing = true;
+            self.failed_discovery_lan_ips = Some(network_ips);
             self.retry_at = now + MAPPING_RETRY_AFTER;
             if self.ever_held || replaced_mapping {
                 return self.withdraw(now, format!("IGD discovery failed: {error}"));
@@ -1116,6 +1125,7 @@ where
             return MappingUpdate::UNCHANGED;
         }
         self.discovery_failing = false;
+        self.failed_discovery_lan_ips = None;
         match self
             .client
             .map_tcp(self.listen_port, internal_addr, MAPPING_LEASE)
@@ -1717,7 +1727,7 @@ mod tests {
     async fn requested_port_granted_composes_echoed_candidate() {
         let now = Instant::now();
         let mut mapping = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
         assert_eq!(
             mapping.state(),
@@ -1735,7 +1745,7 @@ mod tests {
             ..Default::default()
         };
         let mut mapping = controller(fake, [Ok(ip([8, 8, 4, 4]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(mapping.candidate().unwrap().addr, "8.8.4.4:25845");
     }
 
@@ -1747,7 +1757,7 @@ mod tests {
             ..Default::default()
         };
         let mut mapping = controller(fake, [Ok(ip([9, 9, 9, 9]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(mapping.candidate().unwrap().addr, "9.9.9.9:7841");
     }
 
@@ -1759,7 +1769,7 @@ mod tests {
             ..Default::default()
         };
         let mut mapping = controller(fake, [], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert!(mapping.held.is_some());
         assert_eq!(mapping.candidate(), None);
         assert!(matches!(mapping.state(), MappingState::Gated { .. }));
@@ -1773,14 +1783,14 @@ mod tests {
             ..Default::default()
         };
         let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8])), Ok(ip([8, 8, 8, 8]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         let changed = mapping
-            .refresh(now + MAPPING_RENEW_AFTER, Some(ip([192, 168, 3, 4])))
+            .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         assert!(changed.candidate_changed);
         assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:25845");
         let withdrawn = mapping
-            .refresh(now + MAPPING_RENEW_AFTER * 2, Some(ip([192, 168, 3, 4])))
+            .refresh(now + MAPPING_RENEW_AFTER * 2, &[ip([192, 168, 3, 4])])
             .await;
         assert!(withdrawn.withdraw_immediately);
         assert_eq!(mapping.candidate(), None);
@@ -1795,9 +1805,9 @@ mod tests {
             [Ok(ip([8, 8, 8, 8])), Ok(ip([8, 8, 8, 8]))],
             now,
         );
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         mapping
-            .refresh(now + Duration::from_secs(60), Some(ip([192, 168, 3, 9])))
+            .refresh(now + Duration::from_secs(60), &[ip([192, 168, 3, 9])])
             .await;
         assert_eq!(mapping.client.deleted, vec![7841]);
         assert_eq!(
@@ -1824,10 +1834,10 @@ mod tests {
             ..Default::default()
         };
         let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8])), Ok(ip([8, 8, 8, 8]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
         let renewed = mapping
-            .refresh(now + MAPPING_RENEW_AFTER, Some(ip([192, 168, 3, 4])))
+            .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         (mapping, renewed.candidate_changed)
     }
@@ -1921,21 +1931,86 @@ mod tests {
             ..Default::default()
         };
         let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(mapping.state(), &MappingState::Unsupported);
         assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS);
         assert_eq!(mapping.retry_at, now + MAPPING_RETRY_AFTER);
         mapping
             .refresh(
                 now + MAPPING_RETRY_AFTER - Duration::from_secs(1),
-                Some(ip([192, 168, 3, 4])),
+                &[ip([192, 168, 3, 4])],
             )
             .await;
         assert_eq!(mapping.client.requested.len(), 0);
+        assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS);
         mapping
-            .refresh(now + MAPPING_RETRY_AFTER, Some(ip([192, 168, 3, 4])))
+            .refresh(now + MAPPING_RETRY_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         assert_eq!(mapping.client.requested.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_retries_immediately_when_lan_set_changes() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            discoveries: VecDeque::from([
+                Err("no IGD".into()),
+                Err("no IGD".into()),
+                Err("no IGD".into()),
+                Ok(()),
+            ]),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+        let stable_ip = ip([100, 64, 3, 4]);
+        mapping.refresh(now, &[stable_ip]).await;
+        assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS);
+        // Wi-Fi appears while the first IPv4 stays unchanged.
+        mapping
+            .refresh(Instant::now(), &[stable_ip, ip([192, 168, 3, 4])])
+            .await;
+        assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS + 1);
+        assert_eq!(mapping.client.requested.len(), 1);
+        assert!(matches!(mapping.state(), MappingState::Mapped { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_failure_on_changed_lan_set_restarts_backoff() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            discoveries: std::iter::repeat_n(
+                Err("no IGD".into()),
+                (IGD_DISCOVERY_ATTEMPTS * 3) as usize,
+            )
+            .chain([Ok(())])
+            .collect(),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+        let stable_ip = ip([100, 64, 3, 4]);
+        let wifi_ip = ip([192, 168, 3, 4]);
+        mapping.refresh(now, &[stable_ip]).await;
+        mapping.refresh(Instant::now(), &[stable_ip, wifi_ip]).await;
+        assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS * 2);
+        let retry_at = mapping.retry_at;
+        // Reordering and duplicates do not constitute a new network.
+        mapping
+            .refresh(Instant::now(), &[wifi_ip, stable_ip, wifi_ip])
+            .await;
+        mapping
+            .refresh(retry_at - Duration::from_secs(1), &[stable_ip, wifi_ip])
+            .await;
+        assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS * 2);
+        mapping.refresh(retry_at, &[stable_ip, wifi_ip]).await;
+        assert_eq!(mapping.client.discover_calls, IGD_DISCOVERY_ATTEMPTS * 3);
+        mapping
+            .refresh(Instant::now(), &[stable_ip, ip([192, 168, 4, 4])])
+            .await;
+        assert_eq!(
+            mapping.client.discover_calls,
+            IGD_DISCOVERY_ATTEMPTS * 3 + 1
+        );
+        assert!(matches!(mapping.state(), MappingState::Mapped { .. }));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1950,7 +2025,7 @@ mod tests {
             ..Default::default()
         };
         let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(
             mapping.state(),
             &MappingState::Mapped {
@@ -2065,7 +2140,7 @@ mod tests {
             ..Default::default()
         };
         let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(
             mapping.state(),
             &MappingState::Mapped {
@@ -2087,7 +2162,7 @@ mod tests {
             [Ok("2001:4860:4860::8888".parse().unwrap())],
             now,
         );
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(mapping.candidate(), None);
         assert!(matches!(mapping.state(), MappingState::Gated { .. }));
     }
@@ -2096,7 +2171,7 @@ mod tests {
     async fn carrier_grade_nat_echo_is_gated_without_composition() {
         let now = Instant::now();
         let mut mapping = controller(FakeIgd::default(), [Ok(ip([100, 64, 0, 1]))], now);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(mapping.candidate(), None);
         assert!(matches!(mapping.state(), MappingState::Gated { .. }));
     }
@@ -2113,9 +2188,9 @@ mod tests {
             ],
             now,
         );
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         let gated = mapping
-            .refresh(now + MAPPING_RENEW_AFTER, Some(ip([192, 168, 3, 4])))
+            .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         assert!(gated.withdraw_immediately);
         assert!(mapping.held.is_some());
@@ -2126,14 +2201,14 @@ mod tests {
         mapping
             .refresh(
                 now + MAPPING_RENEW_AFTER + Duration::from_secs(59),
-                Some(ip([192, 168, 3, 4])),
+                &[ip([192, 168, 3, 4])],
             )
             .await;
         assert_eq!(mapping.echo.binds.lock().unwrap().len(), 2);
         mapping
             .refresh(
                 now + MAPPING_RENEW_AFTER + Duration::from_secs(60),
-                Some(ip([192, 168, 3, 4])),
+                &[ip([192, 168, 3, 4])],
             )
             .await;
         assert_eq!(mapping.echo.binds.lock().unwrap().len(), 3);
@@ -2148,9 +2223,9 @@ mod tests {
             [Ok(ip([8, 8, 8, 8])), Ok(ip([9, 9, 9, 9]))],
             now,
         );
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         let changed = mapping
-            .refresh(now + MAPPING_RENEW_AFTER, Some(ip([192, 168, 3, 4])))
+            .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         assert!(changed.candidate_changed);
         assert_eq!(mapping.candidate().unwrap().addr, "9.9.9.9:7841");
@@ -2180,7 +2255,7 @@ mod tests {
         let now = Instant::now();
         let mut mapping = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
 
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
 
         assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
         assert!(matches!(mapping.state(), MappingState::Mapped { .. }));
@@ -2191,7 +2266,7 @@ mod tests {
         let now = Instant::now();
         let mut reachable = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
         reachable.echo.set_knocks([true]);
-        reachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        reachable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(reachable.candidate().unwrap().addr, "8.8.8.8:7841");
         assert_eq!(
             reachable
@@ -2207,7 +2282,7 @@ mod tests {
 
         let mut unreachable = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
         unreachable.echo.set_knocks([false]);
-        let update = unreachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        let update = unreachable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert!(update.withdraw_immediately);
         assert_eq!(unreachable.candidate(), None);
         assert_eq!(unreachable.client.deleted, vec![7841]);
@@ -2249,7 +2324,7 @@ mod tests {
                 current_unix_ms + 60_000,
             ),
         );
-        cached.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        cached.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert!(cached.echo.probes.lock().unwrap().is_empty());
         assert_eq!(cached.client.deleted, vec![7841]);
 
@@ -2262,7 +2337,7 @@ mod tests {
                 current_unix_ms,
             ),
         );
-        expired.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        expired.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(expired.echo.probes.lock().unwrap().len(), 1);
 
         for component in ["iface", "subnet", "prefix", "echoed_ip"] {
@@ -2295,7 +2370,7 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+            mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
             assert_eq!(
                 mapping.echo.probes.lock().unwrap().len(),
                 1,
@@ -2358,7 +2433,7 @@ mod tests {
         let unix_ms = 1_789_000_000_000;
 
         let mut first = stored_controller(&store, [false], now, unix_ms);
-        first.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        first.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert_eq!(first.echo.probes.lock().unwrap().len(), 1);
         let row = store
             .wan_reachability_verdict(&default_fingerprint())
@@ -2371,7 +2446,7 @@ mod tests {
 
         let later = now + Duration::from_secs(60 * 60);
         let mut second = stored_controller(&store, [], later, unix_ms + 60 * 60 * 1000);
-        second.refresh(later, Some(ip([192, 168, 3, 4]))).await;
+        second.refresh(later, &[ip([192, 168, 3, 4])]).await;
         let probes =
             first.echo.probes.lock().unwrap().len() + second.echo.probes.lock().unwrap().len();
         assert_eq!(
@@ -2407,7 +2482,7 @@ mod tests {
             ),
         );
         mapping.echo.set_knocks([false]);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
 
         assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
         assert_eq!(mapping.candidate(), None);
@@ -2430,7 +2505,7 @@ mod tests {
 
         let mut reachable = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
         reachable.echo.set_knocks([true]);
-        reachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        reachable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         health.set_wan_port_mapping(reachable.state().clone(), reachable.reachability());
         assert_eq!(
             health.snapshot()["wan_reachability"],
@@ -2439,7 +2514,7 @@ mod tests {
 
         let mut fresh = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
         fresh.echo.set_knocks([false]);
-        fresh.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        fresh.refresh(now, &[ip([192, 168, 3, 4])]).await;
         health.set_wan_port_mapping(fresh.state().clone(), fresh.reachability());
         assert_eq!(
             health.snapshot()["wan_reachability"],
@@ -2456,7 +2531,7 @@ mod tests {
                 current_unix_ms + 60_000,
             ),
         );
-        cached.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        cached.refresh(now, &[ip([192, 168, 3, 4])]).await;
         health.set_wan_port_mapping(cached.state().clone(), cached.reachability());
         assert_eq!(
             health.snapshot()["wan_reachability"],
@@ -2476,9 +2551,9 @@ mod tests {
         };
         let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8])), Ok(ip([8, 8, 8, 8]))], now);
         mapping.echo.set_knocks([true, false]);
-        mapping.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
         mapping
-            .refresh(now + MAPPING_RENEW_AFTER, Some(ip([192, 168, 3, 4])))
+            .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
             .await;
 
         assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
@@ -2508,9 +2583,9 @@ mod tests {
             ..Default::default()
         };
         let mut reachable = controller(reachable_fake, [Ok(ip([8, 8, 8, 8]))], now);
-        reachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        reachable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         reachable
-            .refresh(now + MAPPING_RENEW_AFTER, Some(ip([192, 168, 3, 4])))
+            .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         assert!(matches!(
             reachable.state(),
@@ -2523,9 +2598,9 @@ mod tests {
         };
         let mut unreachable = controller(unreachable_fake, [Ok(ip([8, 8, 8, 8]))], now);
         unreachable.echo.set_knocks([false]);
-        unreachable.refresh(now, Some(ip([192, 168, 3, 4]))).await;
+        unreachable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         unreachable
-            .refresh(now + NETWORK_VERDICT_TTL, Some(ip([192, 168, 3, 4])))
+            .refresh(now + NETWORK_VERDICT_TTL, &[ip([192, 168, 3, 4])])
             .await;
         assert!(matches!(
             unreachable.state(),

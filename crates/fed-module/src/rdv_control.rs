@@ -2506,7 +2506,7 @@ async fn refresh_local_candidates_with_mapping<M>(
         Ok(mut candidates) => {
             if let Some(mapping) = mapping {
                 let update = mapping
-                    .refresh(Instant::now(), mapping_internal_ip(&candidates))
+                    .refresh(Instant::now(), &mapping_lan_ips(&candidates))
                     .await;
                 shared
                     .health
@@ -2535,15 +2535,15 @@ async fn refresh_local_candidates_with_mapping<M>(
     );
 }
 
-fn mapping_internal_ip(candidates: &CandidateSet) -> Option<IpAddr> {
-    candidates.lan_candidates.iter().find_map(|candidate| {
-        candidate
-            .addr
-            .parse::<SocketAddr>()
-            .ok()
-            .map(|address| address.ip())
-            .filter(IpAddr::is_ipv4)
-    })
+fn mapping_lan_ips(candidates: &CandidateSet) -> Vec<IpAddr> {
+    // A stable first IPv4 (for example, a tailnet address) can hide a newly
+    // available Wi-Fi interface, so discovery backoff uses the entire LAN set.
+    candidates
+        .lan_candidates
+        .iter()
+        .filter_map(|candidate| candidate.addr.parse::<SocketAddr>().ok())
+        .map(|address| address.ip())
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
