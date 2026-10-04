@@ -255,6 +255,25 @@ mod tests {
     /// so declaring the local `Busy` signal (or any other) here would claim a
     /// behavior of the remote. The local manifest declares `Busy`; this one
     /// must stay without self-signals.
+    /// A re-export must never advertise capabilities, `flow-scopes/v1` above
+    /// all. The daemon admits a flow-scoped route only to a module that
+    /// provides it, and a call through a re-export runs on the other machine
+    /// as plain `reserved:callosum`, so the flow's identity would not cross.
+    /// Copying the remote's capabilities onto this manifest would open exactly
+    /// that path.
+    #[test]
+    fn reexport_manifest_declares_no_capabilities() {
+        for module in [tool_module(), management_only_module()] {
+            let manifest = reexport_manifest("aabbccdd", &module);
+            assert!(manifest.capabilities.is_none());
+            let wire = serde_json::to_value(&manifest).unwrap();
+            assert!(
+                wire.get("capabilities").is_none_or(|value| value.is_null()),
+                "capabilities must be absent on the wire: {wire}"
+            );
+        }
+    }
+
     #[test]
     fn reexport_manifest_declares_no_self_signals() {
         let manifest = reexport_manifest("aabbccdd", &tool_module());
