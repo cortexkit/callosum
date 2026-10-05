@@ -326,6 +326,7 @@ struct ListeningState {
     statuses: HashMap<EffectRef, ServeAction>,
     hold: Option<SettlementHold>,
     keepalives: bool,
+    hello_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// A reserved loopback listener: it remains bound across drops, redials and
@@ -365,6 +366,7 @@ impl ListeningPeer {
             statuses: HashMap::new(),
             hold: None,
             keepalives: true,
+            hello_gate: None,
         }));
         let changed = Arc::new(Notify::new());
         let shared = state.clone();
@@ -431,6 +433,16 @@ impl ListeningPeer {
 
     pub(crate) fn script_status(&self, effect: EffectRef, action: ServeAction) {
         self.state.lock().unwrap().statuses.insert(effect, action);
+    }
+
+    /// Pause hello on new connections while this gate is installed; the current session
+    /// keeps reading and TCP accepts still appear in the wire log. This lets a
+    /// test observe retained exports before a replacement session is usable.
+    /// Adding a permit to the returned semaphore lets waiting hellos proceed.
+    pub(crate) fn hold_successor_hello(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.state.lock().unwrap().hello_gate = Some(gate.clone());
+        gate
     }
 
     pub(crate) fn next_hello(&self, mut hello: HelloParams) {
@@ -616,6 +628,10 @@ async fn serve_session(
     let Ok(mut noise) = respond(&mut stream, &key, &[origin]).await else {
         return;
     };
+    let hello_gate = state.lock().unwrap().hello_gate.clone();
+    if let Some(gate) = hello_gate {
+        let _permit = gate.acquire().await.expect("successor hello gate");
+    }
     if exchange_hello(&mut stream, &mut noise, &hello)
         .await
         .is_err()
