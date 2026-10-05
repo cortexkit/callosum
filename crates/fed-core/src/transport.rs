@@ -105,6 +105,9 @@ impl fmt::Display for WsClosed {
 
 impl Error for WsClosed {}
 
+/// Maximum ignored WebSocket control messages consumed in one read poll.
+const WS_CONTROL_MESSAGES_PER_POLL: usize = 32;
+
 /// Message-aware WebSocket outer carrier.
 ///
 /// One fed outer record MUST occupy exactly one binary WebSocket message.
@@ -171,6 +174,7 @@ where
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let mut ignored_messages = 0;
         loop {
             if self.read_pos < self.read_buf.len() {
                 let remaining = &self.read_buf[self.read_pos..];
@@ -203,8 +207,20 @@ where
                     )));
                 }
                 Poll::Ready(Some(Ok(message))) => {
+                    let ignored = matches!(
+                        message,
+                        Message::Ping(_) | Message::Pong(_) | Message::Frame(_)
+                    );
                     if let Err(error) = self.take_message(message) {
                         return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+                    }
+                    if ignored {
+                        ignored_messages += 1;
+                        if ignored_messages >= WS_CONTROL_MESSAGES_PER_POLL {
+                            // Yield even when more controls are ready so sibling deadlines can run.
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                     }
                 }
                 Poll::Ready(Some(Err(error))) => {
@@ -912,6 +928,189 @@ mod tests {
     };
     use tokio::io::ReadBuf;
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+    #[derive(Default)]
+    struct ScriptedWebSocket {
+        incoming: std::collections::VecDeque<Message>,
+        read_polls: usize,
+        ready: bool,
+        flushed: bool,
+        sent: Vec<Message>,
+        flush_polls: usize,
+    }
+
+    impl Stream for ScriptedWebSocket {
+        type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.read_polls += 1;
+            match self.incoming.pop_front() {
+                Some(message) => Poll::Ready(Some(Ok(message))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl Sink<Message> for ScriptedWebSocket {
+        type Error = tokio_tungstenite::tungstenite::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.ready {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.flush_polls += 1;
+            if self.flushed {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCounter(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn websocket_control_flood_yields_after_bounded_work() {
+        let mut stream = ScriptedWebSocket::default();
+        // A finite flood makes removing the bound fail instead of hanging the test.
+        for index in 0..96 {
+            stream.incoming.push_back(match index % 3 {
+                0 => Message::Ping(Bytes::new()),
+                1 => Message::Pong(Bytes::new()),
+                _ => Message::Frame(
+                    tokio_tungstenite::tungstenite::protocol::frame::Frame::ping(Bytes::new()),
+                ),
+            });
+        }
+        let record = [1, 0, 0, 0, 42];
+        stream
+            .incoming
+            .push_back(Message::Binary(record.to_vec().into()));
+        let mut carrier = WsCarrier::new(stream);
+        let wakes = Arc::new(WakeCounter::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let mut output = [0; 5];
+        let mut buf = ReadBuf::new(&mut output);
+        for turn in 1..=3 {
+            assert!(Pin::new(&mut carrier)
+                .poll_read(&mut cx, &mut buf)
+                .is_pending());
+            assert_eq!(carrier.stream.read_polls, turn * 32);
+            assert!(buf.filled().is_empty());
+            assert_eq!(wakes.0.load(std::sync::atomic::Ordering::SeqCst), turn);
+        }
+        assert!(matches!(
+            Pin::new(&mut carrier).poll_read(&mut cx, &mut buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(buf.filled(), record);
+        assert_eq!(carrier.stream.read_polls, 97);
+    }
+
+    #[test]
+    fn websocket_cancelled_flush_retains_buffer_and_sink_flush_phase() {
+        use std::future::Future;
+
+        let record = [1, 0, 0, 0, 42];
+        for ready_before_cancel in [false, true] {
+            let mut carrier = WsCarrier::new(ScriptedWebSocket {
+                ready: ready_before_cancel,
+                ..Default::default()
+            });
+            let waker = Waker::from(Arc::new(WakeCounter::default()));
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(
+                Pin::new(&mut carrier).poll_write(&mut cx, &record),
+                Poll::Ready(Ok(5))
+            ));
+            {
+                let mut flush = std::pin::pin!(carrier.flush());
+                assert!(flush.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(carrier.stream.sent.len(), usize::from(ready_before_cancel));
+            assert_eq!(carrier.write_buf.is_empty(), ready_before_cancel);
+            carrier.stream.ready = true;
+            carrier.stream.flushed = true;
+            let previous_flush_polls = carrier.stream.flush_polls;
+            {
+                let mut flush = std::pin::pin!(carrier.flush());
+                assert!(matches!(flush.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            }
+            assert_eq!(carrier.stream.flush_polls, previous_flush_polls + 1);
+            assert_eq!(
+                carrier.stream.sent,
+                vec![Message::Binary(record.to_vec().into())]
+            );
+            assert!(carrier.write_buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn websocket_cancelled_read_resumes_and_preserves_buffered_message() {
+        use std::future::Future;
+
+        let mut carrier = WsCarrier::new(ScriptedWebSocket::default());
+        let waker = Waker::from(Arc::new(WakeCounter::default()));
+        let mut cx = Context::from_waker(&waker);
+        let mut prefix = [0; 2];
+        {
+            let mut read = std::pin::pin!(carrier.read_exact(&mut prefix));
+            assert!(read.as_mut().poll(&mut cx).is_pending());
+        }
+        let record = [1, 0, 0, 0, 42];
+        carrier
+            .stream
+            .incoming
+            .push_back(Message::Binary(record.to_vec().into()));
+        {
+            let mut read = std::pin::pin!(carrier.read_exact(&mut prefix));
+            assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(2))));
+        }
+        // A cancelled flush must not discard the unread tail of an inbound message.
+        {
+            let mut flush = std::pin::pin!(carrier.flush());
+            assert!(flush.as_mut().poll(&mut cx).is_pending());
+        }
+        let mut tail = [0; 3];
+        {
+            let mut read = std::pin::pin!(carrier.read_exact(&mut tail));
+            assert!(matches!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(3))));
+        }
+        assert_eq!([prefix.as_slice(), tail.as_slice()].concat(), record);
+        assert_eq!(carrier.stream.read_polls, 2);
+    }
 
     struct ReadGateState {
         allowed: usize,
