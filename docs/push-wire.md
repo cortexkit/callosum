@@ -1,10 +1,11 @@
 # push-wire — the CortexKit notification delivery surface (v1 draft)
 
-**Status:** r15 — BUILT AND DEPLOYED, NOT YET EXERCISED BY A PRODUCER. Every
+**Status:** r16 — submit contract replacement BUILT, deployment pending; the
+previous contract was deployed but not yet exercised by a producer. Every
 requirement here is stated in the present tense because that is how a
 specification reads, so the build state is given per section rather than
-inferred. State below re-verified against production on 2026-08-16 by probing
-the live origin, not recalled:
+inferred. Live state below was verified against production on 2026-08-16 by
+probing the live origin. The new submit contract is verified locally, not deployed:
 
 | section | state |
 | --- | --- |
@@ -12,7 +13,7 @@ the live origin, not recalled:
 | §3.1a's exit: re-enrollment clears the fence and stale fingerprint | **LIVE** |
 | §3.2 route death | **LIVE** — routes are deleted inside the device-revocation transaction |
 | §3.3 restoration | **LIVE** on this side (re-enable on matching re-registration); the device half — republish on launch, foreground and token-refresh — is the client's, and shipped |
-| §4 submit, in every part | **LIVE** — `POST /v1/push/submit` returns 401 unauthenticated; endpoint, platform call, and the three-class response classification all present (`push-submit-outcome.ts`), plus payload cap, submitter and target rate limits, environment validation and sender attribution |
+| §4 submit | **BUILT, rollout pending** — replaces the previously live request contract with kinds, fixed alert text, silent pushes, collapse id, interruption level and separate 120/hour budgets. Endpoint and response classifier (`push-submit-outcome.ts`) remain in place. |
 | §5 gating | **LIVE** — sender authority is account-scoped by construction: the storage instance is derived from the authenticated token's account and the sender must be a current device within it |
 | §6 content rules | NOT this surface's to enforce, by design (§2) — they are keepable only at composition and consumption |
 | §7 threat model | not a build item |
@@ -487,12 +488,12 @@ silently 25% stricter than the one specified.
 now does.** Apple's documented limit is **4096 bytes over the entire uncompressed
 JSON body** of an alert notification: `aps`, custom top-level keys, key names and
 JSON syntax all count, so the sealed blob's own cap cannot bound it. (VoIP pushes
-are allowed 5120; this surface sends only alert pushes.)
+are allowed 5120; this surface sends alert and background pushes, not VoIP.)
 
-That budget is not generous once a large blob is present. A maximum-size v1 blob
-base64s to 2796 bytes and the JSON skeleton takes 69, leaving roughly 1.2 KB for
-title and body — reachable in any script, and reached three times sooner outside
-Latin.
+A maximum-size v1 blob base64s to 2796 bytes. The fixed alert body and bounded
+enrolled title now keep the envelope within the remaining budget; producers
+cannot fill it with arbitrary text. The whole-body check remains defence in
+depth for future payload versions and envelope changes.
 
 **Two properties of the check are load-bearing:**
 1. **The payload is serialized ONCE, then both measured and sent.** A size
@@ -759,41 +760,51 @@ Both failures are silent, and the second is nastier: every component behaves
 correctly, the retraction that does the killing is itself correct, and the result
 is a notification that never appears.
 
-### 4.3a The platform realisation is specified elsewhere, and that is deliberate
+### 4.3a Implemented submit request and APNs payload
 
-This document specifies the SUBMISSION contract: what a caller states, what this
-endpoint enforces, and what it refuses. It says nothing about how those fields
-become a platform payload — which JSON envelope carries the sealed blob, which
-key holds it, or which flag causes the receiving device to run its decryption
-extension at all.
+`POST /v1/push/submit` requires a device bearer token and exactly these JSON
+keys; unknown or missing keys are bad requests (HTTP 400). There is no legacy
+`title`/`body` compatibility path and producers never send notification text.
 
-That is not an omission to be filled in here. This endpoint enforces a byte cap
-and nothing else, precisely so the surface does not become shaped around one
-platform; naming a vendor's dictionary keys in this document would undo that.
-The realisation belongs in one place and it is the payload specification, which
-the composer and the device both consume.
+| Key | Contract |
+| --- | --- |
+| `x25519_pubkey_hex` | Target device: 64 lowercase hex characters, in the authenticated account. |
+| `environment` | Selects the target's enrolled route, unchanged. |
+| `sealed_payload_base64` | Sealed blob, validated against its version-derived cap. |
+| `kind` | `delivery`, `thread_update`, `retraction`, or `resolved`. |
+| `collapse_id` | 1..64 bytes of printable ASCII (space through tilde), sent as `apns-collapse-id`; producers use the ask id allocated for this specific request for a decision. Asking the same question again allocates a new ask id, so stale retractions cannot replace the new notification (see §4.3). |
+| `interruption_level` | `active` or `time-sensitive`; required even for silent kinds, which only accept `active`. |
 
-**But the pointer belongs here**, because a reader of this document would
-otherwise conclude there is nothing to know. There is: the realisation carries
-at least one element whose absence produces a notification that ARRIVES, DISPLAYS
-CORRECTLY, AND NEVER DECRYPTS — a failure that reads as a rendering choice rather
-than a broken pipe, and which would send an investigator at the encryption, the
-part with tests.
+The hosted worker builds all notification text. For alert kinds, the title is
+only the sender's enrolled device name (bounded to 48 characters with an
+ellipsis), or `Alfonso` if absent. The body is fixed:
 
-### 4.4 Alerting is a required field
+| Kind | Body |
+| --- | --- |
+| `delivery` | `A decision needs you` |
+| `thread_update` | `An ask has an update` |
 
-Every submission states explicitly whether it alerts or wakes silently. **There
-is no default.**
+Alert JSON is `{"aps":{"alert":{"title":"<enrolled name>","body":"<fixed body>"},"mutable-content":1,"interruption-level":"<requested level>"},"cks":"<sealed blob>"}`.
+It uses `apns-push-type: alert` and priority 10. Retractions and resolutions use
+`{"aps":{"content-available":1},"cks":"<sealed blob>"}`, with no alert or
+mutable-content, `apns-push-type: background`, and priority 5 as APNs requires.
+Both classes carry the collapse header. The worker measures the exact serialized
+JSON against APNs's 4096-byte cap before sending it.
 
-A retraction MUST be silent. Unstated, the natural implementation sends a
-withdrawal exactly like a notification, and every withdrawal becomes an
-interruption announcing that nothing needs the user. That is not a degraded
-feature; it is the feature inverted, and no component is misbehaving when it
-happens.
+Alert budgets are `push-src:<sender>` and `push-dst:<target>`, each 120/hour.
+Silent budgets are separate `push-src-silent:<sender>` and
+`push-dst-silent:<target>` buckets, each 120/hour, so neither class can starve the
+other. For the selected alert or silent class, its source and destination
+buckets are debited together or neither is.
+Typed refusals retain the HTTP-200 `{ok:false,error,retryable,...}` envelope;
+success is `{ok:true}`, and APNs 410 remains `no_route`.
 
-The retract wake MUST be attempted on **every** retraction, not only when the
-sender believes the app is backgrounded — that is guessing device state from the
-wrong side of the network.
+### 4.4 Alerting is required through kind
+
+Every submission explicitly selects an alert or silent kind; there is no default.
+Retractions and resolutions are silent, and requesting `time-sensitive` for
+either is a bad request. The retract wake must be attempted on every retraction,
+not only when the sender guesses the app is backgrounded.
 
 ### 4.5 What this surface promises
 
@@ -882,7 +893,7 @@ about notifications being "indistinguishable at the device" from ones your own
 machines sent is just as true WITHIN an account as across one.
 
 **Two properties of the original surface made that concrete rather than
-philosophical:** the alert title and body are caller-supplied plaintext
+philosophical:** the alert title and body were caller-supplied plaintext
 forwarded verbatim, and it persisted nothing identifying the submitting device.
 So one compromised device could render arbitrary unattributable text on every
 sibling's lock screen, indefinitely, and no record would say which device did
@@ -897,7 +908,7 @@ AFTER THE FACT, TO AN OPERATOR — it is not readable by the person holding the
 phone, and describing it as letting a person identify a sender overclaims it.
 
 **User-visible attribution** is the half that reaches the reader: the submitting
-device's attested name is PREPENDED to the alert title, composed here from the
+device's attested name is the entire alert title, composed here from the
 submitter's own device row. Three properties make it sound, each verified rather
 than assumed:
 
@@ -910,13 +921,9 @@ than assumed:
    compromise, strictly above the threat this defends against. The name is
    self-chosen at enrollment, so that ceiling is the honest limit and is stated
    here rather than left implied by the word "attested".
-3. **PREPENDED, and the order is the security property.** The rest of the title
-   is caller-supplied plaintext, so a compromised device can author a string
-   that imitates an attribution. Appending the real name to a title of
-   `Alex's phone: tap now` yields `Alex's phone: tap now — EvilDevice`, where a reader takes
-   the FIRST name as the source; prepending yields `EvilDevice: Alex's phone: tap now`,
-   where the attested name leads and the forged one is visibly inside the
-   message. Same bytes, opposite outcome.
+3. **No caller-authored notification text reaches Apple.** The title is only the
+   enrolled name (or `Alfonso`), and the body comes from the worker's fixed kind
+   table. A device-token holder cannot forge another sender in request text.
 
 **It belongs in the ALERT rather than a custom field**, because the alert is what
 survives when the device cannot decrypt the sealed payload — locked since boot, a
