@@ -13406,6 +13406,37 @@ mod tests {
         drop(store);
     }
 
+    /// The hello announces this machine's id from the stored `MachineId`
+    /// (subc-protocol's parser), and every receiver checks it with fed-core's
+    /// `valid_machine_id`, refusing the whole hello on a mismatch. If the
+    /// parser ever accepted something the receiver refuses, callosum would
+    /// emit hellos its own peers drop. This pins the two rules together.
+    #[test]
+    fn every_storable_machine_id_passes_the_hello_receiver_check() {
+        let candidates = [
+            "853ecdb6e1681c3dc8c1c578d14c23a2",
+            "0123456789abcdef0123456789abcdef",
+            "853ECDB6E1681C3DC8C1C578D14C23A2",
+            "853ecdb6e1681c3dc8c1c578d14c23a",
+            "853ecdb6e1681c3dc8c1c578d14c23a2a",
+            "853ecdb6e1681c3dc8c1c578d14c23g2",
+            " 853ecdb6e1681c3dc8c1c578d14c23a",
+            "",
+        ];
+        let mut accepted = 0;
+        for candidate in candidates {
+            if MachineId::parse(candidate).is_ok() {
+                accepted += 1;
+                assert!(
+                    fed_core::frame::valid_machine_id(candidate),
+                    "{candidate:?} is storable but a hello receiver refuses it"
+                );
+            }
+        }
+        // Positive control: the table exercises the accepting arm.
+        assert_eq!(accepted, 2);
+    }
+
     /// Concurrent appenders must never tear a line. Each append is one
     /// O_APPEND write of the whole line, so writers interleave only BETWEEN
     /// lines; writing the body and the newline separately lets two writers
