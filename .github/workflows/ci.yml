@@ -61,30 +61,23 @@ jobs:
       - name: Train preconditions
         run: scripts/check-train-preconditions.sh
 
-      # The subc wire crates come from crates.io, but the end-to-end rig builds
-      # `ck-subc` from the cortexkit/subconscious sibling and spawns it, and
-      # fed-module path-deps cortexkit/commons (cortexkit-store, cortexkit-log).
-      # Both repositories are public, so a plain checkout needs no token. The
-      # rig and the path deps find them relative to the workspace, so they are
-      # checked out next to this repository.
+      # The subc wire crates and the commons crates come from crates.io, but the
+      # end-to-end rig builds `ck-subc` from the cortexkit/subconscious sibling
+      # and spawns it. That repository is public, so a plain checkout needs no
+      # token. The rig finds it relative to the workspace, so it is checked out
+      # next to this repository.
       - name: Checkout subconscious
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
           path: subconscious
 
-      - name: Checkout commons
-        uses: actions/checkout@v5
-        with:
-          repository: cortexkit/commons
-          path: commons
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      # `cargo fmt --all` follows path dependencies OUT of the workspace, so it
-      # would check (and by hand, rewrite) the commons checkout beside us and
+      # `cargo fmt --all` follows path dependencies out of the workspace, so a
+      # future path dependency would get checked (and by hand, rewritten) and
       # fail this job on a file this repo does not own. Format only workspace
       # members, and refuse an empty member list rather than passing vacuously.
       - name: Format check
@@ -95,14 +88,12 @@ jobs:
           echo "fmt members: $members"
           cargo fmt $members -- --check
 
-      # The commons checkout above floats on its tip (the subc wire crates are
-      # registry-pinned and do not), so without --locked cargo silently rewrites
-      # Cargo.lock to match whatever it resolves to, and a green run says nothing
-      # about the lock the commit carries -- a stale committed lock would refuse
-      # `cargo check --locked` on every developer machine while CI stays green.
-      # This step is the lock check the train gate classifies on: a red here
-      # means the committed lock is behind a commons bump (absorb it as its own
-      # commit), not a code fault.
+      # Without --locked cargo silently rewrites Cargo.lock to whatever it
+      # resolves, and a green run says nothing about the lock the commit
+      # carries: a stale committed lock would refuse `cargo check --locked` on
+      # every developer machine while CI stays green. Every dependency now comes
+      # from crates.io at the locked version, so a red here means the commit's
+      # Cargo.toml and Cargo.lock disagree, not a code fault.
       - name: Lock check
         run: cargo metadata --locked --format-version 1 > /dev/null
 
