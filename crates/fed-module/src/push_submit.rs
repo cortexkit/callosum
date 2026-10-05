@@ -458,10 +458,19 @@ mod tests {
     #[test]
     fn push_submit_generated_vectors_match() {
         let mut requests = Vec::new();
+        // What a producer sends to the local op, paired with the worker body
+        // the op builds from it, so a producer can pin its own request bytes.
+        let mut accepted = Vec::new();
         for kind in ["delivery", "thread_update", "retraction", "resolved"] {
             let mut p = params();
             p["kind"] = json!(kind);
-            requests.push(request(&body(p)).unwrap());
+            let op_body = body(p);
+            let worker_body = request(&op_body).unwrap();
+            accepted.push(json!({
+                "op_request": serde_json::from_slice::<Value>(&op_body).unwrap(),
+                "worker_body": worker_body.clone(),
+            }));
+            requests.push(worker_body);
         }
         let refusals: Vec<_> = invalid()
             .into_iter()
@@ -481,6 +490,7 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/push-submit");
         for (file, value) in [
             ("requests.json", json!(requests)),
+            ("accepted.json", json!(accepted)),
             ("refusals.json", json!(refusals)),
             ("responses.json", json!(responses)),
         ] {
