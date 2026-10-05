@@ -97,6 +97,11 @@ jobs:
       - name: Lock check
         run: cargo metadata --locked --format-version 1 > /dev/null
 
+      # A path dependency on a sibling checkout makes every sibling release a
+      # lock break here, and lets the build depend on the sibling's working tree.
+      - name: No path dependencies outside the repo
+        run: python3 scripts/check-path-deps.py
+
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

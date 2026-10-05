@@ -32,6 +32,7 @@ run_gate() {
     fi
 }
 
+run_gate path-deps python3 scripts/check-path-deps.py
 run_gate fmt cargo fmt --check
 run_gate clippy cargo clippy --locked --workspace --all-targets -- -D warnings
 run_gate test cargo test --locked --workspace
