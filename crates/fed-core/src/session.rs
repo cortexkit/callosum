@@ -3274,6 +3274,147 @@ mod tests {
         driver_task.await.unwrap();
     }
 
+    /// Run the same real TCP peer with or without withholding driver polls.
+    /// The peer owns a separate runtime on an OS thread, so blocking this
+    /// current-thread runtime cannot stop its authenticated keepalive writes.
+    async fn loopback_keepalives_during_driver_stall(stall: bool) -> Option<CloseReason> {
+        use std::future::{poll_fn, Future};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        const INTERVAL: Duration = Duration::from_millis(1_000);
+        const OBSERVATION: Duration = Duration::from_secs(12);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (connected, accepted) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let mut peer = connected.unwrap();
+        let mut local = accepted.unwrap().0;
+        peer.set_nodelay(true).unwrap();
+        local.set_nodelay(true).unwrap();
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let bob_public = bob.public();
+        let pinned = [alice.public()];
+        let (na, nb) = tokio::join!(
+            initiate(&mut local, &alice, bob_public),
+            respond(&mut peer, &bob, &pinned),
+        );
+        let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
+        let mut pa = params("alice", INC_A);
+        let mut pb = params("bob", INC_B);
+        pa.keepalive_interval_ms = INTERVAL.as_millis() as u64;
+        pb.keepalive_interval_ms = pa.keepalive_interval_ms;
+        let (ra, rb) = tokio::join!(
+            exchange_hello(&mut local, &mut na, &pa),
+            exchange_hello(&mut peer, &mut nb, &pb),
+        );
+        rb.unwrap();
+        let local = local.into_std().unwrap();
+        // peek on a duplicate observes kernel-buffered bytes without consuming
+        // them or relying on Tokio's cached readiness from before the stall.
+        let observer = local.try_clone().unwrap();
+        let local = tokio::net::TcpStream::from_std(local).unwrap();
+        let peer = peer.into_std().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let peer_sent = Arc::clone(&sent);
+        let peer_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mut peer = tokio::net::TcpStream::from_std(peer).unwrap();
+                let keepalive = encode_frame(&keepalive_header(None), &[]);
+                let mut ticks = tokio::time::interval_at(Instant::now() + INTERVAL, INTERVAL);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ready_tx.send(()).unwrap();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => break,
+                        _ = ticks.tick() => {
+                            nb.send_all(&mut peer, &keepalive).await.unwrap();
+                            peer_sent.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+        });
+        ready_rx.await.unwrap();
+        let (mut driver, _handle, _events) = SessionDriver::new(local, na, ra.unwrap(), pa);
+        // Poll once before the stall to arm the actual driver's deadline and
+        // record reader, rather than delaying construction of its stale window.
+        let mut pump = Box::pin(driver.pump());
+        poll_fn(|cx| {
+            assert!(pump.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let started = Instant::now();
+        let result = if stall {
+            std::thread::sleep(OBSERVATION);
+            // Yield back to the executor after the deliberate stall while
+            // keeping the driver unpolled; the socket probe below still precedes
+            // the first post-stall poll of the driver.
+            tokio::task::yield_now().await;
+            let mut first_poll = true;
+            let outcome = tokio::time::timeout(OBSERVATION, poll_fn(|cx| {
+                if first_poll {
+                    let mut bytes = [0; 4096];
+                    let readable = observer.peek(&mut bytes).unwrap();
+                    let frames = sent.load(Ordering::SeqCst);
+                    eprintln!("first post-stall driver poll: buffered_bytes={readable}, peer_keepalive_frames={frames}, elapsed={:?}", started.elapsed());
+                    assert!(readable > 0, "keepalive bytes must already be in the socket");
+                    assert!(frames >= 3, "peer must keep writing across the stale window");
+                    first_poll = false;
+                }
+                pump.as_mut().poll(cx)
+            }))
+            .await
+            .ok();
+            if let Some(reason) = &outcome {
+                let mut bytes = [0; 4096];
+                let unread = observer.peek(&mut bytes).unwrap();
+                eprintln!("driver close: reason={reason:?}, unread_bytes={unread}");
+                assert!(unread > 0, "driver must close with bytes still buffered");
+            }
+            outcome
+        } else {
+            tokio::time::timeout(OBSERVATION, pump.as_mut()).await.ok()
+        };
+        let frames = sent.load(Ordering::SeqCst);
+        stop_tx.send(()).unwrap();
+        peer_thread.join().unwrap();
+        assert!(
+            frames >= 3,
+            "peer must send across multiple staleness windows"
+        );
+        result
+    }
+
+    /// A live peer's authenticated keepalives are already kernel-buffered at
+    /// the first driver poll after an executor stall, but the biased stale
+    /// deadline wins before the driver reads them. This intentionally fails
+    /// the desired liveness contract until deadline handling is redesigned.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "reproduces false Stale after a driver stall; fix pending design review"]
+    async fn buffered_keepalives_should_survive_driver_stall() {
+        let closed = loopback_keepalives_during_driver_stall(true).await;
+        assert!(closed.is_none(), "live peer was reaped: {closed:?}");
+    }
+
+    /// The identical independently scheduled loopback peer stays open for four
+    /// 3s staleness windows when the driver runtime is not blocked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn loopback_keepalives_without_driver_stall_stay_open() {
+        let closed = loopback_keepalives_during_driver_stall(false).await;
+        assert!(closed.is_none(), "live peer was reaped: {closed:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn authenticated_keepalives_postpone_staleness() {
         let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair(CarrierKind::Tcp).await;
