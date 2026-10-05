@@ -31,6 +31,7 @@ pub(crate) const MAPPING_LEASE: Duration = Duration::from_secs(60 * 60);
 pub(crate) const MAPPING_RENEW_AFTER: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAPPING_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 const LOST_RETRY_INITIAL: Duration = Duration::from_secs(30);
+const SEND_REFUSED_RETRY_INITIAL: Duration = Duration::from_secs(30);
 const ECHO_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const NETWORK_VERDICT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const PROBE_WINDOW: Duration = Duration::from_secs(5);
@@ -437,7 +438,7 @@ impl ReachabilityMemory for StoredReachabilityMemory {
 /// The small boundary around IGD operations lets the lifecycle be tested without a router.
 #[async_trait]
 pub(crate) trait IgdPortMapper: Send {
-    async fn discover(&mut self) -> Result<(), String>;
+    async fn discover(&mut self) -> Result<(), DiscoveryError>;
     async fn map_tcp(
         &mut self,
         requested_external_port: u16,
@@ -828,6 +829,42 @@ async fn remove_stale_own_entries<R: IgdRouterOps + ?Sized>(
     }
 }
 
+/// Discovery distinguishes errors indicating the OS refused a socket send
+/// from other search failures, including routers that never answer.
+#[derive(Debug, Clone)]
+pub(crate) enum DiscoveryError {
+    SendRefused(String),
+    Other(String),
+}
+
+impl From<igd_next::SearchError> for DiscoveryError {
+    fn from(error: igd_next::SearchError) -> Self {
+        // Rust maps EHOSTUNREACH to HostUnreachable and both EPERM and EACCES
+        // to PermissionDenied, without platform-specific errno numbers.
+        if matches!(&error, igd_next::SearchError::IoError(io)
+            if matches!(io.kind(), std::io::ErrorKind::HostUnreachable | std::io::ErrorKind::PermissionDenied))
+        {
+            Self::SendRefused(error.to_string())
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+}
+
+impl From<&str> for DiscoveryError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_string())
+    }
+}
+
+impl std::fmt::Display for DiscoveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SendRefused(message) | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
 pub(crate) struct NativeIgdPortMapper {
     gateway: Option<igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>>,
 }
@@ -846,7 +883,7 @@ impl NativeIgdPortMapper {
 
 #[async_trait]
 impl IgdPortMapper for NativeIgdPortMapper {
-    async fn discover(&mut self) -> Result<(), String> {
+    async fn discover(&mut self) -> Result<(), DiscoveryError> {
         let options = igd_next::SearchOptions {
             timeout: Some(IGD_DISCOVERY_TIMEOUT),
             single_search_timeout: Some(IGD_DISCOVERY_TIMEOUT),
@@ -855,7 +892,7 @@ impl IgdPortMapper for NativeIgdPortMapper {
         self.gateway = Some(
             igd_next::aio::tokio::search_gateway(options)
                 .await
-                .map_err(|error| error.to_string())?,
+                .map_err(DiscoveryError::from)?,
         );
         Ok(())
     }
@@ -923,6 +960,8 @@ pub(crate) struct PortMappingController<C, E, M> {
     echo_retry_at: Instant,
     last_echo_at: Option<Instant>,
     lost_retry_delay: Duration,
+    send_refused_retry_delay: Duration,
+    discovery_send_refused: bool,
     ever_held: bool,
     /// Whether the most recent discovery (all of its searches) failed. A
     /// failure while this is already set is a continuing one and logs at debug;
@@ -990,6 +1029,8 @@ where
             echo_retry_at: now,
             last_echo_at: None,
             lost_retry_delay: LOST_RETRY_INITIAL,
+            send_refused_retry_delay: SEND_REFUSED_RETRY_INITIAL,
+            discovery_send_refused: false,
             ever_held: false,
             discovery_failing: false,
             failed_discovery_lan_ips: None,
@@ -1103,27 +1144,53 @@ where
         network_ips: Vec<IpAddr>,
     ) -> MappingUpdate {
         if let Err(error) = self.discover_with_retries().await {
-            // Log at info only when discovery starts failing (the first failure
-            // after startup, or after a working discovery); a network with no
-            // UPnP router would otherwise log this at every retry.
-            if self.discovery_failing {
-                tracing::debug!(target: "wan-mapping",
-                    "UPnP-IGD discovery still unavailable: {error}; retrying no sooner than 30 minutes"
-                );
+            let delay = if matches!(error, DiscoveryError::SendRefused(_)) {
+                let delay = self.send_refused_retry_delay;
+                self.send_refused_retry_delay = (delay * 2).min(MAPPING_RETRY_AFTER);
+                if self.discovery_send_refused {
+                    tracing::debug!(target: "wan-mapping",
+                        "UPnP-IGD discovery: the OS still refused the multicast send ({error}); retrying in {} s", delay.as_secs());
+                } else {
+                    tracing::info!(target: "wan-mapping",
+                        "UPnP-IGD discovery: the OS refused the multicast send ({error}); on macOS, allow Local Network for ck-callosum in System Settings → Privacy & Security → Local Network. Retrying in {} s", delay.as_secs());
+                }
+                self.discovery_send_refused = true;
+                delay
             } else {
-                tracing::info!(target: "wan-mapping",
-                    "UPnP-IGD discovery unavailable after {IGD_DISCOVERY_ATTEMPTS} attempts: {error}; retrying no sooner than 30 minutes"
-                );
+                self.send_refused_retry_delay = SEND_REFUSED_RETRY_INITIAL;
+                self.discovery_send_refused = false;
+                MAPPING_RETRY_AFTER
+            };
+            // Networks without UPnP only log their first unanswered discovery.
+            if matches!(error, DiscoveryError::Other(_)) {
+                if self.discovery_failing {
+                    tracing::debug!(target: "wan-mapping",
+                        "UPnP-IGD discovery still unavailable: {error}; retrying no sooner than 30 minutes"
+                    );
+                } else {
+                    tracing::info!(target: "wan-mapping",
+                        "UPnP-IGD discovery unavailable after {IGD_DISCOVERY_ATTEMPTS} attempts: {error}; retrying no sooner than 30 minutes"
+                    );
+                }
             }
             self.discovery_failing = true;
             self.failed_discovery_lan_ips = Some(network_ips);
-            self.retry_at = now + MAPPING_RETRY_AFTER;
+            self.retry_at = now + delay;
             if self.ever_held || replaced_mapping {
-                return self.withdraw(now, format!("IGD discovery failed: {error}"));
+                let update = self.withdraw(now, format!("IGD discovery failed: {error}"));
+                // Preserve the discovery retry delay rather than withdrawal's
+                // independent lost-mapping delay.
+                self.retry_at = now + delay;
+                return update;
             }
             self.state = MappingState::Unsupported;
             return MappingUpdate::UNCHANGED;
         }
+        if self.discovery_send_refused {
+            tracing::info!(target: "wan-mapping", "UPnP-IGD discovery succeeded after the OS refused multicast sends");
+        }
+        self.discovery_send_refused = false;
+        self.send_refused_retry_delay = SEND_REFUSED_RETRY_INITIAL;
         self.discovery_failing = false;
         self.failed_discovery_lan_ips = None;
         match self
@@ -1163,13 +1230,17 @@ where
 
     /// Search for the IGD up to [`IGD_DISCOVERY_ATTEMPTS`] times, about
     /// [`IGD_DISCOVERY_RETRY_DELAY`] apart, and return the last error if every
-    /// search went unanswered.
-    async fn discover_with_retries(&mut self) -> Result<(), String> {
+    /// search went unanswered. A refused send returns immediately because
+    /// repeating the search cannot bypass the OS permission decision.
+    async fn discover_with_retries(&mut self) -> Result<(), DiscoveryError> {
         let mut attempt = 1;
         loop {
             match self.client.discover().await {
                 Ok(()) => return Ok(()),
+                Err(error @ DiscoveryError::SendRefused(_)) => return Err(error),
                 Err(error) if attempt < IGD_DISCOVERY_ATTEMPTS => {
+                    self.send_refused_retry_delay = SEND_REFUSED_RETRY_INITIAL;
+                    self.discovery_send_refused = false;
                     tracing::debug!(target: "wan-mapping",
                         "UPnP-IGD discovery attempt {attempt} of {IGD_DISCOVERY_ATTEMPTS} failed: {error}"
                     );
@@ -1402,7 +1473,7 @@ mod tests {
     }
 
     struct FakeIgd {
-        discoveries: VecDeque<Result<(), String>>,
+        discoveries: VecDeque<Result<(), DiscoveryError>>,
         mappings: VecDeque<Result<u16, String>>,
         external_ips: VecDeque<Result<IpAddr, String>>,
         bound_interface: Result<BoundInterface, String>,
@@ -1551,7 +1622,7 @@ mod tests {
 
     #[async_trait]
     impl IgdPortMapper for FakeIgd {
-        async fn discover(&mut self) -> Result<(), String> {
+        async fn discover(&mut self) -> Result<(), DiscoveryError> {
             self.discover_calls += 1;
             self.discoveries.pop_front().unwrap_or(Ok(()))
         }
@@ -1917,6 +1988,90 @@ mod tests {
         );
         assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:61214");
     }
+    #[test]
+    fn discovery_classifies_local_socket_refusal() {
+        // BSD/macOS uses 65 for EHOSTUNREACH; Linux uses 113.
+        let host_unreachable = if cfg!(target_os = "macos") { 65 } else { 113 };
+        for errno in [host_unreachable, 1, 13] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            assert!(matches!(
+                DiscoveryError::from(igd_next::SearchError::IoError(error)),
+                DiscoveryError::SendRefused(_)
+            ));
+        }
+        for error in [
+            igd_next::SearchError::NoResponseWithinTimeout,
+            igd_next::SearchError::InvalidResponse,
+            igd_next::SearchError::IoError(std::io::Error::other("generic")),
+            igd_next::SearchError::IoError(std::io::ErrorKind::TimedOut.into()),
+        ] {
+            assert!(matches!(
+                DiscoveryError::from(error),
+                DiscoveryError::Other(_)
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_discovery_retries_at_thirty_then_sixty_seconds_and_caps() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            discoveries: std::iter::repeat_n(Err(DiscoveryError::SendRefused("denied".into())), 10)
+                .collect(),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [], now);
+        let lan = [ip([192, 168, 3, 4])];
+        let mut attempt_at = now;
+        for seconds in [30, 60, 120, 240, 480, 960, 1800, 1800, 1800, 1800] {
+            mapping.refresh(attempt_at, &lan).await;
+            assert_eq!(mapping.retry_at, attempt_at + Duration::from_secs(seconds));
+            let calls = mapping.client.discover_calls;
+            mapping
+                .refresh(mapping.retry_at - Duration::from_secs(1), &lan)
+                .await;
+            assert_eq!(mapping.client.discover_calls, calls);
+            attempt_at = mapping.retry_at;
+        }
+        assert_eq!(mapping.client.discover_calls, 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_discovery_success_resets_backoff_and_no_answer_waits_thirty_minutes() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            discoveries: VecDeque::from([
+                Err(DiscoveryError::SendRefused("denied".into())),
+                Ok(()),
+                Err(DiscoveryError::SendRefused("denied again".into())),
+                Err("no IGD".into()),
+                Err("no IGD".into()),
+                Err("no IGD".into()),
+                Err(DiscoveryError::SendRefused("denied again".into())),
+            ]),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+        let lan = [ip([192, 168, 3, 4])];
+        mapping.refresh(now, &lan).await;
+        mapping.refresh(now + Duration::from_secs(29), &lan).await;
+        assert!(mapping.client.requested.is_empty());
+        mapping.refresh(now + Duration::from_secs(30), &lan).await;
+        assert_eq!(mapping.client.requested.len(), 1);
+        assert!(mapping.held.is_some());
+        // Force reacquisition after the successful discovery without changing networks.
+        mapping.held = None;
+        let retry = now + Duration::from_secs(31);
+        mapping.refresh(retry, &lan).await;
+        assert_eq!(mapping.retry_at, retry + Duration::from_secs(30));
+        let retry = mapping.retry_at;
+        mapping.refresh(retry, &lan).await;
+        assert_eq!(mapping.retry_at, retry + MAPPING_RETRY_AFTER);
+        let retry = mapping.retry_at;
+        mapping.refresh(retry, &lan).await;
+        assert_eq!(mapping.retry_at, retry + Duration::from_secs(30));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn discovery_failure_is_unsupported_and_retries_only_after_thirty_minutes() {
         let now = Instant::now();
