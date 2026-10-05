@@ -57,6 +57,7 @@ pub const PEER_KEYS_READ_OPERATION: &str = "callosum.peer_keys_read";
 const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::IDENTITY_READ_OPERATION,
     crate::PUSH_DEVICE_READ_OPERATION,
+    crate::PUSH_SUBMIT_OPERATION,
     PEER_KEYS_READ_OPERATION,
 ];
 
@@ -6874,6 +6875,26 @@ mod tests {
         )
         .await;
 
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn federated_push_submit_is_refused_even_when_exposed() {
+        let profile = profile_with_expose(&format!(
+            r#"{{ "module": "callosum", "operation": "{}" }}"#,
+            crate::PUSH_SUBMIT_OPERATION
+        ));
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response(vec![])));
+        let (store, dir) = temp_store("never-federate-push-submit");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+        fwd.on_call(
+            peer,
+            management_call_with_boot_snapshot(peer, 1, "callosum", crate::PUSH_SUBMIT_OPERATION),
+        )
+        .await;
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();

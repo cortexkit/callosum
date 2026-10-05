@@ -1136,3 +1136,42 @@ proof's message space.
    plaintext cap is derived from observed question sizes rather than from any
    platform's payload limit, precisely so this surface does not become an
    Apple-shaped hole. Confirm rather than assume when a second platform lands.
+
+## Local producer operation: `callosum.push_submit`
+
+The producer path is **prefrontal-core → `callosum.push_submit` → hosted
+`POST /v1/push/submit` → APNs**. Core seals the payload using the key returned
+by `callosum.push_device_read`; callosum performs no sealing and holds no APNs
+key. It reuses the profile rendezvous URL, device credential and 10-second
+HTTP client used for the device read.
+
+The local request is `{"method":"callosum.push_submit","params":{...}}`.
+Params are exactly `target_x25519_pubkey_hex` (64 lowercase hex), `environment`
+(`sandbox` or `production`), `sealed_payload_base64` (nonempty standard base64,
+optional padding, decoded version 1, at most 2,097 bytes), `kind` (`delivery`,
+`thread_update`, `retraction`, `resolved`), `collapse_id` (1–64 printable ASCII
+bytes), and `interruption_level` (`active` or `time-sensitive`). Silent kinds
+`retraction` and `resolved` cannot use `time-sensitive`. Invalid params return
+`fed_bad_request`, naming the field, before any HTTP request. The HTTP JSON
+contains exactly those six fields, with the target renamed `x25519_pubkey_hex`;
+there are no `title` or `body` fields.
+
+This local management operation is a **mutate**, not a query. Callosum retains
+the SDK's daemon-stamped `RouteBindRequest.principal` by channel and epoch and
+uses `RequestCtx.route_handle()` to find it. Only `reserved:prefrontal-core`
+may submit; all other or missing principals return `fed_not_authorized` naming
+the caller before HTTP. Route teardown removes the retained principal. The
+operation is never federated, even if included in an expose list.
+
+HTTP 200 response bytes are returned unchanged. Known connection establishment
+or request construction failures produce
+`{"ok":false,"error":"rendezvous_unavailable","retryable":true}`. Ambiguous
+send failures, post-send timeouts/resets and response-read failures produce
+`{"ok":false,"error":"rendezvous_indeterminate","retryable":true}`: delivery
+may have occurred. Non-200 HTTP returns
+`{"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":N}`.
+Missing rendezvous or credential returns `fed_target_unavailable`, as with
+push-device reads. Each validated submission logs kind, outcome code and the
+first eight hex characters of the target fingerprint, never payload or token.
+
+Generated local-operation vectors live in `test-vectors/push-submit/`.
