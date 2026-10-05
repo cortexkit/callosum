@@ -1015,9 +1015,9 @@ fn handle_local_peer_keys_read(runtime: Option<&RendezvousRuntime>) -> HandlerOu
     )
 }
 
-/// `{"peers": [{fingerprint, machine_id?, key_record?}]}`, where `key_record`
+/// `{"peers":[{fingerprint, machine_id?, key_record?, registry_platform?}]}`, where `key_record`
 /// is `{"keys": {kind: {"pub": hex, "version": "<decimal>"}}}`, each kind with
-/// its own version, as fed-wire r6.6 carries it. A field is omitted when the
+/// its own version. A field is omitted when the
 /// accessor serves none for that peer, never sent empty.
 fn peer_keys_response(peers: &[PeerKeys]) -> Value {
     let peers: Vec<Value> = peers
@@ -1029,6 +1029,13 @@ fn peer_keys_response(peers: &[PeerKeys]) -> Value {
             }
             if let Some(record) = &peer.key_record {
                 entry["key_record"] = record.to_wire();
+            }
+            if let Some(platform) = peer
+                .registry_platform
+                .as_ref()
+                .filter(|value| !value.is_empty())
+            {
+                entry["registry_platform"] = Value::String(platform.clone());
             }
             entry
         })
@@ -1502,11 +1509,13 @@ mod tests {
                 public_key: with_keys,
                 machine_id: None,
                 key_record: Some(record),
+                registry_platform: None,
             },
             PeerKeys {
                 public_key: name_only,
                 machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
                 key_record: None,
+                registry_platform: None,
             },
         ]);
         assert_eq!(
@@ -1525,6 +1534,27 @@ mod tests {
                 },
             ]})
         );
+    }
+
+    #[test]
+    fn registry_platform_response_present_absent_and_never_empty() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        for platform in [Some("ios"), None, Some("")] {
+            let response = peer_keys_response(&[PeerKeys {
+                public_key: peer,
+                machine_id: None,
+                key_record: None,
+                registry_platform: platform.map(str::to_string),
+            }]);
+            let value = response["peers"][0].get("registry_platform");
+            assert_eq!(
+                value,
+                platform
+                    .filter(|p| !p.is_empty())
+                    .map(|p| json!(p))
+                    .as_ref()
+            );
+        }
     }
 
     fn descriptor(dir: &std::path::Path) -> StorageDescriptor {

@@ -297,6 +297,7 @@ const DERIVED_TABLES: &[&str] = &[
 
 const EPHEMERAL_TABLES: &[&str] = &[
     "rdv_candidates",
+    "rdv_registry_platform",
     "rdv_join_notices",
     "rdv_ack_outbox",
     "rdv_pairing_windows",
@@ -1196,7 +1197,39 @@ const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 38,
+        statements: "
+            CREATE TABLE rdv_registry_platform (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );
+        ",
+    },
 ];
+
+fn upsert_registry_platform_tx(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+    platform: &str,
+) -> rusqlite::Result<()> {
+    if platform.is_empty()
+        || platform.len() > 64
+        || !platform.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        tracing::debug!(target: "store", "skipping invalid cloud-reported registry platform for {}", peer.fingerprint());
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+             platform = excluded.platform, updated_ms = excluded.updated_ms",
+        rusqlite::params![peer.to_hex(), platform, now_unix_ms() as i64],
+    )?;
+    Ok(())
+}
 
 fn trust_error(message: impl Into<String>) -> StoreError {
     StoreError::Backend(message.into())
@@ -5896,6 +5929,29 @@ impl FedStore {
         })
     }
 
+    /// Persist the rendezvous registry's cloud-reported peer device platform hint,
+    /// never an admission or trust input.
+    pub fn rdv_upsert_registry_platform(
+        &self,
+        peer: PublicKey,
+        platform: &str,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| upsert_registry_platform_tx(tx, peer, platform))
+    }
+
+    /// Read the rendezvous registry's cloud-reported peer device platform hint;
+    /// absence means unknown.
+    pub fn rdv_registry_platform(&self, peer: PublicKey) -> Result<Option<String>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT platform FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer.to_hex()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })
+    }
+
     /// Replace the latest rendezvous-discovered candidate set for a peer.
     ///
     /// A candidate key intentionally excludes generation: a fresh generation
@@ -5940,6 +5996,21 @@ impl FedStore {
         rows: &[RdvAuthoritativeRegistryRow<'_>],
         authoritative_server_seq: u64,
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
+        self.rdv_apply_authoritative_registry_snapshot_with_platforms(
+            rows,
+            authoritative_server_seq,
+            &[],
+        )
+    }
+
+    /// Commit cloud-reported peer device platform hints from the rendezvous registry
+    /// with its snapshot, without using them for trust.
+    pub fn rdv_apply_authoritative_registry_snapshot_with_platforms(
+        &self,
+        rows: &[RdvAuthoritativeRegistryRow<'_>],
+        authoritative_server_seq: u64,
+        platforms: &[(PublicKey, &str)],
+    ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         if self
             .fault_hooks
@@ -5972,6 +6043,9 @@ impl FedStore {
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_write_transaction(self, |tx| {
             purge_candidates_absent_from(tx, &present)?;
+            for (peer, platform) in platforms {
+                upsert_registry_platform_tx(tx, *peer, platform)?;
+            }
             let mut reconciliations = Vec::new();
             for (pubkey, candidate_row, generation, enrollment_id, reenrolled_after_tombstone) in
                 &prepared
@@ -6012,6 +6086,29 @@ impl FedStore {
         authoritative_server_seq: u64,
         reenrolled_after_tombstone: bool,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
+        self.rdv_apply_authoritative_registry_row_with_platform(
+            (
+                peer,
+                candidates,
+                supersession_generation,
+                enrollment_id,
+                reenrolled_after_tombstone,
+            ),
+            authoritative_server_seq,
+            None,
+        )
+    }
+
+    /// Commit an optional cloud-reported peer device platform hint from the rendezvous
+    /// registry with its delta, never as a trust input.
+    pub fn rdv_apply_authoritative_registry_row_with_platform(
+        &self,
+        row: RdvAuthoritativeRegistryRow<'_>,
+        authoritative_server_seq: u64,
+        platform: Option<&str>,
+    ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
+        let (peer, candidates, supersession_generation, enrollment_id, reenrolled_after_tombstone) =
+            row;
         #[cfg(any(test, feature = "fault-hooks"))]
         if self.fault_hooks.fail(FaultPoint::RdvApplyAuthoritativeRow) {
             return Err(StoreError::Backend(
@@ -6026,6 +6123,9 @@ impl FedStore {
         )?;
         with_write_transaction(self, |tx| {
             replace_candidate_row(tx, &candidate_row)?;
+            if let Some(platform) = platform {
+                upsert_registry_platform_tx(tx, peer, platform)?;
+            }
             let Some(generation) = supersession_generation else {
                 return Ok(None);
             };
@@ -20588,6 +20688,24 @@ mod tests {
             "a successful v15 migration must install both body columns together"
         );
         drop(legacy);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn registry_platform_is_ephemeral_and_not_trust_restore_state() {
+        assert!(EPHEMERAL_TABLES.contains(&"rdv_candidates"));
+        assert!(EPHEMERAL_TABLES.contains(&"rdv_registry_platform"));
+        assert!(!TRUST_TABLES
+            .iter()
+            .any(|table| table.name == "rdv_registry_platform"));
+        let (dir, store) = v26_schema_store("registry-platform-classification");
+        store
+            .with_conn(|conn| {
+                assert!(table_exists(conn, "rdv_registry_platform")?);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
 
