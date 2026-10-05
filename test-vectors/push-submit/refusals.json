@@ -1,0 +1,403 @@
+[
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.target_x25519_pubkey_hex must be exactly 32 bytes of lowercase hex"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "ab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.target_x25519_pubkey_hex must be exactly 32 bytes of lowercase hex"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "other",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.environment must be sandbox or production"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.sealed_payload_base64 must be non-empty standard base64"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ=",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.sealed_payload_base64 must be non-empty standard base64"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ-_",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.sealed_payload_base64 must be non-empty standard base64"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "Ag==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.sealed_payload_base64 has unknown version"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.sealed_payload_base64 exceeds 2097 decoded bytes"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "other",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.kind is unknown"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.collapse_id must be 1..64 printable ASCII bytes"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.collapse_id must be 1..64 printable ASCII bytes"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "\n",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.collapse_id must be 1..64 printable ASCII bytes"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "é",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.collapse_id must be 1..64 printable ASCII bytes"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "passive",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.interruption_level is invalid for kind"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "time-sensitive",
+      "kind": "retraction",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.interruption_level is invalid for kind"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "time-sensitive",
+      "kind": "resolved",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.interruption_level is invalid for kind"
+    }
+  },
+  {
+    "params": {
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.collapse_id must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": null,
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.collapse_id must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.environment must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": null,
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.environment must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.interruption_level must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": null,
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.interruption_level must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.kind must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": null,
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.kind must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.sealed_payload_base64 must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": null,
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.sealed_payload_base64 must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ=="
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.target_x25519_pubkey_hex must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": null
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.target_x25519_pubkey_hex must be a string"
+    }
+  },
+  {
+    "params": {
+      "collapse_id": "thread:1",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "delivery",
+      "sealed_payload_base64": "AQ==",
+      "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab",
+      "title": "forbidden"
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.title is unknown"
+    }
+  }
+]

@@ -1,0 +1,87 @@
+[
+  {
+    "ok": true
+  },
+  {
+    "error": "no_route",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": false
+  },
+  {
+    "error": "not_permitted",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": false
+  },
+  {
+    "error": "key_mismatch",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": false
+  },
+  {
+    "error": "rate_limited",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": true
+  },
+  {
+    "error": "token_rejected",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": false
+  },
+  {
+    "error": "upstream_unavailable",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": true
+  },
+  {
+    "error": "upstream_indeterminate",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": true
+  },
+  {
+    "error": "upstream_rejected",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": false
+  },
+  {
+    "error": "too_large",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": false
+  },
+  {
+    "error": "unknown_version",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": false
+  },
+  {
+    "error": "internal",
+    "observed_status": 503,
+    "ok": false,
+    "retryable": true
+  },
+  {
+    "error": "rendezvous_unavailable",
+    "ok": false,
+    "retryable": true
+  },
+  {
+    "error": "rendezvous_indeterminate",
+    "ok": false,
+    "retryable": true
+  },
+  {
+    "error": "rendezvous_refused",
+    "observed_status": 403,
+    "ok": false,
+    "retryable": false
+  }
+]

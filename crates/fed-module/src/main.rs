@@ -32,7 +32,8 @@ use fed_module::runtime::{
 };
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
-use fed_module::{cli, IDENTITY_READ_OPERATION, PUSH_DEVICE_READ_OPERATION};
+use fed_module::{cli, IDENTITY_READ_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION};
+mod push_submit;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
@@ -358,6 +359,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: PUSH_SUBMIT_OPERATION.to_string(),
+                    description: Some("Sends an already-sealed push through rendezvous; local only.".to_string()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: PUSH_DEVICE_READ_OPERATION.to_string(),
                     description: Some("Queries push-device state for a target public key through rendezvous access, exposing that device's state without changing federation state.".to_string()),
                     kind: ManagementOperationKind::Query,
@@ -434,6 +440,7 @@ async fn run_module() -> Result<Stop, String> {
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
         store: std::sync::Mutex::new(None),
         push_device_reader: std::sync::Mutex::new(None),
+        push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
         health: Arc::clone(&health),
@@ -722,6 +729,7 @@ struct FedModuleHandlerState {
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
+    push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
     device_keypair: std::sync::Mutex<Option<Arc<DeviceKeypair>>>,
     /// The runtime that owns the one accessor for peer names and keys, set
     /// once the peer runtimes are built.
@@ -731,7 +739,7 @@ struct FedModuleHandlerState {
 
 #[async_trait::async_trait]
 impl ModuleHandler for FedModuleHandler {
-    async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let store = self
             .state
             .store
@@ -773,6 +781,23 @@ impl ModuleHandler for FedModuleHandler {
                     .clone();
                 handle_local_peer_keys_read(runtime.as_deref())
             }
+            PUSH_SUBMIT_OPERATION => {
+                let handle = ctx.route_handle();
+                let caller = self
+                    .state
+                    .push_callers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&(handle.channel, handle.epoch))
+                    .cloned();
+                let reader = self
+                    .state
+                    .push_device_reader
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                push_submit::handle(reader.as_ref(), caller.as_ref(), &body).await
+            }
             PUSH_DEVICE_READ_OPERATION => {
                 let reader = self
                     .state
@@ -793,6 +818,41 @@ impl ModuleHandler for FedModuleHandler {
                 message: format!("unknown management method '{method}'"),
             },
         }
+    }
+
+    async fn on_bind(
+        &self,
+        req: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        self.state
+            .push_callers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(req.handle.channel, req.handle.epoch));
+        if let Some(principal) = &req.principal {
+            self.state
+                .push_callers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((req.handle.channel, req.handle.epoch), principal.clone());
+        }
+        subc_client_rs::BindDecision::accept()
+    }
+
+    async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        self.state
+            .push_callers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(handle.channel, handle.epoch));
+    }
+
+    async fn on_connection_end(&self, _end: subc_client_rs::ConnectionEnd) {
+        self.state
+            .push_callers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
@@ -1256,12 +1316,53 @@ mod tests {
         assert_eq!(LEDGERED_IN_FLIGHT_GAUGE, "ledgered_in_flight");
     }
 
+    #[test]
+    fn push_submit_manifest_is_mutate() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        let operation = operations
+            .iter()
+            .find(|op| op["name"] == PUSH_SUBMIT_OPERATION)
+            .unwrap();
+        assert_eq!(operation["kind"], "mutate");
+    }
+
+    #[tokio::test]
+    async fn push_submit_bind_principal_is_retained_by_epoch_and_removed() {
+        let handler = test_handler();
+        let handle = subc_client_rs::RouteHandle::detached(7, 3);
+        let req = subc_client_rs::RouteBindRequest::new(
+            handle,
+            subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "callosum".into(),
+            },
+            subc_protocol::BindIdentity::new("/tmp", "test", "test"),
+        )
+        .with_principal(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        });
+        handler.on_bind(&req).await;
+        assert_eq!(
+            handler.state.push_callers.lock().unwrap().get(&(7, 3)),
+            req.principal.as_ref()
+        );
+        assert!(!handler
+            .state
+            .push_callers
+            .lock()
+            .unwrap()
+            .contains_key(&(7, 4)));
+        handler.on_route_gone(&handle).await;
+        assert!(handler.state.push_callers.lock().unwrap().is_empty());
+    }
+
     fn test_handler() -> FedModuleHandler {
         FedModuleHandler {
             state: Arc::new(FedModuleHandlerState {
                 storage_tx: std::sync::Mutex::new(None),
                 store: std::sync::Mutex::new(None),
                 push_device_reader: std::sync::Mutex::new(None),
+                push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),
                 health: Arc::new(HealthState::default()),
@@ -1437,7 +1538,7 @@ mod tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn temp_dir(tag: &str) -> PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "fed-main-{tag}-{}-{}-{}",
@@ -1537,7 +1638,7 @@ mod tests {
         .unwrap()
     }
 
-    fn test_push_device_reader(control_url: &str, root: &Path) -> PushDeviceReader {
+    pub(super) fn test_push_device_reader(control_url: &str, root: &Path) -> PushDeviceReader {
         let credential_path = root.join("rendezvous-credential.json");
         fed_module::rdv_control::write_credential(
             &credential_path,
@@ -1556,7 +1657,7 @@ mod tests {
         PushDeviceReader::from_control_url(control_url, &credential_path).unwrap()
     }
 
-    async fn push_device_stub(
+    pub(super) async fn push_device_stub(
         status: &str,
         body: Vec<u8>,
     ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
@@ -1574,6 +1675,21 @@ mod tests {
                 if read == 0 {
                     break;
                 }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
                 request.extend_from_slice(&chunk[..read]);
             }
             let head = format!(
@@ -1614,7 +1730,7 @@ mod tests {
         );
     }
 
-    fn response_value(outcome: HandlerOutcome) -> serde_json::Value {
+    pub(super) fn response_value(outcome: HandlerOutcome) -> serde_json::Value {
         match outcome {
             HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).unwrap(),
             other => panic!("unexpected handler outcome: {other:?}"),
