@@ -2012,6 +2012,9 @@ pub struct PeerKeys {
     /// The machine id bound at pairing, unless the peer has contradicted it.
     pub machine_id: Option<String>,
     pub key_record: Option<KeyRecord>,
+    /// Peer device platform from the rendezvous registry: a cloud-reported hint,
+    /// never an attested fact or trust input.
+    pub registry_platform: Option<String>,
 }
 
 /// The one accessor for a peer's name and key record (N1 design §4.2).
@@ -2039,17 +2042,29 @@ fn serve_peer_keys(
             return None;
         }
     };
+    let registry_platform = match store.rdv_registry_platform(peer) {
+        Ok(platform) => platform.filter(|value| !value.is_empty()),
+        Err(error) => {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "runtime", "reading cloud-reported registry platform failed; omitting hint: {error}");
+            }
+            None
+        }
+    };
     if !facts.row_verified || facts.row_tombstoned || !admission.serves_learned_facts() {
         return None;
     }
     let machine_id = facts.bound_machine_id.filter(|_| !facts.name_withheld);
-    if machine_id.is_none() && facts.key_record.is_none() {
+    if machine_id.is_none() && facts.key_record.is_none() && registry_platform.is_none() {
         return None;
     }
     Some(PeerKeys {
         public_key: peer,
         machine_id,
         key_record: facts.key_record,
+        registry_platform,
     })
 }
 
@@ -3549,14 +3564,20 @@ impl RendezvousRuntime {
                 pubkey.fingerprint()
             )));
         }
-        let reconciliation = self.shared.store.rdv_apply_authoritative_registry_row(
-            pubkey,
-            &row.candidates,
-            supersession_generation,
-            supersession_generation.map(|_| row.enrollment_id.as_str()),
-            authoritative_server_seq,
-            row.reenrolled_after_tombstone,
-        )?;
+        let reconciliation = self
+            .shared
+            .store
+            .rdv_apply_authoritative_registry_row_with_platform(
+                (
+                    pubkey,
+                    &row.candidates,
+                    supersession_generation,
+                    supersession_generation.map(|_| row.enrollment_id.as_str()),
+                    row.reenrolled_after_tombstone,
+                ),
+                authoritative_server_seq,
+                Some(&row.platform),
+            )?;
         if let Some(reconciliation) = reconciliation {
             self.apply_supersession_reconciliation(reconciliation);
         }
@@ -3700,12 +3721,21 @@ impl RendezvousRuntime {
                 None
             }
         };
+        let platforms = parsed
+            .iter()
+            .filter(|(pubkey, _)| *pubkey != self.shared.keypair.public())
+            .map(|(pubkey, row)| (*pubkey, row.platform.as_str()))
+            .collect::<Vec<_>>();
         let persisted = match authoritative_rows {
             Some(authoritative_rows) => {
-                match self.shared.store.rdv_apply_authoritative_registry_snapshot(
-                    &authoritative_rows,
-                    authoritative_server_seq,
-                ) {
+                match self
+                    .shared
+                    .store
+                    .rdv_apply_authoritative_registry_snapshot_with_platforms(
+                        &authoritative_rows,
+                        authoritative_server_seq,
+                        &platforms,
+                    ) {
                     Ok(reconciliations) => {
                         for reconciliation in reconciliations {
                             if reconciliation.pubkey != self.shared.keypair.public() {
@@ -37356,6 +37386,111 @@ mod n1_identity_tests {
         Node::start(&root, Arc::new(DeviceKeypair::generate().unwrap()), &keys)
     }
 
+    fn platform_row(peer: PublicKey, platform: &str) -> RegistryRow {
+        serde_json::from_value(serde_json::json!({
+            "x25519_pubkey_hex": peer.to_hex(),
+            "ed25519_pubkey_hex": "00".repeat(32),
+            "name": "device", "platform": platform, "candidates": [],
+            "last_seen_ms": "1", "online": false,
+            "reenrolled_after_tombstone": false
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn registry_platform_apply_persists_offline_and_rejects_self_and_invalid() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let node = node("platform-persist", None, &[(peer, None)]);
+        node.runtime
+            .apply_registry_row(&platform_row(peer, "ios"), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            node.shared
+                .store
+                .rdv_registry_platform(peer)
+                .unwrap()
+                .as_deref(),
+            Some("ios")
+        );
+        let self_key = node.keypair.public();
+        node.runtime
+            .apply_registry_row(&platform_row(self_key, "macos"), 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            node.shared.store.rdv_registry_platform(self_key).unwrap(),
+            None
+        );
+        for invalid in [
+            "".to_string(),
+            "x".repeat(65),
+            "ios\n".to_string(),
+            "téléphone".to_string(),
+        ] {
+            node.runtime
+                .apply_registry_row(&platform_row(peer, &invalid), 3)
+                .await
+                .unwrap();
+            assert_eq!(
+                node.shared
+                    .store
+                    .rdv_registry_platform(peer)
+                    .unwrap()
+                    .as_deref(),
+                Some("ios")
+            );
+        }
+        assert!(
+            node.runtime
+                .apply_registry_snapshot(
+                    &[
+                        platform_row(peer, "android"),
+                        platform_row(self_key, "macos")
+                    ],
+                    4
+                )
+                .await
+        );
+        assert_eq!(
+            node.shared.store.rdv_registry_platform(self_key).unwrap(),
+            None
+        );
+        let root = node.root.clone();
+        node.stop();
+        let reopened = open_store(&root);
+        assert_eq!(
+            reopened.rdv_registry_platform(peer).unwrap().as_deref(),
+            Some("android")
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_platform_only_peer_is_listed_but_unverified_and_tombstoned_are_not() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let node = node("platform-list", None, &[(peer, None)]);
+        assert_eq!(node.runtime.peer_keys(peer), None);
+        node.shared
+            .store
+            .rdv_upsert_registry_platform(peer, "ios")
+            .unwrap();
+        assert_eq!(
+            node.runtime.peer_keys_read(),
+            vec![PeerKeys {
+                public_key: peer,
+                machine_id: None,
+                key_record: None,
+                registry_platform: Some("ios".to_string()),
+            }]
+        );
+        transition(&node, peer, RosterEntry::local(LocalTrust::Pending, 0));
+        assert!(node.runtime.peer_keys_read().is_empty());
+        transition(&node, peer, RosterEntry::local(LocalTrust::Verified, 0));
+        node.admission(peer).publish_tombstone();
+        assert!(node.runtime.peer_keys_read().is_empty());
+        node.stop();
+    }
+
     fn remote_params() -> HelloParams {
         HelloParams {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -37524,6 +37659,7 @@ mod n1_identity_tests {
                 public_key: remote.public(),
                 machine_id: Some(ID_X.to_string()),
                 key_record: None,
+                registry_platform: None,
             }),
             "the contradicting id in the refused hello withheld nothing"
         );
@@ -38292,6 +38428,7 @@ mod n1_identity_tests {
                 public_key: peer,
                 machine_id: Some(ID_X.to_string()),
                 key_record: Some(record(1, "b2b2")),
+                registry_platform: None,
             }),
             "{tag}: served before the transition"
         );
@@ -38434,11 +38571,13 @@ mod n1_identity_tests {
             public_key: key_b.public(),
             machine_id: Some(ID_B.to_string()),
             key_record: Some(record_b),
+            registry_platform: None,
         };
         let expect_a = PeerKeys {
             public_key: key_a.public(),
             machine_id: Some(ID_A.to_string()),
             key_record: Some(record_a),
+            registry_platform: None,
         };
         assert_eq!(node_a.runtime.peer_keys_read(), vec![expect_b.clone()]);
         assert_eq!(node_b.runtime.peer_keys_read(), vec![expect_a.clone()]);
