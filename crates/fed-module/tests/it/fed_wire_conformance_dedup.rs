@@ -187,10 +187,9 @@ async fn serving_14_11_inflight_duplicate() {
 /// without touching old-incarnation dedup". Also carries §14 11's settled
 /// arm (the recorded re-send, per the conflict rule in the file header) and
 /// §14b 8's serving clause: "a ledgered effect id re-sent as `mutating:false`
-/// is still dedup-blocked". §14b 8 names no wire code for that clause (gap);
-/// the outcome asserted is §8.8 step 1's dedup answer, "exact recorded hit →
-/// re-send the RECORDED terminal (byte-verbatim body), zero dispatch", which
-/// §8.8 applies "regardless of the incoming call's `mutating` flag".
+/// is still dedup-blocked", which §14b 8 answers as §8.8 step 1 does: "exact
+/// recorded hit → re-send the RECORDED terminal (byte-verbatim body), zero
+/// dispatch", applied "regardless of the incoming call's `mutating` flag".
 ///
 /// Fence establishment: F = 0, the expired floor of a fresh store ("the
 /// highest seq pruned by retention", §8.8; nothing is pruned because every
