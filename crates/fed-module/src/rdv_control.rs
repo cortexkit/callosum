@@ -7078,6 +7078,7 @@ mod tests {
 
     /// One captured `tracing` event: the target it was emitted under and its
     /// rendered message.
+    #[derive(Clone)]
     struct TestLogRecord {
         target: String,
         message: String,
@@ -7126,7 +7127,16 @@ mod tests {
         }
     }
 
-    fn install_test_logger() {
+    /// Installs the sink once and returns the current end of the shared log.
+    /// A test reads only what was recorded after its own mark.
+    ///
+    /// Reads never remove lines. Every test in the binary shares this sink and
+    /// tests run in parallel, so a reading test that cleared the log would
+    /// take lines another test had emitted but not yet read; that is how
+    /// `relay_grant_routed_to_waiter_logs_peer_and_seq` saw an empty log under
+    /// load. Other tests' lines can still appear after a mark, so assertions
+    /// match on content unique to the test (a peer fingerprint, a name).
+    fn install_test_logger() -> usize {
         use tracing_subscriber::layer::SubscriberExt;
         static INSTALL: std::sync::Once = std::sync::Once::new();
         // Only the first caller installs; every later caller shares the same
@@ -7136,14 +7146,15 @@ mod tests {
             tracing::subscriber::set_global_default(subscriber)
                 .expect("no other global subscriber in the unit-test binary");
         });
+        TEST_LOG.lock().unwrap().len()
     }
 
-    fn drain_test_records() -> Vec<TestLogRecord> {
-        std::mem::take(&mut *TEST_LOG.lock().unwrap())
+    fn test_records_since(mark: usize) -> Vec<TestLogRecord> {
+        TEST_LOG.lock().unwrap()[mark..].to_vec()
     }
 
-    fn drain_test_log() -> Vec<String> {
-        drain_test_records()
+    fn test_log_since(mark: usize) -> Vec<String> {
+        test_records_since(mark)
             .into_iter()
             .map(|record| record.message)
             .collect()
@@ -7252,16 +7263,34 @@ mod tests {
         assert_eq!(health.status(), (false, false));
     }
 
+    /// The shared sink must survive being read: a second read, standing in
+    /// for a concurrent test reading the same log, still sees the line.
+    ///
+    /// MUTATION: make `test_records_since` take and clear the log instead of
+    /// copying it; the second read comes back empty and this fails.
+    #[test]
+    fn reading_the_shared_test_log_does_not_consume_it() {
+        let log_mark = install_test_logger();
+        let marker = format!("log-read-marker-{}", std::process::id());
+        tracing::info!(target: "rdv-control", "{marker}");
+        let first = test_log_since(log_mark);
+        let second = test_log_since(log_mark);
+        assert!(first.iter().any(|line| line.contains(&marker)));
+        assert!(
+            second.iter().any(|line| line.contains(&marker)),
+            "a read consumed the line: {second:?}"
+        );
+    }
+
     #[test]
     fn dropped_registry_row_is_named_in_warning() {
-        install_test_logger();
-        let _ = drain_test_log();
+        let log_mark = install_test_logger();
         let local = DeviceKeypair::generate().unwrap().public();
         let mut row = registry_row(local, Vec::new());
         row.name = "oversized-device".to_string();
 
         log_dropped_registry_rows(std::slice::from_ref(&row), local);
-        let records = drain_test_records();
+        let records = test_records_since(log_mark);
         let named = records
             .iter()
             .find(|record| {
@@ -7297,7 +7326,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_grant_routed_to_waiter_logs_peer_and_seq() {
-        install_test_logger();
+        let log_mark = install_test_logger();
         let peer = DeviceKeypair::generate().unwrap().public();
         let (response, receive) = tokio::sync::oneshot::channel();
         let mut pending = PendingRelayGrants::new();
@@ -7313,7 +7342,7 @@ mod tests {
             .is_none());
         assert!(receive.await.unwrap().is_ok());
 
-        let logs = drain_test_log();
+        let logs = test_log_since(log_mark);
         let routed = logs
             .iter()
             .find(|line| line.contains("relay_grant routed") && line.contains(&peer.fingerprint()))
@@ -7328,7 +7357,7 @@ mod tests {
 
     #[test]
     fn relay_grant_with_no_waiter_logs_distinct_stale_line() {
-        install_test_logger();
+        let log_mark = install_test_logger();
         let peer = DeviceKeypair::generate().unwrap().public();
         let mut pending = PendingRelayGrants::new();
 
@@ -7336,7 +7365,7 @@ mod tests {
             .grant(make_relay_ticket(peer), Some("99"), |_| {})
             .is_none());
 
-        let logs = drain_test_log();
+        let logs = test_log_since(log_mark);
         let stale = logs
             .iter()
             .find(|line| {
@@ -7353,6 +7382,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_grant_logging_does_not_change_routing_outcome() {
+        // Logging must be live for this to test anything; nothing here reads it.
         install_test_logger();
         // Routed path: the ticket is consumed by the oneshot, and grant returns None.
         let peer = DeviceKeypair::generate().unwrap().public();
@@ -7374,7 +7404,6 @@ mod tests {
         assert!(pending
             .grant(make_relay_ticket(peer), Some("99"), |_| {})
             .is_none());
-        drain_test_log();
     }
 
     #[test]
@@ -8598,8 +8627,7 @@ mod tests {
 
     #[test]
     fn mdns_registration_and_withdrawal_log_transitions() {
-        install_test_logger();
-        let _ = drain_test_log();
+        let log_mark = install_test_logger();
         let keypair = DeviceKeypair::generate().unwrap();
         let mut candidate_publication = CandidatePublicationState::default();
         let mut mdns = RecordingMdnsPublisher::default();
@@ -8638,7 +8666,7 @@ mod tests {
         .unwrap();
 
         let fingerprint = keypair.public().fingerprint();
-        let logs = drain_test_log();
+        let logs = test_log_since(log_mark);
         assert!(logs.iter().any(|line| {
             line.contains("registered local mDNS advertisement")
                 && line.contains(&format!("service_name=cortexkit-{fingerprint}"))
@@ -8653,8 +8681,7 @@ mod tests {
 
     #[test]
     fn mdns_absence_logs_whether_the_port_or_addresses_are_missing() {
-        install_test_logger();
-        let _ = drain_test_log();
+        let log_mark = install_test_logger();
         let keypair = DeviceKeypair::generate().unwrap();
         let no_addresses = CandidateSet {
             listen_port: 7841,
@@ -8686,7 +8713,7 @@ mod tests {
         )
         .unwrap();
 
-        let logs = drain_test_log();
+        let logs = test_log_since(log_mark);
         assert!(logs.iter().any(
             |line| line.contains("did not register local mDNS advertisement")
                 && line.contains("the listen port is zero")
@@ -9101,14 +9128,13 @@ mod tests {
 
     #[test]
     fn candidate_enumeration_give_up_log_is_distinct_from_failure_warning() {
-        install_test_logger();
-        let _ = drain_test_log();
+        let log_mark = install_test_logger();
         let (root, shared, _updates, _receiver, _last_published, _mdns) =
             exercise_candidate_refresh(
                 CandidateEnumerationError::DefaultRouteUnavailable("no route".to_string()),
                 CANDIDATE_ENUMERATION_FAILURE_BOUND,
             );
-        let logs = drain_test_log();
+        let logs = test_log_since(log_mark);
         assert!(logs
             .iter()
             .any(|line| line.contains("could not enumerate local interfaces")));
@@ -9252,8 +9278,7 @@ mod tests {
 
     #[tokio::test]
     async fn enumeration_over_the_cap_sends_only_imported_candidate_limits() {
-        install_test_logger();
-        let _ = drain_test_log();
+        let log_mark = install_test_logger();
         let addresses = (1..=MAX_LAN_CANDIDATES + 1)
             .map(|octet| format!("10.0.0.{octet}"))
             .collect::<Vec<_>>();
@@ -9280,15 +9305,14 @@ mod tests {
         assert_eq!(advertised, MAX_LAN_CANDIDATES);
         assert_eq!(update.lan_candidates.len(), MAX_LAN_CANDIDATES);
         assert!(update.public_candidates.len() <= MAX_PUBLIC_CANDIDATES);
-        assert!(drain_test_log().iter().any(|line| {
+        assert!(test_log_since(log_mark).iter().any(|line| {
             line.contains("found 17 lan and 0 public candidates; sent 16 lan and 0 public")
         }));
     }
 
     #[tokio::test]
     async fn truncation_prefers_non_deprecated_and_default_route_public_addresses() {
-        install_test_logger();
-        let _ = drain_test_log();
+        let log_mark = install_test_logger();
         let deprecated = (1..=16)
             .map(|host| format!("2606:4700::{host}"))
             .collect::<Vec<_>>();
@@ -9357,7 +9381,7 @@ mod tests {
             .count();
         assert_eq!(sent_deprecated, MAX_PUBLIC_CANDIDATES - 4);
         assert!(update.public_candidates.len() <= MAX_PUBLIC_CANDIDATES);
-        let logs = drain_test_log();
+        let logs = test_log_since(log_mark);
         assert!(
             logs.iter().any(|line| {
                 line.contains(&format!(
