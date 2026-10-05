@@ -80,7 +80,7 @@ ck callosum add-peer ~/.config/fed/origin-profile.json \
   --device-key ~/.config/fed/device.key \
   --name box \
   --pubkey <box public_key_hex> \
-  --address 192.0.2.67:7841
+  --address <box public IPv4>:7841
 ```
 
 3. Compare the verification code out of band on BOTH machines. The two commands
@@ -375,19 +375,24 @@ exactly one `allowed`/`settled` pair and one `replayed`.
 
 Run against a deployed rendezvous Worker (dev: `subc-rendezvous-dev`, config
 `workers/rendezvous/wrangler.dev.jsonc`) plus the two-daemon rig. The rig here
-is the standing cloud test server and the laptop; both enroll under one dev account
-(`ck callosum enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
+is a temporary cloud VM ("the box") and the laptop; both enroll under one dev
+account (`ck callosum enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
+There is no standing box: create one for the drill, and delete it when the
+drill is done. A powered-off cloud server is usually still billed, so stopping
+it is not enough.
 Enrollment also creates a second 0600 key file beside the device key: a device
 key at `/etc/fed/device.key` gets `/etc/fed/device.push-seal.key`. It is the
 private X25519 key for decrypting notification payloads, not the device's
-federation transport identity. Re-enrollment reuses this file. Losing it costs
-notification authorship until the device is re-enrolled with a replacement
-sealing key, but does not change the federation identity pinned by peers.
+federation transport identity. Every enrollment, re-enrollment included,
+generates a fresh one and replaces the file. Losing it costs notification
+authorship until the device is re-enrolled, but does not change the federation
+identity pinned by peers.
 The box has no IPv6 route the laptop can reach, so give the laptop's
-origin-profile the box peer a static `"address": "192.0.2.67:7841"` for a
+origin-profile the box peer a static `"address": "<box public IPv4>:7841"` for a
 non-degenerate DIRECT baseline (hand-edit the JSON — `ck callosum add-peer` refuses
 to update an existing peer). Open the box's fed port for the direct baseline:
-`ufw allow 7841/tcp` (it is closed by default as a standing-asset precaution).
+`ufw allow 7841/tcp` (keep the box's firewall default-closed and open only this
+port, even for a short-lived drill).
 
 **Forcing relay.** With a direct path established, cut it with
 `iptables -I INPUT 1 -p tcp --dport 7841 -j DROP` and
