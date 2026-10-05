@@ -928,3 +928,250 @@ async fn origin_rotation_gap_pure_call_uses_successor() {
             < observed[0].0
     );
 }
+
+/// fed-wire §9: rotation byes "do not ... close loopback provider connections,
+/// or emit route GOODBYE"; §3.5: "Rekey = drain, then redial."
+/// With no consumer call queued, the TCP re-export must remain listed both
+/// while the successor hello is held and after it completes. No successor
+/// catalog is sent, so re-advertisement cannot hide a withdrawal.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_rotation_tcp_catalog_retained_without_demand() {
+    let fixture = Fixture::start(&["effects-v1"]).await;
+    fixture.catalog(1, vec![entry(false)]);
+    let mut consumer = fixture.consumer().await;
+    let gate = fixture.peer.hold_successor_hello();
+    fixture.peer.rekey(fixture.session);
+    let log = fixture
+        .peer
+        .wait_for(SETUP_TIMEOUT, |log| {
+            log.iter()
+                .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+                && log.iter().any(|r| {
+                    r.session_id != fixture.session && matches!(r.event, WireEvent::Accepted)
+                })
+        })
+        .await;
+    assert!(
+        !log.iter()
+            .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello)),
+        "successor escaped hello barrier"
+    );
+    let modules = catalog_modules(&mut consumer, 101, READ_TIMEOUT).await;
+    assert!(
+        modules.iter().any(|m| m["module_id"] == fixture.module),
+        "TCP rotation withdrew catalog without queued demand: {modules:?}"
+    );
+    gate.add_permits(1);
+    let log = fixture
+        .peer
+        .wait_for(SETUP_TIMEOUT, |log| {
+            log.iter()
+                .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello))
+        })
+        .await;
+    let modules = catalog_modules(&mut consumer, 102, READ_TIMEOUT).await;
+    assert!(
+        modules.iter().any(|m| m["module_id"] == fixture.module),
+        "TCP successor lost retained catalog: {modules:?}"
+    );
+    assert!(
+        calls(&log, "vector").is_empty(),
+        "retention vector must have no queued demand"
+    );
+}
+
+/// fed-wire §3.5: "If the session ends first, a ledgered effect's local
+/// dispatch continues ... (permit and outcome persistence survive the session;
+/// reconciliation serves the truth)." §8.7: "At capacity, an excess `call`
+/// is answered immediately with `fed_busy` ... zero dispatch." A peer dialer
+/// sends its rotation bye with one dispatch held, and its successor is refused
+/// fed_busy until that dispatch finishes. §8.8: "the draining session, its
+/// successor, and reconnects all see one ledger"; the successor's effect_status
+/// must return the persisted terminal kind and body, without another dispatch.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn serving_rotation_dispatch_permit_and_status_survive_successor() {
+    use crate::common::conformance::effects;
+    use crate::common::conformance_peer::ReadOutcome;
+    use fed_core::frame::EffectStatusKind;
+    const INC: &str = "e9e9e9e9-e9e9-49e9-89e9-e9e9e9e9e9e9";
+    let (rig, registration) = effects::ledgered_rig(json!({"max_in_flight":1}), true, None).await;
+    let params = effects::effects_hello(INC, 16 * 1024 * 1024);
+    let mut peer = effects::dial_effects(&rig, params.clone()).await;
+    assert_eq!(
+        peer.limits_and_features().1,
+        1,
+        "serving execution capacity"
+    );
+    effects::send_modeflip(&mut peer, INC, 1, true, effects::CALL_DEADLINE_MS).await;
+    registration.journal.wait_entered(SETUP_TIMEOUT).await;
+    let baseline = registration.journal.counts();
+    assert_eq!(baseline, (1, 0), "held dispatch baseline");
+    let stub_baseline = crate::common::stub_event_count(&rig.stub_events, "tool_call");
+    peer.bye("fed_rekey").await;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        match peer
+            .read(deadline.saturating_duration_since(Instant::now()))
+            .await
+        {
+            ReadOutcome::Eof => break,
+            ReadOutcome::Frame(_) => {}
+            other => panic!("expected rotation EOF, got {other:?}"),
+        }
+    }
+    let mut successor = effects::dial_effects(&rig, params).await;
+    successor
+        .call(
+            2,
+            "stub",
+            Some(&CallSurface::Tool),
+            Some(false),
+            None,
+            effects::CALL_DEADLINE_MS,
+            &json!({"name":"stub_echo", "arguments":{}}),
+        )
+        .await;
+    let mut frames = Vec::new();
+    let refusal =
+        effects::terminal_for(&mut successor, &mut frames, &effects::effect(INC, 2), true).await;
+    assert_eq!(
+        effects::error_code(&refusal).as_deref(),
+        Some("fed_busy"),
+        "rotation successor reset held execution permit: {refusal:?}"
+    );
+    assert_eq!(
+        registration.journal.counts(),
+        baseline,
+        "successor refusal dispatched work"
+    );
+    assert_eq!(
+        crate::common::stub_event_count(&rig.stub_events, "tool_call"),
+        stub_baseline,
+        "successor fed_busy must not dispatch the stub probe"
+    );
+    registration.journal.release();
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        successor.effect_status(1).await;
+        let status = loop {
+            match successor
+                .read(deadline.saturating_duration_since(Instant::now()))
+                .await
+            {
+                ReadOutcome::Frame(frame) if matches!(&frame.header, FedHeader::EffectStatusResult { effect, .. } if *effect == effects::effect(INC, 1)) => {
+                    break frame
+                }
+                ReadOutcome::Frame(_) => {}
+                other => panic!("effect_status did not survive rotation: {other:?}"),
+            }
+        };
+        match status.header {
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::NotFound,
+                ledger_complete: false,
+                ..
+            } => {
+                // A keepalive is a wire event between queries, not a sleep or
+                // an assumption that the ledger has already committed.
+                loop {
+                    match successor
+                        .read(deadline.saturating_duration_since(Instant::now()))
+                        .await
+                    {
+                        ReadOutcome::Frame(frame)
+                            if matches!(frame.header, FedHeader::Keepalive { .. }) =>
+                        {
+                            break
+                        }
+                        ReadOutcome::Frame(_) => {}
+                        other => panic!("waiting for status retry event: {other:?}"),
+                    }
+                }
+            }
+            FedHeader::EffectStatusResult {
+                status: EffectStatusKind::Recorded,
+                k: Some(fed_core::frame::CallFrameKind::Response),
+                ..
+            } => {
+                assert_eq!(
+                    status.body, b"mode-flip-ok",
+                    "successor lost persisted outcome"
+                );
+                break;
+            }
+            _ => panic!("successor lost rotation effect_status truth: {status:?}"),
+        }
+    }
+    assert_eq!(
+        registration.journal.counts(),
+        (baseline.0, baseline.1 + 1),
+        "status query redispatched instead of serving ledger truth"
+    );
+}
+
+/// fed-wire §8.8: "the draining session, its successor, and reconnects all see
+/// one ledger"; §9 rotation byes "do not fail in-flight effects with
+/// `fed_shutdown`". An unanswered recovery effect_status on session 2 must not
+/// erase the original mutation when session 2 rotates: session 3 queries that
+/// same effect and delivers its recorded outcome, without replaying the call.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_rotation_pending_status_recovers_on_successor() {
+    let fixture = Fixture::start(&["effects-v1"]).await;
+    fixture.catalog(1, vec![entry(false)]);
+    let mut consumer = fixture.consumer().await;
+    let route = route_open(&mut consumer, &fixture.module, 201, READ_TIMEOUT).await;
+    fixture.peer.script_call(ServeAction::Silence);
+    let pending =
+        tokio::spawn(
+            async move { tool_call(&mut consumer, route, 202, "write", READ_TIMEOUT).await },
+        );
+    let log = next_call(&fixture.peer, "vector", 1).await;
+    let effect = calls(&log, "vector")[0].2.clone();
+    fixture
+        .peer
+        .script_status(effect.clone(), ServeAction::Silence);
+    fixture.peer.rekey(fixture.session);
+    let log = fixture.peer.wait_for(SETUP_TIMEOUT, |log| {
+        log.iter().any(|r| r.session_id != fixture.session && matches!(&r.event,
+            WireEvent::Received(frame) if matches!(&frame.header, FedHeader::EffectStatus { effect: e } if e == &effect)))
+    }).await;
+    let querying = log.iter().find(|r| r.session_id != fixture.session && matches!(&r.event,
+        WireEvent::Received(frame) if matches!(&frame.header, FedHeader::EffectStatus { effect: e } if e == &effect))).unwrap().session_id;
+    fixture.peer.script_status(
+        effect.clone(),
+        ServeAction::EffectStatusResult {
+            status: fed_core::frame::EffectStatusKind::Recorded,
+            kind: Some(fed_core::frame::CallFrameKind::Response),
+            body_omitted: false,
+            ledger_complete: true,
+            body: Some(json!({"content":[], "isError":false})),
+        },
+    );
+    fixture.peer.rekey(querying);
+    let log = fixture.peer.wait_for(SETUP_TIMEOUT, |log| {
+        log.iter().any(|r| r.session_id != fixture.session && r.session_id != querying && matches!(&r.event,
+            WireEvent::Received(frame) if matches!(&frame.header, FedHeader::EffectStatus { effect: e } if e == &effect)))
+    }).await;
+    let result = tokio::time::timeout(READ_TIMEOUT, pending)
+        .await
+        .expect("status recovery stranded original consumer")
+        .unwrap();
+    assert_eq!(
+        result.header.ty,
+        FrameType::Response,
+        "pending status lost mutation across successor: {}",
+        String::from_utf8_lossy(&result.body)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.body).unwrap(),
+        json!({"content":[], "isError":false})
+    );
+    assert_eq!(
+        calls(&log, "vector").len(),
+        1,
+        "status recovery replayed mutation"
+    );
+}
