@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # Deploy the landed master build of ck-callosum to this machine's daemon.
 #
-# The binary is signed with hardened runtime and no entitlements. Hardened
-# runtime is what stops another same-user process from attaching a debugger
-# and reading the launch nonce out of callosum's memory. The flags are checked
+# The binary is signed with the Apple Development team identity, hardened
+# runtime and no entitlements. Hardened runtime is what stops another
+# same-user process from attaching a debugger and reading the launch nonce out
+# of callosum's memory. The team identity matters because macOS keys a
+# privacy grant (Local Network, which callosum needs for router discovery and
+# mDNS) on the signing identity: an ad hoc build's grant does not survive the
+# next rebuild, so every deploy would ask again. Set
+# CK_CALLOSUM_SIGN_IDENTITY to choose the identity; otherwise the keychain's
+# Apple Development identity is used, and the script refuses if there is none
+# or more than one. The flags are checked
 # on the PLACED binary, never on a staged copy, because re-signing at placement
 # is the step that would strip them. After the restart, the script checks the
 # running process: healthy, the build it reports is HEAD, the image it runs is
@@ -28,6 +35,14 @@ fail() {
 }
 
 [ "$(uname -s)" = "Darwin" ] || fail "this script signs with codesign and runs on macOS only"
+
+sign_identity="${CK_CALLOSUM_SIGN_IDENTITY:-}"
+if [ -z "$sign_identity" ]; then
+  identities="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | sort -u)"
+  count="$(printf '%s' "$identities" | grep -c . || true)"
+  [ "$count" = "1" ] || fail "expected exactly one Apple Development signing identity in the keychain, found ${count}; set CK_CALLOSUM_SIGN_IDENTITY"
+  sign_identity="$identities"
+fi
 [ -z "$(git status --porcelain)" ] || fail "working tree is not clean"
 git fetch -q origin
 head="$(git rev-parse HEAD)"
@@ -50,11 +65,10 @@ staged="${bin_dir}/.ck-callosum.deploy.$$"
 trap 'rm -f "$staged"' EXIT
 cp target/release/ck-callosum "$staged"
 # Name the identifier explicitly: codesign otherwise derives it from the file
-# name, which is the temp name here, so it would change on every deploy. For an
-# ad hoc signature that costs nothing (grants key on the cdhash), but under a
-# team identity the identifier is part of the designated requirement, and a
+# name, which is the temp name here, so it would change on every deploy. Under
+# a team identity the identifier is part of the designated requirement, and a
 # changed one silently voids every keychain item and privacy grant tied to it.
-codesign --force --sign - --options runtime --identifier ck-callosum "$staged"
+codesign --force --sign "$sign_identity" --options runtime --identifier ck-callosum "$staged"
 mv -f "$staged" "$placed"
 trap - EXIT
 
@@ -66,6 +80,10 @@ case ",${flags}," in
 esac
 identifier="$(codesign -dv "$placed" 2>&1 | sed -n 's/^Identifier=//p')"
 [ "$identifier" = "ck-callosum" ] || fail "placed binary's signing identifier is '${identifier}', not ck-callosum"
+team="$(codesign -dv "$placed" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+case "$team" in
+  "" | "not set") fail "placed binary has no team identity; a privacy grant would not survive the next rebuild" ;;
+esac
 entitlements="$(codesign -d --entitlements - "$placed" 2>/dev/null || true)"
 # Match in the shell, not with `printf | grep -q`: under pipefail, grep -q
 # exiting on the first match can kill printf with SIGPIPE, and the failed
@@ -73,7 +91,7 @@ entitlements="$(codesign -d --entitlements - "$placed" 2>/dev/null || true)"
 if [[ "$entitlements" == *get-task-allow* ]]; then
   fail "placed binary carries get-task-allow, which reopens debugger attach"
 fi
-echo "deploy-local: placed binary is hardened (flags: ${flags})"
+echo "deploy-local: placed binary is hardened (flags: ${flags}), team ${team}"
 
 ck module restart callosum
 
