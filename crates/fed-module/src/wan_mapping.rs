@@ -1178,9 +1178,11 @@ where
             self.retry_at = now + delay;
             if self.ever_held || replaced_mapping {
                 let update = self.withdraw(now, format!("IGD discovery failed: {error}"));
-                // Preserve the discovery retry delay rather than withdrawal's
-                // independent lost-mapping delay.
-                self.retry_at = now + delay;
+                // Withdrawing a mapping we held starts the lost-mapping backoff
+                // (30 s, doubling), which must survive an unanswered search: a
+                // router that is rebooting is expected back within minutes, not
+                // half an hour. A refused send may retry sooner still.
+                self.retry_at = self.retry_at.min(now + delay);
                 return update;
             }
             self.state = MappingState::Unsupported;
@@ -2037,7 +2039,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn refused_discovery_success_resets_backoff_and_no_answer_waits_thirty_minutes() {
+    async fn refused_discovery_backoff_resets_after_success_and_after_an_unanswered_search() {
         let now = Instant::now();
         let fake = FakeIgd {
             discoveries: VecDeque::from([
@@ -2064,12 +2066,46 @@ mod tests {
         let retry = now + Duration::from_secs(31);
         mapping.refresh(retry, &lan).await;
         assert_eq!(mapping.retry_at, retry + Duration::from_secs(30));
+        // An unanswered search after a mapping was held: the lost-mapping
+        // backoff applies (60 s, its second step), not the 30 minutes a
+        // network that never had a router gets.
         let retry = mapping.retry_at;
         mapping.refresh(retry, &lan).await;
-        assert_eq!(mapping.retry_at, retry + MAPPING_RETRY_AFTER);
+        assert_eq!(mapping.retry_at, retry + Duration::from_secs(60));
+        // The refused-send backoff was reset by that outcome, so it is 30 s
+        // again rather than the 60 s it would have doubled to.
         let retry = mapping.retry_at;
         mapping.refresh(retry, &lan).await;
         assert_eq!(mapping.retry_at, retry + Duration::from_secs(30));
+    }
+
+    /// Losing a held mapping because the router stopped answering keeps the
+    /// lost-mapping backoff, not the 30 minutes a network with no router gets.
+    ///
+    /// MUTATION: set `retry_at = now + delay` after withdrawing on a discovery
+    /// failure; the retry moves to 30 minutes and this fails.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_discovery_after_a_held_mapping_keeps_the_lost_backoff() {
+        let now = Instant::now();
+        let fake = FakeIgd {
+            discoveries: VecDeque::from([
+                Ok(()),
+                Err("no IGD".into()),
+                Err("no IGD".into()),
+                Err("no IGD".into()),
+            ]),
+            ..Default::default()
+        };
+        let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+        let lan = [ip([192, 168, 3, 4])];
+        mapping.refresh(now, &lan).await;
+        assert!(mapping.held.is_some());
+        // The router goes away: force the next refresh to reacquire.
+        mapping.held = None;
+        let lost_at = now + Duration::from_secs(1);
+        mapping.refresh(lost_at, &lan).await;
+        assert!(matches!(mapping.state(), MappingState::Lost { .. }));
+        assert_eq!(mapping.retry_at, lost_at + LOST_RETRY_INITIAL);
     }
 
     #[tokio::test(start_paused = true)]
