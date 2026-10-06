@@ -123,14 +123,16 @@ async fn list_replies_release_slots_and_debit_by_item_count() {
     assert!(
         matches!(frame.header, FedHeader::EffectStatusListResult { query_id: 50, busy: false, ref items, .. } if items.iter().map(|item| &item.effect).eq(effects.iter()))
     );
-    session.on_effect_status(list_effect(101)).await;
-    assert!(matches!(
-        harness.next_peer_non_keepalive().await.header,
-        FedHeader::EffectStatusResult {
-            status: EffectStatusKind::Busy,
-            ..
-        }
-    ));
+    // The limiter refills on the real clock (32 tokens a second), so a further
+    // query can be admitted again if the host is slow enough between here and
+    // its admission. Read the debit straight from the limiter instead: its
+    // tokens only change when a query is admitted, and the 32-token cap means
+    // the list's own admission refilled to exactly 32 before it debited.
+    assert_eq!(
+        session.effect_status_limiter.lock().await.tokens,
+        0.0,
+        "a 32-item list must debit one token per item"
+    );
     drop(session);
     harness.cleanup();
 }
