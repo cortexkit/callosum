@@ -667,6 +667,11 @@ pub struct SessionDriver<S> {
     commands: mpsc::Receiver<SessionCommand>,
     fence: Arc<SessionFence>,
     shutdown: Arc<Notify>,
+    terminal_events: VecDeque<SessionEvent>,
+    #[cfg(test)]
+    liveness_observer: Option<Arc<std::sync::Mutex<(Instant, bool)>>>,
+    #[cfg(test)]
+    parked_credit_write: Option<tokio::sync::oneshot::Sender<()>>,
     catalog_credits: CatalogCreditPool,
     peer_catalog_slot: Arc<Semaphore>,
     // Inbound progress must outlive each `select!` iteration: any continuing
@@ -803,6 +808,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 commands: cmd_rx,
                 fence: Arc::clone(&fence),
                 shutdown: Arc::clone(&shutdown),
+                terminal_events: VecDeque::new(),
+                #[cfg(test)]
+                liveness_observer: None,
+                #[cfg(test)]
+                parked_credit_write: None,
                 catalog_credits,
                 peer_catalog_slot: Arc::new(Semaphore::new(1)),
                 record_reader: OuterRecordReadState::new(),
@@ -826,7 +836,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         // Release the transport and all driver-owned resources before waiting
         // for room in the event channel. Closed delivery must not hold EOF up.
         let events = self.events.clone();
+        let terminal_events = std::mem::take(&mut self.terminal_events);
         drop(self);
+        for event in terminal_events {
+            if events.send(event).await.is_err() {
+                return;
+            }
+        }
         let _ = events.send(SessionEvent::Closed(reason)).await;
     }
 
@@ -858,12 +874,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut queued_frame = None;
         let mut write_offset = 0;
         let mut flushing = false;
+        let mut write_deadline: Option<Instant> = None;
         let mut closing: Option<CloseReason> = None;
         let fence = Arc::clone(&self.fence);
         let shutdown = Arc::clone(&self.shutdown);
         let events = self.events.clone();
 
         let reason = 'pump: loop {
+            #[cfg(test)]
+            if let Some(observer) = &self.liveness_observer {
+                *observer.lock().unwrap() = (stale_at, episode.is_some());
+            }
             // A local shutdown or protocol violation can send a bye only between
             // outbound frames. Once closing, inbound traffic cannot extend the
             // finite deadline that bounds this final write.
@@ -905,6 +926,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 };
             }
             let now = Instant::now();
+            // Receiver credit pauses inbound clocks, never a peer's obligation
+            // to drain outbound bytes. Successful writes and flushes renew the
+            // independent outbound progress deadline.
+            if write_deadline.is_some_and(|deadline| now >= deadline) {
+                break 'pump CloseReason::Stale;
+            }
             if acquisition.is_none() {
                 if let Some(active) = &episode {
                     if now >= active.grace_at {
@@ -948,6 +975,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         }),
                         Ok((consumed, frames)) => {
                             input_offset = Some(offset + consumed);
+                            // Completed frames end their own assembly budget. Any
+                            // following partial frame starts a fresh independent one.
+                            if !frames.is_empty() {
+                                assembly_at = None;
+                            }
                             for frame in frames {
                                 let held = if matches!(frame.header, FedHeader::Catalog { .. }) {
                                     credit.take()
@@ -1037,8 +1069,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                     write_offset = 0;
                     flushing = false;
+                    write_deadline.get_or_insert_with(|| Instant::now() + window);
                 } else {
                     outbound = queued_frame.take();
+                    write_deadline = None;
                     if let Some(reason) = closing.take() {
                         break 'pump reason;
                     }
@@ -1050,6 +1084,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             triggered_at: Instant::now(),
                         });
                     }
+                    // Prepare a promoted frame and stage any rekey event before
+                    // selecting; neither needs unrelated input or a timer wake.
+                    continue;
                 }
             }
             let stale_timer = if acquisition.is_some() {
@@ -1070,6 +1107,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 && input_offset.is_none()
                 && acquisition.is_none()
                 && closing.is_none();
+            #[cfg(test)]
+            if credit_waiting && outbound.is_some() && queued_frame.is_some() {
+                if let Some(signal) = self.parked_credit_write.take() {
+                    let _ = signal.send(());
+                }
+            }
             let mut bounded_reader = BudgetReader {
                 reader: &mut reader,
                 episode: &mut episode,
@@ -1078,6 +1121,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             tokio::select! {
                 biased;
                 () = fence.cancelled() => break 'pump CloseReason::LocalBye { code: "fed_admission_fenced".into() },
+                () = sleep_until(write_deadline.unwrap_or_else(far_future)), if write_deadline.is_some() => {},
                 () = sleep_until(stale_timer) => {},
                 () = sleep_until(assembly_timer), if closing.is_none() => {},
                 () = shutdown.notified(), if closing.is_none() => {
@@ -1101,6 +1145,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     assembly_at = wait.assembly_remaining.map(|remaining| now + remaining);
                     credit = Some(granted);
                     if let Some(frame) = assembler.resume_catalog_body() {
+                        assembly_at = None;
                         match self.dispatch(frame, credit.take()) {
                             Dispatch::Continue => {},
                             Dispatch::Event(event) => staged_events.push_back(*event),
@@ -1120,12 +1165,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         result = advance_write(&mut writer, &self.outbound_record_scratch, &mut write_offset, &mut flushing), if !self.outbound_record_scratch.is_empty() => PumpTurn::Write(result),
                         cmd = self.commands.recv(), if queued_frame.is_none() && closing.is_none() && (outbound.is_none() || credit_waiting) => PumpTurn::Command(cmd),
                         result = self.record_reader.read_next(&mut bounded_reader), if inbound_enabled => PumpTurn::Read(result),
+                        // All data-plane arms may be disabled under backpressure;
+                        // park while outer delivery, credit, fence and timers run.
+                        else => std::future::pending::<PumpTurn>().await,
                     }
                 } => match turn {
                     PumpTurn::Write(result) => {
                     match result {
-                        Ok(true) => self.outbound_record_scratch.clear(),
-                        Ok(false) => {},
+                        Ok(true) => {
+                            self.outbound_record_scratch.clear();
+                            write_deadline = Some(Instant::now() + window);
+                        },
+                        Ok(false) => { write_deadline = Some(Instant::now() + window); },
                         Err(error) => break 'pump closing.take().unwrap_or_else(|| close_reason_from_transport(TransportError::Io(error))),
                     }
                     },
@@ -1154,8 +1205,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             break 'pump close_reason_from_transport(error);
                         }
                     };
+                    let authenticated_at = Instant::now();
                     self.record_reader.finish_record();
                     if let Some(mut active) = episode.take() {
+                        if authenticated_at >= active.grace_at {
+                            active.log("authentication completed after grace", stale_at);
+                            break 'pump CloseReason::Stale;
+                        }
                         active.records -= 1;
                         if plaintext_len == 0 {
                             if active.records == 0 { active.log("empty record rejected", stale_at); break 'pump CloseReason::Stale; }
@@ -1164,12 +1220,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         }
                         active.log("rescued", stale_at);
                     }
-                    if plaintext_len > 0 { stale_at = Instant::now() + window; }
+                    if plaintext_len > 0 { stale_at = authenticated_at + window; }
                     input_offset = Some(0);
                     },
                 },
             }
         };
+        #[cfg(test)]
+        if let Some(observer) = &self.liveness_observer {
+            *observer.lock().unwrap() = (stale_at, episode.is_some());
+        }
         self.commands.close();
         drop(reader);
         drop(writer);
@@ -1177,8 +1237,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         drop(queued_frame);
         drop(acquisition);
         drop(credit);
-        drop(pending_event);
-        drop(staged_events);
+        // Already authenticated events precede Closed even when the channel is
+        // full. Release permits held by catalog events before waiting to deliver
+        // those events, so terminal backpressure cannot retain catalog credit.
+        for mut event in pending_event.into_iter().chain(staged_events) {
+            if let SessionEvent::CatalogFrame { credit, .. } = &mut event {
+                credit.release_for_startup_buffer();
+            }
+            self.terminal_events.push_back(event);
+        }
         reason
     }
 
@@ -2119,6 +2186,10 @@ mod tests {
         reads: usize,
         eof: bool,
         pending_once: bool,
+        advance_on_drain: Option<Duration>,
+        block_writes: bool,
+        block_flush: bool,
+        write_allowance: Option<usize>,
     }
 
     struct ScriptStream {
@@ -2151,6 +2222,14 @@ mod tests {
                 buf.put_slice(&[script.bytes.pop_front().unwrap()]);
             }
             script.reads += 1;
+            if script.bytes.is_empty() {
+                if let Some(duration) = script.advance_on_drain.take() {
+                    // Advance paused time during the final record read, so it
+                    // finishes after grace expires even though it began in time.
+                    let mut advance = Box::pin(tokio::time::advance(duration));
+                    let _ = advance.as_mut().poll(cx);
+                }
+            }
             Poll::Ready(Ok(()))
         }
     }
@@ -2161,9 +2240,27 @@ mod tests {
             cx: &mut Context<'_>,
             bytes: &[u8],
         ) -> Poll<std::io::Result<usize>> {
-            Pin::new(&mut self.inner).poll_write(cx, bytes)
+            let cap = {
+                let script = self.script.lock().unwrap();
+                if script.block_writes || script.write_allowance == Some(0) {
+                    return Poll::Pending;
+                }
+                script
+                    .write_allowance
+                    .map_or(bytes.len(), |allowed| allowed.min(bytes.len()))
+            };
+            let result = Pin::new(&mut self.inner).poll_write(cx, &bytes[..cap]);
+            if let Poll::Ready(Ok(count)) = result {
+                if let Some(allowed) = self.script.lock().unwrap().write_allowance.as_mut() {
+                    *allowed -= count;
+                }
+            }
+            result
         }
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.script.lock().unwrap().block_flush {
+                return Poll::Pending;
+            }
             Pin::new(&mut self.inner).poll_flush(cx)
         }
         fn poll_shutdown(
@@ -2362,7 +2459,11 @@ mod tests {
         // None of these inputs can renew stale: readiness, EOF, 1-3 bytes of
         // the length prefix, truncated ciphertext, a bad MAC, or an oversize length.
         for case in 0..8 {
-            let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+            let (mut driver, handle, mut events, _peer, mut noise, script) =
+                scripted_driver().await;
+            let expected_deadline = Instant::now() + Duration::from_secs(3);
+            let observation = Arc::new(std::sync::Mutex::new((expected_deadline, false)));
+            driver.liveness_observer = Some(Arc::clone(&observation));
             let mut run = Box::pin(driver.run());
             assert!(futures_util::poll!(run.as_mut()).is_pending());
             tokio::time::advance(Duration::from_secs(3)).await;
@@ -2397,6 +2498,11 @@ mod tests {
                 tokio::time::advance(Duration::from_millis(50)).await;
                 assert!(futures_util::poll!(run.as_mut()).is_ready());
             }
+            assert_eq!(
+                observation.lock().unwrap().0,
+                expected_deadline,
+                "case {case} changed the renewal decision even if grace still closed it"
+            );
             assert!(
                 handle.is_closed(),
                 "case {case} must not renew the deadline"
@@ -2667,10 +2773,18 @@ mod tests {
             .unwrap();
         blocked.await.unwrap();
         let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+        let mut prefetched = Vec::new();
         // Each received watermark event proves the corresponding inbound
         // record was authenticated while our outbound bytes remain unread.
         for seq in 1..=4 {
             tokio::time::advance(Duration::from_secs(1)).await;
+            // Drain a little ciphertext to renew outbound progress without
+            // finishing the frame; inbound progress must remain independent.
+            let mut drained = [0u8; 256];
+            tokio::io::AsyncReadExt::read_exact(&mut peer_read, &mut drained)
+                .await
+                .unwrap();
+            prefetched.extend(drained);
             let header = keepalive_header(Some(&EffectRef {
                 incarnation: INC_B.into(),
                 seq,
@@ -2692,6 +2806,8 @@ mod tests {
                 "blocked write must not suppress authenticated inbound progress"
             );
         }
+        let mut peer_read =
+            tokio::io::AsyncReadExt::chain(std::io::Cursor::new(prefetched), peer_read);
         let mut assembler = FrameAssembler::new(16 * 1024 * 1024);
         let received = loop {
             let ciphertext = tokio::time::timeout(
@@ -2715,12 +2831,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn assembly_deadline_survives_rescue_with_pending_write() {
-        let (mut driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
-        let stream = driver.stream.take().unwrap();
-        driver.stream = Some(ScriptStream {
-            inner: Box::new(WritePendingStream::blocked(stream.inner).0),
-            script: Arc::clone(&script),
-        });
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        script.lock().unwrap().write_allowance = Some(1);
         let header = call_header(INC_B, 1, "stub", None, None, None, 300_000);
         let mut partial = encode_frame(&header, &[b'x'; 100]);
         partial.truncate(partial.len() - 99);
@@ -2736,14 +2848,21 @@ mod tests {
         script_record(&script, &mut noise, &partial);
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         for _ in 0..14 {
-            tokio::time::advance(Duration::from_secs(4)).await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+            script.lock().unwrap().write_allowance = Some(1);
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            script.lock().unwrap().write_allowance = Some(1);
             // Authenticated non-empty bytes refresh stale_at while advancing
             // this partial frame, but never reset its assembly deadline.
             script_record(&script, &mut noise, b"x");
             assert!(futures_util::poll!(run.as_mut()).is_pending());
             assert!(!handle.is_closed());
         }
-        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        script.lock().unwrap().write_allowance = Some(1);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
         assert!(futures_util::poll!(run.as_mut()).is_ready());
         assert!(matches!(
             events.try_recv(),
@@ -2881,6 +3000,16 @@ mod tests {
             events.try_recv().unwrap();
         }
         assert!(futures_util::poll!(run.as_mut()).is_ready());
+        match events.try_recv().unwrap() {
+            SessionEvent::CatalogFrame { frame, credit } => {
+                assert_eq!(frame.body, b"first");
+                assert!(
+                    !credit.is_held(),
+                    "terminal delivery must not retain catalog permits"
+                );
+            }
+            other => panic!("already authenticated catalog must precede Closed: {other:?}"),
+        }
         assert!(matches!(
             events.try_recv(),
             Ok(SessionEvent::Closed(CloseReason::Stale))
@@ -2955,8 +3084,16 @@ mod tests {
         blocked.await.unwrap();
         handle.bye("fed_shutdown").await.unwrap();
         let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+        let mut prefetched = Vec::new();
         for seq in 1..=4 {
             tokio::time::advance(Duration::from_secs(1)).await;
+            // Drain a little ciphertext to renew outbound progress without
+            // finishing the frame; inbound progress must remain independent.
+            let mut drained = [0u8; 256];
+            tokio::io::AsyncReadExt::read_exact(&mut peer_read, &mut drained)
+                .await
+                .unwrap();
+            prefetched.extend(drained);
             let header = keepalive_header(Some(&EffectRef {
                 incarnation: INC_B.into(),
                 seq,
@@ -2978,6 +3115,8 @@ mod tests {
                 "a bye must not overtake an earlier refusal frame"
             );
         }
+        let mut peer_read =
+            tokio::io::AsyncReadExt::chain(std::io::Cursor::new(prefetched), peer_read);
         let mut assembler = FrameAssembler::new(16 * 1024 * 1024);
         let mut frames = Vec::new();
         while frames.len() < 2 {
@@ -3036,6 +3175,361 @@ mod tests {
         assert!(
             matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_admission_fenced")
         );
+    }
+
+    async fn promoted_frames_progress(full_events: bool) {
+        let (mut driver, handle, mut events, mut peer, mut noise, script) = scripted_driver().await;
+        let held = driver
+            .catalog_credits
+            .acquire(&driver.peer_catalog_slot, 1)
+            .await;
+        if full_events {
+            for _ in 0..CHANNEL_DEPTH {
+                driver
+                    .events
+                    .try_send(SessionEvent::RekeyDue {
+                        triggered_at: Instant::now() - Duration::from_secs(1),
+                    })
+                    .unwrap();
+            }
+        }
+        let threshold = driver.noise.messages_sent() + 1;
+        driver.noise = driver.noise.with_rekey_after(threshold);
+        let (parked, mut barrier) = tokio::sync::oneshot::channel();
+        driver.parked_credit_write = Some(parked);
+        script.lock().unwrap().block_writes = true;
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&catalog_header(1), b"held"),
+        );
+        for seq in 1..=2 {
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(Some(&EffectRef {
+                        incarnation: INC_A.into(),
+                        seq,
+                    })),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        barrier
+            .try_recv()
+            .expect("credit wait must own active and queued frames");
+        if full_events {
+            drop(held);
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+        }
+        script.lock().unwrap().block_writes = false;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        for seq in 1..=2 {
+            let mut read = Box::pin(read_outer_record(&mut peer));
+            let record = match futures_util::poll!(read.as_mut()) {
+                Poll::Ready(Ok(record)) => record,
+                other => panic!("promoted frame needs no input/timer: {other:?}"),
+            };
+            assert_eq!(
+                noise.decrypt_message(&record).unwrap(),
+                encode_frame(
+                    &keepalive_header(Some(&EffectRef {
+                        incarnation: INC_A.into(),
+                        seq
+                    })),
+                    &[]
+                )
+            );
+        }
+        if full_events {
+            for _ in 0..CHANNEL_DEPTH {
+                events.try_recv().unwrap();
+            }
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert!(matches!(
+                events.try_recv(),
+                Ok(SessionEvent::CatalogFrame { .. })
+            ));
+            assert!(
+                matches!(events.try_recv(), Ok(SessionEvent::RekeyDue { triggered_at }) if triggered_at == Instant::now())
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_promoted_frame_needs_no_input_or_timer() {
+        promoted_frames_progress(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_full_event_channel_does_not_panic_or_stall_promotion() {
+        promoted_frames_progress(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_rekey_after_write_is_delivered_without_another_wake() {
+        let (mut driver, handle, mut events, _peer, _noise, _script) = scripted_driver().await;
+        let threshold = driver.noise.messages_sent() + 1;
+        driver.noise = driver.noise.with_rekey_after(threshold);
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        handle
+            .send(OutboundFrame {
+                header_json: keepalive_header(None),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::RekeyDue { .. })),
+            "rekey staging must re-enter delivery before parking"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_write_deadline_bounds_credit_wait_and_queued_bye() {
+        for queued_bye in [false, true] {
+            let (mut driver, handle, mut events, _peer, mut noise, script) =
+                scripted_driver().await;
+            let _held = driver
+                .catalog_credits
+                .acquire(&driver.peer_catalog_slot, 1)
+                .await;
+            script.lock().unwrap().block_writes = true;
+            let (parked, mut barrier) = tokio::sync::oneshot::channel();
+            driver.parked_credit_write = Some(parked);
+            let mut run = Box::pin(driver.run());
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            script_record(
+                &script,
+                &mut noise,
+                &encode_frame(&catalog_header(1), b"held"),
+            );
+            for _ in 0..2 {
+                handle
+                    .send(OutboundFrame {
+                        header_json: keepalive_header(None),
+                        body: Vec::new(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            barrier.try_recv().unwrap();
+            if queued_bye {
+                handle.bye("fed_shutdown").await.unwrap();
+            }
+            tokio::time::advance(Duration::from_millis(2999)).await;
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert!(!handle.is_closed());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(
+                futures_util::poll!(run.as_mut()).is_ready(),
+                "credit suspension must not suspend outbound progress deadline"
+            );
+            assert!(handle.is_closed());
+            assert!(matches!(
+                events.try_recv(),
+                Ok(SessionEvent::Closed(CloseReason::Stale))
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_authentication_rechecks_grace_after_ready_read() {
+        for crossed_ms in [49, 50, 51] {
+            let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+            let mut run = Box::pin(driver.run());
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_secs(3)).await;
+            script_record(
+                &script,
+                &mut noise,
+                &encode_frame(&keepalive_header(None), &[]),
+            );
+            script.lock().unwrap().advance_on_drain = Some(Duration::from_millis(crossed_ms));
+            let outcome = futures_util::poll!(run.as_mut());
+            if crossed_ms < 50 {
+                assert!(outcome.is_pending());
+                assert!(!handle.is_closed());
+            } else {
+                assert!(
+                    outcome.is_ready(),
+                    "read completed across grace must not rescue"
+                );
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(SessionEvent::Closed(CloseReason::Stale))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_new_frame_does_not_inherit_completed_frame_deadline() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let frame_a = encode_frame(
+            &call_header(INC_B, 1, "stub", None, None, None, 300_000),
+            &[b'a'; 100],
+        );
+        let frame_b = encode_frame(
+            &call_header(INC_B, 2, "stub", None, None, None, 300_000),
+            &[b'b'; 100],
+        );
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(&script, &mut noise, &frame_a[..frame_a.len() - 30]);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        for _ in 0..29 {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            script_record(&script, &mut noise, b"a");
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+        }
+        let mut boundary = vec![b'a'];
+        boundary.extend(&frame_b[..frame_b.len() - 100]);
+        script_record(&script, &mut noise, &boundary);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Frame(frame)) if frame.body == vec![b'a'; 100])
+        );
+        for _ in 0..29 {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            script_record(&script, &mut noise, b"b");
+            assert!(
+                futures_util::poll!(run.as_mut()).is_pending(),
+                "frame B gets its own 60s budget"
+            );
+            assert!(!handle.is_closed());
+        }
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Violation { .. }))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_terminal_before_peer_bye_survives_full_event_queue() {
+        let (driver, handle, mut events, mut peer, mut noise, script) = scripted_driver().await;
+        for _ in 0..CHANNEL_DEPTH {
+            driver
+                .events
+                .try_send(SessionEvent::RekeyDue {
+                    triggered_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        let mut plaintext = encode_frame(
+            &call_frame_header(INC_B, 1, "error", false, true, true),
+            &[],
+        );
+        plaintext.extend(encode_frame(&bye_header("fed_shutdown", ""), &[]));
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(&script, &mut noise, &plaintext);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(handle.is_closed());
+        let mut byte = [0];
+        let mut eof = Box::pin(tokio::io::AsyncReadExt::read(&mut peer, &mut byte));
+        assert!(
+            matches!(futures_util::poll!(eof.as_mut()), Poll::Ready(Ok(0))),
+            "terminal event delivery cannot retain the transport"
+        );
+        for _ in 0..CHANNEL_DEPTH {
+            events.try_recv().unwrap();
+        }
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Frame(frame)) if matches!(frame.header, FedHeader::CallFrame { .. }))
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::PeerBye { code })) if code == "fed_shutdown")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_last_handle_drop_wakes_parked_credit_write() {
+        let (mut driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let _held = driver
+            .catalog_credits
+            .acquire(&driver.peer_catalog_slot, 1)
+            .await;
+        script.lock().unwrap().block_writes = true;
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&catalog_header(1), b"held"),
+        );
+        for _ in 0..2 {
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let (parked, barrier) = tokio::sync::oneshot::channel();
+        driver.parked_credit_write = Some(parked);
+        let task = tokio::spawn(driver.run());
+        barrier.await.unwrap();
+        drop(handle);
+        let event = tokio::time::timeout(Duration::from_millis(100), events.recv()).await.expect("last handle must wake the parked select, without a write timer or explicit driver poll");
+        assert!(
+            matches!(event, Some(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_shutdown")
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_flush_progress_renews_next_record_write_deadline() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let _held = driver
+            .catalog_credits
+            .acquire(&driver.peer_catalog_slot, 1)
+            .await;
+        script.lock().unwrap().block_flush = true;
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&catalog_header(1), b"held"),
+        );
+        handle
+            .send(OutboundFrame {
+                header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
+                body: vec![b'x'; MAX_PLAINTEXT + 100],
+            })
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        {
+            let mut state = script.lock().unwrap();
+            state.block_flush = false;
+            state.block_writes = true;
+        }
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(2999)).await;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_pending(),
+            "flush completion renews the progress clock before the next record"
+        );
+        assert!(!handle.is_closed());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Stale))
+        ));
     }
 
     /// Establish two Noise-connected peers over a duplex pipe and run hello.
