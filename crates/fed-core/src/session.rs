@@ -14,15 +14,18 @@
 
 use std::{
     collections::VecDeque,
+    future::Future,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
     time::{sleep_until, Instant},
 };
@@ -34,8 +37,8 @@ use crate::{
         MAX_CATALOG_BODY_BYTES,
     },
     transport::{
-        read_outer_record, write_outer_record, write_preframed_outer_record, NoiseSession,
-        OuterRecordReadState, TransportError, MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
+        read_outer_record, write_outer_record, NoiseSession, OuterRecordReadState, TransportError,
+        MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
     },
 };
 // Only the debug-assert header check and the tests parse headers; gating the
@@ -361,6 +364,19 @@ impl SessionFence {
 pub struct SessionHandle {
     tx: mpsc::Sender<SessionCommand>,
     fence: Arc<SessionFence>,
+    _lifetime: Arc<HandleLifetime>,
+}
+
+// Signal last-handle shutdown independently of command queue capacity. A
+// blocked outbound frame may prevent the pump from receiving another command.
+struct HandleLifetime {
+    shutdown: Arc<Notify>,
+}
+
+impl Drop for HandleLifetime {
+    fn drop(&mut self) {
+        self.shutdown.notify_one();
+    }
 }
 
 impl SessionHandle {
@@ -642,7 +658,7 @@ pub async fn send_hello_refusal_bye<S: AsyncRead + AsyncWrite + Unpin>(
 /// The composition layer receives [`SessionEvent`]s and sends
 /// [`SessionCommand`]s. `Closed` is always the last event.
 pub struct SessionDriver<S> {
-    stream: S,
+    stream: Option<S>,
     noise: NoiseSession,
     negotiated: NegotiatedSession,
     ours: HelloParams,
@@ -650,6 +666,7 @@ pub struct SessionDriver<S> {
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
     fence: Arc<SessionFence>,
+    shutdown: Arc<Notify>,
     catalog_credits: CatalogCreditPool,
     peer_catalog_slot: Arc<Semaphore>,
     // Inbound progress must outlive each `select!` iteration: any continuing
@@ -658,19 +675,6 @@ pub struct SessionDriver<S> {
     plaintext_scratch: Vec<u8>,
     frame_scratch: Vec<u8>,
     outbound_record_scratch: Vec<u8>,
-}
-
-#[derive(Debug)]
-enum OutboundWriteError {
-    Fenced,
-    Stale,
-    Transport(TransportError),
-}
-
-impl From<TransportError> for OutboundWriteError {
-    fn from(error: TransportError) -> Self {
-        Self::Transport(error)
-    }
 }
 
 /// Channel capacities: outbound commands and inbound events. Bounded so a
@@ -787,9 +791,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let (cmd_tx, cmd_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (evt_tx, evt_rx) = mpsc::channel(CHANNEL_DEPTH);
         let fence = Arc::new(SessionFence::new());
+        let shutdown = Arc::new(Notify::new());
         (
             Self {
-                stream,
+                stream: Some(stream),
                 noise,
                 negotiated,
                 ours,
@@ -797,6 +802,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 events: evt_tx,
                 commands: cmd_rx,
                 fence: Arc::clone(&fence),
+                shutdown: Arc::clone(&shutdown),
                 catalog_credits,
                 peer_catalog_slot: Arc::new(Semaphore::new(1)),
                 record_reader: OuterRecordReadState::new(),
@@ -804,7 +810,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 frame_scratch: Vec::new(),
                 outbound_record_scratch: Vec::with_capacity(4 + MAX_NOISE_MESSAGE),
             },
-            SessionHandle { tx: cmd_tx, fence },
+            SessionHandle {
+                tx: cmd_tx,
+                fence,
+                _lifetime: Arc::new(HandleLifetime { shutdown }),
+            },
             evt_rx,
         )
     }
@@ -812,283 +822,373 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     /// The session loop. Consumes the driver; resolves when the session ends.
     pub async fn run(mut self) {
         let reason = self.pump().await;
-        // Close the command channel before anything else. The peer learns that
-        // this session ended either from a `bye` that `pump` just wrote or from
-        // EOF when `self` (and its stream) drops at the end of this function.
-        // Without this line the channel would close only during that drop, and
-        // the stream field drops before the command receiver does. Closing it
-        // here makes `SessionHandle::is_closed` true before any EOF, and in the
-        // same poll that wrote any `bye`, so a peer that redials on seeing the
-        // close finds this session already marked closed.
         self.commands.close();
-        let _ = self.events.send(SessionEvent::Closed(reason)).await;
+        // Release the transport and all driver-owned resources before waiting
+        // for room in the event channel. Closed delivery must not hold EOF up.
+        let events = self.events.clone();
+        drop(self);
+        let _ = events.send(SessionEvent::Closed(reason)).await;
     }
 
     async fn pump(&mut self) -> CloseReason {
+        let stream = self.stream.take().expect("driver stream already consumed");
+        let (mut reader, mut writer) = tokio::io::split(stream);
         let mut assembler = FrameAssembler::new(self.ours.max_body_bytes as usize);
-        let staleness_window =
+        let window =
             Duration::from_millis(self.negotiated.peer_keepalive_interval_ms.saturating_mul(3));
         let keepalive_every = Duration::from_millis(self.ours.keepalive_interval_ms);
-
-        let handshake_completion = Instant::now();
-        let mut stale_at = handshake_completion + staleness_window;
-        let mut next_keepalive = handshake_completion + keepalive_every;
+        let now = Instant::now();
+        let mut stale_at = now + window;
+        let mut next_keepalive = now + keepalive_every;
         let mut rekey_at = if self.noise.is_initiator() {
-            handshake_completion + Duration::from_secs(24 * 60 * 60)
+            now + Duration::from_secs(24 * 60 * 60)
         } else {
             far_future()
         };
         let mut rekey_notified = false;
-        // Assembly budget arms when a frame is partially buffered (§9).
-        let mut assembly_deadline: Option<Instant> = None;
-        let mut pending_catalog_credit: Option<CatalogCredit> = None;
+        let mut assembly_at: Option<Instant> = None;
+        let mut episode: Option<Adjudication> = None;
+        let mut pending_event = None;
+        let mut staged_events = VecDeque::new();
+        let mut credit = None;
+        let mut acquisition: Option<CreditWait> = None;
+        let mut credit_needed = None;
+        let mut input_offset: Option<usize> = None;
+        let mut outbound: Option<PendingOutboundFrame> = None;
+        let mut queued_frame = None;
+        let mut write_offset = 0;
+        let mut flushing = false;
+        let mut closing: Option<CloseReason> = None;
         let fence = Arc::clone(&self.fence);
-        // A cloned sender so the delivery arm can `reserve()` without holding an
-        // immutable borrow of `self` across the whole `select!` (which would
-        // conflict with the mutable borrows in the other arms).
+        let shutdown = Arc::clone(&self.shutdown);
         let events = self.events.clone();
-        // The single event awaiting delivery at the select boundary. While one is
-        // pending, the inbound arm is disabled (see its guard), so a full events
-        // channel applies bounded backpressure instead of parking the driver
-        // inside an inline `events.send(..).await` — which would wedge the
-        // session against a full commands channel (the refused-call-flood
-        // deadlock). Delivery, command draining, the fence, staleness and the
-        // assembly deadline all stay selectable while an event is pending.
-        let mut pending_event: Option<SessionEvent> = None;
-        // Events produced by the current inbound record, awaiting delivery one
-        // at a time. Bounded by the number of frames in a single outer record.
-        let mut staged_events: VecDeque<SessionEvent> = VecDeque::new();
 
-        loop {
-            let assembly_at = assembly_deadline.unwrap_or_else(far_future);
-
-            tokio::select! {
-                biased;
-                () = fence.cancelled() => {
-                    return CloseReason::LocalBye {
-                        code: "fed_admission_fenced".to_string(),
-                    };
-                }
-
-                // Reap a peer that has gone silent past the staleness window
-                // (fed-wire §9). Ordered ahead of the inbound arm so a flood of
-                // records cannot starve these deadline checks under `biased`.
-                () = sleep_until(stale_at) => {
-                    return CloseReason::Stale;
-                }
-
-                // Give the age deadline priority over continuously ready traffic.
-                () = sleep_until(rekey_at), if !rekey_notified => {
-                    rekey_at = far_future();
-                    rekey_notified = true;
-                    staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
-                }
-
-                // Close a session whose partial frame never completed within the
-                // 60s assembly budget (fed-wire §9). Ahead of inbound for the
-                // same anti-starvation reason as the staleness arm above.
-                () = sleep_until(assembly_at) => {
-                    return self
-                        .violation("frame assembly exceeded 60s budget", stale_at)
-                        .await;
-                }
-
-                // Deliver a staged event. While one is pending the inbound arm is
-                // disabled, so a full events channel applies backpressure instead
-                // of parking the driver inside an inline `events.send(..).await`.
-                // `reserve()` (not `send`) is used so a cancelled arm — e.g. a
-                // deadline firing — releases the reservation without consuming
-                // the staged event.
-                permit = events.reserve(), if pending_event.is_some() => {
-                    let permit = match permit {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            return CloseReason::LocalBye {
-                                code: "fed_shutdown".to_string(),
-                            };
+        let reason = 'pump: loop {
+            // A local shutdown or protocol violation can send a bye only between
+            // outbound frames. Once closing, inbound traffic cannot extend the
+            // finite deadline that bounds this final write.
+            macro_rules! close {
+                ($reason:expr) => {{
+                    let reason = $reason;
+                    self.commands.close();
+                    if outbound.is_some() {
+                        break 'pump reason;
+                    }
+                    if let Some(wait) = acquisition.take() {
+                        stale_at = Instant::now() + wait.stale_remaining;
+                    }
+                    assembly_at = None;
+                    episode = None;
+                    input_offset = None;
+                    credit_needed = None;
+                    credit = None;
+                    let (code, message) = match &reason {
+                        CloseReason::LocalBye { code } => (code.as_str(), ""),
+                        CloseReason::Violation { what } => {
+                            ("fed_protocol_violation", what.as_str())
                         }
+                        _ => break 'pump reason,
                     };
-                    let evt = pending_event.take().unwrap();
-                    permit.send(evt);
-                    // Refill the pending slot from the current record's staged events.
-                    if let Some(evt) = staged_events.pop_front() {
-                        pending_event = Some(evt);
+                    outbound = Some(PendingOutboundFrame::new(
+                        bye_header(code, message),
+                        Vec::new(),
+                    ));
+                    closing = Some(reason);
+                }};
+            }
+
+            // Fence and deadlines are checked before any synchronous assembly,
+            // encryption or credit acquisition work as well as before I/O polls.
+            if fence.is_fenced() {
+                break 'pump CloseReason::LocalBye {
+                    code: "fed_admission_fenced".into(),
+                };
+            }
+            let now = Instant::now();
+            if acquisition.is_none() {
+                if let Some(active) = &episode {
+                    if now >= active.grace_at {
+                        active.log("grace expired", stale_at);
+                        break 'pump CloseReason::Stale;
                     }
+                } else if now >= stale_at {
+                    if closing.is_some()
+                        || pending_event.is_some()
+                        || input_offset.is_some()
+                        || credit_needed.is_some()
+                    {
+                        log::debug!("session stale adjudication: inbound slot unavailable or closing; overdue_ms={}", now.saturating_duration_since(stale_at).as_millis());
+                        break 'pump CloseReason::Stale;
+                    }
+                    episode = Some(Adjudication::new(now));
                 }
+                if assembly_at.is_some_and(|deadline| now >= deadline) && closing.is_none() {
+                    close!(CloseReason::Violation {
+                        what: "frame assembly exceeded 60s budget".into()
+                    });
+                }
+            }
 
-                // Inbound: one outer record at a time. Disabled while an event is
-                // pending so a full events channel cannot wedge the driver.
-                record = self.record_reader.read_next(&mut self.stream), if pending_event.is_none() => {
-                    if let Err(e) = record {
-                        return close_reason_from_transport(e);
-                    }
-                    let plaintext_len = match self.noise.decrypt_message_into(
-                        self.record_reader.ciphertext(),
-                        &mut self.plaintext_scratch,
-                    ) {
-                        Ok(len) => len,
-                        Err(e) => return close_reason_from_transport(e),
-                    };
-                    debug_assert_eq!(plaintext_len, self.plaintext_scratch.len());
-                    self.record_reader.finish_record();
-                    // Only fed data that completes a frame or advances partial-frame
-                    // assembly resets staleness; an empty authenticated message does not.
-                    if plaintext_len > 0 {
-                        stale_at = Instant::now() + staleness_window;
-                    }
+            // Detect a dropped last handle even if a queued send prevents taking
+            // another command. A suspended credit clock must not hide shutdown.
+            if closing.is_none() && self.commands.is_closed() {
+                close!(CloseReason::LocalBye {
+                    code: "fed_shutdown".into()
+                });
+            }
 
-                    let mut offset = 0;
-                    loop {
-                        let (consumed, frames) = match assembler
-                            .feed_until_catalog_body(&self.plaintext_scratch[offset..])
-                        {
-                            Ok(result) => result,
-                            Err(e) => {
-                                return self.violation(frame_error_label(&e), stale_at).await;
-                            }
-                        };
-                        offset += consumed;
-                        for frame in frames {
-                            let credit = if matches!(&frame.header, FedHeader::Catalog { .. }) {
-                                pending_catalog_credit.take()
-                            } else {
-                                None
-                            };
-                            match self.dispatch(frame, credit, stale_at).await {
-                                Dispatch::Continue => {}
-                                Dispatch::Event(evt) => staged_events.push_back(*evt),
-                                Dispatch::Close(reason) => return reason,
-                            }
-                        }
-
-                        if let Some(body_len) = assembler.pending_catalog_body_len() {
-                            assembly_deadline = Some(
-                                assembly_deadline
-                                    .unwrap_or_else(|| Instant::now() + ASSEMBLY_TIMEOUT),
-                            );
-                            let credit_wait_started = Instant::now();
-                            let credit = self
-                                .catalog_credits
-                                .acquire(&self.peer_catalog_slot, body_len)
-                                .await;
-                            let credit_wait = credit_wait_started.elapsed();
-                            stale_at += credit_wait;
-                            if let Some(deadline) = assembly_deadline.as_mut() {
-                                *deadline += credit_wait;
-                            }
-                            pending_catalog_credit = Some(credit);
-                            if let Some(frame) = assembler.resume_catalog_body() {
-                                match self
-                                    .dispatch(frame, pending_catalog_credit.take(), stale_at)
-                                    .await
-                                {
+            // Drain this decrypted record before asking for more socket input.
+            // Deliver earlier catalog events before acquiring the next catalog's
+            // credit: those events may hold the semaphore permits we need.
+            if let Some(offset) = input_offset {
+                if credit_needed.is_none() && acquisition.is_none() && pending_event.is_none() {
+                    match assembler.feed_until_catalog_body(&self.plaintext_scratch[offset..]) {
+                        Err(error) => close!(CloseReason::Violation {
+                            what: frame_error_label(&error).into()
+                        }),
+                        Ok((consumed, frames)) => {
+                            input_offset = Some(offset + consumed);
+                            for frame in frames {
+                                let held = if matches!(frame.header, FedHeader::Catalog { .. }) {
+                                    credit.take()
+                                } else {
+                                    None
+                                };
+                                match self.dispatch(frame, held) {
                                     Dispatch::Continue => {}
-                                    Dispatch::Event(evt) => staged_events.push_back(*evt),
-                                    Dispatch::Close(reason) => return reason,
+                                    Dispatch::Event(event) => staged_events.push_back(*event),
+                                    Dispatch::Close(reason) => {
+                                        close!(reason);
+                                        break;
+                                    }
                                 }
                             }
-                            continue;
-                        }
-
-                        if offset == self.plaintext_scratch.len() {
-                            break;
-                        }
-                        debug_assert!(consumed > 0);
-                    }
-                    assembly_deadline = if assembler.in_progress() {
-                        Some(assembly_deadline.unwrap_or_else(|| Instant::now() + ASSEMBLY_TIMEOUT))
-                    } else {
-                        None
-                    };
-
-                    // Stage the first event from this record for delivery; the rest
-                    // wait in the bounded per-record buffer. While one is pending the
-                    // inbound arm is disabled, so a full events channel applies
-                    // backpressure instead of parking the driver inline.
-                    if let Some(evt) = staged_events.pop_front() {
-                        pending_event = Some(evt);
-                    }
-                }
-
-                // Outbound commands from the composition layer.
-                cmd = self.commands.recv() => {
-                    match cmd {
-                        Some(SessionCommand::Send(frame)) => {
-                            if frame.body.len() as u64 > self.negotiated.peer_max_body_bytes {
-                                // Sender-side cap enforcement (§6): never transmit
-                                // over the peer's cap. The composition layer
-                                // checks first; this is the backstop.
-                                continue;
-                            }
-                            if let Err(error) = self
-                                .send_frame(&frame.header_json, &frame.body, stale_at)
-                                .await
-                            {
-                                return close_reason_from_outbound_write(error);
-                            }
-                            next_keepalive = Instant::now() + keepalive_every;
-                            if !rekey_notified && self.noise.needs_rekey() {
-                                rekey_notified = true;
-                                rekey_at = far_future();
-                                staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
-                            }
-                        }
-                        Some(SessionCommand::SetWatermark(watermark)) => {
-                            self.confirmed_watermark = Some(watermark);
-                        }
-                        Some(SessionCommand::Bye { code }) => {
-                            return match self.send_bye(&code, stale_at).await {
-                                Ok(()) | Err(OutboundWriteError::Transport(_)) => {
-                                    CloseReason::LocalBye { code }
+                            if closing.is_none() {
+                                credit_needed = assembler.pending_catalog_body_len();
+                                if credit_needed.is_none()
+                                    && offset + consumed == self.plaintext_scratch.len()
+                                {
+                                    input_offset = None;
                                 }
-                                Err(error) => close_reason_from_outbound_write(error),
-                            };
+                                assembly_at = if assembler.in_progress() {
+                                    Some(
+                                        assembly_at
+                                            .unwrap_or_else(|| Instant::now() + ASSEMBLY_TIMEOUT),
+                                    )
+                                } else {
+                                    None
+                                };
+                            }
                         }
-                        None => {
-                            // Composition layer dropped the handle: treat as
-                            // shutdown without a bye code decision of ours.
-                            let code = "fed_shutdown".to_string();
-                            return match self.send_bye(&code, stale_at).await {
-                                Ok(()) | Err(OutboundWriteError::Transport(_)) => {
-                                    CloseReason::LocalBye { code }
-                                }
-                                Err(error) => close_reason_from_outbound_write(error),
-                            };
-                        }
-                    }
-                }
-
-                // Keepalive cadence (only when we sent nothing else).
-                () = sleep_until(next_keepalive) => {
-                    let header = keepalive_header(self.confirmed_watermark.as_ref());
-                    let bytes = encode_frame(&header, &[]);
-                    if let Err(error) = self.send_bytes(&bytes, stale_at).await {
-                        return close_reason_from_outbound_write(error);
-                    }
-                    next_keepalive = Instant::now() + keepalive_every;
-                    if !rekey_notified && self.noise.needs_rekey() {
-                        rekey_notified = true;
-                        rekey_at = far_future();
-                        staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                     }
                 }
             }
             if pending_event.is_none() {
                 pending_event = staged_events.pop_front();
             }
-        }
+            if pending_event.is_none() && closing.is_none() && acquisition.is_none() {
+                if let Some(body_len) = credit_needed.take() {
+                    let now = Instant::now();
+                    // Delivery backpressure consumes the stale and frame-assembly
+                    // budgets; only the semaphore wait pauses those deadlines.
+                    if now >= stale_at {
+                        break 'pump CloseReason::Stale;
+                    }
+                    if assembly_at.is_some_and(|deadline| now >= deadline) {
+                        close!(CloseReason::Violation {
+                            what: "frame assembly exceeded 60s budget".into()
+                        });
+                    } else {
+                        acquisition = Some(CreditWait::new(
+                            self.catalog_credits.clone(),
+                            Arc::clone(&self.peer_catalog_slot),
+                            body_len,
+                            stale_at - now,
+                            assembly_at.map(|at| at - now),
+                        ));
+                    }
+                }
+            }
+            if outbound.is_some() && self.outbound_record_scratch.is_empty() {
+                let frame = outbound.as_mut().unwrap();
+                if let Some(chunk) = frame.plan.next() {
+                    let header_len = (frame.header.len() as u32).to_le_bytes();
+                    let body_len = (frame.body.len() as u32).to_le_bytes();
+                    let segments: [&[u8]; 4] = [&header_len, &frame.header, &body_len, &frame.body];
+                    let encrypted = if let Some(piece) = chunk.single_piece() {
+                        self.noise.encrypt_outer_record_into(
+                            &segments[piece.segment][piece.start..piece.end],
+                            &mut self.outbound_record_scratch,
+                        )
+                    } else {
+                        self.frame_scratch.clear();
+                        for piece in chunk.pieces() {
+                            self.frame_scratch.extend_from_slice(
+                                &segments[piece.segment][piece.start..piece.end],
+                            );
+                        }
+                        self.noise.encrypt_outer_record_into(
+                            &self.frame_scratch,
+                            &mut self.outbound_record_scratch,
+                        )
+                    };
+                    if let Err(error) = encrypted {
+                        break 'pump close_reason_from_transport(error);
+                    }
+                    write_offset = 0;
+                    flushing = false;
+                } else {
+                    outbound = queued_frame.take();
+                    if let Some(reason) = closing.take() {
+                        break 'pump reason;
+                    }
+                    next_keepalive = Instant::now() + keepalive_every;
+                    if !rekey_notified && self.noise.needs_rekey() {
+                        rekey_notified = true;
+                        rekey_at = far_future();
+                        staged_events.push_back(SessionEvent::RekeyDue {
+                            triggered_at: Instant::now(),
+                        });
+                    }
+                }
+            }
+            let stale_timer = if acquisition.is_some() {
+                far_future()
+            } else {
+                episode.as_ref().map_or(stale_at, |active| active.grace_at)
+            };
+            let assembly_timer = if acquisition.is_some() {
+                far_future()
+            } else {
+                assembly_at.unwrap_or_else(far_future)
+            };
+            // Keep command FIFO ordering across an ordinary outbound frame:
+            // a later bye must not overtake a queued refusal. Credit-only waits
+            // still admit commands so local shutdown can end their suspension.
+            let credit_waiting = acquisition.is_some();
+            let inbound_enabled = pending_event.is_none()
+                && input_offset.is_none()
+                && acquisition.is_none()
+                && closing.is_none();
+            let mut bounded_reader = BudgetReader {
+                reader: &mut reader,
+                episode: &mut episode,
+                turn: 0,
+            };
+            tokio::select! {
+                biased;
+                () = fence.cancelled() => break 'pump CloseReason::LocalBye { code: "fed_admission_fenced".into() },
+                () = sleep_until(stale_timer) => {},
+                () = sleep_until(assembly_timer), if closing.is_none() => {},
+                () = shutdown.notified(), if closing.is_none() => {
+                    close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
+                },
+                () = sleep_until(rekey_at), if !rekey_notified => {
+                    rekey_notified = true;
+                    rekey_at = far_future();
+                    staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
+                },
+                permit = events.reserve(), if pending_event.is_some() => {
+                    match permit {
+                        Ok(permit) => permit.send(pending_event.take().unwrap()),
+                        Err(_) => { close!(CloseReason::LocalBye { code: "fed_shutdown".into() }); },
+                    }
+                },
+                granted = async { acquisition.as_mut().unwrap().future.as_mut().await }, if acquisition.is_some() => {
+                    let wait = acquisition.take().unwrap();
+                    let now = Instant::now();
+                    stale_at = now + wait.stale_remaining;
+                    assembly_at = wait.assembly_remaining.map(|remaining| now + remaining);
+                    credit = Some(granted);
+                    if let Some(frame) = assembler.resume_catalog_body() {
+                        match self.dispatch(frame, credit.take()) {
+                            Dispatch::Continue => {},
+                            Dispatch::Event(event) => staged_events.push_back(*event),
+                            Dispatch::Close(reason) => close!(reason),
+                        }
+                    }
+                },
+                // Schedule our keepalive from outbound activity only, ahead of
+                // ready inbound traffic. An existing frame cannot be interleaved.
+                () = sleep_until(next_keepalive), if outbound.is_none() && closing.is_none() => {
+                    outbound = Some(PendingOutboundFrame::new(keepalive_header(self.confirmed_watermark.as_ref()), Vec::new()));
+                },
+                turn = async {
+                    // Randomized selection gives each bounded I/O/command turn
+                    // a chance while the outer biased select preserves deadlines.
+                    tokio::select! {
+                        result = advance_write(&mut writer, &self.outbound_record_scratch, &mut write_offset, &mut flushing), if !self.outbound_record_scratch.is_empty() => PumpTurn::Write(result),
+                        cmd = self.commands.recv(), if queued_frame.is_none() && closing.is_none() && (outbound.is_none() || credit_waiting) => PumpTurn::Command(cmd),
+                        result = self.record_reader.read_next(&mut bounded_reader), if inbound_enabled => PumpTurn::Read(result),
+                    }
+                } => match turn {
+                    PumpTurn::Write(result) => {
+                    match result {
+                        Ok(true) => self.outbound_record_scratch.clear(),
+                        Ok(false) => {},
+                        Err(error) => break 'pump closing.take().unwrap_or_else(|| close_reason_from_transport(TransportError::Io(error))),
+                    }
+                    },
+                    PumpTurn::Command(cmd) => {
+                    match cmd {
+                        Some(SessionCommand::Send(frame)) => {
+                            if frame.body.len() as u64 <= self.negotiated.peer_max_body_bytes {
+                                let frame = PendingOutboundFrame::from_parts(frame.header_json, frame.body);
+                                if outbound.is_none() { outbound = Some(frame); } else { queued_frame = Some(frame); }
+                            }
+                        },
+                        Some(SessionCommand::SetWatermark(watermark)) => self.confirmed_watermark = Some(watermark),
+                        Some(SessionCommand::Bye { code }) => close!(CloseReason::LocalBye { code }),
+                        None => close!(CloseReason::LocalBye { code: "fed_shutdown".into() }),
+                    }
+                    },
+                    PumpTurn::Read(result) => {
+                    if let Err(error) = result {
+                        if let Some(active) = episode.take() { active.log("read rejected", stale_at); break 'pump CloseReason::Stale; }
+                        break 'pump close_reason_from_transport(error);
+                    }
+                    let plaintext_len = match self.noise.decrypt_message_into(self.record_reader.ciphertext(), &mut self.plaintext_scratch) {
+                        Ok(len) => len,
+                        Err(error) => {
+                            if let Some(active) = episode.take() { active.log("authentication rejected", stale_at); break 'pump CloseReason::Stale; }
+                            break 'pump close_reason_from_transport(error);
+                        }
+                    };
+                    self.record_reader.finish_record();
+                    if let Some(mut active) = episode.take() {
+                        active.records -= 1;
+                        if plaintext_len == 0 {
+                            if active.records == 0 { active.log("empty record rejected", stale_at); break 'pump CloseReason::Stale; }
+                            episode = Some(active);
+                            continue;
+                        }
+                        active.log("rescued", stale_at);
+                    }
+                    if plaintext_len > 0 { stale_at = Instant::now() + window; }
+                    input_offset = Some(0);
+                    },
+                },
+            }
+        };
+        self.commands.close();
+        drop(reader);
+        drop(writer);
+        drop(outbound);
+        drop(queued_frame);
+        drop(acquisition);
+        drop(credit);
+        drop(pending_event);
+        drop(staged_events);
+        reason
     }
 
-    async fn dispatch(
-        &mut self,
-        frame: FedFrame,
-        catalog_credit: Option<CatalogCredit>,
-        stale_at: Instant,
-    ) -> Dispatch {
+    fn dispatch(&mut self, frame: FedFrame, catalog_credit: Option<CatalogCredit>) -> Dispatch {
         match &frame.header {
             FedHeader::Hello(_) => {
                 // Post-negotiation hello is a violation (§6).
-                Dispatch::Close(self.violation("hello after negotiation", stale_at).await)
+                Dispatch::Close(CloseReason::Violation {
+                    what: "hello after negotiation".into(),
+                })
             }
             FedHeader::Keepalive {
                 confirmed_watermark,
@@ -1125,98 +1225,168 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             }
         }
     }
+}
 
-    async fn violation(&mut self, what: &str, stale_at: Instant) -> CloseReason {
-        match self
-            .send_bye_with_message("fed_protocol_violation", what, stale_at)
-            .await
-        {
-            Err(OutboundWriteError::Fenced) => {
-                close_reason_from_outbound_write(OutboundWriteError::Fenced)
-            }
-            Err(OutboundWriteError::Stale) => {
-                close_reason_from_outbound_write(OutboundWriteError::Stale)
-            }
-            Ok(()) | Err(OutboundWriteError::Transport(_)) => CloseReason::Violation {
-                what: what.to_string(),
-            },
+/// After observing an expired peer-silence deadline, allow one bounded
+/// attempt to authenticate buffered traffic without assuming one poll drains it.
+const ADJUDICATION_GRACE: Duration = Duration::from_millis(50);
+const ADJUDICATION_ATTEMPTS: usize = 64;
+const ADJUDICATION_RECORDS: usize = 1;
+const ADJUDICATION_BYTES: usize = 4 + MAX_NOISE_MESSAGE;
+
+// With one record and this allowance, charging pre-entry bytes cannot change
+// a close decision: pre-entry + new bytes <= 4 + MAX_NOISE_MESSAGE. Guard the
+// shipping limits so that this equivalence cannot silently become false.
+// Test builds may deliberately shrink the allowance or alter the record count;
+// their behavioral tests must fail on authentication/close, not const evaluation.
+#[cfg(not(test))]
+const _: () = {
+    assert!(ADJUDICATION_BYTES >= 4 + MAX_NOISE_MESSAGE);
+    assert!(ADJUDICATION_RECORDS == 1);
+};
+
+struct Adjudication {
+    grace_at: Instant,
+    bytes: usize,
+    attempts: usize,
+    records: usize,
+}
+
+impl Adjudication {
+    fn new(now: Instant) -> Self {
+        Self {
+            grace_at: now + ADJUDICATION_GRACE,
+            bytes: ADJUDICATION_BYTES,
+            attempts: ADJUDICATION_ATTEMPTS,
+            records: ADJUDICATION_RECORDS,
         }
     }
 
-    async fn send_bye(&mut self, code: &str, stale_at: Instant) -> Result<(), OutboundWriteError> {
-        self.send_bye_with_message(code, "", stale_at).await
+    fn log(&self, outcome: &str, stale_at: Instant) {
+        log::debug!(
+            "session stale adjudication: {outcome}; overdue_ms={}",
+            Instant::now()
+                .saturating_duration_since(stale_at)
+                .as_millis()
+        );
     }
+}
 
-    async fn send_bye_with_message(
-        &mut self,
-        code: &str,
-        message: &str,
-        stale_at: Instant,
-    ) -> Result<(), OutboundWriteError> {
-        let header = bye_header(code, message);
-        let bytes = encode_frame(&header, &[]);
-        self.send_bytes(&bytes, stale_at).await
-    }
+// Count only bytes newly consumed and read results that are Ready. The outer
+// record reader retains its prefix and payload across cancellation and wake-ups.
+struct BudgetReader<'a, R> {
+    reader: &'a mut R,
+    episode: &'a mut Option<Adjudication>,
+    turn: usize,
+}
 
-    async fn send_frame(
-        &mut self,
-        header_json: &[u8],
-        body: &[u8],
-        stale_at: Instant,
-    ) -> Result<(), OutboundWriteError> {
-        let header_len = (header_json.len() as u32).to_le_bytes();
-        let body_len = (body.len() as u32).to_le_bytes();
-        let segments: [&[u8]; FRAME_SEGMENT_COUNT] = [&header_len, header_json, &body_len, body];
-
-        for chunk in FrameChunkPlan::new(header_json.len(), body.len()) {
-            if let Some(piece) = chunk.single_piece() {
-                let plaintext = &segments[piece.segment][piece.start..piece.end];
-                self.noise
-                    .encrypt_outer_record_into(plaintext, &mut self.outbound_record_scratch)?;
-                self.write_outbound_record(stale_at).await?;
-                continue;
+impl<R: AsyncRead + Unpin> AsyncRead for BudgetReader<'_, R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(active) = self.episode.as_ref() {
+            if Instant::now() >= active.grace_at
+                || active.bytes == 0
+                || active.attempts == 0
+                || active.records == 0
+            {
+                return Poll::Ready(Err(std::io::Error::other("stale adjudication exhausted")));
             }
-
-            self.frame_scratch.clear();
-            for piece in chunk.pieces() {
-                self.frame_scratch
-                    .extend_from_slice(&segments[piece.segment][piece.start..piece.end]);
+        }
+        // Normal reads also yield bounded work, even for a byte-at-a-time
+        // carrier. Pending does not spend the limit on Ready read results.
+        if self.turn == ADJUDICATION_ATTEMPTS {
+            self.turn = 0;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let cap = self
+            .episode
+            .as_ref()
+            .map_or(buf.remaining(), |active| buf.remaining().min(active.bytes));
+        let mut limited = ReadBuf::new(buf.initialize_unfilled_to(cap));
+        let result = Pin::new(&mut *self.reader).poll_read(cx, &mut limited);
+        let consumed = limited.filled().len();
+        buf.advance(consumed);
+        if result.is_ready() {
+            self.turn += 1;
+            if let Some(active) = self.episode.as_mut() {
+                active.attempts -= 1;
+                active.bytes -= consumed;
             }
-            debug_assert_eq!(self.frame_scratch.len(), chunk.len);
-            self.noise.encrypt_outer_record_into(
-                &self.frame_scratch,
-                &mut self.outbound_record_scratch,
-            )?;
-            self.write_outbound_record(stale_at).await?;
         }
-        Ok(())
+        result
+    }
+}
+
+struct PendingOutboundFrame {
+    header: Vec<u8>,
+    body: Vec<u8>,
+    plan: FrameChunkPlan,
+}
+
+impl PendingOutboundFrame {
+    fn new(header: Vec<u8>, body: Vec<u8>) -> Self {
+        Self::from_parts(header, body)
     }
 
-    async fn send_bytes(
-        &mut self,
-        bytes: &[u8],
-        stale_at: Instant,
-    ) -> Result<(), OutboundWriteError> {
-        for chunk in bytes.chunks(MAX_PLAINTEXT) {
-            self.noise
-                .encrypt_outer_record_into(chunk, &mut self.outbound_record_scratch)?;
-            self.write_outbound_record(stale_at).await?;
-        }
-        Ok(())
+    fn from_parts(header: Vec<u8>, body: Vec<u8>) -> Self {
+        let plan = FrameChunkPlan::new(header.len(), body.len());
+        Self { header, body, plan }
     }
+}
 
-    /// Apply the session's peer-silence deadline to every outer-record write.
-    /// Admission fencing stays first so revocation wins when both limits fire.
-    async fn write_outbound_record(&mut self, stale_at: Instant) -> Result<(), OutboundWriteError> {
-        let fence = Arc::clone(&self.fence);
-        let write = write_preframed_outer_record(&mut self.stream, &self.outbound_record_scratch);
-        tokio::select! {
-            biased;
-            () = fence.cancelled() => Err(OutboundWriteError::Fenced),
-            () = sleep_until(stale_at) => Err(OutboundWriteError::Stale),
-            result = write => result.map_err(OutboundWriteError::Transport),
+struct CreditWait {
+    future: Pin<Box<dyn Future<Output = CatalogCredit> + Send>>,
+    stale_remaining: Duration,
+    assembly_remaining: Option<Duration>,
+}
+
+impl CreditWait {
+    fn new(
+        pool: CatalogCreditPool,
+        slot: Arc<Semaphore>,
+        body_len: usize,
+        stale_remaining: Duration,
+        assembly_remaining: Option<Duration>,
+    ) -> Self {
+        Self {
+            future: Box::pin(async move { pool.acquire(&slot, body_len).await }),
+            stale_remaining,
+            assembly_remaining,
         }
     }
+}
+
+// One cancellation-safe write or flush turn. The pump encrypts the next
+// record only after the previous record has flushed. Save the ciphertext's
+// write offset immediately after a successful write, before another await.
+async fn advance_write<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    offset: &mut usize,
+    flushing: &mut bool,
+) -> std::io::Result<bool> {
+    if !*flushing {
+        let count = writer.write(&bytes[*offset..]).await?;
+        if count == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        *offset += count;
+        *flushing = *offset == bytes.len();
+        Ok(false)
+    } else {
+        writer.flush().await?;
+        Ok(true)
+    }
+}
+
+enum PumpTurn {
+    Write(std::io::Result<bool>),
+    Command(Option<SessionCommand>),
+    Read(Result<usize, TransportError>),
 }
 
 enum Dispatch {
@@ -1241,16 +1411,6 @@ fn close_reason_from_transport(error: TransportError) -> CloseReason {
         other => CloseReason::Transport {
             what: other.to_string(),
         },
-    }
-}
-
-fn close_reason_from_outbound_write(error: OutboundWriteError) -> CloseReason {
-    match error {
-        OutboundWriteError::Fenced => CloseReason::LocalBye {
-            code: "fed_admission_fenced".to_string(),
-        },
-        OutboundWriteError::Stale => CloseReason::Stale,
-        OutboundWriteError::Transport(error) => close_reason_from_transport(error),
     }
 }
 
@@ -1607,11 +1767,7 @@ mod tests {
     /// Raw network writes: calls that put bytes on the wire with no deadline
     /// of their own. Each production call must sit in a function that bounds
     /// it.
-    const RAW_WRITE_CALLS: &[&str] = &[
-        "write_preframed_outer_record(",
-        "send_plaintext(",
-        ".send_all(",
-    ];
+    const RAW_WRITE_CALLS: &[&str] = &[".write(", ".flush(", "send_plaintext(", ".send_all("];
 
     /// Byte ranges of the top-level items gated by `#[cfg(test)]` (a test
     /// module, a test-only helper or import). They never run in a production
@@ -1700,22 +1856,23 @@ mod tests {
     /// `select!` arm's body it also suspends that select and disables its
     /// other arms, including their deadlines.
     ///
-    /// - `write_outbound_record` races the write with the session fence and
-    ///   staleness deadline.
+    /// - `advance_write` is polled only as a pump arm beside the fence and
+    ///   current shared staleness deadline; it never suspends an arm body.
     /// - `exchange_hello_announcing` sends our hello under the hello deadline.
     /// - `send_bye_bounded` sends a bye under `BYE_WRITE_TIMEOUT`.
     #[test]
     fn every_raw_session_write_is_bounded() {
         let sites = production_raw_write_sites(include_str!("session.rs"));
         let expected = vec![
+            "advance_write: .flush(".to_string(),
+            "advance_write: .write(".to_string(),
             "exchange_hello_announcing: send_plaintext(".to_string(),
             "send_bye_bounded: send_plaintext(".to_string(),
-            "write_outbound_record: write_preframed_outer_record(".to_string(),
         ];
         assert_eq!(
             sites, expected,
             "the raw session write set changed: found {sites:?}. Route each new raw write \
-             through a bounded writer: `write_outbound_record` for a driven session, \
+             through a selectable `advance_write` arm for a driven session, \
              `send_bye_bounded` for a closing bye. Extending this list only to make this \
              test pass is the WRONG response by default. If a write genuinely cannot be bounded, \
              explain why at its call site and deliberately extend this list."
@@ -1951,6 +2108,935 @@ mod tests {
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
     const EPOCH_A: &str = "ledger-alice";
     const EPOCH_B: &str = "ledger-bob";
+
+    // ReadScript receives its bytes only after the driver has first been polled.
+    // Manual future polling is the progress barrier: advancing paused time never
+    // polls the driver behind the test's back, reproducing an executor stall.
+    #[derive(Default)]
+    struct ReadScript {
+        bytes: VecDeque<u8>,
+        cuts: VecDeque<usize>,
+        reads: usize,
+        eof: bool,
+        pending_once: bool,
+    }
+
+    struct ScriptStream {
+        inner: TestStream,
+        script: Arc<std::sync::Mutex<ReadScript>>,
+    }
+
+    impl AsyncRead for ScriptStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let mut script = self.script.lock().unwrap();
+            if script.pending_once {
+                script.pending_once = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if script.bytes.is_empty() {
+                return if script.eof {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                };
+            }
+            let cut = script.cuts.pop_front().unwrap_or(usize::MAX);
+            let count = buf.remaining().min(cut).min(script.bytes.len());
+            for _ in 0..count {
+                buf.put_slice(&[script.bytes.pop_front().unwrap()]);
+            }
+            script.reads += 1;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ScriptStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct CommandCloseWatch(TestStream, SessionHandle);
+
+    impl Drop for CommandCloseWatch {
+        fn drop(&mut self) {
+            assert!(
+                self.1.is_closed(),
+                "command channel must close before the stream is released"
+            );
+        }
+    }
+
+    impl AsyncRead for CommandCloseWatch {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CommandCloseWatch {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    async fn scripted_driver() -> (
+        SessionDriver<ScriptStream>,
+        SessionHandle,
+        mpsc::Receiver<SessionEvent>,
+        TestStream,
+        NoiseSession,
+        Arc<std::sync::Mutex<ReadScript>>,
+    ) {
+        let ((stream, noise, negotiated), (peer, peer_noise, _)) =
+            establish_pair(CarrierKind::Tcp).await;
+        let script = Arc::new(std::sync::Mutex::new(ReadScript::default()));
+        let mut ours = params("alice", INC_A);
+        ours.keepalive_interval_ms = 300_000;
+        let (driver, handle, events) = SessionDriver::new(
+            ScriptStream {
+                inner: stream,
+                script: Arc::clone(&script),
+            },
+            noise,
+            negotiated,
+            ours,
+        );
+        (driver, handle, events, peer, peer_noise, script)
+    }
+
+    fn script_record(
+        script: &Arc<std::sync::Mutex<ReadScript>>,
+        noise: &mut NoiseSession,
+        plaintext: &[u8],
+    ) -> usize {
+        let mut record = Vec::new();
+        noise
+            .encrypt_outer_record_into(plaintext, &mut record)
+            .unwrap();
+        let len = record.len();
+        script.lock().unwrap().bytes.extend(record);
+        len
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_rescue_renews_from_authentication_and_regrants_grace() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            script_record(
+                &script,
+                &mut noise,
+                &encode_frame(&keepalive_header(None), &[]),
+            );
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert!(
+                !handle.is_closed(),
+                "buffered non-empty authentication must rescue each episode"
+            );
+        }
+        tokio::time::advance(Duration::from_millis(2999)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(
+            !handle.is_closed(),
+            "renewal must use authentication time, not old deadline"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_pending(),
+            "the newly authenticated deadline must not start grace early"
+        );
+        assert!(!handle.is_closed());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Stale))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_empty_then_valid_cannot_rescue() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(&script, &mut noise, &[]);
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&keepalive_header(None), &[]),
+        );
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(handle.is_closed());
+        assert!(
+            !script.lock().unwrap().bytes.is_empty(),
+            "never scan past the empty record"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Stale))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_grace_is_absolute_and_exact() {
+        for release_ms in [49, 50, 51] {
+            let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+            let mut run = Box::pin(driver.run());
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_secs(3)).await;
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(25)).await;
+            handle
+                .set_watermark(EffectRef {
+                    incarnation: INC_A.into(),
+                    seq: 1,
+                })
+                .await
+                .unwrap();
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(release_ms - 25)).await;
+            script_record(
+                &script,
+                &mut noise,
+                &encode_frame(&keepalive_header(None), &[]),
+            );
+            let result = futures_util::poll!(run.as_mut());
+            if release_ms < 50 {
+                assert!(result.is_pending());
+                assert!(!handle.is_closed(), "a complete record at 49ms must rescue");
+            } else {
+                assert!(
+                    result.is_ready(),
+                    "bytes at/after the absolute 50ms boundary must not rescue"
+                );
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(SessionEvent::Closed(CloseReason::Stale))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_invalid_inputs_never_renew() {
+        // None of these inputs can renew stale: readiness, EOF, 1-3 bytes of
+        // the length prefix, truncated ciphertext, a bad MAC, or an oversize length.
+        for case in 0..8 {
+            let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+            let mut run = Box::pin(driver.run());
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_secs(3)).await;
+            if case >= 5 {
+                script_record(
+                    &script,
+                    &mut noise,
+                    &encode_frame(&keepalive_header(None), &[]),
+                );
+            }
+            {
+                let mut data = script.lock().unwrap();
+                match case {
+                    0 => data.pending_once = true,
+                    1 => data.eof = true,
+                    2..=4 => data
+                        .bytes
+                        .extend((32u32).to_le_bytes().iter().take(case - 1)),
+                    5 => {
+                        data.bytes.pop_back();
+                    }
+                    6 => {
+                        *data.bytes.back_mut().unwrap() ^= 1;
+                    }
+                    7 => {
+                        data.bytes = ((MAX_NOISE_MESSAGE + 1) as u32).to_le_bytes().into();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if futures_util::poll!(run.as_mut()).is_pending() {
+                tokio::time::advance(Duration::from_millis(50)).await;
+                assert!(futures_util::poll!(run.as_mut()).is_ready());
+            }
+            assert!(
+                handle.is_closed(),
+                "case {case} must not renew the deadline"
+            );
+            assert!(
+                matches!(
+                    events.try_recv(),
+                    Ok(SessionEvent::Closed(CloseReason::Stale))
+                ),
+                "case {case}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_attempt_limit_accepts_63_and_64_not_65() {
+        for attempts in [63usize, 64, 65] {
+            let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+            let mut run = Box::pin(driver.run());
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            // The prefix and final payload read use two attempts; single-byte
+            // reads in between bring the total to the requested boundary.
+            let plaintext = encode_frame(
+                &call_header(INC_B, 1, "stub", None, None, None, 300_000),
+                &[b'x'; 100],
+            );
+            script_record(&script, &mut noise, &plaintext);
+            {
+                let mut data = script.lock().unwrap();
+                data.cuts.push_back(4);
+                data.cuts.extend(std::iter::repeat_n(1, attempts - 2));
+                data.pending_once = true;
+            }
+            tokio::time::advance(Duration::from_secs(3)).await;
+            let _ = futures_util::poll!(run.as_mut());
+            let _ = futures_util::poll!(run.as_mut());
+            assert_eq!(
+                !handle.is_closed(),
+                attempts <= 64,
+                "Ready read attempt boundary {attempts}"
+            );
+            if attempts == 65 {
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(SessionEvent::Closed(CloseReason::Stale))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_max_record_fits_byte_allowance() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let header = call_header(INC_B, 1, "stub", None, None, None, 300_000);
+        let body = vec![b'x'; MAX_PLAINTEXT - header.len() - 8];
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(
+            script_record(&script, &mut noise, &encode_frame(&header, &body)),
+            65_539
+        );
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let _ = futures_util::poll!(run.as_mut());
+        assert!(
+            !handle.is_closed(),
+            "one maximal legal record must rescue at the byte boundary"
+        );
+        assert!(matches!(events.try_recv(), Ok(SessionEvent::Frame(frame)) if frame.body == body));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_uses_partial_reader_at_every_cut() {
+        let plaintext = encode_frame(&keepalive_header(None), &[]);
+        for cut in 1..plaintext.len() + 20 {
+            let (driver, handle, _events, _peer, mut noise, script) = scripted_driver().await;
+            let mut run = Box::pin(driver.run());
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            let mut record = Vec::new();
+            noise
+                .encrypt_outer_record_into(&plaintext, &mut record)
+                .unwrap();
+            script.lock().unwrap().bytes.extend(&record[..cut]);
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_secs(3)).await;
+            script.lock().unwrap().bytes.extend(&record[cut..]);
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert!(
+                !handle.is_closed(),
+                "cancelled reader lost prefix/payload at cut {cut}"
+            );
+            script_record(&script, &mut noise, &plaintext);
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert!(
+                !handle.is_closed(),
+                "following record must authenticate exactly once"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_catalogs_deliver_before_credit_wait_and_restore_saved_clock() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let mut plaintext = encode_frame(&catalog_header(1), b"first");
+        plaintext.extend(encode_frame(&catalog_header(2), b"second"));
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(&script, &mut noise, &plaintext);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        let first = events
+            .try_recv()
+            .expect("first event must be delivered before the second acquisition");
+        assert!(matches!(first, SessionEvent::CatalogFrame { .. }));
+        assert!(events.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(120)).await;
+        handle
+            .set_watermark(EffectRef {
+                incarnation: INC_A.into(),
+                seq: 1,
+            })
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(
+            !handle.is_closed(),
+            "credit-only wait must disarm both peer deadlines"
+        );
+        drop(first);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::CatalogFrame { frame, .. }) if frame.body == b"second")
+        );
+        tokio::time::advance(Duration::from_millis(2999)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(
+            !handle.is_closed(),
+            "grant must restore exactly the saved stale remainder"
+        );
+        tokio::time::advance(Duration::from_millis(51)).await;
+        // This poll first observes the expired stale deadline and starts grace.
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Stale))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_bye_during_credit_wait_rearms_saved_stale_remainder() {
+        let (mut driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let held = driver
+            .catalog_credits
+            .acquire(&driver.peer_catalog_slot, 1)
+            .await;
+        let stream = driver.stream.take().unwrap();
+        let (blocked, _barrier) = WritePendingStream::blocked(stream.inner);
+        driver.stream = Some(ScriptStream {
+            inner: Box::new(blocked),
+            script: Arc::clone(&script),
+        });
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&catalog_header(1), b"held"),
+        );
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(120)).await;
+        handle.bye("fed_shutdown").await.unwrap();
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert!(
+            handle.is_closed(),
+            "accepted bye must close command admission immediately"
+        );
+        tokio::time::advance(Duration::from_millis(2999)).await;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_pending(),
+            "do not reuse the expired pre-wait deadline"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_ready(),
+            "closing must not wait for a credit grant"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Stale))
+        ));
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_releases_stream_and_credit_before_full_closed_queue() {
+        let (mut driver, handle, mut events, mut peer, mut noise, script) = scripted_driver().await;
+        let pool = CatalogCreditPool::new(MAX_CATALOG_BODY_BYTES as usize);
+        driver.catalog_credits = pool.clone();
+        let stream = driver.stream.take().unwrap();
+        driver.stream = Some(ScriptStream {
+            inner: Box::new(CommandCloseWatch(stream.inner, handle.clone())),
+            script: Arc::clone(&script),
+        });
+        for _ in 0..CHANNEL_DEPTH {
+            driver
+                .events
+                .try_send(SessionEvent::RekeyDue {
+                    triggered_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        let header = catalog_header(1);
+        let mut partial = (header.len() as u32).to_le_bytes().to_vec();
+        partial.extend(header);
+        partial.extend(MAX_CATALOG_BODY_BYTES.to_le_bytes());
+        partial.push(b'x');
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(&script, &mut noise, &partial);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script.lock().unwrap().eof = true;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_pending(),
+            "Closed waits on the full event queue, not on resource release"
+        );
+        assert!(
+            handle.is_closed(),
+            "command admission must close before transport EOF"
+        );
+        let mut byte = [0];
+        let mut eof = Box::pin(tokio::io::AsyncReadExt::read(&mut peer, &mut byte));
+        assert!(
+            matches!(futures_util::poll!(eof.as_mut()), Poll::Ready(Ok(0))),
+            "transport must already expose EOF before Closed can be delivered"
+        );
+        let other_slot = Arc::new(Semaphore::new(1));
+        let mut acquire = Box::pin(pool.acquire(&other_slot, MAX_CATALOG_BODY_BYTES as usize));
+        assert!(
+            futures_util::poll!(acquire.as_mut()).is_ready(),
+            "catalog bytes must be reclaimable before Closed is consumed"
+        );
+        events.try_recv().unwrap();
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_outbound_still_reads_and_resumes_ciphertext_offset() {
+        let mut ours = params("alice", INC_A);
+        ours.keepalive_interval_ms = 30_000;
+        let ((stream, noise, negotiated), (peer, mut peer_noise, _)) =
+            establish_pair_with_capacity(
+                CarrierKind::Tcp,
+                ours.clone(),
+                params("bob", INC_B),
+                1024,
+            )
+            .await;
+        let (stream, blocked) = WritePendingStream::new(stream);
+        let (driver, handle, mut events) = SessionDriver::new(stream, noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let body = vec![b'x'; MAX_PLAINTEXT * 2];
+        handle
+            .send(OutboundFrame {
+                header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
+                body: body.clone(),
+            })
+            .await
+            .unwrap();
+        blocked.await.unwrap();
+        let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+        // Each received watermark event proves the corresponding inbound
+        // record was authenticated while our outbound bytes remain unread.
+        for seq in 1..=4 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let header = keepalive_header(Some(&EffectRef {
+                incarnation: INC_B.into(),
+                seq,
+            }));
+            let ciphertext = peer_noise
+                .encrypt_message(&encode_frame(&header, &[]))
+                .unwrap();
+            write_outer_record(&mut peer_write, &ciphertext)
+                .await
+                .unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_millis(100), events.recv())
+                    .await
+                    .expect("pending outbound must not block the inbound delivery barrier"),
+                Some(SessionEvent::Keepalive { .. })
+            ));
+            assert!(
+                !handle.is_closed(),
+                "blocked write must not suppress authenticated inbound progress"
+            );
+        }
+        let mut assembler = FrameAssembler::new(16 * 1024 * 1024);
+        let received = loop {
+            let ciphertext = tokio::time::timeout(
+                Duration::from_millis(200),
+                read_outer_record(&mut peer_read),
+            )
+            .await
+            .expect("outbound record must continue at its committed offset")
+            .unwrap();
+            let plaintext = peer_noise.decrypt_message(&ciphertext).unwrap();
+            if let Some(frame) = assembler.feed(&plaintext).unwrap().into_iter().next() {
+                break frame;
+            }
+        };
+        assert_eq!(
+            received.body, body,
+            "partially sent ciphertext must resume without restarting or re-encryption"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn assembly_deadline_survives_rescue_with_pending_write() {
+        let (mut driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let stream = driver.stream.take().unwrap();
+        driver.stream = Some(ScriptStream {
+            inner: Box::new(WritePendingStream::blocked(stream.inner).0),
+            script: Arc::clone(&script),
+        });
+        let header = call_header(INC_B, 1, "stub", None, None, None, 300_000);
+        let mut partial = encode_frame(&header, &[b'x'; 100]);
+        partial.truncate(partial.len() - 99);
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        handle
+            .send(OutboundFrame {
+                header_json: keepalive_header(None),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        script_record(&script, &mut noise, &partial);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        for _ in 0..14 {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            // Authenticated non-empty bytes refresh stale_at while advancing
+            // this partial frame, but never reset its assembly deadline.
+            script_record(&script, &mut noise, b"x");
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert!(!handle.is_closed());
+        }
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Violation { .. }))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inbound_activity_does_not_suppress_own_keepalive() {
+        let (mut driver, handle, _events, mut peer, mut noise, script) = scripted_driver().await;
+        driver.ours.keepalive_interval_ms = 1000;
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_millis(250)).await;
+            script_record(
+                &script,
+                &mut noise,
+                &encode_frame(&keepalive_header(None), &[]),
+            );
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+        }
+        assert!(!handle.is_closed());
+        let mut read = Box::pin(read_outer_record(&mut peer));
+        let ciphertext = match futures_util::poll!(read.as_mut()) {
+            Poll::Ready(Ok(bytes)) => bytes,
+            other => panic!("own keepalive due despite continuous inbound: {other:?}"),
+        };
+        assert_eq!(
+            noise.decrypt_message(&ciphertext).unwrap(),
+            encode_frame(&keepalive_header(None), &[])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn credit_wait_restores_independent_assembly_remainder() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let held = driver
+            .catalog_credits
+            .acquire(&driver.peer_catalog_slot, 1)
+            .await;
+        let header = catalog_header(1);
+        let mut partial = encode_frame(&header, &[b'x'; 100]);
+        partial.truncate(partial.len() - 99);
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(&script, &mut noise, &partial[..1]);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        script_record(&script, &mut noise, &partial[1..]);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        drop(held);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        for _ in 0..28 {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            script_record(&script, &mut noise, b"x");
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert!(!handle.is_closed());
+        }
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_pending(),
+            "restore the full unspent assembly remainder"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_ready(),
+            "assembly clock must resume independently on grant"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Violation { .. }))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fence_preempts_overdue_buffered_record_and_ready_command() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&keepalive_header(None), &[]),
+        );
+        handle
+            .send(OutboundFrame {
+                header_json: keepalive_header(None),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        handle.fence();
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert_eq!(
+            script.lock().unwrap().reads,
+            0,
+            "revocation permits no more socket reads"
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_admission_fenced")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_event_backpressure_is_not_clock_credit() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        for _ in 0..CHANNEL_DEPTH {
+            driver
+                .events
+                .try_send(SessionEvent::RekeyDue {
+                    triggered_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        let mut plaintext = encode_frame(&catalog_header(1), b"first");
+        plaintext.extend(encode_frame(&catalog_header(2), b"second"));
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(&script, &mut noise, &plaintext);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(
+            futures_util::poll!(run.as_mut()).is_pending(),
+            "Closed delivery waits on the full queue"
+        );
+        assert!(
+            handle.is_closed(),
+            "waiting to deliver a catalog must not suspend stale accounting"
+        );
+        for _ in 0..CHANNEL_DEPTH {
+            events.try_recv().unwrap();
+        }
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Stale))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_handle_closes_credit_wait_with_queued_blocked_frames() {
+        let (mut driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        let held = driver
+            .catalog_credits
+            .acquire(&driver.peer_catalog_slot, 1)
+            .await;
+        let stream = driver.stream.take().unwrap();
+        driver.stream = Some(ScriptStream {
+            inner: Box::new(WritePendingStream::blocked(stream.inner).0),
+            script: Arc::clone(&script),
+        });
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&catalog_header(1), b"held"),
+        );
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        for _ in 0..2 {
+            handle
+                .send(OutboundFrame {
+                    header_json: keepalive_header(None),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        drop(handle);
+        assert!(
+            futures_util::poll!(run.as_mut()).is_ready(),
+            "queued sends must not hide the dropped last handle during credit suspension"
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_shutdown")
+        );
+        drop(held);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_frame_finishes_before_queued_bye_despite_slow_write() {
+        let mut ours = params("alice", INC_A);
+        ours.keepalive_interval_ms = 30_000;
+        let ((stream, noise, negotiated), (peer, mut peer_noise, _)) =
+            establish_pair_with_capacity(
+                CarrierKind::Tcp,
+                ours.clone(),
+                params("bob", INC_B),
+                1024,
+            )
+            .await;
+        let (stream, blocked) = WritePendingStream::new(stream);
+        let (driver, handle, mut events) = SessionDriver::new(stream, noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let header = call_frame_header(INC_B, 1, "error", true, true, false);
+        let body = vec![b'x'; MAX_PLAINTEXT * 2];
+        handle
+            .send(OutboundFrame {
+                header_json: header,
+                body: body.clone(),
+            })
+            .await
+            .unwrap();
+        blocked.await.unwrap();
+        handle.bye("fed_shutdown").await.unwrap();
+        let (mut peer_read, mut peer_write) = tokio::io::split(peer);
+        for seq in 1..=4 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let header = keepalive_header(Some(&EffectRef {
+                incarnation: INC_B.into(),
+                seq,
+            }));
+            let ciphertext = peer_noise
+                .encrypt_message(&encode_frame(&header, &[]))
+                .unwrap();
+            write_outer_record(&mut peer_write, &ciphertext)
+                .await
+                .unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_millis(100), events.recv())
+                    .await
+                    .expect("queued bye cannot prevent inbound progress"),
+                Some(SessionEvent::Keepalive { .. })
+            ));
+            assert!(
+                !handle.is_closed(),
+                "a bye must not overtake an earlier refusal frame"
+            );
+        }
+        let mut assembler = FrameAssembler::new(16 * 1024 * 1024);
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let ciphertext = tokio::time::timeout(
+                Duration::from_millis(200),
+                read_outer_record(&mut peer_read),
+            )
+            .await
+            .expect("ordered outbound records must progress")
+            .unwrap();
+            let plaintext = peer_noise.decrypt_message(&ciphertext).unwrap();
+            frames.extend(assembler.feed(&plaintext).unwrap());
+        }
+        assert_eq!(frames[0].body, body);
+        assert!(matches!(frames[0].header, FedHeader::CallFrame { .. }));
+        assert!(matches!(&frames[1].header, FedHeader::Bye { code, .. } if code == "fed_shutdown"));
+        assert!(
+            matches!(events.recv().await, Some(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_shutdown")
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fence_ends_long_pending_write_without_more_io() {
+        let (mut driver, handle, mut events, mut peer, mut noise, script) = scripted_driver().await;
+        let stream = driver.stream.take().unwrap();
+        driver.stream = Some(ScriptStream {
+            inner: Box::new(WritePendingStream::blocked(stream.inner).0),
+            script: Arc::clone(&script),
+        });
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        handle
+            .send(OutboundFrame {
+                header_json: keepalive_header(None),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&keepalive_header(None), &[]),
+        );
+        handle.fence();
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+        assert_eq!(script.lock().unwrap().reads, 0);
+        let mut byte = [0];
+        let mut read = Box::pin(tokio::io::AsyncReadExt::read(&mut peer, &mut byte));
+        assert!(
+            matches!(futures_util::poll!(read.as_mut()), Poll::Ready(Ok(0))),
+            "revocation must not perform the pending socket write"
+        );
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_admission_fenced")
+        );
+    }
 
     /// Establish two Noise-connected peers over a duplex pipe and run hello.
     async fn establish_pair(
@@ -3185,17 +4271,12 @@ mod tests {
         let (stream, _write_blocked) = WritePendingStream::blocked(stream);
         let (mut driver, direct_handle, _events) =
             SessionDriver::new(stream, noise, negotiated, params("alice", INC_A));
-        driver
-            .outbound_record_scratch
-            .extend_from_slice(&0_u32.to_le_bytes());
+        driver.negotiated.peer_keepalive_interval_ms = 0;
         direct_handle.fence();
-        let error = driver
-            .write_outbound_record(Instant::now())
-            .await
-            .expect_err("a ready fence must stop a blocked write");
+        let reason = driver.pump().await;
         assert!(
-            matches!(error, OutboundWriteError::Fenced),
-            "fence must remain first when its deadline tie is exact, got {error:?}"
+            matches!(reason, CloseReason::LocalBye { ref code } if code == "fed_admission_fenced"),
+            "fence must remain first when its deadline tie is exact, got {reason:?}"
         );
         drop(direct_peer);
     }
@@ -3401,7 +4482,6 @@ mod tests {
     /// deadline wins before the driver reads them. This intentionally fails
     /// the desired liveness contract until deadline handling is redesigned.
     #[tokio::test(flavor = "current_thread")]
-    #[ignore = "reproduces false Stale after a driver stall; fix pending design review"]
     async fn buffered_keepalives_should_survive_driver_stall() {
         let closed = loopback_keepalives_during_driver_stall(true).await;
         assert!(closed.is_none(), "live peer was reaped: {closed:?}");
@@ -3783,6 +4863,9 @@ mod tests {
         // the other half of the wedge. The command type is incidental: any command
         // fills the commands channel, so set_watermark exercises the same deadlock
         // without needing the peer to read outbound frames.
+        // Keep the session owner alive after the composition task finishes;
+        // dropping its last handle explicitly requests shutdown.
+        let _session_owner = handle.clone();
         let composition = tokio::spawn(async move {
             let mut events = events;
             let mut received = Vec::new();
