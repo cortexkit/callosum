@@ -1,3 +1,16 @@
+//! Every daemon test rig must run callosum with LAN discovery off. Otherwise
+//! each local test run multicasts an mDNS advertisement on the owner's real
+//! network, and under per-module macOS privacy each rig's callosum (a cached
+//! binary with no Local Network grant) can raise an unattended permission
+//! prompt. `common::rig_profile` sets the two keys; this test fails if any
+//! fed profile written by a test (a `json!` block naming `"device_key_path"`)
+//! bypasses it without disabling mDNS itself.
+//!
+//! The scanner walks Rust source by hand rather than matching lines, so that a
+//! profile split across lines is still found and an example inside a comment
+//! or string literal (this file's own planted cases included) is not counted
+//! as a real profile.
+
 use std::{fs, path::Path};
 
 #[derive(Debug)]
