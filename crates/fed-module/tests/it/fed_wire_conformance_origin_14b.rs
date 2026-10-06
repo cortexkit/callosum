@@ -43,6 +43,15 @@ struct Fixture {
 
 impl Fixture {
     async fn start(features: &[&str]) -> Self {
+        Self::start_with_parking(features, (T * 2).as_millis() as u64, 90_000, 64).await
+    }
+
+    async fn start_with_parking(
+        features: &[&str],
+        deadline_ms: u64,
+        reconnect_grace_ms: u64,
+        parking_capacity: u64,
+    ) -> Self {
         let subc = crate::common::build_subc_binary("ck-subc");
         let keys = unique_temp_dir("fed-origin-14b-keys");
         std::fs::create_dir_all(&keys).unwrap();
@@ -50,7 +59,9 @@ impl Fixture {
         let (origin_pub, _) = fed_init(&origin_key);
         let peer_key = keys.join("peer.key");
         let (peer_pub, peer_fp) = fed_init(&peer_key);
-        let peer = ListeningPeer::bind(&peer_key, &origin_pub, hello(features)).await;
+        let mut params = hello(features);
+        params.max_in_flight = parking_capacity;
+        let peer = ListeningPeer::bind(&peer_key, &origin_pub, params).await;
         let module = format!("fed:{peer_fp}:vector");
         let root = keys.join("origin-root");
         std::fs::create_dir_all(&root).unwrap();
@@ -61,7 +72,9 @@ impl Fixture {
                 "name": "scripted", "public_key_hex": peer_pub, "verified": true,
                 "address": peer.address().to_string(),
                 "keepalive_interval_ms": T.as_millis() as u64,
-                "default_deadline_ms": (T * 2).as_millis() as u64,
+                "default_deadline_ms": deadline_ms,
+                "reconnect_grace_ms": reconnect_grace_ms,
+                "max_in_flight": parking_capacity,
                 "bind_identity": {"project_root": root, "harness": "fed-e2e", "session": "scripted-peer"}
             }]
         })).unwrap()).unwrap();
@@ -1174,4 +1187,234 @@ async fn origin_rotation_pending_status_recovers_on_successor() {
         1,
         "status recovery replayed mutation"
     );
+}
+
+// Holding the successor's hello keeps it unusable without relying on scheduler timing.
+async fn held_rotation(fixture: &Fixture) -> std::sync::Arc<tokio::sync::Semaphore> {
+    let gate = fixture.peer.hold_successor_hello();
+    fixture.peer.rekey(fixture.session);
+    let log = fixture
+        .peer
+        .wait_for(SETUP_TIMEOUT, |log| {
+            log.iter()
+                .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+                && log.iter().any(|r| {
+                    r.session_id != fixture.session && matches!(r.event, WireEvent::Accepted)
+                })
+        })
+        .await;
+    assert!(
+        !log.iter()
+            .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello)),
+        "successor escaped hello barrier"
+    );
+    gate
+}
+
+fn assert_parked_terminal(frame: &Frame, code: &str) {
+    assert_eq!(
+        error_code(frame),
+        code,
+        "OC parked terminal: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    assert!(
+        !String::from_utf8_lossy(&frame.body).contains("[effect:"),
+        "OC parked refusal must not disclose an effect: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+}
+
+fn parked_call_count(log: &[WireRecord]) -> usize {
+    log.iter()
+        .filter(|r| {
+            matches!(&r.event,
+        WireEvent::Received(frame) if matches!(frame.header, FedHeader::Call { .. }))
+        })
+        .count()
+}
+
+async fn assert_no_parked_writes(fixture: Fixture) {
+    assert!(
+        parked_call_count(&fixture.peer.log()) == 0,
+        "OW parked calls wrote frames"
+    );
+    let (_, store) = fixture.stop().await;
+    assert!(
+        store.send_log.is_empty(),
+        "OS parked calls created send-log rows: {:?}",
+        store.send_log
+    );
+}
+
+async fn parked_wait_budget(pure: bool) {
+    let fixture = Fixture::start_with_parking(&["effects-v1"], 1500, 30_000, 64).await;
+    fixture.catalog(1, vec![entry(pure)]);
+    let mut consumer = fixture.consumer().await;
+    let route = route_open(&mut consumer, &fixture.module, 1, READ_TIMEOUT).await;
+    let _gate = held_rotation(&fixture).await;
+    let terminal = tokio::time::timeout(
+        READ_TIMEOUT,
+        tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT),
+    )
+    .await
+    .expect("OC parking budget did not terminate the held-hello call");
+    assert_parked_terminal(&terminal, "fed_busy");
+    assert_no_parked_writes(fixture).await;
+}
+
+/// fed-wire §3.5: a waiting mutation gets fed_busy before an effect or send-log row exists.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_parked_mutating_wait_budget() {
+    parked_wait_budget(false).await;
+}
+
+/// fed-wire §3.5: a waiting pure call gets fed_busy without an effect suffix or send-log row.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_parked_pure_wait_budget() {
+    parked_wait_budget(true).await;
+}
+
+/// fed-wire §3.5: one parking permit refuses one of two parallel pure calls before its wait budget.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_parked_capacity_full() {
+    let fixture = Fixture::start_with_parking(&["effects-v1"], 60_000, 90_000, 1).await;
+    let mut module = entry(true);
+    module["concurrency"] = json!("stateless_parallel");
+    let mut other = module.clone();
+    other["module_id"] = json!("read-vector");
+    fixture.catalog(1, vec![module, other]);
+    let other_module = fixture.module.replace(":vector", ":read-vector");
+    let mut first = fixture.consumer().await;
+    let mut second = fixture.consumer().await;
+    let first_route = route_open(&mut first, &fixture.module, 1, READ_TIMEOUT).await;
+    fixture.wait_module(&mut second, &other_module, true).await;
+    let second_route = route_open(&mut second, &other_module, 1, READ_TIMEOUT).await;
+    let gate = held_rotation(&fixture).await;
+    let first_call = tool_call(&mut first, first_route, 2, "write", SETUP_TIMEOUT);
+    let second_call = tool_call(&mut second, second_route, 2, "write", SETUP_TIMEOUT);
+    tokio::pin!(first_call, second_call);
+    let (refused, first_refused) = tokio::time::timeout(READ_TIMEOUT, async {
+        tokio::select! {
+            terminal = &mut first_call => (terminal, true),
+            terminal = &mut second_call => (terminal, false),
+        }
+    })
+    .await
+    .expect("OC full parking gate did not refuse before the 60-second budget");
+    assert_parked_terminal(&refused, "fed_busy");
+    assert!(
+        parked_call_count(&fixture.peer.log()) == 0,
+        "OW refusal wrote a call"
+    );
+    fixture.peer.script_call(ServeAction::Response(
+        json!({"content":[], "isError":false}),
+    ));
+    gate.add_permits(1);
+    let accepted = if first_refused {
+        second_call.await
+    } else {
+        first_call.await
+    };
+    assert_eq!(
+        accepted.header.ty,
+        FrameType::Response,
+        "OC remaining parked call: {:?}",
+        accepted
+    );
+    assert_eq!(
+        parked_call_count(&fixture.peer.log()),
+        1,
+        "OW only the call retaining the permit may be transmitted"
+    );
+    let (_, store) = fixture.stop().await;
+    assert!(
+        store.send_log.is_empty(),
+        "OS pure calls must not create intent rows"
+    );
+}
+
+async fn parked_grace(failed_redials: bool) {
+    const GRACE_MS: u64 = 6000;
+    let fixture = Fixture::start_with_parking(&["effects-v1"], 60_000, GRACE_MS, 64).await;
+    let mut module = entry(false);
+    module["concurrency"] = json!("stateless_parallel");
+    let mut pure_module = entry(true);
+    pure_module["module_id"] = json!("read-vector");
+    pure_module["concurrency"] = json!("stateless_parallel");
+    fixture.catalog(1, vec![module, pure_module]);
+    let pure_name = fixture.module.replace(":vector", ":read-vector");
+    let mut mutation = fixture.consumer().await;
+    let mut pure = fixture.consumer().await;
+    let mutation_route = route_open(&mut mutation, &fixture.module, 1, READ_TIMEOUT).await;
+    fixture.wait_module(&mut pure, &pure_name, true).await;
+    let pure_route = route_open(&mut pure, &pure_name, 1, READ_TIMEOUT).await;
+    let _gate = if failed_redials {
+        fixture.peer.reject_successor_handshakes();
+        fixture.peer.rekey(fixture.session);
+        fixture
+            .peer
+            .wait_for(SETUP_TIMEOUT, |log| {
+                log.iter()
+                    .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+                    && log
+                        .iter()
+                        .any(|r| matches!(r.event, WireEvent::RejectedHandshake))
+            })
+            .await;
+        None
+    } else {
+        Some(held_rotation(&fixture).await)
+    };
+    let closed_at = fixture
+        .peer
+        .log()
+        .iter()
+        .find(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        .unwrap()
+        .at;
+    // The peer observes EOF before ConnectionManager processes the closed session
+    // and starts reconnect grace. Anchor at EOF with ten seconds of scheduling
+    // slack, but not the calls' sixty-second budgets or an endlessly renewed grace.
+    let bound = closed_at + Duration::from_millis(GRACE_MS) + Duration::from_secs(10);
+    let (mutation_terminal, pure_terminal) = tokio::time::timeout_at(bound, async {
+        tokio::join!(
+            tool_call(&mut mutation, mutation_route, 2, "write", SETUP_TIMEOUT),
+            tool_call(&mut pure, pure_route, 2, "write", SETUP_TIMEOUT)
+        )
+    })
+    .await
+    .expect("OC first-dormancy grace bound exceeded: reconnect renewed the outage");
+    assert_parked_terminal(&mutation_terminal, "fed_partition");
+    assert_parked_terminal(&pure_terminal, "fed_partition");
+    if failed_redials {
+        assert!(
+            fixture
+                .peer
+                .log()
+                .iter()
+                .filter(|r| matches!(r.event, WireEvent::RejectedHandshake))
+                .count()
+                >= 2,
+            "OW must observe another failed redial within the same outage"
+        );
+    }
+    assert_no_parked_writes(fixture).await;
+}
+
+/// fed-wire §3.5: a held successor hello cannot extend reconnect grace; both waiting calls fail locally.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_parked_grace_expiry() {
+    parked_grace(false).await;
+}
+
+/// fed-wire §3.5: failed reconnection attempts do not extend grace for either waiting call.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_parked_grace_not_renewed() {
+    parked_grace(true).await;
 }

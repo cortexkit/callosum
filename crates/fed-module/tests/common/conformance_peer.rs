@@ -268,6 +268,7 @@ const EFFECT_STATUS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub(crate) enum WireEvent {
     Accepted,
+    RejectedHandshake,
     Hello,
     Received(FedFrame),
     Sent(FedFrame),
@@ -327,6 +328,7 @@ struct ListeningState {
     hold: Option<SettlementHold>,
     keepalives: bool,
     hello_gate: Option<Arc<tokio::sync::Semaphore>>,
+    reject_successors: bool,
 }
 
 /// A reserved loopback listener: it remains bound across drops, redials and
@@ -367,6 +369,7 @@ impl ListeningPeer {
             hold: None,
             keepalives: true,
             hello_gate: None,
+            reject_successors: false,
         }));
         let changed = Arc::new(Notify::new());
         let shared = state.clone();
@@ -443,6 +446,13 @@ impl ListeningPeer {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         self.state.lock().unwrap().hello_gate = Some(gate.clone());
         gate
+    }
+
+    /// Keep the address reserved but close every new connection before Noise.
+    /// Record each accepted connection and its handshake rejection so tests can
+    /// observe failed redials without sleeps.
+    pub(crate) fn reject_successor_handshakes(&self) {
+        self.state.lock().unwrap().reject_successors = true;
     }
 
     pub(crate) fn next_hello(&self, mut hello: HelloParams) {
@@ -625,6 +635,10 @@ async fn serve_session(
     changed: Arc<Notify>,
 ) {
     record(&state, &changed, id, WireEvent::Accepted);
+    if state.lock().unwrap().reject_successors {
+        record(&state, &changed, id, WireEvent::RejectedHandshake);
+        return;
+    }
     let Ok(mut noise) = respond(&mut stream, &key, &[origin]).await else {
         return;
     };
