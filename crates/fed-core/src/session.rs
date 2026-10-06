@@ -4478,9 +4478,9 @@ mod tests {
     }
 
     /// A live peer's authenticated keepalives are already kernel-buffered at
-    /// the first driver poll after an executor stall, but the biased stale
-    /// deadline wins before the driver reads them. This intentionally fails
-    /// the desired liveness contract until deadline handling is redesigned.
+    /// the first driver poll after an executor stall. Overdue adjudication
+    /// must read one of them before deciding, so the session stays open
+    /// instead of being reaped Stale with live traffic unread.
     #[tokio::test(flavor = "current_thread")]
     async fn buffered_keepalives_should_survive_driver_stall() {
         let closed = loopback_keepalives_during_driver_stall(true).await;
