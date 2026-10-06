@@ -6,9 +6,9 @@ use std::{path::PathBuf, time::Duration};
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
-    catalog_modules, connect_consumer, count_origin_send_log_rows, fed_init, route_open,
-    start_daemon, start_daemon_in, tool_call, unique_temp_dir, wait_for_origin_migration,
-    OriginRig,
+    catalog_modules, connect_consumer, count_origin_send_log_rows, fed_init, rig_profile,
+    route_open, start_daemon, start_daemon_in, tool_call, unique_temp_dir,
+    wait_for_origin_migration, OriginRig,
 };
 use fed_core::{
     frame::{EffectRef, FedHeader},
@@ -53,7 +53,7 @@ impl Fixture {
         let profile = keys.join("origin-profile.json");
         let root = keys.join("origin-root");
         std::fs::create_dir_all(&root).unwrap();
-        let config_profile = json!({
+        let config_profile = rig_profile(json!({
             "device_key_path": origin_key,
             "peers": [{
                 "name": "scripted", "public_key_hex": peer_pub,
@@ -62,7 +62,7 @@ impl Fixture {
                 "max_body_bytes": body_cap,
                 "bind_identity": { "project_root": root, "harness": "fed-e2e", "session": "scripted-peer" }
             }]
-        });
+        }));
         std::fs::write(
             &profile,
             serde_json::to_vec_pretty(&config_profile).unwrap(),

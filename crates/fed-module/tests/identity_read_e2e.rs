@@ -17,8 +17,8 @@ mod common;
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use common::{
-    build_subc_binary, catalog_modules, connect_consumer, fed_init, start_daemon, unique_temp_dir,
-    DaemonRig,
+    build_subc_binary, catalog_modules, connect_consumer, fed_init, rig_profile, start_daemon,
+    unique_temp_dir, DaemonRig,
 };
 use fed_core::identity::DeviceKeypair;
 use serde_json::{json, Value};
@@ -72,7 +72,7 @@ async fn start_identity_rig() -> IdentityRig {
     let profile_path = keys_dir.join("profile.json");
     std::fs::write(
         &profile_path,
-        serde_json::to_vec_pretty(&json!({ "device_key_path": key_path })).unwrap(),
+        serde_json::to_vec_pretty(&rig_profile(json!({ "device_key_path": key_path }))).unwrap(),
     )
     .unwrap();
 

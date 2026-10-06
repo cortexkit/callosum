@@ -9,7 +9,7 @@ use std::{
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
-    catalog_modules, connect_consumer, fed_init, route_open, start_daemon_in,
+    catalog_modules, connect_consumer, fed_init, rig_profile, route_open, start_daemon_in,
     stop_daemon_retaining, tool_call, unique_temp_dir,
 };
 use fed_core::frame::{EffectRef, EffectStatusKind, FedHeader};
@@ -89,12 +89,12 @@ async fn setup(label: &str) -> Rig {
     let profile = keys.join("profile.json");
     let root = keys.join("root");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(&profile, serde_json::to_vec(&json!({
+    std::fs::write(&profile, serde_json::to_vec(&rig_profile(json!({
         "device_key_path": origin_key,
         "peers": [{"name":"scripted", "public_key_hex":peer_pub, "verified":true,
             "address":peer.address().to_string(), "keepalive_interval_ms":T.as_millis() as u64,
             "bind_identity":{"project_root":root,"harness":"fed-e2e","session":"scripted-peer"}}]
-    })).unwrap()).unwrap();
+    }))).unwrap()).unwrap();
     let config = json!({"version":1,"storage":{"backend":"sqlite"},
         "modules":{"callosum":{"program":env!("CARGO_BIN_EXE_ck-callosum"),
         "env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}});

@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 
 use super::{
     build_subc_binary, catalog_modules, connect_consumer, fed_init, record_rig_listener,
-    reserve_port, start_daemon, start_daemon_in, unique_temp_dir, wait_for_listener, DaemonRig,
+    reserve_port, rig_profile, start_daemon, start_daemon_in, unique_temp_dir, wait_for_listener,
+    DaemonRig,
 };
 
 /// The daemon and its peer credentials have the same lifetime. Keep the
@@ -237,12 +238,12 @@ async fn start_rig(
     }
     std::fs::write(
         &profile,
-        serde_json::to_vec_pretty(&json!({
+        serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": serving_key,
             "listen_addr": listen_addr,
             "expose_profiles": {"scripted_peer": {"expose": expose}},
             "peers": peers
-        }))
+        })))
         .unwrap(),
     )
     .unwrap();

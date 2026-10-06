@@ -37,9 +37,9 @@ use std::{
 
 use crate::common::{
     build_subc_binary, catalog_modules, connect_consumer, control_rpc, count_origin_send_log_rows,
-    fed_init, read_origin_store, recreate_origin_store, reserve_port, route_open, start_daemon,
-    start_origin_rig, stub_event_count, tool_call, unique_temp_dir, wait_for_origin_migration,
-    DaemonRig, OriginRig,
+    fed_init, read_origin_store, recreate_origin_store, reserve_port, rig_profile, route_open,
+    start_daemon, start_origin_rig, stub_event_count, tool_call, unique_temp_dir,
+    wait_for_origin_migration, DaemonRig, OriginRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{manifest::ExecutionMode, FrameType};
@@ -144,7 +144,7 @@ async fn start_fed_rig() -> FedRig {
     let serving_profile = keys_dir.join("serving-profile.json");
     std::fs::write(
         &serving_profile,
-        serde_json::to_vec_pretty(&json!({
+        serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": serving_key,
             "listen_addr": format!("127.0.0.1:{fed_port}"),
             "expose_profiles": {"serving": {"expose": [
@@ -163,7 +163,7 @@ async fn start_fed_rig() -> FedRig {
                     "session": "fed-peer-origin"
                 }
             }]
-        }))
+        })))
         .unwrap(),
     )
     .unwrap();
@@ -172,7 +172,7 @@ async fn start_fed_rig() -> FedRig {
     let origin_profile = keys_dir.join("origin-profile.json");
     std::fs::write(
         &origin_profile,
-        serde_json::to_vec_pretty(&json!({
+        serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": origin_key,
             "peers": [{
                 "name": "serving",
@@ -186,7 +186,7 @@ async fn start_fed_rig() -> FedRig {
                     "session": "fed-peer-serving"
                 }
             }]
-        }))
+        })))
         .unwrap(),
     )
     .unwrap();

@@ -6,8 +6,8 @@ use std::{path::PathBuf, time::Duration};
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
-    catalog_modules, connect_consumer, fed_init, read_origin_store, route_open, start_daemon,
-    tool_call, unique_temp_dir, OriginRig,
+    catalog_modules, connect_consumer, fed_init, read_origin_store, rig_profile, route_open,
+    start_daemon, tool_call, unique_temp_dir, OriginRig,
 };
 use fed_core::{
     frame::{CallSurface, EffectRef, FedHeader},
@@ -66,7 +66,7 @@ impl Fixture {
         let root = keys.join("origin-root");
         std::fs::create_dir_all(&root).unwrap();
         let profile = keys.join("origin-profile.json");
-        std::fs::write(&profile, serde_json::to_vec_pretty(&json!({
+        std::fs::write(&profile, serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": origin_key,
             "peers": [{
                 "name": "scripted", "public_key_hex": peer_pub, "verified": true,
@@ -77,7 +77,7 @@ impl Fixture {
                 "max_in_flight": parking_capacity,
                 "bind_identity": {"project_root": root, "harness": "fed-e2e", "session": "scripted-peer"}
             }]
-        })).unwrap()).unwrap();
+        }))).unwrap()).unwrap();
         let config = json!({
             "version": 1, "storage": {"backend": "sqlite"},
             "modules": {"callosum": {

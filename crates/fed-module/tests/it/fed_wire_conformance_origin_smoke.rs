@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent};
 use crate::common::{
-    catalog_modules, connect_consumer, fed_init, route_open, start_daemon, tool_call,
+    catalog_modules, connect_consumer, fed_init, rig_profile, route_open, start_daemon, tool_call,
     unique_temp_dir,
 };
 use fed_core::{frame::FedHeader, session::HelloParams};
@@ -48,7 +48,7 @@ async fn origin_smoke_listening_role() {
     let profile = keys.join("origin-profile.json");
     let root = keys.join("origin-root");
     std::fs::create_dir_all(&root).unwrap();
-    let profile_body = json!({
+    let profile_body = rig_profile(json!({
         "device_key_path": origin_key,
         "peers": [{
             "name": "scripted",
@@ -62,7 +62,7 @@ async fn origin_smoke_listening_role() {
                 "session": "scripted-peer"
             }
         }]
-    });
+    }));
     assert_eq!(profile_body["peers"].as_array().unwrap().len(), 1);
     assert!(profile_body["peers"][0]["address"].is_string());
     assert!(

@@ -30,7 +30,7 @@ use std::{
 
 use crate::common::{
     build_subc_binary, catalog_modules, connect_consumer, control_rpc, fed_init,
-    read_frame_timeout, reserve_port, start_daemon, unique_temp_dir, DaemonRig,
+    read_frame_timeout, reserve_port, rig_profile, start_daemon, unique_temp_dir, DaemonRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
@@ -396,7 +396,7 @@ async fn start_quota_rig() -> QuotaRig {
     let serving_profile = keys_dir.join("serving-profile.json");
     std::fs::write(
         &serving_profile,
-        serde_json::to_vec_pretty(&json!({
+        serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": serving_key,
             "listen_addr": format!("127.0.0.1:{fed_port}"),
             "expose_profiles": {"serving": {"expose": [
@@ -414,7 +414,7 @@ async fn start_quota_rig() -> QuotaRig {
                     "session": "fed-peer-origin"
                 }
             }]
-        }))
+        })))
         .unwrap(),
     )
     .unwrap();
@@ -422,7 +422,7 @@ async fn start_quota_rig() -> QuotaRig {
     let origin_profile = keys_dir.join("origin-profile.json");
     std::fs::write(
         &origin_profile,
-        serde_json::to_vec_pretty(&json!({
+        serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": origin_key,
             "peers": [{
                 "name": "serving",
@@ -436,7 +436,7 @@ async fn start_quota_rig() -> QuotaRig {
                     "session": "fed-peer-serving"
                 }
             }]
-        }))
+        })))
         .unwrap(),
     )
     .unwrap();

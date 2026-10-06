@@ -39,6 +39,23 @@ pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{label}-{}-{n}", std::process::id()))
 }
 
+/// Disable LAN discovery and router mapping in daemon test rigs so local tests
+/// do not advertise on real network interfaces or trigger SSDP discovery.
+pub(crate) fn rig_profile(mut profile: Value) -> Value {
+    let object = profile
+        .as_object_mut()
+        .expect("daemon rig profile must be a JSON object");
+    for key in ["mdns_advertise", "wan_port_mapping"] {
+        assert_ne!(
+            object.get(key),
+            Some(&Value::Bool(true)),
+            "daemon test rigs must not enable {key}; tests that need discovery must opt out visibly"
+        );
+        object.insert(key.to_string(), Value::Bool(false));
+    }
+    profile
+}
+
 /// One real daemon rig (config + runtime dirs, spawned subc-core).
 pub(crate) struct DaemonRig {
     pub(crate) child: Child,
@@ -619,7 +636,7 @@ pub(crate) async fn start_origin_rig(
     let profile = key_dir.join("origin-profile.json");
     std::fs::write(
         &profile,
-        serde_json::to_vec_pretty(&json!({
+        serde_json::to_vec_pretty(&rig_profile(json!({
             "device_key_path": key,
             "peers": [{
                 "name": "scripted",
@@ -634,10 +651,13 @@ pub(crate) async fn start_origin_rig(
                     "session": "scripted-peer"
                 }
             }]
-        }))
+        })))
         .unwrap(),
     )
     .unwrap();
+    let written_profile: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+    assert_eq!(written_profile["mdns_advertise"], false);
+    assert_eq!(written_profile["wan_port_mapping"], false);
     let config = json!({
         "version": 1,
         "storage": { "backend": "sqlite" },
