@@ -490,9 +490,9 @@ JSON body** of an alert notification: `aps`, custom top-level keys, key names an
 JSON syntax all count, so the sealed blob's own cap cannot bound it. (VoIP pushes
 are allowed 5120; this surface sends alert and background pushes, not VoIP.)
 
-A maximum-size v1 blob base64s to 2796 bytes. The fixed alert title and body keep
-that envelope within the remaining budget; producers cannot fill it with
-arbitrary text. The whole-body check remains defence in depth for future payload
+A maximum-size v1 blob base64s to 2796 bytes, which leaves about 1300 of the
+4096 bytes for the rest of the JSON. The fixed alert title and body use a small,
+constant part of that, and producers cannot add text to it. The whole-body check remains defence in depth for future payload
 versions and envelope changes.
 
 **Two properties of the check are load-bearing:**
@@ -885,12 +885,11 @@ refuses, so the conclusion stands.
 the conclusion.** I justified it by saying a device that can execute a tool on
 your laptop is not meaningfully restrained by being unable to make it buzz.
 That dominates along the DEVICE-TO-DEVICE axis and says nothing about the
-DEVICE-TO-HUMAN one, which tool execution does not reach at all. Sending a
-notification to the phone owner's lock screen crosses that second boundary.
-Without a sender label, its alert can look like one sent by your own Mac.
+DEVICE-TO-HUMAN one, which tool execution does not reach at all: a notification
+reaches a person, not a machine.
 
-**The notification still crosses the DEVICE-TO-HUMAN boundary:** a device in an
-account can make a sibling's phone show an alert in the operating system's own
+**A device can still put an alert in front of the phone's owner:** any device in
+an account can make a sibling's phone show an alert in the operating system's own
 voice, at a moment the reader has no context. The worker no longer names the
 sending device in that alert; the owner chose the fixed title `Alfonso` and no
 subtitle. A compromised device in the same account can therefore send a
@@ -907,8 +906,8 @@ nor the limits identify the sender to the person holding the phone.
 The alert previously carried the enrolled device name because that title
 survives when the recipient cannot decrypt the sealed payload.
 
-**Three verified properties still hold, though none makes the sender visible in
-the alert:**
+**These three verified properties still hold, though none of them makes the
+sender visible in the alert:**
 
 1. **The enrolled name is bound into the enrollment proof.** `EnrollPopContext`
    carries `device_name` among its fields and the proof covers their canonical
