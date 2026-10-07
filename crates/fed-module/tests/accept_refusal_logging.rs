@@ -398,23 +398,41 @@ async fn pinned_noise_handshake_succeeds_through_prefixed_stream() {
     task.await.unwrap();
 }
 
-#[test]
-fn probe_preface_accept_path_contains_zero_write_calls() {
-    let source = include_str!("../src/runtime.rs");
+/// The listener's preface helper in `source`: the code that runs before the
+/// Noise handshake has decided whether the dialer is pinned.
+fn preface_helper(source: &str) -> &str {
     let (_, helper_and_after) = source
         .split_once("async fn inspect_listener_stream")
         .expect("listener preface helper");
     let (helper, _) = helper_and_after
         .split_once("/// The WAN listener")
         .expect("listener preface helper boundary");
+    helper
+}
+
+/// The forbidden write calls that appear in `helper`.
+fn preface_write_calls(helper: &str) -> Vec<&'static str> {
+    [".write", "try_write", "poll_write", "AsyncWriteExt::write"]
+        .into_iter()
+        .filter(|write_call| helper.contains(write_call))
+        .collect()
+}
+
+#[test]
+fn probe_preface_accept_path_contains_zero_write_calls() {
+    // Planted control, checked before the real file: an empty result is what
+    // this test asserts, so the matcher must first report a write planted in
+    // the helper it extracts.
+    let planted = "async fn inspect_listener_stream() {\n    stream.write_all(b\"probe\").await;\n    respond(stream);\n    return Ok(None);\n}\n/// The WAN listener";
+    assert_eq!(preface_write_calls(preface_helper(planted)), vec![".write"]);
+
+    let helper = preface_helper(include_str!("../src/runtime.rs"));
 
     assert_eq!(helper.matches("respond(").count(), 1);
     assert!(helper.contains("return Ok(None);"));
-    for write_call in [".write", "try_write", "poll_write", "AsyncWriteExt::write"] {
-        assert_eq!(
-            helper.matches(write_call).count(),
-            0,
-            "probe preface path contains forbidden write call {write_call}"
-        );
-    }
+    assert_eq!(
+        preface_write_calls(helper),
+        Vec::<&str>::new(),
+        "probe preface path contains forbidden write calls"
+    );
 }

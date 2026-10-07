@@ -393,8 +393,29 @@ fn t7_peer_facts_and_peer_machine_id_appear_only_in_allowed_functions() {
     );
 }
 
+/// The forbidden fields named in a `RosterEntry` body.
+fn roster_entry_forbidden_fields(body: &str) -> Vec<&'static str> {
+    ["machine_id", "peer_facts", "key_record", "name_withheld"]
+        .into_iter()
+        .filter(|forbidden| body.contains(forbidden))
+        .collect()
+}
+
 #[test]
 fn t7_roster_entry_has_no_machine_id_or_facts_field() {
+    // Planted control, checked before the real tree: a RosterEntry carrying a
+    // machine id must be extracted by the scanner and refused.
+    let planted =
+        scan("pub struct RosterEntry {\n    pub provenance: P,\n    pub peer_machine_id: M,\n}\n");
+    let planted_bodies = planted
+        .item_bodies
+        .get("RosterEntry")
+        .expect("planted body");
+    assert_eq!(
+        roster_entry_forbidden_fields(&planted_bodies[0]),
+        vec!["machine_id"]
+    );
+
     let sources = crate_sources();
     let bodies: Vec<&String> = sources
         .iter()
@@ -407,13 +428,12 @@ fn t7_roster_entry_has_no_machine_id_or_facts_field() {
         1,
         "exactly one RosterEntry definition in roster.rs"
     );
-    for forbidden in ["machine_id", "peer_facts", "key_record", "name_withheld"] {
-        assert!(
-            !bodies[0].contains(forbidden),
-            "RosterEntry must not carry `{forbidden}`: admission reads RosterEntry, so a \
-             machine id or learned fact on it could become an authority"
-        );
-    }
+    let forbidden = roster_entry_forbidden_fields(bodies[0]);
+    assert!(
+        forbidden.is_empty(),
+        "RosterEntry must not carry {forbidden:?}: admission reads RosterEntry, so a \
+         machine id or learned fact on it could become an authority"
+    );
 }
 
 /// The scanner itself: attribution to the enclosing item, test code skipped,

@@ -5,45 +5,68 @@ use fed_core::profile::{
 };
 use serde_json::Value;
 
-fn visit_production_sources(path: &Path, violations: &mut Vec<String>) {
+/// Scans every production `.rs` file under `path` for `role_acls`, skipping
+/// `tests` directories, and returns how many files it read.
+fn visit_production_sources(path: &Path, violations: &mut Vec<String>) -> usize {
     let metadata = std::fs::metadata(path).expect("production source metadata");
     if metadata.is_dir() {
+        let mut scanned = 0;
         for child in std::fs::read_dir(path).expect("production source readable") {
             let child = child.expect("production source entry").path();
             if child.file_name().is_some_and(|name| name == "tests") {
                 continue;
             }
-            visit_production_sources(&child, violations);
+            scanned += visit_production_sources(&child, violations);
         }
-        return;
+        return scanned;
     }
 
     if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
-        return;
+        return 0;
     }
 
     let source = std::fs::read_to_string(path).expect("production Rust source readable");
-    for (line_number, line) in source.lines().enumerate() {
-        if line.contains("role_acls") {
-            violations.push(format!(
-                "{}:{}: {}",
-                path.display(),
-                line_number + 1,
-                line.trim()
-            ));
-        }
+    for (line_number, line) in role_acl_lines(&source) {
+        violations.push(format!(
+            "{}:{}: {}",
+            path.display(),
+            line_number,
+            line.trim()
+        ));
     }
+    1
+}
+
+/// Every line of `source` naming `role_acls`, as (1-based line number, line).
+fn role_acl_lines(source: &str) -> Vec<(usize, &str)> {
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("role_acls"))
+        .map(|(index, line)| (index + 1, line))
+        .collect()
 }
 
 #[test]
 fn source_tree_has_no_role_acls_in_authz() {
+    // Planted control, checked before the real tree: an empty result is what
+    // this test asserts, so the matcher must first report a planted reference.
+    let planted = "fn exposure(claims: &Claims) {\n    let acls = &claims.role_acls;\n}\n";
+    assert_eq!(
+        role_acl_lines(planted),
+        vec![(2, "    let acls = &claims.role_acls;")]
+    );
+
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest
         .parent()
         .expect("fed-module has a workspace parent");
     let mut violations = Vec::new();
-    visit_production_sources(&workspace.join("fed-core/src"), &mut violations);
-    visit_production_sources(&manifest.join("src"), &mut violations);
+    let scanned = visit_production_sources(&workspace.join("fed-core/src"), &mut violations)
+        + visit_production_sources(&manifest.join("src"), &mut violations);
+    // A moved source directory would leave nothing to scan and an empty
+    // violation list; both crates hold far more files than this.
+    assert!(scanned >= 10, "scanned only {scanned} production files");
 
     assert!(
         violations.is_empty(),

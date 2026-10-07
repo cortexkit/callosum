@@ -3014,6 +3014,20 @@ mod tests {
     /// immediate outputs must instead be returned to the owning session task.
     #[test]
     fn every_inline_forwarder_output_send_is_bounded() {
+        // Planted control, checked before the real file. The expected set below
+        // is empty, so a scanner that stopped matching would pass vacuously; it
+        // must first find an inline send planted in a production function, even
+        // when rustfmt splits the call across lines, and skip the same send in a
+        // test-only helper and in the test module.
+        let planted = "fn planted_inline_send(&self) {\n    self.out\n        .send(frame)\n        .await;\n}\n\
+                       #[cfg(test)]\nfn planted_test_helper(&self) {\n    self.out.send(frame).await;\n}\n\
+                       \n#[cfg(test)]\nmod tests {\n    fn planted_test(&self) {\n        self.out.send(frame).await;\n    }\n}\n";
+        assert_eq!(
+            inline_forwarder_send_sites(planted),
+            vec!["planted_inline_send".to_string()],
+            "the inline-send scanner must find a planted production send and skip test-only code"
+        );
+
         let sites = inline_forwarder_send_sites(include_str!("forwarder.rs"));
         let expected: Vec<String> = Vec::new();
         assert_eq!(

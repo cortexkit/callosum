@@ -16706,8 +16706,28 @@ mod tests {
         );
     }
 
+    /// The prose generation counts in `source`: a count word directly before
+    /// the word generation, compared case-insensitively.
+    fn prose_generation_counts(source: &str) -> Vec<String> {
+        let lowercase = source.to_ascii_lowercase();
+        ["both", "two", "three", "2", "3"]
+            .iter()
+            .map(|word| format!("{word} generation"))
+            .filter(|phrase| lowercase.contains(phrase.as_str()))
+            .collect()
+    }
+
     #[test]
     fn domain_generation_vocabulary_is_defined_once_without_a_prose_count() {
+        // Planted control, checked before the real files. The phrase is built
+        // at run time so that this file, which is scanned below, never
+        // contains it.
+        let planted = format!("/// Carries the {} Generations of a domain.", "Three");
+        assert_eq!(
+            prose_generation_counts(&planted),
+            vec![format!("{} generation", "three")]
+        );
+
         let sources = [
             include_str!("roster.rs"),
             include_str!("admission.rs"),
@@ -16721,13 +16741,11 @@ mod tests {
                 .sum::<usize>(),
             1
         );
-        for word in ["both", "two", "three", "2", "3"] {
-            let forbidden = format!("{word} generation");
+        for source in sources {
+            let found = prose_generation_counts(source);
             assert!(
-                sources
-                    .iter()
-                    .all(|source| !source.to_ascii_lowercase().contains(&forbidden)),
-                "generation vocabulary includes a prose count: {forbidden}"
+                found.is_empty(),
+                "generation vocabulary includes a prose count: {found:?}"
             );
         }
     }
@@ -28520,6 +28538,19 @@ mod tests {
     /// here lets a peer that stops reading hold its caller forever.
     #[test]
     fn runtime_makes_no_raw_network_write() {
+        // Planted control, checked before the real file. The expected set below
+        // is empty, so a scanner that stopped matching would pass vacuously; it
+        // must first find a raw write planted in a production function, and
+        // skip the same write in a test-only helper and in a test module.
+        let planted = "fn planted_unbounded_write(stream: &mut S) {\n    stream.send_all(&bytes);\n}\n\
+                       #[cfg(test)]\nfn planted_test_helper(stream: &mut S) {\n    stream.send_all(&bytes);\n}\n\
+                       #[cfg(test)]\nmod tests {\n    fn planted_test(stream: &mut S) {\n        send_plaintext(stream);\n    }\n}\n";
+        assert_eq!(
+            production_raw_write_sites(planted),
+            vec!["planted_unbounded_write: .send_all(".to_string()],
+            "the raw-write scanner must find a planted production write and skip test-only code"
+        );
+
         let sites = production_raw_write_sites(include_str!("runtime.rs"));
         let expected: Vec<String> = Vec::new();
         assert_eq!(
@@ -28532,9 +28563,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn refusal_releases_permit_before_bounded_enqueue() {
-        let source = include_str!("runtime.rs");
+    /// Whether `on_frame_inner` in `source` releases the execution permit,
+    /// then attaches the wire handoff, then enters the bounded enqueue.
+    fn refusal_permit_released_before_enqueue(source: &str) -> bool {
         let (_, on_frame_and_after) = source
             .split_once("async fn on_frame_inner")
             .expect("on_frame_inner source");
@@ -28548,9 +28579,26 @@ mod tests {
         let enqueue = on_frame
             .find("self.enqueue_inline_forwarder_output")
             .expect("bounded inline enqueue");
+        permit_drop < handoff && handoff < enqueue
+    }
+
+    #[test]
+    fn refusal_releases_permit_before_bounded_enqueue() {
+        // Planted control, checked before the real file: the permit released
+        // only after the enqueue must fail the ordering.
+        let planted = [
+            "async fn on_frame_inner() {",
+            "output.with_wire_handoff(Some(dispatch_guard))",
+            "self.enqueue_inline_forwarder_output",
+            "drop(permit);",
+            "}",
+            "async fn on_effect_status() {}",
+        ]
+        .join("\n");
+        assert!(!refusal_permit_released_before_enqueue(&planted));
 
         assert!(
-            permit_drop < handoff && handoff < enqueue,
+            refusal_permit_released_before_enqueue(include_str!("runtime.rs")),
             "execution admission must be released before a refusal enters the bounded enqueue"
         );
     }

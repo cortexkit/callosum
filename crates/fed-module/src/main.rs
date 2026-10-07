@@ -1583,9 +1583,9 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn authority_reconstruction_precedes_runtime_construction_and_admission() {
-        let source = include_str!("main.rs");
+    /// Whether `source` reconstructs authority before building the shared
+    /// state, seeds the catalog after that, and builds runtimes last.
+    fn authority_reconstructed_first(source: &str) -> bool {
         let reconstruct = ["AuthorityDomains::", "reconstruct(&store)"].concat();
         let reconstruct = source.find(&reconstruct).unwrap();
         let shared = source.find("let shared = Arc::new(Shared {").unwrap();
@@ -1593,7 +1593,23 @@ mod tests {
         let runtimes = source
             .find("build_runtimes_with_control(Arc::clone(&shared))")
             .unwrap();
-        assert!(reconstruct < shared && shared < catalog && catalog < runtimes);
+        reconstruct < shared && shared < catalog && catalog < runtimes
+    }
+
+    #[test]
+    fn authority_reconstruction_precedes_runtime_construction_and_admission() {
+        // Planted control, checked before the real file: the same four steps
+        // with reconstruction moved after runtime construction must fail.
+        let planted = [
+            "let shared = Arc::new(Shared {",
+            "seed_catalog_hub(&shared)",
+            "build_runtimes_with_control(Arc::clone(&shared))",
+            &["AuthorityDomains::", "reconstruct(&store)"].concat(),
+        ]
+        .join("\n");
+        assert!(!authority_reconstructed_first(&planted));
+
+        assert!(authority_reconstructed_first(include_str!("main.rs")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

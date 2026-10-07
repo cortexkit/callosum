@@ -1929,6 +1929,20 @@ mod tests {
     /// - `send_bye_bounded` sends a bye under `BYE_WRITE_TIMEOUT`.
     #[test]
     fn every_raw_session_write_is_bounded() {
+        // Planted control, checked before the real file. A scanner that stopped
+        // matching would make this guard compare an empty set and fail only by
+        // luck, so it must first find a raw write planted in a production
+        // function, and skip the same write in a test-only helper and in a
+        // test module.
+        let planted = "fn planted_unbounded_write(stream: &mut S) {\n    stream.write(&bytes);\n}\n\
+                       #[cfg(test)]\nfn planted_test_helper(stream: &mut S) {\n    stream.write(&bytes);\n}\n\
+                       #[cfg(test)]\nmod tests {\n    fn planted_test(stream: &mut S) {\n        stream.flush();\n    }\n}\n";
+        assert_eq!(
+            production_raw_write_sites(planted),
+            vec!["planted_unbounded_write: .write(".to_string()],
+            "the raw-write scanner must find a planted production write and skip test-only code"
+        );
+
         let sites = production_raw_write_sites(include_str!("session.rs"));
         let expected = vec![
             "advance_write: .flush(".to_string(),

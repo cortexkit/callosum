@@ -3276,12 +3276,10 @@ mod tests {
         );
     }
 
-    /// Keep every raw WebSocket write in the primitive with the write timeout.
-    /// An unbounded `.await` in a `select!` arm's body suspends that select and
-    /// disables its other arms, including its deadlines.
-    #[test]
-    fn every_raw_control_websocket_write_is_bounded() {
-        let source = include_str!("rdv_control.rs");
+    /// Every production function in `source` that calls `ws.send(` directly,
+    /// sorted. Everything from the last test module on is skipped, and so is a
+    /// helper gated by its own `#[cfg(test)]`.
+    fn raw_control_write_sites(source: &str) -> Vec<String> {
         let boundary = source
             .rfind("\n#[cfg(test)]\nmod tests {")
             .expect("last test module boundary");
@@ -3320,7 +3318,27 @@ mod tests {
             }
         }
         sites.sort();
+        sites
+    }
 
+    /// Keep every raw WebSocket write in the primitive with the write timeout.
+    /// An unbounded `.await` in a `select!` arm's body suspends that select and
+    /// disables its other arms, including its deadlines.
+    #[test]
+    fn every_raw_control_websocket_write_is_bounded() {
+        // Planted control, checked before the real file: the scanner must find
+        // a raw write planted in a production function, and skip the same write
+        // in a test-only helper and in the test module.
+        let planted = "fn planted_unbounded_write(ws: &mut W) {\n    ws.send(message);\n}\n\
+                       #[cfg(test)]\nfn planted_test_helper(ws: &mut W) {\n    ws.send(message);\n}\n\
+                       \n#[cfg(test)]\nmod tests {\n    fn planted_test(ws: &mut W) {\n        ws.send(message);\n    }\n}\n";
+        assert_eq!(
+            raw_control_write_sites(planted),
+            vec!["planted_unbounded_write".to_string()],
+            "the raw-write scanner must find a planted production write and skip test-only code"
+        );
+
+        let sites = raw_control_write_sites(include_str!("rdv_control.rs"));
         let expected = vec!["write_control_message".to_string()];
         assert_eq!(
             sites, expected,
@@ -6695,14 +6713,30 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    /// Whether the production half of `source` (everything before its first
+    /// `#[cfg(test)]`) wires the requested-expiry driver, and whether it still
+    /// calls the pruning it replaced.
+    fn requested_expiry_wiring(source: &str) -> (bool, bool) {
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        (
+            production.contains("state.expire_requested_into_retries(local_pubkey);"),
+            production.contains("state.prune_requested();"),
+        )
+    }
+
     #[test]
     fn requested_expiry_driver_is_wired_into_the_control_select() {
-        let production = include_str!("rdv_control.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        assert!(production.contains("state.expire_requested_into_retries(local_pubkey);"));
-        assert!(!production.contains("state.prune_requested();"));
+        // Planted control, checked before the real file: a production call of
+        // the replaced pruning must be seen, and one in test code must not.
+        let planted = "fn select() {\n    state.expire_requested_into_retries(local_pubkey);\n    state.prune_requested();\n}\n";
+        assert_eq!(requested_expiry_wiring(planted), (true, true));
+        let test_only = "fn select() {\n    state.expire_requested_into_retries(local_pubkey);\n}\n#[cfg(test)]\nfn t() { state.prune_requested(); }\n";
+        assert_eq!(requested_expiry_wiring(test_only), (true, false));
+
+        assert_eq!(
+            requested_expiry_wiring(include_str!("rdv_control.rs")),
+            (true, false)
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -18829,28 +18829,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Enumerate every place that FORCES `Local(Verified)` -- writes it
-    /// regardless of what the caller supplied -- and assert the set is closed.
-    ///
-    /// Verified is the highest privilege this store grants: it is what makes a
-    /// peer admissible. General writers such as `roster_commit` are out of
-    /// scope because they persist whatever provenance they are handed. The
-    /// dangerous shape is a function that decides ON ITS OWN to write Verified,
-    /// because then whatever gate protects that decision lives entirely inside
-    /// that one function, and a caller cannot supply it.
-    ///
-    /// Each expected entry below states its gate. A NEW ENTRY IS NOT A FAILURE
-    /// TO BE PAPERED OVER BY EXTENDING THE LIST: it means a new way to mint
-    /// trust exists, and the question to answer before touching this test is
-    /// what stops it from running without a live pairing window.
-    #[test]
-    fn every_verified_trust_mint_is_enumerated() {
-        let source = include_str!("store.rs");
-        let boundary = source
-            .find("\n#[cfg(test)]\nmod tests {")
-            .expect("test module boundary");
-        let production = &source[..boundary];
-
+    /// Every production function in `production` that forces
+    /// `Local(Verified)`, by name, sorted and de-duplicated. The schema's CHECK
+    /// list, comments and functions gated by their own `#[cfg(test)]` are
+    /// skipped.
+    fn verified_trust_mint_sites(production: &str) -> Vec<String> {
         // Both spellings of a forced mint: the SQL literal, and the typed
         // assignment that overwrites whatever the caller passed in.
         let typed_force = "provenance = Provenance::Local(LocalTrust::Verified)";
@@ -18903,6 +18886,46 @@ mod tests {
             }
         }
         sites.sort();
+        sites
+    }
+    /// Enumerate every place that FORCES `Local(Verified)` -- writes it
+    /// regardless of what the caller supplied -- and assert the set is closed.
+    ///
+    /// Verified is the highest privilege this store grants: it is what makes a
+    /// peer admissible. General writers such as `roster_commit` are out of
+    /// scope because they persist whatever provenance they are handed. The
+    /// dangerous shape is a function that decides ON ITS OWN to write Verified,
+    /// because then whatever gate protects that decision lives entirely inside
+    /// that one function, and a caller cannot supply it.
+    ///
+    /// Each expected entry below states its gate. A NEW ENTRY IS NOT A FAILURE
+    /// TO BE PAPERED OVER BY EXTENDING THE LIST: it means a new way to mint
+    /// trust exists, and the question to answer before touching this test is
+    /// what stops it from running without a live pairing window.
+    #[test]
+    fn every_verified_trust_mint_is_enumerated() {
+        // Planted control, checked before the real file: the scanner must find
+        // both spellings of a forced mint planted in production functions, and
+        // skip a test-gated mint, a comment and the schema's CHECK list.
+        let planted = "fn planted_sql_mint(tx: &Tx) {\n    tx.execute(\"UPDATE roster SET provenance = 'local_verified'\");\n}\n\
+                       fn planted_typed_mint(entry: &mut Entry) {\n    entry.provenance = Provenance::Local(LocalTrust::Verified);\n}\n\
+                       #[cfg(test)]\nfn planted_test_mint(tx: &Tx) {\n    tx.execute(\"UPDATE roster SET provenance = 'local_verified'\");\n}\n\
+                       fn planted_prose(tx: &Tx) {\n    // writing 'local_verified' here grants nothing\n    tx.execute(\"CHECK (provenance IN ('local_pending', 'local_verified'))\");\n}\n";
+        assert_eq!(
+            verified_trust_mint_sites(planted),
+            vec![
+                "planted_sql_mint".to_string(),
+                "planted_typed_mint".to_string()
+            ],
+            "the mint scanner must find planted production mints and skip test code, comments \
+             and the CHECK list"
+        );
+
+        let source = include_str!("store.rs");
+        let boundary = source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module boundary");
+        let sites = verified_trust_mint_sites(&source[..boundary]);
 
         let mut expected = vec![
             // The shipped pairing grant's transaction body, reached only through
@@ -19141,17 +19164,32 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    #[test]
-    fn typed_admission_source_has_no_aggregate_scan() {
-        let source = include_str!("store.rs");
+    /// The aggregate SQL scans that appear in `ledger_admit_typed`'s source.
+    fn aggregate_scans_in_typed_admission(source: &str) -> Vec<&'static str> {
         let start = source.find("pub fn ledger_admit_typed").unwrap();
         let end = source[start..]
             .find("/// Durable admitted row")
             .map(|offset| start + offset)
             .unwrap();
         let admission_source = &source[start..end];
-        assert!(!admission_source.contains("SUM("));
-        assert!(!admission_source.contains("COUNT("));
+        ["SUM(", "COUNT("]
+            .into_iter()
+            .filter(|aggregate| admission_source.contains(aggregate))
+            .collect()
+    }
+
+    #[test]
+    fn typed_admission_source_has_no_aggregate_scan() {
+        // Planted control, checked before the real file: an empty result is
+        // what this test asserts, so the matcher must first report an
+        // aggregate planted inside the function it extracts.
+        let planted = "pub fn ledger_admit_typed() {\n    \"SELECT COUNT(*) FROM dedup_ledger\";\n}\n/// Durable admitted row";
+        assert_eq!(aggregate_scans_in_typed_admission(planted), vec!["COUNT("]);
+
+        assert_eq!(
+            aggregate_scans_in_typed_admission(include_str!("store.rs")),
+            Vec::<&str>::new()
+        );
     }
 
     #[test]

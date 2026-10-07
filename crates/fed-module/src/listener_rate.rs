@@ -602,23 +602,37 @@ mod tests {
         drop(held);
     }
 
-    /// The tests above exercise `admit_inbound` and `inspect_listener_stream`;
-    /// this pins that the production accept loop actually goes through the
-    /// admission, rather than taking a half-open permit on its own.
-    #[test]
-    fn run_listener_admits_through_the_source_limits() {
-        let source = include_str!("runtime.rs");
+    /// `run_listener`'s body in `source`: whether it admits through
+    /// `admit_inbound`, and whether it takes a half-open permit on its own.
+    fn run_listener_admission(source: &str) -> (bool, bool) {
         let start = source
             .find("pub async fn run_listener(")
             .expect("run_listener is defined in runtime.rs");
         let body = &source[start..];
         let body = &body[..body.find("\n}\n").expect("run_listener body ends")];
-        assert!(
+        (
             body.contains("admit_inbound("),
+            body.contains("try_acquire"),
+        )
+    }
+
+    /// The tests above exercise `admit_inbound` and `inspect_listener_stream`;
+    /// this pins that the production accept loop actually goes through the
+    /// admission, rather than taking a half-open permit on its own.
+    #[test]
+    fn run_listener_admits_through_the_source_limits() {
+        // Planted control, checked before the real file: a permit taken inside
+        // the body must be seen, and one in the next function must not.
+        let planted = "pub async fn run_listener() {\n    let permit = limits.try_acquire();\n}\nfn next() {\n    admit_inbound();\n}\n";
+        assert_eq!(run_listener_admission(planted), (false, true));
+
+        let (admits, takes_own_permit) = run_listener_admission(include_str!("runtime.rs"));
+        assert!(
+            admits,
             "run_listener must admit connections through admit_inbound"
         );
         assert!(
-            !body.contains("try_acquire"),
+            !takes_own_permit,
             "run_listener must not take a half-open permit outside admit_inbound"
         );
     }

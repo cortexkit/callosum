@@ -128,6 +128,17 @@ mod logger_name_tests {
     /// MUTATION: delete `target: "runtime", ` from any runtime.rs call.
     #[test]
     fn every_log_call_names_its_component_target() {
+        // Planted control, checked before the real files: the matcher must
+        // report a call planted without `target:`, even with whitespace before
+        // its arguments, and pass one that has it. An empty result is what
+        // this test asserts, so a blind matcher would otherwise pass.
+        let planted = "tracing::warn!(\n    \"lost component\");\ntracing::info!(target: \"runtime\", \"kept\");";
+        let found = untargeted_calls(planted);
+        assert!(
+            found.len() == 1 && found[0].starts_with("tracing::warn!("),
+            "the untargeted-call matcher must report exactly the planted call: {found:?}"
+        );
+
         for (file, source, _) in LOGGING_FILES {
             let missing = untargeted_calls(source);
             assert!(
@@ -140,6 +151,17 @@ mod logger_name_tests {
 
     #[test]
     fn every_log_target_is_a_valid_logger_segment_for_its_file() {
+        // Planted control, checked before the real files: the matcher must
+        // read a planted target literal, and the segment rule must refuse it
+        // while accepting the real component spellings.
+        let planted = "tracing::warn!(target: \"Rdv_Control\", \"x\");";
+        assert_eq!(targets_in(planted), vec!["Rdv_Control"]);
+        assert!(
+            !is_segment("Rdv_Control"),
+            "an uppercase target must be refused"
+        );
+        assert!(is_segment("runtime") && is_segment("rdv-control"));
+
         for (file, source, component) in LOGGING_FILES {
             let targets = targets_in(source);
             assert!(
