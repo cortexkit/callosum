@@ -36,11 +36,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The commons commit ck-mutate is installed from (mutation proofs, below).
+  # The commons commit ckdev-mutate is installed from (mutation proofs, below).
   # Keep it equal to the pin at the top of mutations.toml and to
   # mutations.yml's CK_MUTATE_REV. It must be a commit on commons' default
   # branch (master), never a train/* tip.
-  CK_MUTATE_REV: 672c2be89b1f0569c5842fee96854c70efcd188c
+  CK_MUTATE_REV: 46cc166b0df2edcfd14b3eb54ed6eeac588fed69
 
 jobs:
   # Runners are Blacksmith, not GitHub-hosted: these repos are owned by a free-plan
@@ -176,8 +176,8 @@ jobs:
         id: mutate-cache
         uses: actions/cache@v4
         with:
-          path: ~/.cargo/bin/ck-mutate
-          key: ${{ runner.os }}-${{ runner.arch }}-ck-mutate-${{ env.CK_MUTATE_REV }}
+          path: ~/.cargo/bin/ckdev-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
 
       - name: Install pinned mutation runner
         if: steps.mutate-cache.outputs.cache-hit != 'true'
@@ -187,13 +187,13 @@ jobs:
       # renames its test fails here by row id, before any mutant is built.
       - name: Catalogue check
         run: |
-          ck-mutate --version
-          ck-mutate check
+          ckdev-mutate --version
+          ckdev-mutate check
 
       - name: Replay rows touched since master's tip
         run: |
           mkdir -p target/mutations
-          ck-mutate run --diff origin/master --shard ${{ matrix.shard }}/4 \
+          ckdev-mutate run --diff origin/master --shard ${{ matrix.shard }}/4 \
             --report target/mutations/diff-${{ matrix.shard }}.json
 
       - uses: actions/upload-artifact@v4

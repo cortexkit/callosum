@@ -36,10 +36,10 @@ use std::{
 };
 
 use crate::common::{
-    build_subc_binary, catalog_modules, connect_consumer, control_rpc, count_origin_send_log_rows,
-    fed_init, read_origin_store, recreate_origin_store, reserve_port, rig_profile, route_open,
-    start_daemon, start_origin_rig, stub_event_count, tool_call, unique_temp_dir,
-    wait_for_origin_migration, DaemonRig, OriginRig,
+    build_subc_binary, catalog_modules, ckdev_binary, ckdev_callosum, ckdev_subc, connect_consumer,
+    control_rpc, count_origin_send_log_rows, fed_init, read_origin_store, recreate_origin_store,
+    reserve_port, rig_profile, route_open, start_daemon, start_origin_rig, stub_event_count,
+    tool_call, unique_temp_dir, wait_for_origin_migration, DaemonRig, OriginRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{manifest::ExecutionMode, FrameType};
@@ -54,7 +54,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn reused_runtime_waits_for_replacement_connection() {
-    let subc = build_subc_binary("ck-subc");
+    let subc = ckdev_subc();
     let config = json!({ "version": 1, "modules": {} });
     let mut first = start_daemon(&subc, "fed-reused-runtime", config.clone(), SETUP_TIMEOUT).await;
     let stale = std::fs::read(&first.connection_file).expect("first descriptor");
@@ -118,9 +118,9 @@ impl Drop for FedRig {
 }
 
 async fn start_fed_rig() -> FedRig {
-    let subc_core = build_subc_binary("ck-subc");
-    let stub = build_subc_binary("fake-aft-stub");
-    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
+    let subc_core = ckdev_subc();
+    let stub = ckdev_binary(&build_subc_binary("fake-aft-stub"), "fake-aft-stub");
+    let fed_module = ckdev_callosum();
 
     // Device identities for both sides.
     let keys_dir = unique_temp_dir("fed-e2e-keys");
@@ -796,7 +796,7 @@ async fn connection_close_tears_down_then_exits_zero_and_stays_stopped() {
 #[tokio::test]
 #[ignore = "builds sibling binary and starts a real daemon"]
 async fn scripted_origin_store_recreation_remigrates_peer() {
-    let subc = build_subc_binary("ck-subc");
+    let subc = ckdev_subc();
     let keys = unique_temp_dir("fed-scripted-peer-key");
     std::fs::create_dir_all(&keys).unwrap();
     let (peer_pub, _) = fed_init(&keys.join("peer.key"));

@@ -103,7 +103,7 @@ concurrency:
 jobs:
   full:
     steps:
-      - run: ck-mutate run --all
+      - run: ckdev-mutate run --all
 """
 PLANTED["job full job is path-dependent"] = SCHEDULE_ONLY.replace(
     "  full:\n", "  full:\n    if: github.ref == 'refs/heads/master'\n"

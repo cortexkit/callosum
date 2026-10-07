@@ -1,10 +1,14 @@
-//! Publish build outputs at stable content-addressed paths, never at cargo's mutable paths.
+//! Publish build outputs at stable content-addressed paths, never at cargo's
+//! mutable paths, and give every binary a test runs a `ckdev-` file name.
 
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, Once},
+    time::{Duration, SystemTime},
 };
 
 pub(crate) fn cache_root() -> PathBuf {
@@ -162,6 +166,113 @@ pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> Pa
         }
     }
     unreachable!()
+}
+
+/// Build `name` (a `[[bin]]` of the sibling subconscious workspace) and return
+/// its cache path. The cache path is never run directly: pass it through
+/// [`ckdev_binary`] first.
+pub(crate) fn build_subc_binary(name: &str) -> PathBuf {
+    build_binary(&super::subconscious_root(), None, name)
+}
+
+/// File-name prefix of every binary a test or rig runs.
+///
+/// A process named `ck-<name>` must be a production binary run from
+/// `~/.local/share/cortexkit/bin/` or `~/.local/share/cortexkit/staging/`.
+/// macOS shows a process by its executable's file name, so a rig daemon run
+/// from this cache (`ck-subc-<hash>`) or from cargo's `target/debug/ck-callosum`
+/// would show in Activity Monitor as the production daemon.
+pub(crate) const DEV_PREFIX: &str = "ckdev-";
+
+/// Scratch directories for [`ckdev_binary`] links are named
+/// `<DEV_LINK_LABEL>-<pid>-<n>` in the system temp directory.
+const DEV_LINK_LABEL: &str = "ckdev-bin";
+
+/// A scratch directory older than this belongs to a finished test process and
+/// is removed. Its hard link would otherwise keep a superseded 37 MB ck-subc
+/// build alive after the cache has pruned its own entry.
+const DEV_LINK_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Return a path to `source` whose file name is `ckdev-<name>`, for a binary a
+/// test spawns or names as a supervised module's `program`.
+///
+/// The path is a hard link in a scratch directory that belongs to this test
+/// process. A hard link shares the inode, so the code signature is the one
+/// macOS has already assessed and launching it costs no fresh syspolicyd scan.
+/// The link is copied only when it would cross volumes. Neither path opens
+/// `source` for writing: rewriting a cached executable in place made daemons
+/// that other tests had started from it fail to come up.
+///
+/// The same `source` and `name` return the same link for the life of the
+/// process, so a test that runs the CLI hundreds of times makes one link. The
+/// link is never deleted while the process runs: a daemon re-executes its own
+/// file and restarts its modules from their `program` paths.
+pub(crate) fn ckdev_binary(source: &Path, name: &str) -> PathBuf {
+    assert!(
+        !name.is_empty()
+            && !name.contains(std::path::is_separator)
+            && !name.starts_with("ck-")
+            && !name.starts_with(DEV_PREFIX),
+        "ckdev_binary takes the bare name (`subc`, not `ck-subc`): {name:?}"
+    );
+    static LINKS: Mutex<BTreeMap<(PathBuf, String), PathBuf>> = Mutex::new(BTreeMap::new());
+    static PRUNE: Once = Once::new();
+    let mut links = LINKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (source.to_path_buf(), name.to_string());
+    if let Some(link) = links.get(&key) {
+        return link.clone();
+    }
+    PRUNE.call_once(|| prune_dev_link_dirs(&std::env::temp_dir()));
+    let directory = super::unique_temp_dir(DEV_LINK_LABEL);
+    fs::create_dir_all(&directory)
+        .unwrap_or_else(|e| panic!("create {}: {e}", directory.display()));
+    let link = directory.join(format!("{DEV_PREFIX}{name}"));
+    match fs::hard_link(source, &link) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            fs::copy(source, &link)
+                .unwrap_or_else(|e| panic!("copy {} to {}: {e}", source.display(), link.display()));
+        }
+        Err(error) => panic!(
+            "hard-link {} as {}: {error}",
+            source.display(),
+            link.display()
+        ),
+    }
+    links.insert(key, link.clone());
+    link
+}
+
+/// Remove [`ckdev_binary`] scratch directories older than [`DEV_LINK_MAX_AGE`].
+/// Failures are ignored: a directory left behind is only disk space.
+fn prune_dev_link_dirs(temp: &Path) {
+    let Ok(entries) = fs::read_dir(temp) else {
+        return;
+    };
+    let prefix = format!("{DEV_LINK_LABEL}-");
+    for entry in entries.filter_map(Result::ok) {
+        let file_name = entry.file_name();
+        let Some(suffix) = file_name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        // Only `<pid>-<n>`, the shape unique_temp_dir gives this label.
+        let shaped = suffix.split_once('-').is_some_and(|(pid, n)| {
+            [pid, n]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > DEV_LINK_MAX_AGE);
+        if shaped && stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +433,36 @@ mod tests {
         ]
         .into();
         assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn ckdev_binary_hard_links_under_a_dev_name_without_touching_the_source() {
+        let (_dir, source, _cache) = fixture();
+        let before = fs::metadata(&source).unwrap();
+        let link = ckdev_binary(&source, "fixture");
+        assert_eq!(link.file_name().unwrap(), "ckdev-fixture");
+        let linked = fs::metadata(&link).unwrap();
+        // Same inode: a hard link, so macOS sees the binary it already assessed.
+        assert_eq!(linked.ino(), before.ino());
+        assert_eq!(linked.permissions().mode(), before.permissions().mode());
+        assert_eq!(
+            fs::metadata(&source).unwrap().modified().unwrap(),
+            before.modified().unwrap(),
+            "the source must never be opened for writing"
+        );
+        assert_eq!(
+            ckdev_binary(&source, "fixture"),
+            link,
+            "one link per binary and name"
+        );
+        fs::remove_dir_all(link.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "bare name")]
+    fn ckdev_binary_refuses_a_production_name() {
+        let (_dir, source, _cache) = fixture();
+        ckdev_binary(&source, "ck-fixture");
     }
 
     #[test]

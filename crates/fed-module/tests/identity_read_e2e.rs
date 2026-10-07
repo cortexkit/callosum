@@ -17,8 +17,8 @@ mod common;
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use common::{
-    build_subc_binary, catalog_modules, connect_consumer, fed_init, rig_profile, start_daemon,
-    unique_temp_dir, DaemonRig,
+    catalog_modules, ckdev_callosum, ckdev_subc, connect_consumer, fed_init, rig_profile,
+    start_daemon, unique_temp_dir, DaemonRig,
 };
 use fed_core::identity::DeviceKeypair;
 use serde_json::{json, Value};
@@ -62,8 +62,8 @@ impl Drop for IdentityRig {
 }
 
 async fn start_identity_rig() -> IdentityRig {
-    let subc_core = build_subc_binary("ck-subc");
-    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
+    let subc_core = ckdev_subc();
+    let fed_module = ckdev_callosum();
 
     let keys_dir = unique_temp_dir("identity-read-e2e-keys");
     std::fs::create_dir_all(&keys_dir).unwrap();

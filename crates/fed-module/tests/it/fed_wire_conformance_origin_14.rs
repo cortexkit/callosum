@@ -32,7 +32,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new(body_cap: u64) -> Self {
-        let subc = crate::common::build_subc_binary("ck-subc");
+        let subc = crate::common::ckdev_subc();
         let keys = unique_temp_dir("fed-origin-14-keys");
         std::fs::create_dir_all(&keys).unwrap();
         let origin_key = keys.join("origin.key");
@@ -71,7 +71,7 @@ impl Fixture {
         let config = json!({
             "version": 1, "storage": { "backend": "sqlite" },
             "modules": { "callosum": {
-                "program": env!("CARGO_BIN_EXE_ck-callosum"),
+                "program": crate::common::ckdev_callosum(),
                 "env": { "FED_PROFILE": profile }, "reserved": true,
                 "reserved_prefixes": ["fed:"]
             }}
