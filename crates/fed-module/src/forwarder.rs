@@ -1841,12 +1841,28 @@ impl<D: LocalDispatch> Forwarder<D> {
             let final_start_guard = final_start_guard.take();
             tokio::spawn(async move {
                 let mut execution_permit = Some(execution_permit);
+                // Isolate dispatch so a panic becomes an unknown outcome rather
+                // than killing the task that audits and replies to the peer.
+                let dispatch_body = canonical.bytes;
+                let mut dispatch_task = tokio::spawn({
+                    let dispatch = Arc::clone(&dispatch);
+                    let module = module.clone();
+                    async move { dispatch.call(&module, surface_kind, dispatch_body).await }
+                });
                 let outcome = tokio::select! {
-                    outcome = dispatch.call(&module, surface_kind, canonical.bytes) => TerminalChoice::Dispatched(outcome),
+                    outcome = &mut dispatch_task => TerminalChoice::Dispatched(joined_dispatch_outcome(outcome)),
                     () = tokio::time::sleep(deadline) => TerminalChoice::Deadline,
                     () = cancel.cancelled() => TerminalChoice::Cancelled,
                     () = shutdown.cancelled() => TerminalChoice::Shutdown,
                 };
+                if !matches!(outcome, TerminalChoice::Dispatched(_)) {
+                    // A deadline, cancellation, or session close can answer a pure
+                    // call before dispatch finishes. Abort and join the spawned
+                    // task before releasing its execution slot so the slot is not
+                    // counted free while the dispatch task is still running.
+                    dispatch_task.abort();
+                    let _ = (&mut dispatch_task).await;
+                }
 
                 let dispatch_frame = match outcome {
                     TerminalChoice::Dispatched(outcome) => {
@@ -4656,6 +4672,68 @@ mod tests {
             crate::store::AuditChainState::Intact
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pure_dispatch_task_panic_sends_ambiguous_terminal_and_releases_permit() {
+        for effects_v1 in [false, true] {
+            let profile = test_peer();
+            let peer = &profile.peers[0];
+            let dispatch = Arc::new(FakeDispatch::panics());
+            let admission = Arc::new(RingAdmission::new());
+            let (store, dir) = temp_store("pure-dispatch-panic");
+            let (fwd, mut rx) = pure_forwarder_with_admission(
+                Arc::clone(&dispatch),
+                admission.clone(),
+                Arc::clone(&store),
+                effects_v1,
+            );
+            let permits_before = fwd.execution_budget.available_permits();
+            let mut inbound = pure_call(1, effects_v1);
+            inbound.deadline_ms = 300_000;
+
+            fwd.on_call(peer, inbound).await;
+            let frame = recv_frame(
+                &mut rx,
+                "the fed_dispatch_ambiguous terminal of the panicked pure dispatch",
+            )
+            .await;
+            assert_eq!(frame.effect, effect(1));
+            assert_eq!(frame.kind, "error");
+            assert_eq!(error_code(&frame), FED_DISPATCH_AMBIGUOUS);
+            assert_eq!(error_message(&frame), "local dispatch outcome is unknown");
+            assert_eq!(
+                frame.body,
+                OutboundCallFrame::error(
+                    &effect(1),
+                    FED_DISPATCH_AMBIGUOUS,
+                    "local dispatch outcome is unknown",
+                )
+                .body
+            );
+            assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fwd.in_flight().await, 0);
+            assert_eq!(fwd.execution_budget.available_permits(), permits_before);
+            assert!(!admission.pure_is_settled(&effect(1)));
+            assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
+            assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
+
+            let records = audit_records(&dir, &effect(1));
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].0, "allowed");
+            assert_eq!(records[0].1.as_deref(), Some(FED_DISPATCH_AMBIGUOUS));
+            assert!(records[0].2.is_some());
+            assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
+            assert_eq!(
+                store.verify_audit_chain().unwrap(),
+                crate::store::AuditChainState::Intact
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[tokio::test]
