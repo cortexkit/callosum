@@ -19006,7 +19006,17 @@ mod tests {
                 )
                 .await;
         });
-        entered_rx.await.unwrap();
+        // The armed hook keeps `entered_tx` alive, so if admission never
+        // reaches the hook (the call was not ledgered), this wait would never
+        // end. The deadline is generous for a loaded machine and only turns
+        // that hang into a named failure; nothing asserts how long it took.
+        if let Ok(entered) = tokio::time::timeout(Duration::from_secs(10), entered_rx).await {
+            entered.unwrap();
+        } else {
+            call_task.abort();
+            forwarder.shutdown();
+            panic!("admission never reached the after-admitted-fsync hook");
+        }
 
         let admission_commits = harness.store.durable_transaction_commit_count() - commits_before;
         let meta = harness

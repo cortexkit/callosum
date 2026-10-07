@@ -3174,9 +3174,9 @@ mod tests {
         }
 
         async fn wait_call_entered(&self) {
-            self.call_entered
-                .acquire()
+            tokio::time::timeout(TEST_EVENT_DEADLINE, self.call_entered.acquire())
                 .await
+                .expect("timed out waiting for the held dispatch to be entered")
                 .expect("dispatch entry gate must remain open")
                 .forget();
         }
@@ -4078,6 +4078,33 @@ mod tests {
         )
     }
 
+    /// How long a test waits for something the forwarder should do promptly,
+    /// such as queueing a frame or entering a dispatch. It exists only to turn
+    /// a hang into a failure that names the awaited event: when a broken guard
+    /// withholds the event (a ledgered terminal is never sent if the ledger
+    /// cannot record its outcome), the waiting test fails by name instead of
+    /// stalling the whole run. It is generous for a loaded machine, and no
+    /// test asserts how long a wait actually took. Keep it in seconds, not
+    /// minutes: a mutation replay can hit it once per test that waits.
+    const TEST_EVENT_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// The next frame the forwarder queues for the wire. If none arrives
+    /// within `TEST_EVENT_DEADLINE`, panics with "timed out waiting for
+    /// {awaited}". The panic ends the test's runtime. Dropping the runtime
+    /// cancels every async task the forwarder spawned on it, and waits for its
+    /// blocking ledger writes, which are short and finish by themselves. So
+    /// nothing the test started outlives the failure.
+    async fn recv_frame(
+        rx: &mut mpsc::Receiver<OutboundCallFrame>,
+        awaited: &str,
+    ) -> OutboundCallFrame {
+        match tokio::time::timeout(TEST_EVENT_DEADLINE, rx.recv()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => panic!("the outbound frame channel closed while waiting for {awaited}"),
+            Err(_) => panic!("timed out waiting for {awaited}"),
+        }
+    }
+
     /// Wait for the dispatch task to finish settling, on a real clock.
     ///
     /// `in_flight` is decremented by a spawned task, so a caller that has just
@@ -4471,7 +4498,12 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            recv_frame(&mut rx, "the admitted call's recorded terminal")
+                .await
+                .kind,
+            "response"
+        );
         // The terminal is delivered only after the blocking unit completes its
         // allowed audit, ledger settlement, and settled audit.
         assert_eq!(
@@ -4511,10 +4543,18 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", false))
             .await;
-        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            recv_frame(&mut rx, "the pure call's terminal").await.kind,
+            "response"
+        );
         fwd.on_call(peer, effects_call(2, "stub", "stub_echo", true))
             .await;
-        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            recv_frame(&mut rx, "the admitted call's recorded terminal")
+                .await
+                .kind,
+            "response"
+        );
 
         assert_eq!(audit_decisions(&dir, &effect(1)), vec!["allowed"]);
         assert_eq!(
@@ -4548,7 +4588,7 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        let frame = rx.recv().await.expect("module error must get a terminal");
+        let frame = recv_frame(&mut rx, "the admitted call's recorded terminal").await;
         assert_eq!(frame.kind, "error");
         assert_eq!(frame.body, module_error);
         assert_eq!(
@@ -4838,7 +4878,12 @@ mod tests {
             .on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
 
-        assert_eq!(incoming.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            recv_frame(&mut incoming, "the admitted call's recorded terminal")
+                .await
+                .kind,
+            "response"
+        );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         assert!(matches!(
             store.ledger_lookup("fp", &call_effect).unwrap(),
@@ -5271,7 +5316,7 @@ mod tests {
             .on_call(&profile.peers[0], pure_call(1, true))
             .await;
         assert_eq!(
-            error_code(&rx.recv().await.expect("pure collision refusal")),
+            error_code(&recv_frame(&mut rx, "the pure collision refusal").await),
             "fed_duplicate_effect"
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
@@ -5285,8 +5330,17 @@ mod tests {
         release_admission
             .send(())
             .expect("ledgered admission must still be parked");
-        ledgered.await.expect("ledgered admission task");
-        let terminal = rx.recv().await.expect("ledgered terminal");
+        // The released admission finishes promptly; on a hang, abort the
+        // spawned call so it cannot outlive the failure.
+        let abort = ledgered.abort_handle();
+        tokio::time::timeout(TEST_EVENT_DEADLINE, ledgered)
+            .await
+            .unwrap_or_else(|_| {
+                abort.abort();
+                panic!("timed out waiting for the released ledgered admission to return")
+            })
+            .expect("ledgered admission task");
+        let terminal = recv_frame(&mut rx, "the admitted call's recorded terminal").await;
         assert_eq!(terminal.kind, "response");
         assert_eq!(terminal.body, b"ledgered");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
@@ -5596,7 +5650,10 @@ mod tests {
             .await;
         fwd.on_call(peer, effects_call(2, "stub", "stub_echo", true))
             .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_busy");
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "the second call's fed_busy refusal").await),
+            "fed_busy"
+        );
         assert_eq!(
             store.ledger_lookup("fp", &effect(2)).unwrap(),
             LedgerAnswer::NotFound {
@@ -5604,7 +5661,12 @@ mod tests {
             },
             "a busy refusal must remain proof that dispatch was never admitted"
         );
-        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            recv_frame(&mut rx, "the admitted call's recorded terminal")
+                .await
+                .kind,
+            "response"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6011,7 +6073,7 @@ mod tests {
             .await;
         fwd.drain_until(Instant::now() + Duration::from_secs(1))
             .await;
-        let terminal = rx.recv().await.expect("drain must emit a terminal");
+        let terminal = recv_frame(&mut rx, "the admitted call's recorded terminal").await;
         assert_eq!(terminal.kind, "response");
         assert_eq!(dispatch.cancels.load(Ordering::SeqCst), 0);
         assert_eq!(fwd.in_flight().await, 0);
@@ -6696,7 +6758,11 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        let frame = rx.recv().await.unwrap();
+        let frame = recv_frame(
+            &mut rx,
+            "the fed_internal refusal of the failed ledger admission",
+        )
+        .await;
         assert_eq!(error_code(&frame), "fed_internal");
         assert_eq!(error_message(&frame), INTERNAL_WIRE_MESSAGE);
         assert!(!String::from_utf8_lossy(&frame.body).contains(STORE_DETAIL));
@@ -7221,14 +7287,27 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            recv_frame(&mut rx, "the admitted call's recorded terminal")
+                .await
+                .kind,
+            "response"
+        );
         fwd.on_call(peer, effects_call(2, "stub", "stub_echo", true))
             .await;
-        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            recv_frame(&mut rx, "the admitted call's recorded terminal")
+                .await
+                .kind,
+            "response"
+        );
 
         fwd.on_call(peer, effects_call(3, "stub", "stub_echo", true))
             .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_ledger_full");
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "the third call's fed_ledger_full refusal").await),
+            "fed_ledger_full"
+        );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 2);
 
         store
@@ -7238,7 +7317,12 @@ mod tests {
 
         fwd.on_call(peer, effects_call(4, "stub", "stub_echo", true))
             .await;
-        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(
+            recv_frame(&mut rx, "the admitted call's recorded terminal")
+                .await
+                .kind,
+            "response"
+        );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 3);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -7512,7 +7596,13 @@ mod tests {
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
         assert_eq!(
-            error_code(&rx.recv().await.unwrap()),
+            error_code(
+                &recv_frame(
+                    &mut rx,
+                    "the fed_dispatch_ambiguous terminal of the panicked dispatch"
+                )
+                .await
+            ),
             FED_DISPATCH_AMBIGUOUS
         );
         assert_eq!(fwd.in_flight().await, 0);
@@ -7526,7 +7616,12 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_seq_fenced");
+        assert_eq!(
+            error_code(
+                &recv_frame(&mut rx, "the fed_seq_fenced refusal of the retried effect").await
+            ),
+            "fed_seq_fenced"
+        );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
@@ -7648,7 +7743,7 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        let transmitted = rx.recv().await.unwrap();
+        let transmitted = recv_frame(&mut rx, "the admitted call's recorded terminal").await;
         assert_eq!(error_code(&transmitted), "fed_body_too_large");
         assert_ne!(transmitted.body, module_body);
         assert_eq!(
@@ -7749,13 +7844,13 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        let first = rx.recv().await.unwrap();
+        let first = recv_frame(&mut rx, "the admitted call's recorded terminal").await;
         assert_eq!(first.kind, "response");
         assert_eq!(first.body, response_body);
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", false))
             .await;
-        let replay = rx.recv().await.unwrap();
+        let replay = recv_frame(&mut rx, "the replay of the recorded effect").await;
         assert_eq!(replay.kind, "response");
         assert_eq!(replay.body, response_body);
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
@@ -7820,13 +7915,13 @@ mod tests {
         let mut new_incarnation = effects_call(1, "stub", "stub_echo", true);
         new_incarnation.effect.incarnation = "99999999-9999-4999-8999-999999999999".to_string();
         fwd.on_call(peer, new_incarnation).await;
-        let admitted = rx.recv().await.unwrap();
+        let admitted = recv_frame(&mut rx, "the admitted call's recorded terminal").await;
         assert_eq!(admitted.kind, "response");
         assert_eq!(admitted.body, b"new-incarnation");
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        let replay = rx.recv().await.unwrap();
+        let replay = recv_frame(&mut rx, "the old incarnation's recorded replay").await;
         assert_eq!(replay.kind, "response");
         assert_eq!(replay.body, b"old-incarnation");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
@@ -7987,12 +8082,17 @@ mod tests {
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        assert_eq!(rx.recv().await.unwrap().body, b"truth");
+        assert_eq!(
+            recv_frame(&mut rx, "the admitted call's recorded terminal")
+                .await
+                .body,
+            b"truth"
+        );
         drain.begin_draining();
 
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        let replay = rx.recv().await.unwrap();
+        let replay = recv_frame(&mut rx, "the replay of the recorded effect").await;
         assert_eq!(replay.kind, "response");
         assert_eq!(replay.body, b"truth");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
@@ -8026,7 +8126,16 @@ mod tests {
         drain.begin_draining();
         fwd.on_call(peer, effects_call(2, "stub", "stub_echo", true))
             .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_busy");
+        assert_eq!(
+            error_code(
+                &recv_frame(
+                    &mut rx,
+                    "the fed_busy refusal of the call sent after the drain notice"
+                )
+                .await
+            ),
+            "fed_busy"
+        );
         assert_eq!(
             drain.ledgered_in_flight(),
             1,
@@ -8034,7 +8143,7 @@ mod tests {
         );
 
         dispatch.release_call();
-        let terminal = rx.recv().await.unwrap();
+        let terminal = recv_frame(&mut rx, "the admitted call's recorded terminal").await;
         assert_eq!(terminal.effect, effect(1));
         assert_eq!(terminal.kind, "response");
         assert_eq!(terminal.body, b"held-truth");
@@ -8073,7 +8182,12 @@ mod tests {
 
         // A module error is a recorded outcome like a response.
         dispatch.release_call();
-        assert_eq!(rx.recv().await.unwrap().kind, "error");
+        assert_eq!(
+            recv_frame(&mut rx, "the admitted call's recorded terminal")
+                .await
+                .kind,
+            "error"
+        );
         wait_for_gauge(&drain, 0).await;
         assert!(matches!(
             store.ledger_lookup("fp", &effect(1)).unwrap(),
@@ -8086,7 +8200,7 @@ mod tests {
         dispatch.wait_call_entered().await;
         assert_eq!(drain.ledgered_in_flight(), 0);
         dispatch.release_call();
-        rx.recv().await.unwrap();
+        recv_frame(&mut rx, "the pure call's terminal").await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -8105,7 +8219,13 @@ mod tests {
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
         assert_eq!(
-            error_code(&rx.recv().await.unwrap()),
+            error_code(
+                &recv_frame(
+                    &mut rx,
+                    "the fed_dispatch_ambiguous terminal of the panicked dispatch"
+                )
+                .await
+            ),
             FED_DISPATCH_AMBIGUOUS
         );
         wait_for_gauge(&drain, 0).await;
