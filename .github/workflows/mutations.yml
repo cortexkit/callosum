@@ -32,7 +32,7 @@ env:
   # The commons commit ck-mutate is installed from. Keep it equal to the pin at
   # the top of mutations.toml and to ci.yml's CK_MUTATE_REV. It must be a
   # commit on commons' default branch (master), never a train/* tip.
-  CK_MUTATE_REV: 22648cd29230aea9e815bab872ee71de9879ef6d
+  CK_MUTATE_REV: 672c2be89b1f0569c5842fee96854c70efcd188c
 
 jobs:
   # Each row against its own target, as ci.yml's diff job replays it.

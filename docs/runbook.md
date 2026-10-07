@@ -1297,7 +1297,7 @@ the top of `mutations.toml`, and CI installs the same commit:
 
 ```sh
 cargo install --locked --git https://github.com/cortexkit/commons \
-  --rev 22648cd29230aea9e815bab872ee71de9879ef6d cortexkit-mutate
+  --rev 672c2be89b1f0569c5842fee96854c70efcd188c cortexkit-mutate
 ```
 
 A row counts only when a replay grades it CAUGHT. A mutant that survives (its
@@ -1341,11 +1341,22 @@ Then, by hand: narrow `expect_red` to the tests that state the property, add
 `only = true` when the row's target holds exactly one guarding test. Run
 `ck-mutate check` before committing; it validates every anchor and test name.
 
-Daemon-rig tests are `#[ignore]`d and ck-mutate's cargo runner never passes
-`--ignored`, so a row through a rig is a command row using the wrapper
-(`scripts/mutation-rig-test.sh`); see any `*-rig` row for the shape. The rig
-builds `ck-subc` from the sibling `../subconscious` checkout, and cargo builds
-the mutant inside the command, so these rows carry `timeout_s = 1800`.
+Daemon-rig tests are `#[ignore]`d, so a row through a rig is an ordinary cargo
+row on `--test it` with `ignored = "only"`; see any `*-rig` row for the shape.
+ck-mutate passes no test-name filter to a cargo row, so every such replay runs
+all the ignored tests in `it` (about 80, roughly 6.5 minutes on a loaded Mac),
+once on the clean tree and once on the mutant. The ones whose prerequisites are
+missing (the WAN rig's environment, or the `../aft` and `../insula` siblings and
+the binaries they build) are red on the clean tree, and ck-mutate leaves them
+out of the grade. The rig builds `ck-subc` from the sibling `../subconscious`
+checkout inside the test run, so these rows carry `timeout_s = 2400` for the
+test run and `build_timeout_s = 1800` for the mutant's own build. That fixture
+build captures cargo's output (`tests/common/binary_cache.rs`) and shows it only
+when the build fails: ck-mutate reads the test run's stdout and stderr as one
+stream, and a cargo line printed in the middle of libtest's `test NAME ... ok`
+makes the whole replay an ERROR. Under `run --broad` an `ignored = "only"` row
+still runs only ignored tests, across every test target of the package, so its
+breadth audit cannot see the ordinary tests.
 
 ### Replaying locally
 

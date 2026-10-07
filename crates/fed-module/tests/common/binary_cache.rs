@@ -133,10 +133,22 @@ pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> Pa
         if let Some(target) = target {
             command.env("CARGO_TARGET_DIR", target);
         }
-        let status = command
-            .status()
+        // Capture the build's output rather than inheriting the test's stdio.
+        // Inherited, cargo's progress lines ("Finished ...", "Blocking waiting
+        // for file lock ...") land in the middle of libtest's own
+        // `test NAME ... ok` lines, which breaks anything that parses the test
+        // run's output. A failed build still shows everything cargo printed.
+        let output = command
+            .output()
             .unwrap_or_else(|e| panic!("run cargo build for {name}: {e}"));
-        assert!(status.success(), "building {name} failed");
+        assert!(
+            output.status.success(),
+            "building {name} in {} failed ({}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            root.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         match read_source(&source) {
             Ok((bytes, permissions)) => {
                 return install(&cache, name, &bytes, permissions, || {}, |_| {})
