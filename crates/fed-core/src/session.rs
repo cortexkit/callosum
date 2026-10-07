@@ -4813,6 +4813,52 @@ mod tests {
         drop(held_peer);
     }
 
+    /// The outbound stall budget belongs to our own writes. A peer that keeps
+    /// sending authenticated traffic but never reads stays live inbound, yet a
+    /// frame we cannot write must still close the session once that write has
+    /// made no progress for the window.
+    #[tokio::test(start_paused = true)]
+    async fn inbound_traffic_does_not_renew_a_stalled_write() {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        script.lock().unwrap().block_writes = true;
+        let mut run = Box::pin(driver.run());
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        handle
+            .send(OutboundFrame {
+                header_json: keepalive_header(None),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            script_record(
+                &script,
+                &mut noise,
+                &encode_frame(&keepalive_header(None), &[]),
+            );
+            assert!(
+                futures_util::poll!(run.as_mut()).is_pending(),
+                "the peer is live inbound and the write is still within its budget"
+            );
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(&keepalive_header(None), &[]),
+        );
+        assert!(
+            futures_util::poll!(run.as_mut()).is_ready(),
+            "inbound keepalives must not extend a write that made no progress"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Closed(CloseReason::Stale))
+        ));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn blocked_bye_write_closes_stale() {
         let ((stream, noise, negotiated), held_peer) = establish_pair(CarrierKind::Tcp).await;

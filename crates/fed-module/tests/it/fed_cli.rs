@@ -1283,6 +1283,41 @@ fn trust_import_requires_every_table_but_not_per_peer_supersession() {
     );
 }
 
+/// Tombstone caches are derived state: an import rebuilds them from the
+/// imported history and never takes them from the document. A document that
+/// carries one is refused by name as forbidden, before anything is written,
+/// even with a valid digest.
+#[test]
+fn trust_import_refuses_a_document_carrying_a_derived_tombstone_cache() {
+    let temp = TempDir::new("trust-derived-cache");
+    let source_directory = temp.path.join("source");
+    std::fs::create_dir_all(&source_directory).unwrap();
+    let source_path = source_directory.join("store.db");
+    seed_full_trust_store(&source_path);
+    let original = export_trust(&source_path, &temp.path.join("trust.json"));
+
+    for table in ["rdv_tombstone_summary", "rdv_tombstone_revision"] {
+        let target_directory = temp.path.join(format!("target-{table}"));
+        std::fs::create_dir_all(&target_directory).unwrap();
+        let target_path = target_directory.join("store.db");
+        initialize_trust_store(&target_path);
+        let before = file_digest(&target_path);
+        let mut carrying = original.clone();
+        carrying["tables"][table] = Value::Array(Vec::new());
+        refresh_document_digest(&mut carrying);
+        let carrying_path = temp.path.join(format!("{table}.json"));
+        write_document(&carrying_path, &carrying);
+        let refused = import_trust(&carrying_path, &target_directory);
+        assert_eq!(refused.status.code(), Some(1), "table {table}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains(&format!("forbidden table '{table}'")),
+            "refusal did not name {table} as forbidden: {stderr}"
+        );
+        assert_eq!(file_digest(&target_path), before, "table {table}");
+    }
+}
+
 #[test]
 fn trust_import_refuses_derived_and_enumerated_lease_holders() {
     let temp = TempDir::new("trust-leases");

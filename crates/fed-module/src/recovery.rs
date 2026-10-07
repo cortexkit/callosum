@@ -1655,6 +1655,35 @@ mod tests {
         harness.cleanup();
     }
 
+    /// A complete miss proves non-execution only in the ledger the row was
+    /// sent to. Answered under a different ledger epoch, it is a miss in some
+    /// other ledger (the peer's store was recreated, so the one that admitted
+    /// the call is gone), and settling `not_sent` there would license a retry
+    /// of a mutation that may already have run.
+    #[tokio::test]
+    async fn complete_miss_under_a_foreign_ledger_epoch_settles_ambiguous() {
+        let mut harness = Harness::new().await;
+        let effect = harness.insert_unsettled(46);
+        let task = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, effect);
+        harness
+            .send_status_at_epoch(
+                &effect,
+                "different-ledger-epoch",
+                (EffectStatusKind::NotFound, None, false, true),
+                vec![],
+            )
+            .await;
+
+        assert_eq!(task.await.unwrap(), ReconcileResult::Complete);
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "ambiguous",
+            "a complete miss from another ledger epoch must not prove non-execution"
+        );
+        harness.cleanup();
+    }
+
     #[tokio::test]
     async fn reconciliation_leaves_busy_rows_unsettled_after_three_tries() {
         let mut harness = Harness::new().await;

@@ -21772,34 +21772,7 @@ mod tests {
         );
         let (accepted_tx, mut accepted_rx) = mpsc::channel(2);
         router.register(peer_public, accepted_tx);
-
-        // Drive a REAL accepted connection through the production path for each
-        // case, rather than calling the guards directly.
-        async fn admits(
-            router: &AcceptRouter,
-            rx: &mut mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
-            peer_key: &DeviceKeypair,
-        ) -> bool {
-            let peer_public = peer_key.public();
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let listener_key = DeviceKeypair::generate().unwrap();
-            let listener_public = listener_key.public();
-            let pins = [peer_public];
-            let accept = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let session = respond(&mut stream, &listener_key, &pins).await.unwrap();
-                router.route(stream, session);
-            };
-            let dial = async {
-                let mut stream = TcpStream::connect(addr).await.unwrap();
-                let _session = initiate(&mut stream, peer_key, listener_public)
-                    .await
-                    .unwrap();
-            };
-            tokio::join!(accept, dial);
-            timeout(Duration::from_millis(200), rx.recv()).await.is_ok()
-        }
+        let admits = accept_router_admits;
 
         // Positive control: with every guard satisfied the peer is admitted, so
         // the refusals below cannot be satisfied by a router that refuses all.
@@ -21882,9 +21855,30 @@ mod tests {
             "clearing the transient tombstone must re-admit"
         );
 
-        // 4. The DURABLE tombstone, with every other guard satisfied -- unlike
+        // 4. The ROSTER authority: a peer whose durable entry is no longer
+        //    verified. It must run BEFORE the durable tombstone below: that
+        //    tombstone is one-way and refuses on its own, so a roster case after
+        //    it would be shadowed and could not tell whether this guard refuses.
+        store
+            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Pending, 1))
+            .unwrap();
+        assert!(
+            !admits(&router, &mut accepted_rx, &peer_key).await,
+            "an accepted connection must be refused once the peer's roster entry \
+             is no longer verified"
+        );
+        store
+            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 2))
+            .unwrap();
+        assert!(
+            admits(&router, &mut accepted_rx, &peer_key).await,
+            "re-verifying the roster entry must re-admit"
+        );
+
+        // 5. The DURABLE tombstone, with every other guard satisfied -- unlike
         //    the malformed-history test, whose peer is refused by the roster
-        //    guard before the tombstone lookup decides anything.
+        //    guard before the tombstone lookup decides anything. Durable and
+        //    one-way, so it runs last and carries no re-admit.
         store
             .rdv_append_tombstone(&LocalTombstoneRecord {
                 x25519_pubkey_hex: peer_public.to_hex(),
@@ -21900,16 +21894,136 @@ mod tests {
              tombstoned"
         );
 
-        // 5. The ROSTER authority: a peer whose durable entry is no longer
-        //    verified. Runs last because the tombstone above is durable and
-        //    one-way, and this guard refuses independently of it.
+        drop(router);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Drive one REAL accepted connection from `peer_key` through the router's
+    /// production path, and report whether it reached the registered peer.
+    async fn accept_router_admits(
+        router: &AcceptRouter,
+        rx: &mut mpsc::Receiver<(BoxedSessionStream, NoiseSession)>,
+        peer_key: &DeviceKeypair,
+    ) -> bool {
+        let peer_public = peer_key.public();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener_key = DeviceKeypair::generate().unwrap();
+        let listener_public = listener_key.public();
+        let pins = [peer_public];
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let session = respond(&mut stream, &listener_key, &pins).await.unwrap();
+            router.route(stream, session);
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let _session = initiate(&mut stream, peer_key, listener_public)
+                .await
+                .unwrap();
+        };
+        tokio::join!(accept, dial);
+        timeout(Duration::from_millis(200), rx.recv()).await.is_ok()
+    }
+
+    /// A store in which `peer` was tombstoned and then re-enrolled past that
+    /// tombstone, so its tombstone lookup reads cleanly and admits it.
+    fn store_with_reenrolled_peer(tag: &str, peer: PublicKey) -> (PathBuf, Arc<FedStore>) {
+        let root = temp_dir(tag);
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         store
-            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Pending, 1))
+            .rdv_append_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: "enrollment-5".to_string(),
+                generation: DecimalString::from(1u64),
+                supersession_generation: Some(DecimalString::from(5u64)),
+                issued_at_ms: DecimalString::from(1u64),
+            })
+            .unwrap();
+        store
+            .rdv_record_supersession(peer, 9, "enrollment-9", 1)
             .unwrap();
         assert!(
-            !admits(&router, &mut accepted_rx, &peer_key).await,
-            "an accepted connection must be refused once the peer's roster entry \
-             is no longer verified"
+            !store.rdv_is_tombstoned(peer).unwrap(),
+            "re-enrollment past the tombstone must readmit the peer"
+        );
+        (root, store)
+    }
+
+    /// Make every later tombstone lookup for `peer` FAIL, as opposed to
+    /// finding malformed history (which reads as tombstoned): the supersession
+    /// generation the lookup parses is no longer a number.
+    fn break_tombstone_lookup(root: &std::path::Path, peer: PublicKey) {
+        let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+        conn.execute(
+            "UPDATE rdv_supersession SET superseded_through_generation = 'not-a-number'
+              WHERE peer_pubkey_hex = ?1",
+            [peer.to_hex()],
+        )
+        .unwrap();
+    }
+
+    /// A tombstone lookup error says nothing about whether the peer was
+    /// revoked, so the connection manager must treat it as tombstoned.
+    #[test]
+    fn connection_manager_tombstone_lookup_error_fails_closed() {
+        let peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let (root, store) =
+            store_with_reenrolled_peer("tombstone-lookup-error-manager", peer.public_key);
+        assert!(
+            !ConnectionManager::is_tombstoned(&store, &peer, &PeerAdmission::new()),
+            "a readable history that re-admits the peer must not refuse it, or the \
+             refusal below proves nothing"
+        );
+        break_tombstone_lookup(&root, peer.public_key);
+        assert!(
+            store.rdv_is_tombstoned(peer.public_key).is_err(),
+            "the lookup itself must fail for this case to reach the error path"
+        );
+        assert!(
+            ConnectionManager::is_tombstoned(&store, &peer, &PeerAdmission::new()),
+            "a failed tombstone lookup must refuse a possibly revoked peer"
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// The accept-time tombstone check fails closed: a lookup error refuses the
+    /// accepted connection, where the same peer with a readable history is
+    /// admitted.
+    #[tokio::test]
+    async fn accept_router_tombstone_lookup_error_refuses_accepted_connection() {
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let peer_public = peer_key.public();
+        let (root, store) =
+            store_with_reenrolled_peer("tombstone-lookup-error-accept", peer_public);
+        store
+            .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        let local_membership = Arc::new(LocalMembershipAuthority::new());
+        local_membership.publish_entry(RosterEntry::local(LocalTrust::Verified, 0));
+        let router = AcceptRouter::new_with_roster(
+            Arc::clone(&store),
+            RosterAuthority::new(),
+            Some(Arc::clone(&local_membership)),
+        );
+        let (accepted_tx, mut accepted_rx) = mpsc::channel(2);
+        router.register(peer_public, accepted_tx);
+
+        assert!(
+            accept_router_admits(&router, &mut accepted_rx, &peer_key).await,
+            "a verified peer with a readable, re-enrolled history must be admitted, \
+             or the refusal below proves nothing"
+        );
+        break_tombstone_lookup(&root, peer_public);
+        assert!(
+            store.rdv_is_tombstoned(peer_public).is_err(),
+            "the lookup itself must fail for this case to reach the error path"
+        );
+        assert!(
+            !accept_router_admits(&router, &mut accepted_rx, &peer_key).await,
+            "an accepted connection must be refused when the tombstone lookup fails"
         );
 
         drop(router);
@@ -29263,6 +29377,97 @@ mod tests {
         assert!(matches!(
             harness.store.ledger_lookup(&harness.peer_fp, &effect),
             Ok(LedgerAnswer::Recorded { .. })
+        ));
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
+    /// The forwarder's early checks read the authority snapshot taken when the
+    /// call arrived; the final-start fence re-reads the live authority just
+    /// before a ledgered call is admitted. A peer tombstoned after the snapshot
+    /// (the snapshot carries no tombstone bit, so every early check passes)
+    /// must be refused by that fence, and nothing may be admitted or run.
+    #[tokio::test]
+    async fn forwarder_refuses_a_ledgered_call_when_the_final_start_fence_fails() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let reachability = Arc::new(LedgerReachability::new(
+            Arc::clone(&session.shared.store),
+            harness.peer_fp.clone(),
+        ));
+        let ledger_admission: Arc<dyn EffectAdmission> =
+            Arc::new(LedgerAdmission::with_reachability(
+                Arc::clone(&session.shared.store),
+                peer.max_ledger_rows_per_peer,
+                peer.max_ledger_bytes_per_peer,
+                reachability,
+                Arc::clone(&link.pure_dedup),
+            ));
+        let dispatch = Arc::new(CountingPureDispatch {
+            calls: AtomicUsize::new(0),
+        });
+        let (out, mut terminals) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
+            Arc::clone(&dispatch),
+            ledger_admission,
+            Arc::clone(&session.shared.store),
+            harness.peer_fp.clone(),
+            Arc::clone(&link.execution_budget),
+            Duration::from_millis(peer.ledger_dispatch_max_ms),
+            true,
+            session.negotiated.peer_max_body_bytes,
+            Some(Arc::clone(&harness.admission)),
+            session.shared.catalog_tx.subscribe(),
+            out,
+        ));
+        let permit = harness
+            .admission
+            .inbound_permit(session.admission_generation, session.authority_generation)
+            .expect("an admitted peer has an inbound permit");
+        let _dispatch_guard = permit
+            .admit_dispatch()
+            .expect("an admitted peer has dispatch admission");
+        harness
+            .admission
+            .state
+            .lock()
+            .expect("peer admission lock poisoned")
+            .tombstoned = true;
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 43,
+        };
+        forwarder
+            .on_call(
+                &peer,
+                InboundCall {
+                    effect: effect.clone(),
+                    module: "remote".to_string(),
+                    surface: CallSurface::Tool,
+                    mutating: Some(true),
+                    confirmed_watermark: None,
+                    peer_mgmt_v1: false,
+                    authority_snapshot: permit.snapshot.clone(),
+                    deadline_ms: 30_000,
+                    body: call_body("mutate"),
+                },
+            )
+            .await;
+        let terminal = timeout(Duration::from_secs(1), terminals.recv())
+            .await
+            .expect("the fenced call did not produce a terminal")
+            .expect("the terminal channel closed");
+
+        assert_eq!(
+            terminal.kind, "error",
+            "a call whose final-start fence fails must be refused, not dispatched"
+        );
+        assert_eq!(frame_error_code(&terminal), "fed_admission_fenced");
+        assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 0);
+        assert!(matches!(
+            harness.store.ledger_lookup(&harness.peer_fp, &effect),
+            Ok(LedgerAnswer::NotFound { .. })
         ));
         forwarder.shutdown();
         harness.cleanup();
