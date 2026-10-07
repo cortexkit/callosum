@@ -490,10 +490,10 @@ JSON body** of an alert notification: `aps`, custom top-level keys, key names an
 JSON syntax all count, so the sealed blob's own cap cannot bound it. (VoIP pushes
 are allowed 5120; this surface sends alert and background pushes, not VoIP.)
 
-A maximum-size v1 blob base64s to 2796 bytes. The fixed alert body and bounded
-enrolled title now keep the envelope within the remaining budget; producers
-cannot fill it with arbitrary text. The whole-body check remains defence in
-depth for future payload versions and envelope changes.
+A maximum-size v1 blob base64s to 2796 bytes. The fixed alert title and body keep
+that envelope within the remaining budget; producers cannot fill it with
+arbitrary text. The whole-body check remains defence in depth for future payload
+versions and envelope changes.
 
 **Two properties of the check are load-bearing:**
 1. **The payload is serialized ONCE, then both measured and sent.** A size
@@ -776,15 +776,14 @@ keys; unknown or missing keys are bad requests (HTTP 400). There is no legacy
 | `interruption_level` | `active` or `time-sensitive`; required even for silent kinds, which only accept `active`. |
 
 The hosted worker builds all notification text. For alert kinds, the title is
-only the sender's enrolled device name (bounded to 48 characters with an
-ellipsis), or `Alfonso` if absent. The body is fixed:
+the fixed string `Alfonso`. The body is fixed:
 
 | Kind | Body |
 | --- | --- |
 | `delivery` | `A decision needs you` |
 | `thread_update` | `An ask has an update` |
 
-Alert JSON is `{"aps":{"alert":{"title":"<enrolled name>","body":"<fixed body>"},"mutable-content":1,"interruption-level":"<requested level>"},"cks":"<sealed blob>"}`.
+Alert JSON is `{"aps":{"alert":{"title":"Alfonso","body":"<fixed body>"},...}}`.
 It uses `apns-push-type: alert` and priority 10. Retractions and resolutions use
 `{"aps":{"content-available":1},"cks":"<sealed blob>"}`, with no alert or
 mutable-content, `apns-push-type: background`, and priority 5 as APNs requires.
@@ -886,58 +885,42 @@ refuses, so the conclusion stands.
 the conclusion.** I justified it by saying a device that can execute a tool on
 your laptop is not meaningfully restrained by being unable to make it buzz.
 That dominates along the DEVICE-TO-DEVICE axis and says nothing about the
-DEVICE-TO-HUMAN one, which tool execution does not reach at all. A notification
-renders attacker-chosen text on a lock screen, in the operating system's own
-voice, at a moment the reader has no context — and this document's own sentence
-about notifications being "indistinguishable at the device" from ones your own
-machines sent is just as true WITHIN an account as across one.
+DEVICE-TO-HUMAN one, which tool execution does not reach at all. Sending a
+notification to the phone owner's lock screen crosses that second boundary.
+Without a sender label, its alert can look like one sent by your own Mac.
 
-**Two properties of the original surface made that concrete rather than
-philosophical:** the alert title and body were caller-supplied plaintext
-forwarded verbatim, and it persisted nothing identifying the submitting device.
-So one compromised device could render arbitrary unattributable text on every
-sibling's lock screen, indefinitely, and no record would say which device did
-it.
+**The notification still crosses the DEVICE-TO-HUMAN boundary:** a device in an
+account can make a sibling's phone show an alert in the operating system's own
+voice, at a moment the reader has no context. The worker no longer names the
+sending device in that alert; the owner chose the fixed title `Alfonso` and no
+subtitle. A compromised device in the same account can therefore send a
+notification the phone owner cannot distinguish from one sent by their own Mac.
+The alert text is limited to the fixed body for its kind, but the sealed payload
+content is not.
 
-**The repair is attribution and rate limiting, not a second grant.**
+**Attribution is now operator-only.** Each platform submission has a persisted
+audit record naming the verified submitting device and target. Per-submitter and
+per-target hourly rate limits constrain the number of submissions. This answers
+"which device did this" after the fact for an operator; neither the audit record
+nor the limits identify the sender to the person holding the phone.
 
-**Server-side**, submit persists a bounded audit record naming the verified
-submitting device and target for every platform submission, and enforces
-per-submitter and per-target hourly limits. That answers "which device did this"
-AFTER THE FACT, TO AN OPERATOR — it is not readable by the person holding the
-phone, and describing it as letting a person identify a sender overclaims it.
+The alert previously carried the enrolled device name because that title
+survives when the recipient cannot decrypt the sealed payload.
 
-**User-visible attribution** is the half that reaches the reader: the submitting
-device's attested name is the entire alert title, composed here from the
-submitter's own device row. Three properties make it sound, each verified rather
-than assumed:
+**Three verified properties still hold, though none makes the sender visible in
+the alert:**
 
-1. **The name is bound into the enrollment proof.** `EnrollPopContext` carries
-   `device_name` among its fields and the proof covers their canonical
+1. **The enrolled name is bound into the enrollment proof.** `EnrollPopContext`
+   carries `device_name` among its fields and the proof covers their canonical
    serialization, so a device cannot enroll under a name it did not sign for.
-2. **A compromised device cannot change it.** Renaming requires re-enrollment,
-   and both enrollment routes demand an ACCOUNT credential — a device token
-   reaches neither. The name's trust ceiling is therefore account-level
-   compromise, strictly above the threat this defends against. The name is
-   self-chosen at enrollment, so that ceiling is the honest limit and is stated
-   here rather than left implied by the word "attested".
-3. **No caller-authored notification text reaches Apple.** The title is only the
-   enrolled name (or `Alfonso`), and the body comes from the worker's fixed kind
-   table. A device-token holder cannot forge another sender in request text.
-
-**It belongs in the ALERT rather than a custom field**, because the alert is what
-survives when the device cannot decrypt the sealed payload — locked since boot, a
-superseded sealing key, a payload from a newer build. Those are exactly the
-moments a reader has least information, and a field the extension must read is
-absent precisely when it can read nothing.
-
-**The name is bounded before it enters the payload** (48 characters, ellipsis
-marked). The submitter did not choose it, so an over-long name would otherwise
-push a legitimate submission past the whole-body cap and produce a `too_large`
-refusal whose documented repair — send less — the caller cannot perform, because
-the bytes it cannot shrink are not its own. Truncation is safe here in a way it
-is not for a payload: the name is identifying text for a human, not a value
-anything compares.
+2. **A compromised device cannot change its enrolled name.** Renaming requires
+   re-enrollment, and both enrollment routes demand an ACCOUNT credential — a
+   device token reaches neither. The name is self-chosen at enrollment, so its
+   integrity is bounded by account-level credential access.
+3. **No caller-authored alert text reaches Apple.** The title is fixed and the
+   body comes from the worker's fixed kind table; a device-token holder cannot
+   forge alert text in request fields. The sealed payload remains caller-produced
+   content and is not constrained by those fixed strings.
 
 **What the boundary must stop is the cross-account case**, and it is not
 hypothetical: an account id is a caller-supplied string on this surface, the
