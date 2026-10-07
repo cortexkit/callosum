@@ -36,6 +36,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The commons commit ck-mutate is installed from (mutation proofs, below).
+  # Keep it equal to the pin at the top of mutations.toml and to
+  # mutations.yml's CK_MUTATE_REV. It must be a commit on commons' default
+  # branch (master), never a train/* tip.
+  CK_MUTATE_REV: 22648cd29230aea9e815bab872ee71de9879ef6d
 
 jobs:
   # Runners are Blacksmith, not GitHub-hosted: these repos are owned by a free-plan
@@ -128,6 +133,75 @@ jobs:
 
       - name: Two-daemon e2e (loopback)
         run: 'cargo test --locked -p fed-module --test it -- --ignored --nocapture two_daemon_e2e::'
+
+  # Mutation proofs for the rows this change touches (see "Mutation
+  # catalogue" in docs/runbook.md). Unconditional on purpose: train, master
+  # and pull-request runs do identical work, which the train-preconditions
+  # checker requires. The diff base is master's tip, so on a master push the
+  # selection is empty: master only moves to a train tip that already ran it.
+  # The full catalogue and the --broad audit run nightly and on demand in
+  # mutations.yml, because a full replay takes hours.
+  mutations-diff:
+    name: Mutation proofs (diff, shard ${{ matrix.shard }}/4)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    strategy:
+      fail-fast: false
+      matrix:
+        # A runtime.rs change selects about twenty rows, each a fed-module
+        # rebuild plus a single-threaded library test run; four shards keep
+        # that within the time the test job already takes.
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: subc-federation
+    steps:
+      - name: Checkout subc-federation
+        uses: actions/checkout@v5
+        with:
+          path: subc-federation
+          # --diff compares against origin/master, which a shallow clone lacks.
+          fetch-depth: 0
+
+      # Rig rows build and spawn ck-subc from the sibling checkout, exactly as
+      # the two-daemon e2e step above does.
+      - name: Checkout subconscious
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/subconscious
+          path: subconscious
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore pinned mutation runner
+        id: mutate-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/ck-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ck-mutate-${{ env.CK_MUTATE_REV }}
+
+      - name: Install pinned mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+
+      # Anchors and test names first: a change that moves a guard's code or
+      # renames its test fails here by row id, before any mutant is built.
+      - name: Catalogue check
+        run: |
+          ck-mutate --version
+          ck-mutate check
+
+      - name: Replay rows touched since master's tip
+        run: |
+          mkdir -p target/mutations
+          ck-mutate run --diff origin/master --shard ${{ matrix.shard }}/4 \
+            --report target/mutations/diff-${{ matrix.shard }}.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutations-diff-${{ matrix.shard }}
+          path: subc-federation/target/mutations/
+          if-no-files-found: ignore
 
   workers:
     name: Workers (ubuntu)

@@ -88,10 +88,31 @@ PLANTED = {
     ),
     "does not key on github.ref": CLEAN.replace("ci-${{ github.ref }}", "ci"),
 }
+# A schedule-only workflow (mutations.yml, the nightly full and broad
+# mutation replays) has no push trigger, so only the condition and concurrency
+# rules apply to it. Its clean shape must pass, and a job conditioned on the
+# ref must still be refused: the tier is chosen by the trigger, never by an
+# `if:` that could make a train run skip work master runs.
+SCHEDULE_ONLY = """
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+concurrency:
+  group: mutations-full-and-broad-${{ github.ref }}
+jobs:
+  full:
+    steps:
+      - run: ck-mutate run --all
+"""
+PLANTED["job full job is path-dependent"] = SCHEDULE_ONLY.replace(
+    "  full:\n", "  full:\n    if: github.ref == 'refs/heads/master'\n"
+)
 blind = []
-clean_failures, _ = check("planted:clean", yaml.safe_load(CLEAN))
-if clean_failures:
-    blind.append(f"clean control refused: {clean_failures}")
+for name, clean in (("planted:clean", CLEAN), ("planted:schedule-only", SCHEDULE_ONLY)):
+    clean_failures, _ = check(name, yaml.safe_load(clean))
+    if clean_failures:
+        blind.append(f"clean control refused: {clean_failures}")
 for reason, text in PLANTED.items():
     found, _ = check("planted", yaml.safe_load(text))
     if not any(reason in f for f in found):

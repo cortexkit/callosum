@@ -1,0 +1,149 @@
+name: Mutation proofs (full and broad)
+
+# The full mutation catalogue and the --broad breadth audit, replayed against
+# master's tip. See "Mutation catalogue" in docs/runbook.md.
+#
+# Schedule and manual dispatch only, never push or pull request. ci.yml runs
+# the rows a change touches on every push; a full replay takes hours, and
+# scripts/check-train-preconditions.sh refuses any job or step condition on
+# github.ref or github.event_name, so ci.yml cannot run more on master than on
+# a train. Here the trigger itself selects the tier, and there is no condition
+# at all. "Full on master" therefore means nightly and on demand, not on every
+# master push.
+#
+# The cron minute is off the hour and differs from ci.yml's "23 6 * * *", so
+# the two nightly runs do not queue for the same runners at the same moment.
+# GitHub delays scheduled runs under load (ci.yml records hours of lag), so
+# read a missing run before mid-afternoon UTC as late, not broken.
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+# Its own group: keyed on github.ref, which the checker requires, plus the run
+# kind, so it never shares a group with ci.yml. Never cancelled by a newer run:
+# a later nightly must not throw away hours of finished shards.
+concurrency:
+  group: mutations-full-and-broad-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  # The commons commit ck-mutate is installed from. Keep it equal to the pin at
+  # the top of mutations.toml and to ci.yml's CK_MUTATE_REV. It must be a
+  # commit on commons' default branch (master), never a train/* tip.
+  CK_MUTATE_REV: 22648cd29230aea9e815bab872ee71de9879ef6d
+
+jobs:
+  # Each row against its own target, as ci.yml's diff job replays it.
+  full:
+    name: Full catalogue (shard ${{ matrix.shard }}/4)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: subc-federation
+    steps:
+      - name: Checkout subc-federation at master's tip
+        uses: actions/checkout@v5
+        with:
+          ref: master
+          path: subc-federation
+
+      # Rig rows build and spawn ck-subc from the sibling checkout.
+      - name: Checkout subconscious
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/subconscious
+          path: subconscious
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore pinned mutation runner
+        id: mutate-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/ck-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ck-mutate-${{ env.CK_MUTATE_REV }}
+
+      - name: Install pinned mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+
+      - name: Catalogue check
+        run: |
+          ck-mutate --version
+          ck-mutate check
+
+      - name: Replay the full catalogue
+        run: |
+          mkdir -p target/mutations
+          ck-mutate run --all --shard ${{ matrix.shard }}/4 \
+            --report target/mutations/full-${{ matrix.shard }}.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutations-full-${{ matrix.shard }}
+          path: subc-federation/target/mutations/
+          if-no-files-found: ignore
+
+  # Every test target of each row's package, so a mutant that also breaks an
+  # unrelated target shows up as CAUGHT_BROADLY. Each such catch is narrowed or
+  # given a reviewed hub whose reason names the shared property; never a hub
+  # only to make this pass. More shards than the full job: each mutant runs
+  # the whole package rather than one target.
+  broad:
+    name: Broad audit (shard ${{ matrix.shard }}/6)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    defaults:
+      run:
+        working-directory: subc-federation
+    steps:
+      - name: Checkout subc-federation at master's tip
+        uses: actions/checkout@v5
+        with:
+          ref: master
+          path: subc-federation
+
+      - name: Checkout subconscious
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/subconscious
+          path: subconscious
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore pinned mutation runner
+        id: mutate-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/ck-mutate
+          key: ${{ runner.os }}-${{ runner.arch }}-ck-mutate-${{ env.CK_MUTATE_REV }}
+
+      - name: Install pinned mutation runner
+        if: steps.mutate-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
+
+      - name: Replay the catalogue with the breadth audit
+        run: |
+          ck-mutate --version
+          mkdir -p target/mutations
+          ck-mutate run --all --broad --shard ${{ matrix.shard }}/6 \
+            --report target/mutations/broad-${{ matrix.shard }}.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutations-broad-${{ matrix.shard }}
+          path: subc-federation/target/mutations/
+          if-no-files-found: ignore
