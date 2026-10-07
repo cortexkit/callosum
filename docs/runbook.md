@@ -251,9 +251,11 @@ file, which is how consumers find the daemon — nothing needs the number in
 advance. Pin a port only when something outside the rig must reconnect
 across daemon restarts.
 
-A process named `ck-<name>` must be a production binary from
-`~/.local/share/cortexkit/bin/` or `~/.local/share/cortexkit/staging/`; macOS
-lists a process by its file name. So the automated rigs run every binary they
+Fleet rule: a process named `ck-<name>` must be a production binary from
+`~/.local/share/cortexkit/bin/` or `~/.local/share/cortexkit/staging/`, so that
+Activity Monitor, `ps` and the health sentinel never show a test daemon as a
+production one. macOS lists a process by its executable's file name. So the
+automated rigs run every binary they
 spawn or name as a module `program` under a `ckdev-<name>` hard link
 (`ckdev_binary` in `crates/fed-module/tests/common/binary_cache.rs`):
 `ckdev-subc`, `ckdev-callosum`, `ckdev-fake-aft-stub`. The test

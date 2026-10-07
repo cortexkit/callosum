@@ -237,8 +237,9 @@ pub(crate) fn subconscious_root() -> PathBuf {
 
 pub(crate) use binary_cache::{build_subc_binary, ckdev_binary};
 
-/// This package's `ck-callosum`, under the `ckdev-callosum` file name that every
-/// test-run binary carries (see `binary_cache::DEV_PREFIX`).
+/// This package's `ck-callosum` binary, hard-linked as `ckdev-callosum`, so a
+/// test copy never shows as the production daemon (see
+/// `binary_cache::DEV_PREFIX`).
 pub(crate) fn ckdev_callosum() -> PathBuf {
     ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-callosum")), "callosum")
 }
@@ -337,10 +338,10 @@ fn port_of(address: &str) -> Option<u16> {
     address.rsplit_once(':')?.1.parse().ok()
 }
 
-/// One line naming the processes listening on `address` and whether one of
-/// them is the module that this test's own rig daemon spawned (the fed
-/// listener belongs to ckdev-callosum, a direct child of the rig's subc-core).
-/// For failure messages only: it runs lsof and ps.
+/// One line naming the processes listening on `address`, and whether the
+/// listener is this test's own callosum (a `ckdev-callosum` started by this
+/// rig's daemon) or a stranger that took the port. For failure messages only:
+/// it runs lsof and ps.
 pub(crate) fn describe_listener_owner(address: &str) -> String {
     let Some(port) = port_of(address) else {
         return format!("cannot parse a port from {address}");

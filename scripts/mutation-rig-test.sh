@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one ignored daemon-rig test for a ck-mutate command row, then report how
+# Run one ignored daemon-rig test for a ckdev-mutate command row, then report how
 # many tests actually executed. The row's test_count_pattern reads that line.
 #
 # Usage: scripts/mutation-rig-test.sh <package> <test-target> <exact test path>

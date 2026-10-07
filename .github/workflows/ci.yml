@@ -36,7 +36,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The commons commit ckdev-mutate is installed from (mutation proofs, below).
+  # The commons commit ckdev-mutate (the mutation-catalogue runner used by the
+  # mutations-diff job below) is installed from.
   # Keep it equal to the pin at the top of mutations.toml and to
   # mutations.yml's CK_MUTATE_REV. It must be a commit on commons' default
   # branch (master), never a train/* tip.
