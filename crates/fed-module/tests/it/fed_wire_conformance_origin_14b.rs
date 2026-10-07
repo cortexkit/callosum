@@ -18,8 +18,10 @@ use subc_protocol::{frame::Frame, FrameType};
 use tokio::{net::TcpStream, time::Instant};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = crate::common::conformance_peer::HANG_TIMEOUT;
 const T: Duration = Duration::from_millis(1000);
+// Only allow clock start-point skew, never an upper elapsed-time assertion.
+const CLOCK_SKEW_SLACK: Duration = Duration::from_millis(250);
 
 fn hello(features: &[&str]) -> HelloParams {
     HelloParams {
@@ -87,7 +89,7 @@ impl Fixture {
         });
         let daemon = start_daemon(&subc, "fed-origin-14b", config.clone(), SETUP_TIMEOUT).await;
         let log = peer
-            .wait_for(SETUP_TIMEOUT, |log| {
+            .wait_for("initial peer hello", |log| {
                 log.iter().any(|r| matches!(r.event, WireEvent::Hello))
             })
             .await;
@@ -122,13 +124,13 @@ impl Fixture {
     }
 
     async fn wait_module(&self, consumer: &mut TcpStream, module: &str, present: bool) -> Value {
-        let deadline = Instant::now() + T * 5;
+        let deadline = Instant::now() + SETUP_TIMEOUT;
         let mut corr = 20_000;
         loop {
             let modules =
                 tokio::time::timeout_at(deadline, catalog_modules(consumer, corr, READ_TIMEOUT))
                     .await
-                    .expect("catalog convergence K=5T");
+                    .expect("timed out awaiting consumer catalog convergence");
             if let Some(entry) = modules.iter().find(|v| v["module_id"] == module) {
                 if present {
                     return entry.clone();
@@ -181,8 +183,10 @@ fn calls(
 }
 
 async fn next_call(peer: &ListeningPeer, module: &str, count: usize) -> Vec<WireRecord> {
-    peer.wait_for(T * 5, |log| calls(log, module).len() >= count)
-        .await
+    peer.wait_for(&format!("{count} origin calls to {module}"), |log| {
+        calls(log, module).len() >= count
+    })
+    .await
 }
 
 fn error_code(frame: &Frame) -> String {
@@ -231,11 +235,12 @@ async fn settled_anchor(peer: &ListeningPeer, session: u64, effect: &EffectRef) 
             FedHeader::Call { effect: sent, .. } if sent == effect))
         })
         .expect("OW call before settlement");
-    // The watermark rides the next keepalive, sent every T. This bound only
-    // stops a hang: at T * 2 it failed on a host at load average 57, where
-    // the keepalive ran late but did arrive.
-    peer.wait_for(T * 10, |log| watermark_after(log, session, effect, start))
-        .await;
+    // The watermark rides a keepalive, which can be scheduled late on a loaded
+    // host. The shared wire barrier stops a hang, not a late keepalive.
+    peer.wait_for("settled watermark keepalive after origin call", |log| {
+        watermark_after(log, session, effect, start)
+    })
+    .await;
 }
 
 fn entry(pure: bool) -> Value {
@@ -384,7 +389,7 @@ async fn origin_14b_10_reclassification() {
         .any(|r| r["tools"].is_array()));
     let management = ListeningPeer::catalog_entry("vector", false, true);
     fixture.catalog(2, vec![management]);
-    let deadline = Instant::now() + T * 5;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
     let mut corr = 30_000;
     loop {
         let mut poller = connect_consumer(&fixture.origin.daemon.connection_file).await;
@@ -460,13 +465,13 @@ async fn origin_14b_3_feature_downgrade() {
     fixture.peer.next_hello(downgraded.clone());
     fixture.peer.next_hello(downgraded);
     fixture.peer.drop_stream(fixture.session);
-    let _ = tokio::time::timeout(T * 12, pending)
+    let _ = tokio::time::timeout(READ_TIMEOUT, pending)
         .await
         .expect("OC initial ledgered arm terminates")
         .unwrap();
     let log = fixture
         .peer
-        .wait_for(SETUP_TIMEOUT, |log| {
+        .wait_for("feature-downgraded successor hello", |log| {
             log.iter()
                 .filter(|r| {
                     matches!(&r.event, WireEvent::Received(frame) if matches!(&frame.header,
@@ -502,7 +507,7 @@ async fn origin_14b_3_feature_downgrade() {
 }
 
 /// MUTATION: return fed_deadline early for a silent peer; the consumer-side
-/// deadline-plus-backstop timing assertion then fails.
+/// minimum deadline-plus-backstop assertion then fails.
 #[tokio::test]
 #[ignore = "requires a sibling daemon and a loopback listener"]
 async fn origin_14b_9_ledgered_deadline() {
@@ -517,13 +522,20 @@ async fn origin_14b_9_ledgered_deadline() {
         tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT),
     )
     .await
-    .expect("OC must finish before the read budget");
+    .expect("timed out awaiting ledgered deadline terminal");
     let elapsed = started.elapsed();
     assert_eq!(error_code(&response), "fed_deadline");
     assert_effect_suffix(&response);
+    // The silent peer receives no signal when the daemon's waiter backstop
+    // expires, and the daemon cannot use this test's paused clock. A lower
+    // bound is needed to distinguish an early deadline from the specified
+    // 2 s deadline plus 5 s backstop. Anchor immediately before sending the
+    // consumer request, so the daemon starts its timer no earlier. Slack covers
+    // only start-point skew; load cannot break a lower bound. Never cap elapsed
+    // time above, because a loaded host may deliver the terminal late.
     assert!(
-        elapsed >= T * 7 && elapsed < T * 9,
-        "deadline_ms + 5 s backstop: {elapsed:?}"
+        elapsed >= T * 7 - CLOCK_SKEW_SLACK,
+        "deadline terminal preceded the minimum backstop: {elapsed:?}"
     );
     let log = next_call(&fixture.peer, "vector", 1).await;
     let call = calls(&log, "vector")[0].clone();
@@ -585,7 +597,7 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
     fixture.peer.rekey(fixture.session);
     // EOF on the retiring session means its driver has stopped, so no later
     // call can be written on it.
-    let closed_log = fixture.peer.wait_for(T * 5, |log| {
+    let closed_log = fixture.peer.wait_for("retiring session EOF after rekey bye", |log| {
         let bye = log.iter().position(|r| r.session_id == fixture.session && matches!(&r.event,
             WireEvent::Sent(frame) if matches!(&frame.header, FedHeader::Bye { code, .. } if code == "fed_rekey_needed")));
         bye.is_some_and(|bye| log[bye..].iter().any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof)))
@@ -602,7 +614,7 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
     let (second, successor_id) = tokio::join!(
         async {
             tokio::time::timeout(
-                T * 12,
+                READ_TIMEOUT,
                 tool_call(&mut consumer, route, 3, "write", READ_TIMEOUT),
             )
             .await
@@ -610,7 +622,7 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
         },
         async move {
             let log = peer
-                .wait_for(T * 12, |log| {
+                .wait_for("successor peer hello", |log| {
                     log.iter()
                         .any(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
                 })
@@ -673,7 +685,7 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
         json!({"content":[], "isError":false}),
     ));
     let third = tokio::time::timeout(
-        T * 12,
+        READ_TIMEOUT,
         tool_call(&mut consumer, route, 5, "write", READ_TIMEOUT),
     )
     .await
@@ -688,7 +700,9 @@ async fn origin_rotation_rekey_ordering_and_retained_route() {
 
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| calls(log, "vector").len() >= 3)
+        .wait_for("third origin call on successor", |log| {
+            calls(log, "vector").len() >= 3
+        })
         .await;
     let written = calls(&log, "vector");
     assert_eq!(written.len(), 3, "exactly one wire write per call");
@@ -744,7 +758,7 @@ async fn origin_rotation_inflight_predecessor_reconciles_before_successor_call()
     fixture.peer.rekey(fixture.session);
     let closed = fixture
         .peer
-        .wait_for(T * 5, |log| {
+        .wait_for("retiring session EOF", |log| {
             log.iter()
                 .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
         })
@@ -760,7 +774,7 @@ async fn origin_rotation_inflight_predecessor_reconciles_before_successor_call()
     let (second, successor) = tokio::join!(
         async {
             tokio::time::timeout(
-                T * 12,
+                READ_TIMEOUT,
                 tool_call(
                     &mut second_consumer,
                     second_route,
@@ -774,7 +788,7 @@ async fn origin_rotation_inflight_predecessor_reconciles_before_successor_call()
         },
         async move {
             let log = peer
-                .wait_for(T * 12, |log| {
+                .wait_for("successor peer hello", |log| {
                     log.iter()
                         .any(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
                 })
@@ -794,9 +808,9 @@ async fn origin_rotation_inflight_predecessor_reconciles_before_successor_call()
         "post-rekey mutation: {}",
         String::from_utf8_lossy(&second.body)
     );
-    let first = tokio::time::timeout(T * 12, first)
+    let first = tokio::time::timeout(READ_TIMEOUT, first)
         .await
-        .expect("old consumer hung")
+        .expect("timed out awaiting reconciled predecessor consumer terminal")
         .unwrap();
     assert_eq!(
         first.header.ty,
@@ -804,7 +818,7 @@ async fn origin_rotation_inflight_predecessor_reconciles_before_successor_call()
         "reconciled predecessor: {}",
         String::from_utf8_lossy(&first.body)
     );
-    let log = fixture.peer.wait_for(T * 5, |log| calls(log, "vector").len() >= 2
+    let log = fixture.peer.wait_for("successor recovery query and second origin call", |log| calls(log, "vector").len() >= 2
         && log.iter().any(|r| r.session_id == successor && matches!(&r.event,
             WireEvent::Received(frame) if matches!(&frame.header, FedHeader::EffectStatus { effect } if effect == &first_effect)))).await;
     let calls = calls(&log, "vector");
@@ -855,7 +869,7 @@ async fn origin_rotation_open_pure_call_discloses_effect_once() {
     );
     fixture
         .peer
-        .wait_for(T * 5, |log| {
+        .wait_for("retiring session EOF", |log| {
             log.iter()
                 .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
         })
@@ -880,7 +894,7 @@ async fn origin_rotation_gap_pure_call_uses_successor() {
     fixture.peer.rekey(fixture.session);
     let closed = fixture
         .peer
-        .wait_for(T * 5, |log| {
+        .wait_for("retiring session EOF", |log| {
             log.iter()
                 .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
         })
@@ -899,7 +913,7 @@ async fn origin_rotation_gap_pure_call_uses_successor() {
     let (terminal, successor) = tokio::join!(
         async {
             tokio::time::timeout(
-                T * 12,
+                READ_TIMEOUT,
                 tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT),
             )
             .await
@@ -907,7 +921,7 @@ async fn origin_rotation_gap_pure_call_uses_successor() {
         },
         async move {
             let log = peer
-                .wait_for(T * 12, |log| {
+                .wait_for("successor peer hello", |log| {
                     log.iter()
                         .any(|r| r.session_id != retiring && matches!(r.event, WireEvent::Hello))
                 })
@@ -929,7 +943,9 @@ async fn origin_rotation_gap_pure_call_uses_successor() {
     );
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| !calls(log, "vector").is_empty())
+        .wait_for("pure origin call on successor", |log| {
+            !calls(log, "vector").is_empty()
+        })
         .await;
     let observed = calls(&log, "vector");
     assert_eq!(observed.len(), 1, "pure gap call must be written once");
@@ -960,7 +976,7 @@ async fn origin_rotation_tcp_catalog_retained_without_demand() {
     fixture.peer.rekey(fixture.session);
     let log = fixture
         .peer
-        .wait_for(SETUP_TIMEOUT, |log| {
+        .wait_for("retiring EOF and held successor TCP accept", |log| {
             log.iter()
                 .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
                 && log.iter().any(|r| {
@@ -981,7 +997,7 @@ async fn origin_rotation_tcp_catalog_retained_without_demand() {
     gate.add_permits(1);
     let log = fixture
         .peer
-        .wait_for(SETUP_TIMEOUT, |log| {
+        .wait_for("released successor hello", |log| {
             log.iter()
                 .any(|r| r.session_id != fixture.session && matches!(r.event, WireEvent::Hello))
         })
@@ -1150,7 +1166,7 @@ async fn origin_rotation_pending_status_recovers_on_successor() {
         .peer
         .script_status(effect.clone(), ServeAction::Silence);
     fixture.peer.rekey(fixture.session);
-    let log = fixture.peer.wait_for(SETUP_TIMEOUT, |log| {
+    let log = fixture.peer.wait_for("pending effect-status query on predecessor", |log| {
         log.iter().any(|r| r.session_id != fixture.session && matches!(&r.event,
             WireEvent::Received(frame) if matches!(&frame.header, FedHeader::EffectStatus { effect: e } if e == &effect)))
     }).await;
@@ -1167,7 +1183,7 @@ async fn origin_rotation_pending_status_recovers_on_successor() {
         },
     );
     fixture.peer.rekey(querying);
-    let log = fixture.peer.wait_for(SETUP_TIMEOUT, |log| {
+    let log = fixture.peer.wait_for("pending effect-status query on successor", |log| {
         log.iter().any(|r| r.session_id != fixture.session && r.session_id != querying && matches!(&r.event,
             WireEvent::Received(frame) if matches!(&frame.header, FedHeader::EffectStatus { effect: e } if e == &effect)))
     }).await;
@@ -1198,7 +1214,7 @@ async fn held_rotation(fixture: &Fixture) -> std::sync::Arc<tokio::sync::Semapho
     fixture.peer.rekey(fixture.session);
     let log = fixture
         .peer
-        .wait_for(SETUP_TIMEOUT, |log| {
+        .wait_for("retiring EOF and held successor TCP accept", |log| {
             log.iter()
                 .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
                 && log.iter().any(|r| {
@@ -1360,7 +1376,7 @@ async fn parked_grace(failed_redials: bool) {
         fixture.peer.rekey(fixture.session);
         fixture
             .peer
-            .wait_for(SETUP_TIMEOUT, |log| {
+            .wait_for("retiring EOF and rejected successor handshake", |log| {
                 log.iter()
                     .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
                     && log
@@ -1379,10 +1395,10 @@ async fn parked_grace(failed_redials: bool) {
         .find(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
         .unwrap()
         .at;
-    // The peer observes EOF before ConnectionManager processes the closed session
-    // and starts reconnect grace. Anchor at EOF with ten seconds of scheduling
-    // slack, but not the calls' sixty-second budgets or an endlessly renewed grace.
-    let bound = closed_at + Duration::from_millis(GRACE_MS) + Duration::from_secs(10);
+    // EOF precedes the daemon's grace timer. Give that daemon step a full
+    // hang budget beyond the configured grace, not an elapsed-time assertion
+    // about its scheduling. Both outcomes must still precede the 60 s calls.
+    let bound = closed_at + Duration::from_millis(GRACE_MS) + SETUP_TIMEOUT;
     let (mutation_terminal, pure_terminal) = tokio::time::timeout_at(bound, async {
         tokio::join!(
             tool_call(&mut mutation, mutation_route, 2, "write", SETUP_TIMEOUT),

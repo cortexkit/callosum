@@ -165,3 +165,223 @@ No additional `deferred-origin` row occurs in the full table through §14c:111. 
 - **Driver close-stage / established-contender admission barrier: absent.** `ConnectionManager::admit_prepared` immediately arbitrates a contender against the active session; a test-owned socket cannot keep the daemon's loser established. The unit owner-task barrier runs after the driver's Closed event, not between receipt of a rotation bye and driver termination. Testing bye exclusion while still closing, or a third established connection while two survive, requires these daemon-side barriers, not merely a second test listener.
 - **Authenticated RelayWs carrier: absent.** No spawned-daemon rig provisions relay tickets and a pairing endpoint that carries its real Noise session. TCP `ListeningPeer` cannot establish RelayWs retention or relay-only responder opening restrictions.
 - **Parked-call terminal specification: absent, not a harness limitation.** Peer deadlines/grace are profile settings and C24 can hold a successor. However, fed-wire does not prescribe the local terminal when a parked call exhausts its permit gate, per-send wait budget, mutating admission deadline or reconnect grace. The coverage inventory records implementation symbols rather than asserting unspecified error mappings; a spec amendment should pin these verdicts and clock anchors.
+
+## Real-daemon wait audit (rule 5)
+
+Audit baseline: `49fb25150ffb21ef6c085ad4ebe405e8aa22fe56`. Line numbers below
+refer to that revision, not the reformatted result. `T = 1 s`. Suite filenames
+are under `crates/fed-module/tests/it/`; helper filenames are under
+`crates/fed-module/tests/common/`. Bounds are safety nets unless explicitly
+identified as protocol inputs. There are **7 measured-time assertions** and
+**44 sub-10-second event bounds**, counted once per awaited event (a polling
+loop's timeout and final deadline assertion share a bound).
+
+### Measured-time assertions
+
+| File:line | Assertion / observable | Baseline bound | Disposition |
+| --- | --- | --- | --- |
+| `fed_wire_conformance_origin_14.rs:551` | Last peer write recent relative to unanswered pure call | `last_outbound >= call_at - 2T` | Require a keepalive after the call and before partition instead |
+| `fed_wire_conformance_origin_14.rs:570` | Pure session staleness | EOF at least `3T` after last write | Lower only: `3T - CLOCK_SKEW_SLACK` |
+| `fed_wire_conformance_origin_14.rs:573` | Pure session reap upper window | EOF within `12T` of partition | Keepalive -> partition -> EOF order; named EOF hang barrier |
+| `fed_wire_conformance_origin_14.rs:654` | Ledgered session staleness | EOF at least `3T` after last write | Lower only: `3T - CLOCK_SKEW_SLACK` |
+| `fed_wire_conformance_origin_14.rs:655` | Ledgered session reap upper window | EOF within `12T` of partition | Partition before EOF; named EOF hang barrier |
+| `fed_wire_conformance_origin_14b.rs:525` | Silent ledgered call deadline plus waiter backstop | `7T <= elapsed < 9T` | Lower only: `7T - CLOCK_SKEW_SLACK`; typed `fed_deadline`, effect suffix, transmitted deadline and unsettled store outcome remain |
+| `conformance_peer.rs:496` | Settlement release before recovery timeout | Hold elapsed `< 10 s` | Check the actual recovery-abort bye, query-before-release and consumer-return-before-release, not host elapsed time |
+
+`CLOCK_SKEW_SLACK = 250 ms` covers timer-start/timestamp skew only. No daemon
+staleness-expiry or waiter-backstop-expiry event is exposed to the peer, and
+pausing the test's clock cannot pause the daemon. These three lower bounds
+retain checks against premature expiry without imposing an upper elapsed
+window that host load can break. Partition anchors are the peer's last
+completed frame write; the deadline anchor is immediately before the consumer
+request, no later than the daemon's timer start.
+
+### Short event bounds (raised; no mutation required just for raising a bound)
+
+All of these now use the named 30 s hang budget. Peer wire barriers accept an
+awaited-event description and include it in their timeout panic. A missing
+required event fails the owning test rather than silently returning success.
+
+| File:line | Awaited event | Baseline bound |
+| --- | --- | --- |
+| `fed_wire_conformance_smoke.rs:142` | Two concurrent peer handshakes | 5 s |
+| `fed_wire_conformance_smoke.rs:149` | Two concurrent hellos | 5 s |
+| `fed_wire_conformance_smoke.rs:171` | First session response sent | 5 s |
+| `fed_wire_conformance_smoke.rs:188` | First session rekey bye sent | 5 s |
+| `fed_wire_conformance_smoke.rs:224` | Second session response sent | 5 s |
+| `fed_wire_conformance_smoke.rs:240` | Keepalives on both sessions | 3 s |
+| `fed_wire_conformance_smoke.rs:256` | Partition command processed | 5 s |
+| `fed_wire_conformance_smoke.rs:262` | First session EOF | 5 s |
+| `fed_wire_conformance_origin_smoke.rs:105` | Generation-1 catalog sent | 2T |
+| `fed_wire_conformance_origin_smoke.rs:122` | Consumer re-export convergence | 5T after catalog send |
+| `fed_wire_conformance_origin_smoke.rs:156` | Origin call to re-exported module | 5T |
+| `fed_wire_conformance_origin_14.rs:110` | Peer catalog sent | 2T |
+| `fed_wire_conformance_origin_14.rs:112` | Consumer re-export convergence | 5T after catalog send |
+| `fed_wire_conformance_origin_14.rs:234` | Re-exported N call | 5T |
+| `fed_wire_conformance_origin_14.rs:271` | Deterministic-session anchor call | 5T |
+| `fed_wire_conformance_origin_14.rs:350` | Legal call after oversized local refusal | 5T |
+| `fed_wire_conformance_origin_14.rs:424` | Settled call on peer wire | 5T |
+| `fed_wire_conformance_origin_14.rs:438` | Settled watermark keepalive | 2T |
+| `fed_wire_conformance_origin_14.rs:530` | Unanswered pure call on peer wire | 5T |
+| `fed_wire_conformance_origin_14.rs:536` | Pure partition command processed | T |
+| `fed_wire_conformance_origin_14.rs:616` | Unanswered ledgered call on peer wire | 5T |
+| `fed_wire_conformance_origin_14.rs:622` | Ledgered partition command processed | T |
+| `fed_wire_conformance_origin_14.rs:711` | Second call before watermark partition | 5T |
+| `fed_wire_conformance_origin_14.rs:719` | Watermark partition command processed | T |
+| `fed_wire_conformance_origin_14b.rs:125` | Consumer module presence/absence convergence | 5T |
+| `fed_wire_conformance_origin_14b.rs:184` | Next origin call(s) on peer wire | 5T |
+| `fed_wire_conformance_origin_14b.rs:387` | Management role reclassification in consumer catalog | 5T |
+| `fed_wire_conformance_origin_14b.rs:588` | Retiring EOF after rekey bye | 5T |
+| `fed_wire_conformance_origin_14b.rs:691` | Third call on established successor | 5T |
+| `fed_wire_conformance_origin_14b.rs:747` | Inflight predecessor EOF | 5T |
+| `fed_wire_conformance_origin_14b.rs:807` | Successor recovery query and second call | 5T |
+| `fed_wire_conformance_origin_14b.rs:858` | Pure retiring session EOF | 5T |
+| `fed_wire_conformance_origin_14b.rs:883` | Pure gap predecessor EOF | 5T |
+| `fed_wire_conformance_origin_14b.rs:932` | Pure gap call on successor | 5T |
+| `fed_wire_conformance_origin_14c.rs:129` | Consumer re-export convergence | 5T |
+| `fed_wire_conformance_origin_14c.rs:222` | Origin call on peer session | 5T |
+| `fed_wire_conformance_origin_14c.rs:267` | Settled watermark keepalive | 2T |
+| `fed_wire_conformance_origin_14c.rs:285` | Recovery query and status result | 5T |
+| `fed_wire_conformance_origin_14c.rs:295` | Origin keepalive on successor | 2T |
+| `fed_wire_conformance_origin_14c.rs:359` | Optional recovery query after advisory | 2T, ignored timeout |
+| `fed_wire_conformance_origin_14c.rs:394` | Recorded sentinel recovery query | 5T |
+| `fed_wire_conformance_origin_14c.rs:437` | Second origin call after busy settlement | 5T |
+| `fed_wire_conformance_budget.rs:289` | Redial admitted after socket drop | Two 3T staleness windows (6 s) |
+| `fed_wire_conformance_budget.rs:310` | Redial Noise/hello attempt | One keepalive interval (1 s), abort and retry |
+
+The optional advisory query wait is now a required progress barrier: a subsequent
+origin keepalive or a recovery query for the effect. Recovery can remain on the
+same session or fence it and redial; the test does not require one implementation
+choice. The row must remain unsettled in either case.
+
+### Other bounds and intentional exclusions
+
+- `fed_wire_conformance_origin_14b.rs:237`: the base's 10T settled-anchor
+  keepalive bound is also raised to the shared 30 s budget.
+- The 12T origin rotation/partition waits are raised to 30 s too:
+  `origin_14.rs:552,637,729`; `origin_14b.rs:463,605,613,676,763,777,797,902,910`;
+  `origin_14c.rs:242,247`. They are event safety nets, not protocol parameters.
+- Local and shared `READ_TIMEOUT` constants (previously 15 s) now alias the 30 s
+  budget. Existing 30 s setup deadlines stay unchanged.
+- `origin_14b.rs:1385`: grace plus 10 s scheduling allowance becomes grace plus
+  a 30 s hang budget. The configured 6 s reconnect grace and 60 s call deadlines
+  remain unchanged, and the test still requires partition outcomes with no
+  parked writes, not a deadline outcome.
+- `conformance.rs:25` (2 s partial-body control), `surface.rs:756` (5 s negative
+  snapshot-observation window), and `origin_14b.rs:864` (2T duplicate-terminal
+  observation window) are **not** deadlines for required events. Their expiry
+  is intentional stimulus/negative observation, not a hang failure.
+- `conformance.rs:368`, `budget.rs:217,726`, and the analogous effects polling
+  helpers use short read slices inside a 30 s outer barrier. A slice's silence
+  is not a failure. Keepalive intervals, call deadlines, dispatch limits, grace
+  inputs and scripted response delays are protocol/test inputs and are unchanged.
+- `ConformancePeer` TCP, Noise and HELLO operations now have named 30 s hang
+  limits instead of unbounded awaits. The listening supervisor owns session
+  tasks, and each session now owns delayed replies in a `JoinSet`; peer teardown
+  aborts both. The existing daemon rig's Drop kills the spawned daemon on panic.
+- No catalogue row expects a diagnostic altered by this sweep. In particular,
+  `exactly-once-origin-ambiguous-settlement-rig` still expects `left: "not_sent"`.
+  No `mutations.toml` change or catalogue rerun is needed for a renamed diagnostic.
+
+### Verification and deliberate breaks
+
+Toolchain: `rustc 1.99.0 (b940084d7 2026-09-28)`,
+`cargo 1.99.0 (5f94df478 2026-08-27)`. Package checks:
+`cargo check --locked -p fed-module --tests` and
+`cargo clippy --locked -p fed-module --tests -- -D warnings` passed.
+`cargo --locked fmt --all --check` is the formatting gate (`cargo fmt --locked`
+is not supported by cargo-fmt). No production source or test registration was
+changed; the `it` registry still contains 194 tests.
+
+Each module filter below was run sequentially with the same ignored-test command
+used by `scripts/local-gates.sh --e2e`, adding `--test-threads=1`:
+`cargo test --locked -p fed-module --test it -- --ignored <module>:: --test-threads=1`.
+This executes the conformance portion of that gate, not the unrelated workspace
+or WAN gates.
+
+| Module | Passed / failed |
+| --- | --- |
+| `fed_wire_conformance_smoke` | 1 / 0 |
+| `fed_wire_conformance_refusals` | 5 / 0 |
+| `fed_wire_conformance_surface` | 5 / 0 |
+| `fed_wire_conformance_dedup` | 3 / 0 |
+| `fed_wire_conformance_budget` | 6 / 0 |
+| `fed_wire_conformance_effects_v2` | 5 / 0 |
+| `fed_wire_conformance_origin_smoke` | 1 / 0 |
+| `fed_wire_conformance_origin_14` | 7 / 0 |
+| `fed_wire_conformance_origin_14b` | 20 / 0 |
+| `fed_wire_conformance_origin_14c` | 5 / 0 |
+| **Conformance total** | **58 / 0** |
+| `serving_drain_e2e` (shared read helper regression) | 1 / 0 |
+
+The existing nonignored
+`fed_wire_conformance_smoke::listening_peer_reuses_listener_and_key_for_concurrent_sessions`
+also passed. It now drives a held call, an effect-status query and consumer-return
+barrier through `release_settlement`, checking no early reply and query-before-reply
+order; no new test function was added.
+
+All four origin modules passed three additional rounds, **33 / 0 each round,
+99 / 0 total**, with unchanged counts. No artificial load was applied: the shared
+Mac tool refuses synthetic CPU load. The chair approved using the existing shared
+load instead. `uptime` before/after each round reported 1/5/15-minute averages:
+
+| Round | Before | After |
+| --- | --- | --- |
+| 1 | 50.22 / 51.86 / 64.62 | 57.93 / 58.65 / 64.76 |
+| 2 | 57.93 / 58.65 / 64.76 | 62.98 / 61.81 / 64.37 |
+| 3 | 62.98 / 61.81 / 64.37 | 93.10 / 88.25 / 76.00 |
+
+Comments were reviewed by the chair, who requested that lower-bound slack cover
+only start-point skew: the resulting named slack is 250 ms, not a keepalive
+interval. The chair also authorized the one-argument test-only change in
+`common/binary_cache.rs`: the nested sibling build now uses `--locked` so the rig
+cannot rewrite another checkout's lockfile. Its existing captured-output failure
+prints cargo's full stderr, including any lockfile refusal.
+
+For every break below, the live implementation was staged first and the working
+`git diff --stat` was empty. Each mutant included the `NON-VACUITY BREAK` marker,
+produced a nonempty diff, was tested to termination, then was restored with
+`git checkout -- <path> && touch <path>`; the working diff was empty again.
+No mutant is part of the committed implementation. Near-threshold controls clamp
+only the test's observed value; the ordinary tests read actual wire timestamps
+or `started.elapsed()`. These controls exercise the predicates without depending
+on a loaded host to schedule a deliberately premature peer timer on time.
+
+| Break | Only red test (module prefix abbreviated below) | Diagnostic | Other tests |
+| --- | --- | --- | --- |
+| Reverse call-before-keepalive expectation | `origin_14::origin_4_2_keepalive_loss_pure` | `OW: live keepalive must follow the unanswered call` | Other six `origin_14` tests passed |
+| Reverse keepalive/partition/EOF expectation | `origin_14::origin_4_2_keepalive_loss_pure` | `OW: live keepalive, partition and EOF must occur in that order` | Other six `origin_14` tests passed |
+| Reverse ledgered partition-before-EOF expectation | `origin_14::origin_4_1_keepalive_loss_ledgered` | `OW: partition must precede ledgered EOF` | Other six `origin_14` tests passed |
+| Clamp pure EOF observation to 2749 ms after the last write | `origin_14::origin_4_2_keepalive_loss_pure` | `OW: reaped before minimum peer silence` | Other six `origin_14` tests passed |
+| Clamp ledgered EOF observation to 2749 ms after the last write | `origin_14::origin_4_1_keepalive_loss_ledgered` | `OW: premature partition` | Other six `origin_14` tests passed |
+| Clamp deadline elapsed observation to 6749 ms | `origin_14b::origin_14b_9_ledgered_deadline` | `deadline terminal preceded the minimum backstop: 6.749s` | Other nineteen `origin_14b` tests passed |
+| Invert the actual recovery-abort-before-release guard | `smoke::listening_peer_reuses_listener_and_key_for_concurrent_sessions` | `origin abandoned the held effect_status query` | `serving_smoke_handshake_and_exposed_call` passed |
+| Expect a reply before held settlement is released | `smoke::listening_peer_reuses_listener_and_key_for_concurrent_sessions` | `settlement must not be sent before consumer return and release` | `serving_smoke_handshake_and_exposed_call` passed |
+| Reverse query-before-settlement-reply expectation | `smoke::listening_peer_reuses_listener_and_key_for_concurrent_sessions` | `effect-status query must precede settlement reply` | `serving_smoke_handshake_and_exposed_call` passed |
+
+In that table `origin_14`, `origin_14b`, and `smoke` stand for
+`fed_wire_conformance_origin_14`, `fed_wire_conformance_origin_14b`, and
+`fed_wire_conformance_smoke`. The green complements were the following named
+tests, excluding each row's red test:
+
+- `origin_14`: `origin_3_1_reexport`, `origin_4_1_keepalive_loss_ledgered`,
+  `origin_4_2_keepalive_loss_pure`, `origin_4_3_keepalive_loss_watermark`,
+  `origin_5_1_deterministic`, `origin_6_1_local_without_transmission`,
+  `origin_9_1_effect_id_discipline`.
+- `origin_14b`: `origin_14b_10_reclassification`, `origin_14b_10_tool_role_fidelity`,
+  `origin_14b_11_peer_terminal_not_sent`, `origin_14b_3_effects_gating`,
+  `origin_14b_3_feature_downgrade`, `origin_14b_6_ambiguous_settlement`,
+  `origin_14b_7_watermark_advance`, `origin_parked_capacity_full`,
+  `origin_parked_grace_expiry`, `origin_parked_grace_not_renewed`,
+  `origin_parked_mutating_wait_budget`, `origin_parked_pure_wait_budget`,
+  `origin_rotation_gap_pure_call_uses_successor`,
+  `origin_rotation_inflight_predecessor_reconciles_before_successor_call`,
+  `origin_rotation_open_pure_call_discloses_effect_once`,
+  `origin_rotation_pending_status_recovers_on_successor`,
+  `origin_rotation_rekey_ordering_and_retained_route`,
+  `origin_rotation_tcp_catalog_retained_without_demand`,
+  `serving_rotation_dispatch_permit_and_status_survive_successor`.
+
+Bound-only changes are listed above and need no deliberate break. No mutation
+catalogue diagnostic changed, so no `ckdev-mutate run --only <id>` was required
+(the installed runner was confirmed as `ckdev-mutate 0.8.0`).

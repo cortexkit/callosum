@@ -18,10 +18,11 @@ use tokio::time::Instant;
 pub(crate) mod serving {
     use super::*;
     pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-    pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(15);
+    pub(crate) const READ_TIMEOUT: Duration = super::super::conformance_peer::HANG_TIMEOUT;
     /// After writing a body-length declaration and only part of the body, how long
     /// the peer reads for a close before writing the rest. Only the under-cap
-    /// control, which the daemon must not close, waits this out.
+    /// control, which the daemon must not close, waits this out. This is a
+    /// fragmentation stimulus, not a deadline for an awaited daemon event.
     pub(crate) const PARTIAL_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
     /// Event kind recorded by the stub when it dispatches a tool call.

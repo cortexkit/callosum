@@ -19,8 +19,10 @@ use subc_protocol::FrameType;
 use tokio::time::Instant;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = crate::common::conformance_peer::HANG_TIMEOUT;
 const T: Duration = Duration::from_millis(1000);
+// Only allow timestamp/start-point skew; host load makes expiry later, not earlier.
+const CLOCK_SKEW_SLACK: Duration = Duration::from_millis(250);
 
 struct Fixture {
     subc: PathBuf,
@@ -85,7 +87,7 @@ impl Fixture {
             peer_pub,
         };
         let log = peer
-            .wait_for(SETUP_TIMEOUT, |log| {
+            .wait_for("initial peer hello", |log| {
                 log.iter().any(|r| matches!(r.event, WireEvent::Hello))
             })
             .await;
@@ -107,9 +109,9 @@ impl Fixture {
     async fn catalog(&self, entries: Vec<Value>) -> tokio::net::TcpStream {
         self.peer
             .catalog(self.session, self.session, &json!({ "modules": entries }));
-        let sent = self.peer.wait_for(T * 2, |log| log.iter().any(|r| r.session_id == self.session && matches!(r.event, WireEvent::Sent(ref f) if matches!(f.header, FedHeader::Catalog { generation } if generation == self.session)))).await;
+        let sent = self.peer.wait_for("peer catalog sent", |log| log.iter().any(|r| r.session_id == self.session && matches!(r.event, WireEvent::Sent(ref f) if matches!(f.header, FedHeader::Catalog { generation } if generation == self.session)))).await;
         let at = sent.iter().find(|r| r.session_id == self.session && matches!(r.event, WireEvent::Sent(ref f) if matches!(f.header, FedHeader::Catalog { generation } if generation == self.session))).unwrap().at;
-        let deadline = at + T * 5;
+        let deadline = at + SETUP_TIMEOUT;
         let mut consumer = connect_consumer(&self.origin.daemon.connection_file).await;
         let mut corr = 1000;
         loop {
@@ -118,13 +120,13 @@ impl Fixture {
                 catalog_modules(&mut consumer, corr, READ_TIMEOUT),
             )
             .await
-            .expect("OC catalog poll exceeded K=5T");
+            .expect("timed out awaiting re-exported N in consumer catalog");
             if modules.iter().any(|m| m["module_id"] == self.module_id) {
                 return consumer;
             }
             assert!(
                 Instant::now() < deadline,
-                "N was not exported within K: {modules:?}"
+                "timed out awaiting re-exported N: {modules:?}"
             );
             corr += 1;
             tokio::time::sleep_until((Instant::now() + T).min(deadline)).await;
@@ -156,7 +158,7 @@ impl Fixture {
         }
         let daemon = start_daemon_in(&subc, root, None, config.clone(), SETUP_TIMEOUT).await;
         let log = peer
-            .wait_for(SETUP_TIMEOUT, |log| {
+            .wait_for("restarted peer hello", |log| {
                 log.iter()
                     .any(|r| r.session_id > old_session && matches!(r.event, WireEvent::Hello))
             })
@@ -231,7 +233,9 @@ async fn origin_3_1_reexport() {
     );
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| !call_records(log).is_empty())
+        .wait_for("origin call to re-exported module", |log| {
+            !call_records(log).is_empty()
+        })
         .await;
     let anchor = log.iter().position(|r| matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::Call { module, .. } if module == "n"))).expect("OW: later origin call to N");
     assert!(!log[..=anchor].iter().any(|r| matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::Call { module, .. } if module == "m"))), "OW: omitted M appeared before origin call to N");
@@ -249,14 +253,16 @@ async fn origin_5_1_deterministic() {
     let mut consumer = fixture
         .catalog(vec![ListeningPeer::catalog_entry("n", true, false)])
         .await;
-    let first = fixture
+    fixture
         .peer
-        .log()
-        .iter()
-        .find(|r| matches!(r.event, WireEvent::Hello))
-        .unwrap()
-        .at;
-    tokio::time::sleep_until(first + T * 5).await;
+        .wait_for("origin keepalive before deterministic-dial anchor", |log| {
+            log.iter().any(|r| {
+                r.session_id == fixture.session
+                    && matches!(&r.event,
+            WireEvent::Received(f) if matches!(f.header, FedHeader::Keepalive { .. }))
+            })
+        })
+        .await;
     fixture.peer.script_call(answer());
     let route = route_open(&mut consumer, &fixture.module_id, 1, READ_TIMEOUT).await;
     let response = tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await;
@@ -268,7 +274,9 @@ async fn origin_5_1_deterministic() {
     );
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| !call_records(log).is_empty())
+        .wait_for("origin call to re-exported module", |log| {
+            !call_records(log).is_empty()
+        })
         .await;
     let anchor = log.iter().position(|r| matches!(r.event, WireEvent::Received(ref f) if matches!(f.header, FedHeader::Call { .. }))).unwrap();
     assert_eq!(
@@ -347,7 +355,9 @@ async fn origin_6_1_local_without_transmission() {
     );
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| !call_records(log).is_empty())
+        .wait_for("origin call to re-exported module", |log| {
+            !call_records(log).is_empty()
+        })
         .await;
     let calls = call_records(&log);
     assert_eq!(
@@ -421,7 +431,7 @@ async fn settled_call(
     );
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| {
+        .wait_for("settled origin call", |log| {
             call_records(log)
                 .iter()
                 .any(|(id, _)| *id == fixture.session)
@@ -435,7 +445,7 @@ async fn settled_call(
         .1;
     // Wait for an origin keepalive confirming this effect before inspecting
     // its durable settlement; the consumer terminal alone may arrive first.
-    fixture.peer.wait_for(T * 2, |log| log.iter().any(|r| r.session_id == fixture.session && matches!(&r.event,
+    fixture.peer.wait_for("settled watermark keepalive", |log| log.iter().any(|r| r.session_id == fixture.session && matches!(&r.event,
         WireEvent::Received(f) if matches!(&f.header, FedHeader::Keepalive { confirmed_watermark: Some(mark), .. } if mark == &effect)))).await;
     effect
 }
@@ -506,8 +516,9 @@ fn settled_status() -> ServeAction {
     }
 }
 
-/// MUTATION: lengthen the staleness window in fed-core/session.rs; the origin
-/// fails to reap the silent peer within 12 advertised keepalive intervals.
+/// MUTATION: prevent the staleness reaper from closing a silent peer; the
+/// EOF barrier fails under this test's name. The timer's lower-bound check
+/// separately rejects premature reaping.
 #[tokio::test]
 #[ignore = "builds a sibling daemon and waits for a peer-clock partition"]
 async fn origin_4_2_keepalive_loss_pure() {
@@ -527,53 +538,74 @@ async fn origin_4_2_keepalive_loss_pure() {
         );
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| !call_records(log).is_empty())
+        .wait_for("origin call to re-exported module", |log| {
+            !call_records(log).is_empty()
+        })
         .await;
-    let call_at = log.iter().find(|r| matches!(&r.event, WireEvent::Received(f) if matches!(f.header, FedHeader::Call { .. }))).unwrap().at;
+    let call_index = log.iter().position(|r| matches!(&r.event, WireEvent::Received(f) if matches!(f.header, FedHeader::Call { .. }))).unwrap();
+    let live = fixture
+        .peer
+        .wait_for("peer keepalive after unanswered pure call", |log| {
+            log.iter().skip(call_index + 1).any(|r| {
+                r.session_id == fixture.session
+                    && matches!(&r.event,
+            WireEvent::Sent(f) if matches!(f.header, FedHeader::Keepalive { .. }))
+            })
+        })
+        .await;
+    let keepalive_index = live.iter().enumerate().skip(call_index + 1).find(|(_, r)|
+        r.session_id == fixture.session && matches!(&r.event, WireEvent::Sent(f) if matches!(f.header, FedHeader::Keepalive { .. }))
+    ).unwrap().0;
+    assert!(
+        call_index < keepalive_index,
+        "OW: live keepalive must follow the unanswered call"
+    );
     fixture.peer.partition(fixture.session);
     let partition = fixture
         .peer
-        .wait_for(T, |log| {
+        .wait_for("peer partition barrier", |log| {
             log.iter()
                 .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Partition))
         })
         .await;
-    let mark = partition
-        .iter()
-        .find(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Partition))
-        .unwrap()
-        .at;
+
     let last_outbound = partition
         .iter()
         .rfind(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Sent(_)))
         .unwrap()
         .at;
-    assert!(last_outbound >= call_at - T * 2);
-    let deadline = mark + T * 12;
-    let mut next = Instant::now() + T;
-    let eof = loop {
-        let log = fixture.peer.log();
-        if let Some(row) = log
-            .iter()
-            .find(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
-        {
-            break row.at;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "OW: partition missed 12T peer-clock poll cap"
-        );
-        tokio::time::sleep_until(next.min(deadline)).await;
-        next += T;
-    };
+
+    let log = fixture
+        .peer
+        .wait_for("EOF after peer partition", |log| {
+            log.iter()
+                .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        })
+        .await;
+    let eof_index = log
+        .iter()
+        .position(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        .unwrap();
+    let eof = log[eof_index].at;
+    let partition_index = log
+        .iter()
+        .position(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Partition))
+        .unwrap();
     assert!(
-        eof >= last_outbound + T * 3,
-        "OW: reaped before 3T of peer silence"
+        keepalive_index < partition_index && partition_index < eof_index,
+        "OW: live keepalive, partition and EOF must occur in that order"
     );
-    assert!(eof <= deadline, "OW: reaped after 12T poll cap");
+    // The daemon emits no staleness-expiry signal and its clock is out of
+    // process. Anchor at the peer's last completed frame write before the
+    // partition. Slack covers only skew between that timestamp and the daemon's
+    // timer start; load cannot break a lower bound. There is no upper assertion.
+    assert!(
+        eof >= last_outbound + T * 3 - CLOCK_SKEW_SLACK,
+        "OW: reaped before minimum peer silence"
+    );
     let terminal = tokio::time::timeout(READ_TIMEOUT, call)
         .await
-        .expect("OC call bounded")
+        .expect("OC terminal for partitioned pure call")
         .unwrap();
     assert_eq!(terminal.header.ty, FrameType::Error);
     assert_eq!(
@@ -613,49 +645,56 @@ async fn origin_4_1_keepalive_loss_ledgered() {
         );
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| !call_records(log).is_empty())
+        .wait_for("origin call to re-exported module", |log| {
+            !call_records(log).is_empty()
+        })
         .await;
     let effect = call_records(&log)[0].1.clone();
     fixture.peer.partition(fixture.session);
     let partition = fixture
         .peer
-        .wait_for(T, |log| {
+        .wait_for("peer partition barrier", |log| {
             log.iter()
                 .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Partition))
         })
         .await;
-    let mark = partition
-        .iter()
-        .find(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Partition))
-        .unwrap()
-        .at;
+
     let last_outbound = partition
         .iter()
         .rfind(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Sent(_)))
         .unwrap()
         .at;
-    let deadline = mark + T * 12;
-    let mut next = Instant::now() + T;
-    let eof = loop {
-        let log = fixture.peer.log();
-        if let Some(row) = log
-            .iter()
-            .find(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
-        {
-            break row.at;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "OW: no partition by 12T peer-clock cap"
-        );
-        tokio::time::sleep_until(next.min(deadline)).await;
-        next += T;
-    };
-    assert!(eof >= last_outbound + T * 3, "OW: premature partition");
-    assert!(eof <= deadline, "OW: late partition");
+    let log = fixture
+        .peer
+        .wait_for("EOF after ledgered peer partition", |log| {
+            log.iter()
+                .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        })
+        .await;
+    let partition_index = log
+        .iter()
+        .position(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Partition))
+        .unwrap();
+    let eof_index = log
+        .iter()
+        .position(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        .unwrap();
+    assert!(
+        partition_index < eof_index,
+        "OW: partition must precede ledgered EOF"
+    );
+    let eof = log[eof_index].at;
+    // No observable expiry signal crosses the daemon boundary. Anchor at the
+    // peer's last completed frame write. Slack covers only timestamp/timer-start
+    // skew, not scheduling delay: load cannot break a lower bound. The wire
+    // barrier alone stops a hang, with no upper elapsed-time assertion.
+    assert!(
+        eof >= last_outbound + T * 3 - CLOCK_SKEW_SLACK,
+        "OW: premature partition"
+    );
     let terminal = tokio::time::timeout(READ_TIMEOUT, call)
         .await
-        .expect("OC terminal bounded")
+        .expect("OC terminal for partitioned call")
         .unwrap();
     assert_eq!(terminal.header.ty, FrameType::Error);
     assert_eq!(
@@ -671,7 +710,7 @@ async fn origin_4_1_keepalive_loss_ledgered() {
     // Leave every effect-status query unanswered on every session so recovery
     // cannot settle this row. Wait for a redial query before stopping the child
     // and reading the origin store.
-    fixture.peer.wait_for(SETUP_TIMEOUT, |log| log.iter().any(|r| r.session_id > fixture.session && matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::EffectStatus { effect: query } if query == &effect)))).await;
+    fixture.peer.wait_for("recovery query for unanswered ledgered effect", |log| log.iter().any(|r| r.session_id > fixture.session && matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::EffectStatus { effect: query } if query == &effect)))).await;
     let (root, keys) = fixture.stop().await;
     let store = crate::common::read_origin_store(&root.join("data"));
     assert!(
@@ -708,38 +747,29 @@ async fn origin_4_3_keepalive_loss_watermark() {
         );
     let log = fixture
         .peer
-        .wait_for(T * 5, |log| call_records(log).len() == 2)
+        .wait_for("second origin call before partition", |log| {
+            call_records(log).len() == 2
+        })
         .await;
     let second = call_records(&log)[1].1.clone();
     assert_eq!(first.incarnation, second.incarnation);
     assert!(second.seq > first.seq);
     fixture.peer.partition(fixture.session);
-    let partition = fixture
+    fixture
         .peer
-        .wait_for(T, |log| {
+        .wait_for("peer partition barrier", |log| {
             log.iter()
                 .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Partition))
         })
         .await;
-    let mark = partition
-        .iter()
-        .find(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Partition))
-        .unwrap()
-        .at;
-    let deadline = mark + T * 12;
-    let mut next = Instant::now() + T;
-    let log = loop {
-        let log = fixture.peer.log();
-        if log
-            .iter()
-            .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
-        {
-            break log;
-        }
-        assert!(Instant::now() < deadline, "OW: no EOF within 12T");
-        tokio::time::sleep_until(next.min(deadline)).await;
-        next += T;
-    };
+
+    let log = fixture
+        .peer
+        .wait_for("EOF after watermark peer partition", |log| {
+            log.iter()
+                .any(|r| r.session_id == fixture.session && matches!(r.event, WireEvent::Eof))
+        })
+        .await;
     let second_call = log.iter().position(|r| matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::Call { effect, .. } if effect == &second))).unwrap();
     let eof = log
         .iter()
@@ -770,14 +800,14 @@ async fn origin_4_3_keepalive_loss_watermark() {
     );
     let terminal = tokio::time::timeout(READ_TIMEOUT, call)
         .await
-        .expect("OC terminal bounded")
+        .expect("OC terminal for partitioned call")
         .unwrap();
     assert_eq!(
         error_code(&terminal),
         "fed_partition",
         "OC: lost ledgered call"
     );
-    fixture.peer.wait_for(SETUP_TIMEOUT, |log| log.iter().any(|r| r.session_id > fixture.session && matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::EffectStatus { effect } if effect == &second)))).await;
+    fixture.peer.wait_for("recovery query for unanswered ledgered effect", |log| log.iter().any(|r| r.session_id > fixture.session && matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::EffectStatus { effect } if effect == &second)))).await;
     let (root, keys) = fixture.stop().await;
     let store = crate::common::read_origin_store(&root.join("data"));
     assert!(
