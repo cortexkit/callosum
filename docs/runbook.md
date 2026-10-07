@@ -1352,22 +1352,23 @@ Then, by hand: narrow `expect_red` to the tests that state the property, add
 `only = true` when the row's target holds exactly one guarding test. Run
 `ckdev-mutate check` before committing; it validates every anchor and test name.
 
-Daemon-rig tests are `#[ignore]`d, so a row through a rig is an ordinary cargo
-row on `--test it` with `ignored = "only"`; see any `*-rig` row for the shape.
-ckdev-mutate passes no test-name filter to a cargo row, so every such replay runs
-all the ignored tests in `it` (about 80, roughly 6.5 minutes on a loaded Mac),
-once on the clean tree and once on the mutant. The ones whose prerequisites are
-missing (the WAN rig's environment, or the `../aft` and `../insula` siblings and
-the binaries they build) are red on the clean tree, and ckdev-mutate leaves them
-out of the grade. The rig builds `ck-subc` from the sibling `../subconscious`
-checkout inside the test run, so these rows carry `timeout_s = 2400` for the
-test run and `build_timeout_s = 1800` for the mutant's own build. That fixture
-build captures cargo's output (`tests/common/binary_cache.rs`) and shows it only
-when the build fails: ckdev-mutate reads the test run's stdout and stderr as one
-stream, and a cargo line printed in the middle of libtest's `test NAME ... ok`
-makes the whole replay an ERROR. Under `run --broad` an `ignored = "only"` row
-still runs only ignored tests, across every test target of the package, so its
-breadth audit cannot see the ordinary tests.
+Daemon-rig tests are `#[ignore]`d, so a row through a rig is a command row
+using the wrapper (`scripts/mutation-rig-test.sh`), which runs exactly the
+named test; see any `*-rig` row for the shape. ckdev-mutate 0.8.0 can run
+ignored tests from a cargo row (`ignored = "only"`), but it passes no test-name
+filter, so that row would run all 78 ignored tests in `it` (6.5 minutes
+unloaded, 10 to 25 under load) on the clean tree and again on the mutant. Eight
+of them always fail where the WAN rig or the `../aft` and `../insula` siblings
+are missing, and unrelated rig timeouts turned `only = true` rows into
+WRONG_TEST in 4 of 9 replays. Keep the rig rows as command rows. As command rows
+they have no `only` and no breadth audit: `run --broad` runs them normally.
+
+The rig builds `ck-subc` from the sibling `../subconscious` checkout, and cargo
+builds the mutant inside the command, so these rows carry `timeout_s = 3600`:
+one invocation may compile fed-module and, on a fresh runner, ck-subc from
+cold. The rig's fixture build captures cargo's output
+(`tests/common/binary_cache.rs`) and shows it only when the build fails, so
+cargo's progress lines stay out of libtest's `test NAME ... ok` lines.
 
 ### Replaying locally
 
