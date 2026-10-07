@@ -1655,11 +1655,13 @@ mod tests {
         harness.cleanup();
     }
 
-    /// A complete miss proves non-execution only in the ledger the row was
-    /// sent to. Answered under a different ledger epoch, it is a miss in some
-    /// other ledger (the peer's store was recreated, so the one that admitted
-    /// the call is gone), and settling `not_sent` there would license a retry
-    /// of a mutation that may already have run.
+    /// A ledger epoch names one lifetime of the peer's serving ledger; it
+    /// changes when the peer's store is recreated. A complete miss ("no such
+    /// call") proves non-execution only for the epoch the call was sent under.
+    /// Answered under a different epoch, it comes from a fresh ledger that never
+    /// saw the call, while the ledger that may have admitted and run it is gone.
+    /// Settling `not_sent` there would license a retry of a mutation that may
+    /// already have run, so the outcome must settle `ambiguous`.
     #[tokio::test]
     async fn complete_miss_under_a_foreign_ledger_epoch_settles_ambiguous() {
         let mut harness = Harness::new().await;

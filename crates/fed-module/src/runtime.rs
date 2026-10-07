@@ -16719,9 +16719,10 @@ mod tests {
 
     #[test]
     fn domain_generation_vocabulary_is_defined_once_without_a_prose_count() {
-        // Planted control, checked before the real files. The phrase is built
-        // at run time so that this file, which is scanned below, never
-        // contains it.
+        // Self-test before scanning the real files, so a blind scanner fails
+        // here instead of passing. The sample phrase is assembled at run time:
+        // runtime.rs is one of the files scanned below, and a literal copy in
+        // this test would itself be reported as a violation.
         let planted = format!("/// Carries the {} Generations of a domain.", "Three");
         assert_eq!(
             prose_generation_counts(&planted),
@@ -21855,10 +21856,11 @@ mod tests {
             "clearing the transient tombstone must re-admit"
         );
 
-        // 4. The ROSTER authority: a peer whose durable entry is no longer
-        //    verified. It must run BEFORE the durable tombstone below: that
-        //    tombstone is one-way and refuses on its own, so a roster case after
-        //    it would be shadowed and could not tell whether this guard refuses.
+        // 4. The roster check: a peer whose stored roster entry is no longer
+        //    verified must be refused. This case runs BEFORE the durable
+        //    tombstone in step 5: that tombstone cannot be lifted and refuses
+        //    the peer by itself, so after it every refusal would come from the
+        //    tombstone and this case could not show the roster check refusing.
         store
             .roster_commit(peer_public, RosterEntry::local(LocalTrust::Pending, 1))
             .unwrap();
@@ -21875,10 +21877,12 @@ mod tests {
             "re-verifying the roster entry must re-admit"
         );
 
-        // 5. The DURABLE tombstone, with every other guard satisfied -- unlike
-        //    the malformed-history test, whose peer is refused by the roster
-        //    guard before the tombstone lookup decides anything. Durable and
-        //    one-way, so it runs last and carries no re-admit.
+        // 5. The durable tombstone, with the peer otherwise admissible (roster
+        //    verified, no transient tombstone). This is what makes it a test of
+        //    the tombstone itself: in the separate test that feeds malformed
+        //    tombstone history, the roster check refuses the peer first. A
+        //    durable tombstone cannot be lifted, so it runs last and there is
+        //    no re-admit step.
         store
             .rdv_append_tombstone(&LocalTombstoneRecord {
                 x25519_pubkey_hex: peer_public.to_hex(),

@@ -1300,7 +1300,8 @@ cargo install --locked --git https://github.com/cortexkit/commons \
   --rev 22648cd29230aea9e815bab872ee71de9879ef6d cortexkit-mutate
 ```
 
-A row counts only when a replay grades it CAUGHT. A survivor is a finding:
+A row counts only when a replay grades it CAUGHT. A mutant that survives (its
+expected tests stay green) is a finding:
 either a test is missing (add the smallest test that catches it, in the
 existing test file for that area, then the row) or the guard is not what it
 looks like (stop and report it). Mark a row `equivalent` only with an

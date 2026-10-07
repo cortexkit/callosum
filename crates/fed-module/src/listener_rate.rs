@@ -621,8 +621,10 @@ mod tests {
     /// admission, rather than taking a half-open permit on its own.
     #[test]
     fn run_listener_admits_through_the_source_limits() {
-        // Planted control, checked before the real file: a permit taken inside
-        // the body must be seen, and one in the next function must not.
+        // Self-test before scanning runtime.rs, so a blind scanner fails here
+        // instead of passing: it must report a permit acquired inside
+        // `run_listener`'s body, and must not attribute an admission call in
+        // the following function to `run_listener`.
         let planted = "pub async fn run_listener() {\n    let permit = limits.try_acquire();\n}\nfn next() {\n    admit_inbound();\n}\n";
         assert_eq!(run_listener_admission(planted), (false, true));
 

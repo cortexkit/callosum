@@ -1598,8 +1598,10 @@ mod tests {
 
     #[test]
     fn authority_reconstruction_precedes_runtime_construction_and_admission() {
-        // Planted control, checked before the real file: the same four steps
-        // with reconstruction moved after runtime construction must fail.
+        // Self-test before checking main.rs, so a blind order check fails here
+        // instead of passing: with authority reconstruction moved after
+        // shared-state construction, catalog seeding and runtime
+        // construction, the order check must fail.
         let planted = [
             "let shared = Arc::new(Shared {",
             "seed_catalog_hub(&shared)",

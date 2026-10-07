@@ -3321,7 +3321,8 @@ mod tests {
         sites
     }
 
-    /// Keep every raw WebSocket write in the primitive with the write timeout.
+    /// Keep every raw control-WebSocket write inside the one helper that bounds
+    /// it with the write timeout (the allowed sites this test lists).
     /// An unbounded `.await` in a `select!` arm's body suspends that select and
     /// disables its other arms, including its deadlines.
     #[test]
@@ -6714,8 +6715,9 @@ mod tests {
     }
 
     /// Whether the production half of `source` (everything before its first
-    /// `#[cfg(test)]`) wires the requested-expiry driver, and whether it still
-    /// calls the pruning it replaced.
+    /// `#[cfg(test)]`) calls `expire_requested_into_retries`, which turns an
+    /// expired relay request into a retry, and whether it still calls
+    /// `prune_requested`, which silently dropped it instead and must stay gone.
     fn requested_expiry_wiring(source: &str) -> (bool, bool) {
         let production = source.split("#[cfg(test)]").next().unwrap();
         (
@@ -6726,8 +6728,9 @@ mod tests {
 
     #[test]
     fn requested_expiry_driver_is_wired_into_the_control_select() {
-        // Planted control, checked before the real file: a production call of
-        // the replaced pruning must be seen, and one in test code must not.
+        // Self-test before scanning the real file, so a blind check fails here
+        // instead of passing: a `prune_requested()` call in production code
+        // must be detected, and the same call in test-only code ignored.
         let planted = "fn select() {\n    state.expire_requested_into_retries(local_pubkey);\n    state.prune_requested();\n}\n";
         assert_eq!(requested_expiry_wiring(planted), (true, true));
         let test_only = "fn select() {\n    state.expire_requested_into_retries(local_pubkey);\n}\n#[cfg(test)]\nfn t() { state.prune_requested(); }\n";

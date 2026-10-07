@@ -151,9 +151,10 @@ mod logger_name_tests {
 
     #[test]
     fn every_log_target_is_a_valid_logger_segment_for_its_file() {
-        // Planted control, checked before the real files: the matcher must
-        // read a planted target literal, and the segment rule must refuse it
-        // while accepting the real component spellings.
+        // Self-test before scanning the real files, so a blind matcher fails
+        // here instead of passing: the matcher must extract the target from
+        // this sample, and the segment rule must refuse that mixed-case,
+        // underscored name while accepting lowercase hyphenated ones.
         let planted = "tracing::warn!(target: \"Rdv_Control\", \"x\");";
         assert_eq!(targets_in(planted), vec!["Rdv_Control"]);
         assert!(
