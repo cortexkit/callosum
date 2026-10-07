@@ -29,7 +29,7 @@ use std::{
 };
 
 use crate::common::{
-    build_subc_binary, catalog_modules, connect_consumer, control_rpc, fed_init,
+    catalog_modules, ckdev_callosum, ckdev_subc, connect_consumer, control_rpc, fed_init,
     read_frame_timeout, reserve_port, rig_profile, start_daemon, unique_temp_dir, DaemonRig,
 };
 use serde_json::{json, Value};
@@ -134,7 +134,10 @@ fn build_quota_binary() -> PathBuf {
     let root = ai_provider_quota_root();
     let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/quota-e2e-target");
     std::fs::create_dir_all(&target_dir).unwrap();
-    crate::common::binary_cache::build_binary(&root, Some(&target_dir), "ck-quota")
+    crate::common::ckdev_binary(
+        &crate::common::binary_cache::build_binary(&root, Some(&target_dir), "ck-quota"),
+        "quota",
+    )
 }
 
 struct SyntheticServer {
@@ -369,9 +372,9 @@ impl Drop for QuotaRig {
 }
 
 async fn start_quota_rig() -> QuotaRig {
-    let subc_core = build_subc_binary("ck-subc");
+    let subc_core = ckdev_subc();
     let quota_module = build_quota_binary();
-    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
+    let fed_module = ckdev_callosum();
     let synthetic_server = SyntheticServer::start().await;
 
     let keys_dir = unique_temp_dir("fed-quota-e2e-keys");

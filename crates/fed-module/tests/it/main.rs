@@ -5,6 +5,7 @@ mod aft_federation_e2e;
 // Renaming the included child module would change test paths beyond the suite prefix.
 #[allow(clippy::module_inception)]
 mod build_script;
+mod ckdev_binary_guard;
 mod effect_status_list_packing;
 mod fed_cli;
 mod fed_wire_conformance_budget;

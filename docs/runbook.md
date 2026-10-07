@@ -251,6 +251,17 @@ file, which is how consumers find the daemon — nothing needs the number in
 advance. Pin a port only when something outside the rig must reconnect
 across daemon restarts.
 
+A process named `ck-<name>` must be a production binary from
+`~/.local/share/cortexkit/bin/` or `~/.local/share/cortexkit/staging/`; macOS
+lists a process by its file name. So the automated rigs run every binary they
+spawn or name as a module `program` under a `ckdev-<name>` hard link
+(`ckdev_binary` in `crates/fed-module/tests/common/binary_cache.rs`):
+`ckdev-subc`, `ckdev-callosum`, `ckdev-fake-aft-stub`. The test
+`ckdev_binary_guard::every_test_run_binary_goes_through_ckdev_binary` fails on
+a built binary obtained without it, and `start_daemon_in` refuses a daemon or
+module program without the prefix. A hand-started rig should do the same: run a
+copy or hard link named `ckdev-subc`, not `ck-subc`.
+
 ## 5. Verifying
 
 Watch the origin daemon's log for the re-export registration:
@@ -1299,12 +1310,12 @@ For each vendored file under `test-vectors/` that carries a `source` key:
 
 `mutations.toml` at the repository root lists deliberate breaks of production
 guards, each with the test that must go red when the guard is removed. The
-runner is `ck-mutate`, pinned to one commons commit; the pin is the comment at
+runner is `ckdev-mutate`, pinned to one commons commit; the pin is the comment at
 the top of `mutations.toml`, and CI installs the same commit:
 
 ```sh
 cargo install --locked --git https://github.com/cortexkit/commons \
-  --rev 22648cd29230aea9e815bab872ee71de9879ef6d cortexkit-mutate
+  --rev 46cc166b0df2edcfd14b3eb54ed6eeac588fed69 cortexkit-mutate
 ```
 
 A row counts only when a replay grades it CAUGHT. A mutant that survives (its
@@ -1325,7 +1336,7 @@ When you know which test should catch the break, `prove` replays it and appends
 the row only on CAUGHT:
 
 ```sh
-ck-mutate prove --id authz-peer-supplied-preset-refused \
+ckdev-mutate prove --id authz-peer-supplied-preset-refused \
   --guards 'an inbound tool call carrying a preset is refused' \
   --file crates/fed-module/src/forwarder.rs \
   --old 'if obj.contains_key("preset") {' --new 'if false {' \
@@ -1339,28 +1350,40 @@ When you do not know, `explore` runs every test in the package (minutes per
 mutant for fed-module) and names every test that went red:
 
 ```sh
-ck-mutate explore --package fed-module --file crates/fed-module/src/store.rs \
+ckdev-mutate explore --package fed-module --file crates/fed-module/src/store.rs \
   --old 'if outcome.store_ahead() {' --new 'if false {' --report target/mutations/explore.json
 ```
 
 Then, by hand: narrow `expect_red` to the tests that state the property, add
 `expect_message` wherever the test could go red for another reason, and set
 `only = true` when the row's target holds exactly one guarding test. Run
-`ck-mutate check` before committing; it validates every anchor and test name.
+`ckdev-mutate check` before committing; it validates every anchor and test name.
 
-Daemon-rig tests are `#[ignore]`d and ck-mutate's cargo runner never passes
-`--ignored`, so a row through a rig is a command row using the wrapper
-(`scripts/mutation-rig-test.sh`); see any `*-rig` row for the shape. The rig
-builds `ck-subc` from the sibling `../subconscious` checkout, and cargo builds
-the mutant inside the command, so these rows carry `timeout_s = 1800`.
+Daemon-rig tests are `#[ignore]`d, so a row through a rig is a command row
+using the wrapper (`scripts/mutation-rig-test.sh`), which runs exactly the
+named test; see any `*-rig` row for the shape. ckdev-mutate 0.8.0 can run
+ignored tests from a cargo row (`ignored = "only"`), but it passes no test-name
+filter, so that row would run all 78 ignored tests in `it` (6.5 minutes
+unloaded, 10 to 25 under load) on the clean tree and again on the mutant. Eight
+of them always fail where the WAN rig or the `../aft` and `../insula` siblings
+are missing, and unrelated rig timeouts turned `only = true` rows into
+WRONG_TEST in 4 of 9 replays. Keep the rig rows as command rows. As command rows
+they have no `only` and no breadth audit: `run --broad` runs them normally.
+
+The rig builds `ck-subc` from the sibling `../subconscious` checkout, and cargo
+builds the mutant inside the command, so these rows carry `timeout_s = 3600`:
+one invocation may compile fed-module and, on a fresh runner, ck-subc from
+cold. The rig's fixture build captures cargo's output
+(`tests/common/binary_cache.rs`) and shows it only when the build fails, so
+cargo's progress lines stay out of libtest's `test NAME ... ok` lines.
 
 ### Replaying locally
 
 ```sh
-ck-mutate check                                        # anchors and names, no mutation
-ck-mutate run --only <row-id>                          # one row (one id per --only)
-ck-mutate run --diff origin/master                     # rows touched since master
-ck-mutate run --all --report target/mutations/all.json # everything
+ckdev-mutate check                                        # anchors and names, no mutation
+ckdev-mutate run --only <row-id>                          # one row (one id per --only)
+ckdev-mutate run --diff origin/master                     # rows touched since master
+ckdev-mutate run --all --report target/mutations/all.json # everything
 ```
 
 `--only` takes a single id. To replay a subset, copy those rows into a
@@ -1381,7 +1404,7 @@ left, restore each mutated file with `git checkout -- <file>`.
 
 - Every push and pull request (`ci.yml`, job `Mutation proofs (diff)`): rows
   whose edited file, test file or catalogue entry changed since master's tip,
-  `ck-mutate run --diff origin/master`, sharded. On a master push the selection
+  `ckdev-mutate run --diff origin/master`, sharded. On a master push the selection
   is empty, because master only moves to a train tip that already ran it.
 - Nightly and on demand (`mutations.yml`): the full catalogue, and the
   `--broad` audit that runs every test target of a row's package, both against

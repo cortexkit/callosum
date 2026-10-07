@@ -8,9 +8,9 @@ use std::{
 use serde_json::{json, Value};
 
 use super::{
-    build_subc_binary, catalog_modules, connect_consumer, fed_init, record_rig_listener,
-    reserve_port, rig_profile, start_daemon, start_daemon_in, unique_temp_dir, wait_for_listener,
-    DaemonRig,
+    build_subc_binary, catalog_modules, ckdev_binary, ckdev_callosum, ckdev_subc, connect_consumer,
+    fed_init, record_rig_listener, reserve_port, rig_profile, start_daemon, start_daemon_in,
+    unique_temp_dir, wait_for_listener, DaemonRig,
 };
 
 /// The daemon and its peer credentials have the same lifetime. Keep the
@@ -180,9 +180,9 @@ async fn start_rig(
     setup_timeout: Duration,
     read_timeout: Duration,
 ) -> (ServingPeerRig, Vec<ExtraPeer>) {
-    let subc = build_subc_binary("ck-subc");
-    let stub = build_subc_binary("fake-aft-stub");
-    let fed_module = PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"));
+    let subc = ckdev_subc();
+    let stub = ckdev_binary(&build_subc_binary("fake-aft-stub"), "fake-aft-stub");
+    let fed_module = ckdev_callosum();
     let keys_dir = unique_temp_dir("fed-conformance-keys");
     std::fs::create_dir_all(&keys_dir).unwrap();
     let serving_root = keys_dir.join("serving-root");

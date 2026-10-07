@@ -76,7 +76,7 @@ async fn first_session(peer: &ListeningPeer) -> u64 {
 }
 
 async fn setup(label: &str) -> Rig {
-    let bin = crate::common::build_subc_binary("ck-subc");
+    let bin = crate::common::ckdev_subc();
     let keys = unique_temp_dir(label);
     std::fs::create_dir_all(&keys).unwrap();
     let origin_key = keys.join("origin.key");
@@ -96,7 +96,7 @@ async fn setup(label: &str) -> Rig {
             "bind_identity":{"project_root":root,"harness":"fed-e2e","session":"scripted-peer"}}]
     }))).unwrap()).unwrap();
     let config = json!({"version":1,"storage":{"backend":"sqlite"},
-        "modules":{"callosum":{"program":env!("CARGO_BIN_EXE_ck-callosum"),
+        "modules":{"callosum":{"program":crate::common::ckdev_callosum(),
         "env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}});
     let daemon = start_daemon_in(
         &bin,

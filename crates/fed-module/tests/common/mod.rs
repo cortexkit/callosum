@@ -112,6 +112,7 @@ pub(crate) async fn start_daemon_in(
     subc_jsonc: Value,
     setup_timeout: Duration,
 ) -> DaemonRig {
+    assert_ckdev_programs(subc_core, &subc_jsonc);
     let deadline = Instant::now() + setup_timeout;
     if let Some(previous) = previous {
         assert_eq!(previous.rig, rig, "replacement must use the previous rig");
@@ -234,8 +235,46 @@ pub(crate) fn subconscious_root() -> PathBuf {
     panic!("sibling ../subconscious repo must exist, or set SUBCONSCIOUS_ROOT")
 }
 
-pub(crate) fn build_subc_binary(name: &str) -> PathBuf {
-    binary_cache::build_binary(&subconscious_root(), None, name)
+pub(crate) use binary_cache::{build_subc_binary, ckdev_binary};
+
+/// This package's `ck-callosum`, under the `ckdev-callosum` file name that every
+/// test-run binary carries (see `binary_cache::DEV_PREFIX`).
+pub(crate) fn ckdev_callosum() -> PathBuf {
+    ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-callosum")), "callosum")
+}
+
+/// The sibling workspace's `ck-subc` daemon, under the `ckdev-subc` file name.
+pub(crate) fn ckdev_subc() -> PathBuf {
+    ckdev_binary(&build_subc_binary("ck-subc"), "subc")
+}
+
+/// Refuse to start a rig daemon whose own binary, or any module `program` in
+/// its config, is not a `ckdev-` file: macOS would list that process under a
+/// production `ck-` name.
+fn assert_ckdev_programs(subc_core: &Path, subc_jsonc: &Value) {
+    let is_dev = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(binary_cache::DEV_PREFIX))
+    };
+    assert!(
+        is_dev(subc_core),
+        "rig daemon binary must come from ckdev_binary: {}",
+        subc_core.display()
+    );
+    if let Some(modules) = subc_jsonc.get("modules").and_then(Value::as_object) {
+        for (module, entry) in modules {
+            if let Some(program) = entry.get("program") {
+                let program = program
+                    .as_str()
+                    .unwrap_or_else(|| panic!("module {module}: program must be a path string"));
+                assert!(
+                    is_dev(Path::new(program)),
+                    "module {module}: program must come from ckdev_binary: {program}"
+                );
+            }
+        }
+    }
 }
 
 /// Reserve a free loopback port for a daemon to bind later.
@@ -300,7 +339,7 @@ fn port_of(address: &str) -> Option<u16> {
 
 /// One line naming the processes listening on `address` and whether one of
 /// them is the module that this test's own rig daemon spawned (the fed
-/// listener belongs to ck-callosum, a direct child of the rig's subc-core).
+/// listener belongs to ckdev-callosum, a direct child of the rig's subc-core).
 /// For failure messages only: it runs lsof and ps.
 pub(crate) fn describe_listener_owner(address: &str) -> String {
     let Some(port) = port_of(address) else {
@@ -364,13 +403,13 @@ pub(crate) fn stub_event_count(path: &Path, kind: &str) -> usize {
         .count()
 }
 
-/// Run `ck-callosum keygen` and return (public_key_hex, fingerprint).
+/// Run `ckdev-callosum keygen` and return (public_key_hex, fingerprint).
 pub(crate) fn fed_init(key_path: &Path) -> (String, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ck-callosum"))
+    let out = std::process::Command::new(ckdev_callosum())
         .args(["keygen"])
         .arg(key_path)
         .output()
-        .expect("run ck-callosum keygen");
+        .expect("run ckdev-callosum keygen");
     assert!(
         out.status.success(),
         "fed init failed: {}",
@@ -662,7 +701,7 @@ pub(crate) async fn start_origin_rig(
         "version": 1,
         "storage": { "backend": "sqlite" },
         "modules": { "callosum": {
-            "program": env!("CARGO_BIN_EXE_ck-callosum"),
+            "program": ckdev_callosum(),
             "env": { "FED_PROFILE": profile },
             "reserved": true,
             "reserved_prefixes": ["fed:"]

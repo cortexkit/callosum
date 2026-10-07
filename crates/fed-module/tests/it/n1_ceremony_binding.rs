@@ -922,7 +922,7 @@ fn t5_trust_import_refuses_a_duplicate_id_by_name_before_any_insert() {
 // ---------------------------------------------------------------------------
 
 fn cli(data_home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-callosum"));
+    let mut command = Command::new(crate::common::ckdev_callosum());
     command.env("XDG_DATA_HOME", data_home);
     command.env_remove("FED_STORE_PATH");
     command.env_remove("FED_PROFILE");

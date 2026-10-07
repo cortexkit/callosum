@@ -20,11 +20,10 @@ use fed_module::roster::{LocalTrust, Provenance, RosterEntry};
 use fed_module::store::FedStore;
 use serde_json::Value;
 
-// The operator CLI is now the same binary subc supervises: `ck-callosum <cmd>` with
-// no `--subc` runs in CLI mode. The Cargo bin name stays `fed-module`, so the
-// harness locates it via CARGO_BIN_EXE_ck-callosum.
+// The operator CLI is the same binary subc supervises: `ck-callosum <cmd>` with
+// no `--subc` runs in CLI mode. Tests run it under its `ckdev-callosum` name.
 fn fed_cli() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_ck-callosum"))
+    crate::common::ckdev_callosum()
 }
 
 /// A CLI invocation whose data home is a directory that does not exist, so the

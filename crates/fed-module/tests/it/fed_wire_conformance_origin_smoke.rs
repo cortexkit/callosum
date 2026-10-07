@@ -24,7 +24,7 @@ const T: Duration = Duration::from_millis(1000);
 #[tokio::test]
 #[ignore = "builds a sibling daemon and binds a loopback federation listener"]
 async fn origin_smoke_listening_role() {
-    let subc = crate::common::build_subc_binary("ck-subc");
+    let subc = crate::common::ckdev_subc();
     let keys = unique_temp_dir("fed-origin-smoke-keys");
     std::fs::create_dir_all(&keys).unwrap();
     let origin_key = keys.join("origin.key");
@@ -77,7 +77,7 @@ async fn origin_smoke_listening_role() {
             "version": 1,
             "storage": { "backend": "sqlite" },
             "modules": { "callosum": {
-                "program": env!("CARGO_BIN_EXE_ck-callosum"),
+                "program": crate::common::ckdev_callosum(),
                 "env": { "FED_PROFILE": profile },
                 "reserved": true,
                 "reserved_prefixes": ["fed:"]
