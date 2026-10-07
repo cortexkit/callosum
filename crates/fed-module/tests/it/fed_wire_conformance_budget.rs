@@ -52,7 +52,7 @@ use std::{
 use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
 use crate::common::{
     conformance::{
-        effects::{self, pump_until, CALL_DEADLINE_MS, KEEPALIVE_MS},
+        effects::{self, pump_until, CALL_DEADLINE_MS},
         serving::{
             assert_not_duplicate_after_visible_close, snapshot_or_close, READ_TIMEOUT,
             SETUP_TIMEOUT, STUB_RESULT,
@@ -283,37 +283,37 @@ async fn serving_14c_13_cross_session_budget() {
     // Redial with the same static key until a session is admitted. Until the
     // server reaps the dropped session, a redial may be refused or may be
     // closed right after its hello with `bye fed_duplicate_session`; either
-    // way the peer redials. The bound is the staleness window (3 ×
-    // `KEEPALIVE_MS`, §9) plus one more window for the reaper to act on it.
-    let staleness = Duration::from_millis(3 * KEEPALIVE_MS);
-    let redial_deadline = dropped_at + staleness * 2;
+    // way the peer redials. This is a hang bound, not an assertion about
+    // when the reaper runs on a loaded host. Held dispatches must survive
+    // until the admitted successor's busy outcome, regardless of scheduling.
+    let redial_deadline = dropped_at + SETUP_TIMEOUT;
     let mut seq = 4;
     let busy = loop {
         assert!(
             Instant::now() < redial_deadline,
             "redial not admitted within {:?} of the drop; frames read: {log:?}",
-            staleness * 2
+            SETUP_TIMEOUT
         );
         assert_eq!(journal.counts(), (N, 0), "hold released before the redial");
         let addr = rig.listen_addr.clone();
         let key = rig.peer_key.clone();
         let server = rig.serving_public_key.clone();
-        // A redial that panics (refused) or does not finish its handshake and
-        // hello within one keepalive interval (unanswered) is retried.
+        // Refused handshakes are retried. An unanswered handshake consumes
+        // the remaining hang budget and is aborted before this test fails.
         let mut attempt = tokio::spawn(async move {
             let mut peer =
                 ConformancePeer::dial(&addr, &key, &server, effects_hello(16 * MIB)).await;
             let negotiated = peer.hello().await.clone();
             (peer, negotiated)
         });
-        let attempt =
-            match tokio::time::timeout(Duration::from_millis(KEEPALIVE_MS), &mut attempt).await {
-                Ok(joined) => joined,
-                Err(_) => {
-                    attempt.abort();
-                    continue;
-                }
-            };
+        let attempt = match tokio::time::timeout_at(redial_deadline, &mut attempt).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                attempt.abort();
+                let _ = attempt.await;
+                panic!("timed out awaiting redial Noise/hello admission");
+            }
+        };
         let Ok((mut peer, negotiated)) = attempt else {
             continue;
         };

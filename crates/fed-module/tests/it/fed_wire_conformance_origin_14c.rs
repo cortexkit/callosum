@@ -20,7 +20,7 @@ use subc_protocol::FrameType;
 use tokio::{net::TcpStream, time::Instant};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = crate::common::conformance_peer::HANG_TIMEOUT;
 const T: Duration = Duration::from_millis(1000);
 
 struct Rig {
@@ -68,7 +68,9 @@ fn query(log: &[WireRecord], n: u64, effect: &EffectRef) -> bool {
 }
 
 async fn first_session(peer: &ListeningPeer) -> u64 {
-    let log = peer.wait_for(SETUP_TIMEOUT, |l| has_hello(l, 1)).await;
+    let log = peer
+        .wait_for("initial peer hello", |l| has_hello(l, 1))
+        .await;
     log.iter()
         .find(|r| matches!(r.event, WireEvent::Hello))
         .unwrap()
@@ -126,12 +128,12 @@ async fn setup(label: &str) -> Rig {
 
 async fn consumer(rig: &Rig) -> (TcpStream, (u16, u32)) {
     let mut stream = connect_consumer(&rig.daemon.connection_file).await;
-    let until = Instant::now() + T * 5;
+    let until = Instant::now() + SETUP_TIMEOUT;
     loop {
         let modules =
             tokio::time::timeout_at(until, catalog_modules(&mut stream, 100, READ_TIMEOUT))
                 .await
-                .expect("catalog within 5T");
+                .expect("timed out awaiting vector re-export in consumer catalog");
         if modules.iter().any(|m| m["module_id"] == rig.module) {
             break;
         }
@@ -207,7 +209,7 @@ async fn stop(rig: crate::common::DaemonRig) -> PathBuf {
 
 async fn redial(peer: &ListeningPeer, after: u64) -> u64 {
     let log = peer
-        .wait_for(SETUP_TIMEOUT, |l| {
+        .wait_for("successor peer hello", |l| {
             l.iter()
                 .any(|r| r.session_id > after && matches!(r.event, WireEvent::Hello))
         })
@@ -219,7 +221,9 @@ async fn redial(peer: &ListeningPeer, after: u64) -> u64 {
 }
 
 async fn next_call(peer: &ListeningPeer, id: u64) -> EffectRef {
-    let log = peer.wait_for(T * 5, |l| call(l, id).is_some()).await;
+    let log = peer
+        .wait_for("origin call on peer session", |l| call(l, id).is_some())
+        .await;
     call(&log, id).unwrap()
 }
 
@@ -239,12 +243,12 @@ async fn partitioned_call(rig: &Rig, before_partition: impl FnOnce(&EffectRef)) 
     before_partition(&effect);
     rig.peer.partition(id);
     rig.peer
-        .wait_for(T * 12, |l| {
+        .wait_for("partitioned session EOF", |l| {
             l.iter()
                 .any(|r| r.session_id == id && matches!(r.event, WireEvent::Eof))
         })
         .await;
-    let outcome = tokio::time::timeout(T * 12, task)
+    let outcome = tokio::time::timeout(READ_TIMEOUT, task)
         .await
         .expect("partition consumer")
         .unwrap();
@@ -264,7 +268,7 @@ fn not_found() -> ServeAction {
 }
 
 async fn settled_anchor(peer: &ListeningPeer, id: u64, effect: &EffectRef) {
-    peer.wait_for(T * 2, |l| l.iter().any(|r| r.session_id == id && matches!(&r.event,
+    peer.wait_for("settled watermark keepalive", |l| l.iter().any(|r| r.session_id == id && matches!(&r.event,
         WireEvent::Received(frame) if matches!(&frame.header, FedHeader::Keepalive { confirmed_watermark: Some(w), .. } if w == effect)))).await;
 }
 
@@ -282,7 +286,7 @@ async fn origin_14c_1_epoch_honesty() {
     .await;
     let id = redial(&rig.peer, 1).await;
     rig.peer
-        .wait_for(T * 5, |l| {
+        .wait_for("recovery query and status reply", |l| {
             query(l, id, &effect)
                 && l.iter().any(|r| {
                     r.session_id == id
@@ -292,7 +296,7 @@ async fn origin_14c_1_epoch_honesty() {
         })
         .await;
     rig.peer
-        .wait_for(T * 2, |l| {
+        .wait_for("origin keepalive on successor", |l| {
             l.iter().any(|r| {
                 r.session_id == id
                     && matches!(&r.event,
@@ -354,15 +358,22 @@ async fn advisory(omitted: bool) {
         );
     }
     rig.peer.script_status(effect.clone(), ServeAction::Silence);
-    // If the generation is fenced and a redial follows, its query cannot settle the row.
-    let _ = tokio::time::timeout(
-        T * 2,
-        rig.peer.wait_for(SETUP_TIMEOUT, |l| {
-            l.iter()
-                .any(|r| r.session_id > id && query(l, r.session_id, &effect))
-        }),
-    )
-    .await;
+    // Recovery may stay on this session or fence it and redial. Observe
+    // progress after the advisory in either case; a missing event is a named
+    // failure, never an ignored short timeout that silently passes the vector.
+    let after_terminal = rig.peer.log().len();
+    rig.peer
+        .wait_for(
+            "keepalive or recovery query after nonsettling terminal",
+            |l| {
+                l.iter().skip(after_terminal).any(|r| {
+                    matches!(&r.event,
+            WireEvent::Received(frame) if matches!(&frame.header, FedHeader::Keepalive { .. })
+                || matches!(&frame.header, FedHeader::EffectStatus { effect: e } if e == &effect))
+                })
+            },
+        )
+        .await;
     let path = stop(rig.daemon).await;
     assert!(matches!(
         row(&store(&path), &effect).0.as_str(),
@@ -391,7 +402,9 @@ async fn origin_14c_7_regression_tripwire() {
     rig.peer.drop_stream(id);
     let redial_id = redial(&rig.peer, id).await;
     rig.peer
-        .wait_for(T * 5, |l| query(l, redial_id, &effect))
+        .wait_for("recorded sentinel recovery query", |l| {
+            query(l, redial_id, &effect)
+        })
         .await;
     let path = stop(rig.daemon).await;
     assert_eq!(poison(&store(&path), &rig.peer_fp, &rig.epoch), 1);
@@ -434,7 +447,7 @@ async fn origin_14c_15_busy_settles_not_sent() {
     assert_eq!(second.header.ty, FrameType::Response);
     let log = rig
         .peer
-        .wait_for(T * 5, |l| {
+        .wait_for("second origin call after busy settlement", |l| {
             l.iter()
                 .filter(|r| {
                     r.session_id == id

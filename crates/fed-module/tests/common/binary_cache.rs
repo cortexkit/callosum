@@ -133,7 +133,10 @@ pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> Pa
         .join(name);
     for attempt in 1..=3 {
         let mut command = std::process::Command::new(env!("CARGO"));
-        command.current_dir(root).args(["build", "--bin", name]);
+        // Refuse a stale sibling lockfile instead of rewriting another checkout's Cargo.lock.
+        command
+            .current_dir(root)
+            .args(["build", "--locked", "--bin", name]);
         if let Some(target) = target {
             command.env("CARGO_TARGET_DIR", target);
         }

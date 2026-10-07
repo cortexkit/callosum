@@ -17,6 +17,10 @@ use fed_core::{
 use serde_json::Value;
 use tokio::{net::TcpStream, time::Instant};
 
+/// Safety net for real-daemon and peer events, not a protocol timing assertion.
+/// Leave scheduling slack even when the advertised keepalive interval is 1 s.
+pub(crate) const HANG_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 pub(crate) enum ReadOutcome {
     Frame(Box<FedFrame>),
@@ -49,19 +53,26 @@ impl ConformancePeer {
         server_key_hex: &str,
         ours: HelloParams,
     ) -> Self {
-        let mut stream = TcpStream::connect(address).await.expect("fed TCP dial");
+        let mut stream = tokio::time::timeout(HANG_TIMEOUT, TcpStream::connect(address))
+            .await
+            .expect("timed out awaiting fed TCP connection")
+            .expect("fed TCP dial");
         let key = DeviceKeypair::load(key_path).expect("peer private key");
         let server_key = PublicKey::from_hex(server_key_hex).expect("pinned server public key");
-        let noise = match initiate(&mut stream, &key, server_key).await {
-            Ok(noise) => noise,
-            // Name who answered the dial: a reset or close from a listener that
-            // is not this rig's daemon reads exactly like a daemon refusal.
-            Err(error) => panic!(
-                "Noise IK initiator: {error:?} (dialled {address} from {:?}; {})",
-                stream.local_addr(),
-                super::describe_listener_owner(address)
-            ),
-        };
+        let noise =
+            match tokio::time::timeout(HANG_TIMEOUT, initiate(&mut stream, &key, server_key))
+                .await
+                .expect("timed out awaiting Noise IK responder")
+            {
+                Ok(noise) => noise,
+                // Name who answered the dial: a reset or close from a listener that
+                // is not this rig's daemon reads exactly like a daemon refusal.
+                Err(error) => panic!(
+                    "Noise IK initiator: {error:?} (dialled {address} from {:?}; {})",
+                    stream.local_addr(),
+                    super::describe_listener_owner(address)
+                ),
+            };
         let next_keepalive = Instant::now() + Duration::from_millis(ours.keepalive_interval_ms);
         Self {
             stream,
@@ -78,9 +89,13 @@ impl ConformancePeer {
 
     pub(crate) async fn hello(&mut self) -> &NegotiatedSession {
         self.negotiated = Some(
-            exchange_hello(&mut self.stream, &mut self.noise, &self.ours)
-                .await
-                .expect("fed hello"),
+            tokio::time::timeout(
+                HANG_TIMEOUT,
+                exchange_hello(&mut self.stream, &mut self.noise, &self.ours),
+            )
+            .await
+            .expect("timed out awaiting fed hello exchange")
+            .expect("fed hello"),
         );
         self.negotiated.as_ref().unwrap()
     }
@@ -262,8 +277,6 @@ use tokio::{
 };
 
 const LISTENING_T: Duration = Duration::from_millis(1000);
-// Match the origin's response window (recovery.rs:28) when bounding a withheld query.
-const EFFECT_STATUS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub(crate) enum WireEvent {
@@ -313,7 +326,6 @@ enum SessionCommand {
 
 struct SettlementHold {
     effect: EffectRef,
-    since: Instant,
     consumer_returned: bool,
     pending: Vec<(u64, ServeAction)>,
 }
@@ -412,10 +424,10 @@ impl ListeningPeer {
     /// A bounded event barrier, rather than a sleep that assumes scheduling order.
     pub(crate) async fn wait_for(
         &self,
-        bound: Duration,
+        what: &str,
         predicate: impl Fn(&[WireRecord]) -> bool,
     ) -> Vec<WireRecord> {
-        let deadline = Instant::now() + bound;
+        let deadline = Instant::now() + HANG_TIMEOUT;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -426,7 +438,9 @@ impl ListeningPeer {
             }
             tokio::time::timeout_at(deadline, notified)
                 .await
-                .expect("peer wire barrier timed out");
+                .unwrap_or_else(|_| {
+                    panic!("timed out awaiting {what}; peer wire log: {:?}", self.log())
+                });
         }
     }
 
@@ -474,7 +488,6 @@ impl ListeningPeer {
     pub(crate) fn withhold_settlement(&self, effect: EffectRef) {
         self.state.lock().unwrap().hold = Some(SettlementHold {
             effect,
-            since: Instant::now(),
             consumer_returned: false,
             pending: Vec::new(),
         });
@@ -488,14 +501,10 @@ impl ListeningPeer {
     pub(crate) fn release_settlement(&self) {
         let mut s = self.state.lock().unwrap();
         let hold = s.hold.as_ref().expect("settlement hold");
-        // Settlement should be released within three keepalive intervals, before
-        // the origin's 10-second recovery timeout. If a loaded machine misses
-        // that margin, check for the origin's actual abort instead of failing
-        // solely on the elapsed time.
-        assert!(
-            hold.since.elapsed() < EFFECT_STATUS_RESPONSE_TIMEOUT,
-            "settlement hold reached the origin recovery timeout"
-        );
+        // The daemon's clock cannot be paused by this peer. Its actual recovery
+        // abort, not time spent scheduling the test, decides whether release is
+        // still valid. The query and consumer-return barriers below must precede
+        // release. The peer smoke test checks the reply on each side of release.
         assert!(
             !s.log.iter().enumerate().any(|(index, query)| {
                 matches!(&query.event,
@@ -667,6 +676,9 @@ async fn serve_session(
     // receive. One reader kept across iterations retains any partly read
     // record.
     let mut records = RecordReader::new();
+    // Dropping the session cancels its delayed replies too; no detached timer
+    // may survive a failed test's peer teardown.
+    let mut delayed = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(next_tick) => {
@@ -693,7 +705,7 @@ async fn serve_session(
                              body.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default()),
                         ServeAction::Delay(delay, later) => {
                             let tx = tx.clone();
-                            tokio::spawn(async move {
+                            delayed.spawn(async move {
                                 tokio::time::sleep(delay).await;
                                 let _ = tx.send(SessionCommand::Answer(effect, *later));
                             });

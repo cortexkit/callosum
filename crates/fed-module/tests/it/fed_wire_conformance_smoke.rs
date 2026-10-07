@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = conformance_peer::HANG_TIMEOUT;
 
 /// MUTATION: remove the call's C1 write; the result assertion must fail (silence
 /// or no stub result), rather than passing merely because the daemon is running.
@@ -139,14 +139,14 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
             (stream, noise)
         }
     };
-    let (mut first, mut second) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (mut first, mut second) = tokio::time::timeout(SETUP_TIMEOUT, async {
         let first = connect(peer.address()).await;
         let second = connect(peer.address()).await;
         (first, second)
     })
     .await
-    .unwrap();
-    peer.wait_for(Duration::from_secs(5), |log| {
+    .expect("timed out awaiting two concurrent peer handshakes");
+    peer.wait_for("two concurrent peer hellos", |log| {
         log.iter()
             .filter(|r| matches!(r.event, WireEvent::Hello))
             .count()
@@ -154,6 +154,11 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
     })
     .await;
     peer.script_call(ServeAction::Response(serde_json::json!({"ok": true})));
+    let held_effect = fed_core::frame::EffectRef {
+        incarnation: params.incarnation.clone(),
+        seq: 1,
+    };
+    peer.withhold_settlement(held_effect.clone());
     let header = call_header(
         &params.incarnation,
         1,
@@ -168,7 +173,28 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
         .send_all(&mut first.0, &encode_frame(&header, b"{}"))
         .await
         .unwrap();
-    peer.wait_for(Duration::from_secs(5), |log| {
+    let query = fed_core::session::effect_status_header(&params.incarnation, 1);
+    first
+        .1
+        .send_all(&mut first.0, &encode_frame(&query, &[]))
+        .await
+        .unwrap();
+    let held = peer
+        .wait_for("held call and effect-status query", |log| {
+            log.iter().any(|r| {
+                matches!(&r.event, WireEvent::Received(f)
+            if matches!(&f.header, FedHeader::EffectStatus { effect } if effect == &held_effect))
+            })
+        })
+        .await;
+    assert!(
+        !held.iter().any(|r| matches!(&r.event, WireEvent::Sent(f)
+        if matches!(&f.header, FedHeader::CallFrame { effect, .. } if effect == &held_effect))),
+        "settlement must not be sent before consumer return and release"
+    );
+    peer.consumer_attempt_returned();
+    peer.release_settlement();
+    peer.wait_for("first session response sent", |log| {
         log.iter().any(|r| {
             r.session_id == 1
                 && matches!(
@@ -184,8 +210,27 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
         })
     })
     .await;
+    let released = peer.log();
+    let queried = released
+        .iter()
+        .position(|r| {
+            matches!(&r.event, WireEvent::Received(f)
+        if matches!(&f.header, FedHeader::EffectStatus { effect } if effect == &held_effect))
+        })
+        .unwrap();
+    let answered = released
+        .iter()
+        .position(|r| {
+            matches!(&r.event, WireEvent::Sent(f)
+        if matches!(&f.header, FedHeader::CallFrame { effect, .. } if effect == &held_effect))
+        })
+        .unwrap();
+    assert!(
+        queried < answered,
+        "effect-status query must precede settlement reply"
+    );
     peer.rekey(1);
-    peer.wait_for(Duration::from_secs(5), |log| {
+    peer.wait_for("first session rekey bye sent", |log| {
         log.iter().any(|r| {
             r.session_id == 1
                 && matches!(&r.event, WireEvent::Sent(FedFrame {
@@ -221,7 +266,7 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
         )
         .await
         .unwrap();
-    peer.wait_for(Duration::from_secs(5), |log| {
+    peer.wait_for("second session response sent", |log| {
         log.iter().any(|r| {
             r.session_id == 2
                 && matches!(
@@ -237,7 +282,7 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
         })
     })
     .await;
-    peer.wait_for(Duration::from_secs(3), |log| {
+    peer.wait_for("keepalives sent on both sessions", |log| {
         [1, 2].iter().all(|id| {
             log.iter().any(|r| {
                 r.session_id == *id
@@ -253,13 +298,13 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
     })
     .await;
     peer.partition(1);
-    peer.wait_for(Duration::from_secs(5), |log| {
+    peer.wait_for("first session partition barrier", |log| {
         log.iter()
             .any(|r| r.session_id == 1 && matches!(r.event, WireEvent::Partition))
     })
     .await;
     drop(first);
-    peer.wait_for(Duration::from_secs(5), |log| {
+    peer.wait_for("first session EOF", |log| {
         log.iter()
             .any(|r| r.session_id == 1 && matches!(r.event, WireEvent::Eof))
     })

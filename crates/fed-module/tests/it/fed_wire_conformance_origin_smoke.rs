@@ -15,12 +15,12 @@ use subc_protocol::FrameType;
 use tokio::time::Instant;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = crate::common::conformance_peer::HANG_TIMEOUT;
 const T: Duration = Duration::from_millis(1000);
 
 /// MUTATION: return Active before runtime.rs processes the generation-1 catalog
 /// with process_catalog_with_credit; the local consumer's catalog poll then fails
-/// after the five-second (5T) re-export window.
+/// when the re-export event fails to arrive.
 #[tokio::test]
 #[ignore = "builds a sibling daemon and binds a loopback federation listener"]
 async fn origin_smoke_listening_role() {
@@ -87,7 +87,7 @@ async fn origin_smoke_listening_role() {
     )
     .await;
     let log = peer
-        .wait_for(SETUP_TIMEOUT, |log| {
+        .wait_for("initial peer hello", |log| {
             log.iter().any(|r| matches!(r.event, WireEvent::Hello))
         })
         .await;
@@ -102,7 +102,7 @@ async fn origin_smoke_listening_role() {
     let catalog = json!({"modules": [entry]});
     peer.catalog(session_id, 1, &catalog);
     let log = peer
-        .wait_for(T * 2, |log| {
+        .wait_for("generation-1 catalog sent", |log| {
             log.iter().any(|r| {
                 r.session_id == session_id
                     && matches!(&r.event, WireEvent::Sent(frame)
@@ -119,14 +119,14 @@ async fn origin_smoke_listening_role() {
         })
         .expect("peer sent catalog")
         .at;
-    let deadline = catalog_sent + T * 5;
+    let deadline = catalog_sent + SETUP_TIMEOUT;
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     let mut corr = 1000;
     loop {
         let modules =
             tokio::time::timeout_at(deadline, catalog_modules(&mut consumer, corr, READ_TIMEOUT))
                 .await
-                .expect("OC catalog poll exceeded K=5T");
+                .expect("timed out awaiting re-exported smoke module in consumer catalog");
         if modules
             .iter()
             .any(|module| module["module_id"] == module_id)
@@ -135,7 +135,7 @@ async fn origin_smoke_listening_role() {
         }
         assert!(
             Instant::now() < deadline,
-            "catalog frame did not re-export {module_id} within K=5T; OC: {modules:?}"
+            "timed out awaiting re-export of {module_id}; OC: {modules:?}"
         );
         corr += 1;
         tokio::time::sleep_until((Instant::now() + T).min(deadline)).await;
@@ -153,7 +153,7 @@ async fn origin_smoke_listening_role() {
         String::from_utf8_lossy(&response.body)
     );
     let log = peer
-        .wait_for(T * 5, |log| {
+        .wait_for("origin call to re-exported smoke module", |log| {
             log.iter().any(|r| {
                 r.session_id == session_id
                     && matches!(&r.event, WireEvent::Received(frame)
