@@ -231,7 +231,10 @@ async fn settled_anchor(peer: &ListeningPeer, session: u64, effect: &EffectRef) 
             FedHeader::Call { effect: sent, .. } if sent == effect))
         })
         .expect("OW call before settlement");
-    peer.wait_for(T * 2, |log| watermark_after(log, session, effect, start))
+    // The watermark rides the next keepalive, sent every T. This bound only
+    // stops a hang: at T * 2 it failed on a host at load average 57, where
+    // the keepalive ran late but did arrive.
+    peer.wait_for(T * 10, |log| watermark_after(log, session, effect, start))
         .await;
 }
 
