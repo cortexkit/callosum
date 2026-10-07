@@ -815,6 +815,13 @@ that un-wedges device revocation, the pipe-token exact-expiry boundary,
 T1 `supersession_generation` emission, and the stale offer/grant/refusal
 session fences.
 
+Deploy the production worker with `scripts/deploy-worker.sh`, from a clean
+checkout at `origin/master`. It refuses unless that exact commit has a
+successful `ci.yml` run whose `Workers (ubuntu)` job passed. It then runs the
+deploy preflight and `wrangler deploy`, and finally the battery below, failing
+on any mismatch. `--check` runs only the preconditions. Local gates do not run
+the worker suite, so the CI run is the only gate the deploy can rely on.
+
 Negative-smoke battery (run after every prod deploy — all must hold):
 
 | probe | expect |
