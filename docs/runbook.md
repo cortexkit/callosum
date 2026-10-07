@@ -1317,7 +1317,7 @@ the top of `mutations.toml`, and CI installs the same commit:
 
 ```sh
 cargo install --locked --git https://github.com/cortexkit/commons \
-  --rev 46cc166b0df2edcfd14b3eb54ed6eeac588fed69 cortexkit-mutate
+  --rev dfdb11293eba0e5f03bd5d8e73c7c4b64dae1f73 cortexkit-mutate
 ```
 
 A row counts only when a replay grades it CAUGHT. A mutant that survives (its
@@ -1361,23 +1361,18 @@ Then, by hand: narrow `expect_red` to the tests that state the property, add
 `only = true` when the row's target holds exactly one guarding test. Run
 `ckdev-mutate check` before committing; it validates every anchor and test name.
 
-Daemon-rig tests are `#[ignore]`d, so a row through a rig is a command row
-using the wrapper (`scripts/mutation-rig-test.sh`), which runs exactly the
-named test; see any `*-rig` row for the shape. ckdev-mutate 0.8.0 can run
-ignored tests from a cargo row (`ignored = "only"`), but it passes no test-name
-filter, so that row would run all 78 ignored tests in `it` (6.5 minutes
-unloaded, 10 to 25 under load) on the clean tree and again on the mutant. Eight
-of them always fail where the WAN rig or the `../aft` and `../insula` siblings
-are missing, and unrelated rig timeouts turned `only = true` rows into
-WRONG_TEST in 4 of 9 replays. Keep the rig rows as command rows. As command rows
-they have no `only` and no breadth audit: `run --broad` runs them normally.
+Daemon-rig tests are `#[ignore]`d. Their cargo rows use `ignored = "only"` and
+`select = "expected"`; ckdev-mutate exact-matches the row's `expect_red` names
+and runs only those tests on both the baseline and mutant. A name that matches
+nothing is an error. See any `*-rig` row for the shape; these rows omit `only`
+and `hub`.
 
 The rig builds `ck-subc` from the sibling `../subconscious` checkout, and cargo
-builds the mutant inside the command, so these rows carry `timeout_s = 3600`:
-one invocation may compile fed-module and, on a fresh runner, ck-subc from
-cold. The rig's fixture build captures cargo's output
-(`tests/common/binary_cache.rs`) and shows it only when the build fails, so
-cargo's progress lines stay out of libtest's `test NAME ... ok` lines.
+builds the mutant for each replay, so these rows carry `timeout_s = 3600`: an
+invocation may compile fed-module and, on a fresh runner, ck-subc from cold. The
+rig's fixture build captures cargo's output (`tests/common/binary_cache.rs`)
+and shows it only when the build fails, so cargo's progress lines stay out of
+libtest's `test NAME ... ok` lines.
 
 ### Replaying locally
 
