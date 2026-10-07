@@ -6014,7 +6014,16 @@ mod tests {
         let call = effects_call(1, "stub", "stub_echo", true);
         let effect = call.effect.clone();
         forwarder.on_call(peer, call).await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_internal");
+        assert_eq!(
+            error_code(
+                &recv_frame(
+                    &mut rx,
+                    "the fed_internal refusal of the failed ledger admission"
+                )
+                .await
+            ),
+            "fed_internal"
+        );
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
         assert_eq!(
             store.ledger_usage("fp").unwrap(),
@@ -7160,7 +7169,7 @@ mod tests {
         fwd.on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
 
-        let frame = rx.recv().await.unwrap();
+        let frame = recv_frame(&mut rx, "the replay of the recorded effect").await;
         assert_eq!(frame.kind, "response");
         assert_eq!(frame.body, recorded_body);
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
@@ -7197,7 +7206,7 @@ mod tests {
         fwd.on_call(peer, effects_call(3, "stub", "stub_echo", true))
             .await;
 
-        let frame = rx.recv().await.unwrap();
+        let frame = recv_frame(&mut rx, "the fed_outcome_expired refusal").await;
         assert_eq!(error_code(&frame), "fed_outcome_expired");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
@@ -7262,7 +7271,7 @@ mod tests {
         fwd.on_call(peer, effects_call(4, "stub", "stub_echo", true))
             .await;
 
-        let frame = rx.recv().await.unwrap();
+        let frame = recv_frame(&mut rx, "the fed_seq_fenced refusal of the lower sequence").await;
         assert_eq!(error_code(&frame), "fed_seq_fenced");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
@@ -7783,7 +7792,11 @@ mod tests {
         small_cap_forwarder
             .on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        let omitted = small_cap_rx.recv().await.unwrap();
+        let omitted = recv_frame(
+            &mut small_cap_rx,
+            "the replay of the recorded effect with its body omitted",
+        )
+        .await;
         assert_eq!(omitted.kind, "response");
         assert!(omitted.body_omitted);
         assert!(omitted.body.is_empty());
@@ -7809,7 +7822,7 @@ mod tests {
         large_cap_forwarder
             .on_call(peer, effects_call(1, "stub", "stub_echo", true))
             .await;
-        let replay = large_cap_rx.recv().await.unwrap();
+        let replay = recv_frame(&mut large_cap_rx, "the replay of the recorded effect").await;
         assert_eq!(replay.kind, "response");
         assert!(!replay.body_omitted);
         assert_eq!(replay.body, recorded_body);
