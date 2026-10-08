@@ -120,7 +120,38 @@ fn entries(values: &[Value], context: &str) -> Vec<ExposeEntry> {
 }
 
 fn same_set(left: &[ExposeEntry], right: &[ExposeEntry]) -> bool {
-    left.len() == right.len() && left.iter().all(|entry| right.contains(entry))
+    left.len() == right.len()
+        && left
+            .iter()
+            .enumerate()
+            .all(|(i, entry)| !left[..i].contains(entry))
+        && right
+            .iter()
+            .enumerate()
+            .all(|(i, entry)| !right[..i].contains(entry))
+        && left.iter().all(|entry| right.contains(entry))
+        && right.iter().all(|entry| left.contains(entry))
+}
+
+#[test]
+fn same_set_rejects_duplicate_actual_with_missing_member() {
+    let expected = entries(
+        &[
+            serde_json::json!({"module":"stub","tool":"read"}),
+            serde_json::json!({"module":"stub","tool":"write"}),
+        ],
+        "set regression",
+    );
+    let duplicated = vec![expected[0].clone(), expected[0].clone()];
+    assert!(
+        !same_set(&duplicated, &expected),
+        "duplicate actual hides missing member"
+    );
+    assert!(!same_set(&expected, &duplicated));
+    assert!(same_set(
+        &[expected[1].clone(), expected[0].clone()],
+        &expected
+    ));
 }
 
 fn subset(left: &[ExposeEntry], right: &[ExposeEntry]) -> bool {
@@ -492,9 +523,7 @@ async fn run_vector(vector: &TransitionVector) {
         });
     }
 
-    let result = admission
-        .reconcile_exposure(claims_for(vector))
-        .await;
+    let result = admission.reconcile_exposure(claims_for(vector)).await;
     assert!(result, "{} reconcile failed", vector.name);
     let final_snapshot = admission.authority_snapshot();
     let final_record = store

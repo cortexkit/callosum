@@ -11,6 +11,9 @@ pub(crate) mod conformance_peer;
 pub(crate) mod modeflip;
 pub(crate) mod serving_peer;
 
+#[cfg(test)]
+mod audit_scripts;
+
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
@@ -62,11 +65,90 @@ pub(crate) struct DaemonRig {
     pub(crate) rig: PathBuf,
     pub(crate) connection_file: PathBuf,
     cleanup: bool,
+    process_group: Option<u32>,
+}
+
+impl DaemonRig {
+    fn signal_group(&self, signal: &str) {
+        if let Some(group) = self.process_group {
+            let _ = std::process::Command::new("/bin/kill")
+                .args([signal, &format!("-{group}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    fn group_alive(&self) -> bool {
+        self.process_group.is_some_and(|group| {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", &format!("-{group}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_or(true, |status| status.success())
+        })
+    }
+
+    async fn wait_group(&mut self) -> std::io::Result<()> {
+        self.child.wait().await?;
+        while self.group_alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.process_group = None;
+        Ok(())
+    }
+
+    pub(crate) async fn shutdown(&mut self, budget: Duration) -> std::io::Result<()> {
+        if self.process_group.is_none() {
+            return Ok(());
+        }
+        self.signal_group("-TERM");
+        if let Ok(result) = tokio::time::timeout(budget, self.wait_group()).await {
+            return result;
+        }
+        self.signal_group("-KILL");
+        tokio::time::timeout(Duration::from_secs(2), self.wait_group())
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "rig process group did not exit",
+                )
+            })?
+    }
 }
 
 impl Drop for DaemonRig {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        // Drop cannot await on a possibly current-thread runtime. Reap the
+        // owned process group synchronously as a fallback; never delete a rig
+        // while its daemon or supervised descendants can still write there.
+        if self.process_group.is_some() {
+            self.signal_group("-TERM");
+            for signal in ["-TERM", "-KILL"] {
+                self.signal_group(signal);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let exited = self.child.try_wait().is_ok_and(|status| status.is_some());
+                    if exited && !self.group_alive() {
+                        self.process_group = None;
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if self.process_group.is_none() {
+                    break;
+                }
+            }
+            if self.process_group.is_some() {
+                self.cleanup = false;
+                eprintln!("rig processes did not exit; keeping {}", self.rig.display());
+            }
+        }
         // A failing test keeps its rig: the daemon's and callosum's logs live
         // under it, and they are the only record of why a session closed or
         // a module did not come up.
@@ -93,11 +175,10 @@ pub(crate) async fn stop_daemon_retaining(
     mut previous: DaemonRig,
     setup_timeout: Duration,
 ) -> PathBuf {
-    previous.child.start_kill().expect("stop previous daemon");
-    tokio::time::timeout(setup_timeout, previous.child.wait())
+    previous
+        .shutdown(setup_timeout)
         .await
-        .expect("previous daemon did not exit within setup deadline")
-        .expect("wait for previous daemon exit");
+        .expect("wait for previous daemon and supervised children");
     previous.cleanup = false;
     previous.rig.clone()
 }
@@ -148,6 +229,7 @@ pub(crate) async fn start_daemon_in(
         // would collide on the module store lease.
         .env("XDG_DATA_HOME", &data_dir)
         .env("SUBC_PORT", "0")
+        .process_group(0)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
@@ -180,11 +262,13 @@ pub(crate) async fn start_daemon_in(
         // Space connection attempts so concurrent rigs do not busy-spin during startup.
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let process_group = child.id();
     DaemonRig {
         child,
         rig,
         connection_file,
         cleanup: true,
+        process_group,
     }
 }
 
@@ -821,5 +905,66 @@ pub(crate) async fn recreate_origin_store(
         profile,
         key_dir,
         peer_pub,
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[tokio::test]
+    async fn rig_cleanup_waits_for_supervised_child_exit() {
+        let rig = unique_temp_dir("rig-lifecycle");
+        std::fs::create_dir_all(&rig).unwrap();
+        let marker = rig.join("child-exited");
+        let program = r#"
+import os, signal, subprocess, sys
+child = subprocess.Popen([sys.executable, '-u', '-c', '''
+import pathlib, signal, sys
+signal.signal(signal.SIGTERM, lambda *_: (pathlib.Path(sys.argv[1]).write_text('exited'), sys.exit(0)))
+print('ready', flush=True)
+while True: signal.pause()
+''', sys.argv[1]], stdout=subprocess.PIPE, text=True)
+assert child.stdout.readline().strip() == 'ready'
+print(child.pid, flush=True)
+while True: signal.pause()
+"#;
+        let mut child = Command::new("python3")
+            .args(["-u", "-c", program])
+            .arg(&marker)
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let descendant_pid = line.trim().to_string();
+        let process_group = child.id();
+        let daemon = DaemonRig {
+            child,
+            rig: rig.clone(),
+            connection_file: rig.join("connection"),
+            cleanup: false,
+            process_group,
+        };
+        let retained = stop_daemon_retaining(daemon, Duration::from_secs(5)).await;
+        let exited_before_return = marker.exists();
+        // Always clean up the control's descendant, even when the assertion is red.
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-TERM", &descendant_pid])
+            .status();
+        assert!(
+            exited_before_return,
+            "rig shutdown must await supervised child exit before returning"
+        );
+        std::fs::remove_dir_all(retained).unwrap();
     }
 }

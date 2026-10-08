@@ -3,8 +3,9 @@
 
 WHY THIS EXISTS ALONGSIDE THE DAEMON'S OWN VERIFIER
 
-`AuditChainState::verify_audit_chain` already checks this chain, and it is the
-one that runs in production. This script is deliberately a SECOND, independent
+`FedStore::verify_audit_chain` provides a native full-chain check; production
+retention verifies each bounded prefix before sealing it, not at startup.
+This script is deliberately a SECOND, independent
 implementation written from the schema rather than from that code: a verifier
 that shares the writer's bug agrees with itself, and one implementation agreeing
 with itself is not evidence. Two implementations agreeing is.
@@ -31,6 +32,11 @@ Defaults to the deployed daemon's store. Opens strictly read-only: the URI
 `mode=ro` fails loudly on an incomplete copy (missing -wal/-shm sidecars),
 whereas a default open would silently create fresh sidecars and report a
 truncated row count as though it were the whole table.
+
+An unpruned chain must start at row 1 with predecessor `fed-audit-genesis`.
+A pruned chain needs a checkpoint strictly before its first retained row and
+with the same predecessor hash. Row IDs must increase, but need not be consecutive.
+All link and checkpoint hashes are compared by normalized content.
 """
 
 from __future__ import annotations
@@ -42,6 +48,7 @@ import sys
 from typing import Callable, NamedTuple, TypeVar, Union
 
 DEFAULT_STORE = os.path.expanduser("~/.local/share/cortexkit/callosum/store.db")
+GENESIS = "fed-audit-genesis"
 
 # Every column, in schema order. Spelled out rather than SELECT * so that a
 # schema change surfaces here as a loud mismatch instead of silently shifting
@@ -161,8 +168,10 @@ def walk(
         row_id, prev_of_row, stored_row_hash = row[0], row[10], row[11]
         if first is None:
             first = row_id
+        if last is not None and row_id <= last:
+            link_breaks.append((row_id, f"row_id > {last}", f"row_id {row_id}"))
         last = row_id
-        if previous_row_hash is not None and prev_of_row != previous_row_hash:
+        if previous_row_hash is not None and normalize_hash(prev_of_row) != normalize_hash(previous_row_hash):
             link_breaks.append(
                 (
                     row_id,
@@ -230,11 +239,39 @@ def checkpoint_seam_ok(
     checkpoint: tuple[int, str | bytes] | None, rows: list[tuple]
 ) -> bool:
     """Return whether a checkpoint seal reaches the first retained row."""
-    if checkpoint is None or not rows:
+    if not rows:
         return True
-    _, sealed_row_hash = checkpoint
+    if checkpoint is None:
+        return rows[0][0] == 1 and normalize_hash(rows[0][10]) == GENESIS
+    sealed_row_id, sealed_row_hash = checkpoint
     first_retained_prev_hash = rows[0][10]
-    return normalize_hash(sealed_row_hash) == normalize_hash(first_retained_prev_hash)
+    return (0 < sealed_row_id < rows[0][0]
+            and normalize_hash(sealed_row_hash) == normalize_hash(first_retained_prev_hash))
+
+
+def boundary_self_test() -> None:
+    """Exercise starting boundaries with independently encoded fixed vectors."""
+    a = (1, 1000, "fp", "inc", 1, "stub", "read", "allowed", "response", 42,
+         GENESIS, "761e61277d663c90865a5252b4248e0b1e64c3cc5acb176dab3a9550df9c383b", 2, None)
+    b = (2, 1000, "fp", "inc", 2, "stub", "read", "allowed", "response", 42,
+         a[11], "6ef78b883629ecd4a97135144f6f6d88e726c15dc0ec424cc128f2896c76246f", 3, None)
+    bad_genesis = tuple(list(a[:10]) + ["not-genesis"] + list(a[11:]))
+    blob_a = tuple(list(a[:11]) + [a[11].encode()] + list(a[12:]))
+    controls = {
+        "intact independent vector": walk([a, b])[3:] == ([], []),
+        "genesis": checkpoint_seam_ok(None, [a]),
+        "wrong genesis refused": not checkpoint_seam_ok(None, [bad_genesis]),
+        "front truncation refused": not checkpoint_seam_ok(None, [b]),
+        "matching checkpoint": checkpoint_seam_ok((1, a[11].encode()), [b]),
+        "postdated checkpoint refused": not checkpoint_seam_ok((999, a[11]), [b]),
+        "equivalent storage classes": walk([blob_a, b])[3:] == ([], []),
+        "reversed ids refused": bool(walk([a, b, a])[3]),
+    }
+    failed = [name for name, passed in controls.items() if not passed]
+    if failed:
+        print(f"BOUNDARY SELF-TEST FAILED: {failed}; REFUSING TO REPORT", file=sys.stderr)
+        raise SystemExit(2)
+    print(f"boundary self-test: OK ({len(controls)} independent controls)")
 
 
 def seam_self_test(
@@ -262,8 +299,8 @@ def seam_self_test(
         if corrupted_seal == matching_seal:
             corrupted_seal = chr(1) + matching_seal[1:]
 
-    control = (checkpoint[0], matching_seal)
-    corrupted = (checkpoint[0], corrupted_seal)
+    control = (rows[0][0] - 1, matching_seal)
+    corrupted = (rows[0][0] - 1, corrupted_seal)
     if not checkpoint_seam_ok(control, rows) or checkpoint_seam_ok(corrupted, rows):
         print("SEAM SELF-TEST FAILED: corrupted seal was not rejected", file=sys.stderr)
         print("REFUSING TO REPORT: seam detection unproven", file=sys.stderr)
@@ -486,6 +523,7 @@ def main() -> None:
         print(f"UNSUPPORTED HASH VERSION: {error}", file=sys.stderr)
         raise SystemExit(1) from error
 
+    boundary_self_test()
     self_test(rows, link_breaks, payload_mismatches)
     seam_self_test(checkpoint, rows)
 
@@ -493,12 +531,12 @@ def main() -> None:
 
     # A prune leaves min(row_id) above 1 and roots verification at the seal.
     # Reported rather than judged: after the first prune, first > 1 is correct.
-    if first is not None and first > 1:
+    if checkpoint is not None and first is not None and first > checkpoint[0]:
         print(f"note         : chain starts at {first}, consistent with a completed prune")
 
     seam_break = not checkpoint_seam_ok(checkpoint, rows)
     if checkpoint is None:
-        print("checkpoint seam: not present (no completed prune)")
+        print("genesis boundary: " + ("BREAK (missing checkpoint or wrong genesis)" if seam_break else "OK"))
     elif seam_break:
         print(
             f"CHECKPOINT SEAM BREAK: seal row_id {checkpoint[0]} does not match "
