@@ -1650,6 +1650,7 @@ where
         }
         SignedPayload::RegistryDelta(delta) => {
             let server_seq = decimal_u64(delta.server_seq.as_str())?;
+            let removed = matches!(delta.change, fed_core::rdv::RegistryChange::Removed);
             let peer = PublicKey::from_hex(&delta.device.x25519_pubkey_hex).map_err(|error| {
                 ControlError::Protocol(format!("registry row has invalid public key: {error}"))
             })?;
@@ -1669,6 +1670,13 @@ where
                 server_seq,
             )
             .await?;
+            if removed && peer != shared.keypair.public() {
+                shared.store.rdv_withdraw_registry_peer(peer)
+                    .map_err(|error| {
+                        tracing::warn!(target: "rdv-control", "could not persist registry withdrawal: {error}");
+                        ControlError::RegistryDeltaNotDurable
+                    })?;
+            }
         }
         SignedPayload::ConnectOffer(offer) => {
             let pubkey = PublicKey::from_hex(&offer.from).map_err(|e| {
@@ -6303,6 +6311,96 @@ mod tests {
         .unwrap();
 
         assert!(wake_checked.load(Ordering::SeqCst));
+        shared.shutdown.cancel();
+        drop(runtime);
+        drop(shared);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn removed_delta_withdraws_candidates_and_platform_but_empty_update_does_not() {
+        let (root, shared, runtime) = test_runtime("delta-withdrawal");
+        let account_key = AccountSigningKeyPair::from_seed("account-key-test", [12; 32]);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let initial = registry_candidate(CandidateKind::Public, Some("203.0.113.20:7841"), 1);
+        let mut state = SessionState::new();
+        let mut sink = RecordingSink::default();
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                server_seq: DecimalString::from(1),
+                devices: vec![registry_row(peer, vec![initial.clone()])],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let original_platform = shared.store.rdv_registry_platform(peer).unwrap();
+        assert!(original_platform.is_some());
+        for (seq, change) in [(2, RegistryChange::Updated), (3, RegistryChange::Removed)] {
+            deliver_signed_value(
+                &runtime,
+                &shared,
+                &account_key,
+                &mut state,
+                &mut sink,
+                serde_json::to_value(SignedPayload::RegistryDelta(RegistryDelta {
+                    server_seq: DecimalString::from(seq),
+                    device: registry_row(peer, vec![]),
+                    change,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            if seq == 2 {
+                assert_eq!(
+                    shared.store.rdv_candidates(peer).unwrap(),
+                    vec![initial.clone()]
+                );
+                assert_eq!(
+                    shared.store.rdv_registry_platform(peer).unwrap(),
+                    original_platform
+                );
+            } else {
+                assert!(
+                    shared.store.rdv_candidates(peer).unwrap().is_empty(),
+                    "Removed delta must durably withdraw candidates"
+                );
+                assert!(
+                    shared.store.rdv_registry_platform(peer).unwrap().is_none(),
+                    "Removed delta must durably withdraw platform hints"
+                );
+            }
+        }
+        let replacement = registry_candidate(CandidateKind::Public, Some("203.0.113.21:7841"), 2);
+        deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(SignedPayload::RegistryDelta(RegistryDelta {
+                server_seq: DecimalString::from(4),
+                device: registry_row(peer, vec![replacement.clone()]),
+                change: RegistryChange::Added,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            shared.store.rdv_candidates(peer).unwrap(),
+            vec![replacement]
+        );
+        assert_eq!(
+            shared.store.rdv_registry_platform(peer).unwrap(),
+            original_platform
+        );
         shared.shutdown.cancel();
         drop(runtime);
         drop(shared);

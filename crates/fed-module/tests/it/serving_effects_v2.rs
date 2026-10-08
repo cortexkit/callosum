@@ -332,7 +332,8 @@ async fn keepalive_confirmations_require_v2_and_admission() {
         let recorded = list_effect(2);
         harness
             .store
-            .ledger_admit(&harness.peer_fp, &recorded, 0, None)
+            .ledger_admit_typed(&harness.peer_fp, &recorded, 4096, fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER, fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER, 0, None, &mut || true)
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         harness
             .store
@@ -528,7 +529,8 @@ async fn one_corrupt_list_item_discards_all_partial_answers() {
     for effect in [&first, &corrupt] {
         harness
             .store
-            .ledger_admit(&harness.peer_fp, effect, 0, None)
+            .ledger_admit_typed(&harness.peer_fp, effect, 4096, fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER, fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER, 0, None, &mut || true)
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         harness
             .store
@@ -560,7 +562,8 @@ async fn call_confirmations_are_gated_before_watermark_and_dispatch() {
     for features in [vec![fed_core::session::FEATURE_EFFECTS_V1], vec![fed_core::session::FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2]] {
         let mut harness = Harness::new(&features).await;
         let recorded = EffectRef { incarnation: INC_B.into(), seq: 1 };
-        harness.store.ledger_admit(&harness.peer_fp, &recorded, 0, None).unwrap();
+        harness.store.ledger_admit_typed(&harness.peer_fp, &recorded, 4096, fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER, fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER, 0, None, &mut || true)
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit)).unwrap();
         harness.store.ledger_record(&harness.peer_fp, &recorded, "response", b"ok", 0).unwrap();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         let mut frame = inbound_call_frame(EffectRef { incarnation: INC_B.into(), seq: 3 }, "remote", false, watermark.clone());

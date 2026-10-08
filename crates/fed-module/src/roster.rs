@@ -202,6 +202,15 @@ fn local_membership_equal(left: &RosterEntry, right: &RosterEntry) -> bool {
         && left.resync_required == right.resync_required
 }
 
+fn membership_predecessor_is_newer(current: &RosterEntry, incoming: &RosterEntry) -> bool {
+    incoming.roster_version < current.roster_version
+        || (incoming.org.is_some()
+            && incoming.org == current.org
+            && incoming.account == current.account
+            && matches!((incoming.membership_epoch, current.membership_epoch),
+                (Some(incoming), Some(current)) if incoming < current))
+}
+
 impl LocalMembershipAuthority {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -310,10 +319,11 @@ impl LocalMembershipAuthority {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.entry.as_ref().is_some_and(|current| {
-            entry.roster_version < current.roster_version
-                || entry.membership_epoch < current.membership_epoch
-        }) {
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|current| membership_predecessor_is_newer(current, &entry))
+        {
             return None;
         }
         let changed = state
@@ -340,11 +350,12 @@ impl LocalMembershipAuthority {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.entry.as_ref().is_some_and(|current| {
-            entry.roster_version < current.roster_version
-                || entry.membership_epoch < current.membership_epoch
-        }) {
-            return Some(state.generation);
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|current| membership_predecessor_is_newer(current, &entry))
+        {
+            return None;
         }
         let allows_new = entry.effective_verified() && !state.hard_fenced;
         let hard_fenced = state.hard_fenced
@@ -486,6 +497,44 @@ impl RosterAuthority {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn newer_local_row_replaces_org_projection_without_clearing_hard_fence() {
+        let mut org = super::RosterEntry::local(super::LocalTrust::Verified, 1);
+        org.provenance = super::Provenance::OrgGrant(super::OrgMembership::Member);
+        org.org = Some("org".into());
+        org.account = Some("account".into());
+        org.membership_epoch = Some(7);
+        let local = super::RosterEntry::local(super::LocalTrust::Verified, 2);
+        for fenced in [false, true] {
+            let authority = super::LocalMembershipAuthority::new();
+            if fenced {
+                let mut tombstoned = org.clone();
+                tombstoned.provenance =
+                    super::Provenance::OrgGrant(super::OrgMembership::Tombstoned);
+                authority.latch_downgrade(tombstoned, true).unwrap();
+            } else {
+                authority.publish_entry(org.clone()).unwrap();
+            }
+            let before = authority.snapshot().generation;
+            assert!(
+                authority.publish_entry(local.clone()).unwrap() > before,
+                "newer Local projection must not be dropped after Org"
+            );
+            assert_eq!(authority.snapshot().entry, Some(local.clone()));
+            assert_eq!(authority.gate().hard_fenced, fenced);
+            assert_eq!(authority.allows_new(), !fenced);
+            assert!(authority.publish_entry(org.clone()).is_none());
+        }
+        let authority = super::LocalMembershipAuthority::new();
+        authority.publish_entry(org).unwrap();
+        assert!(authority
+            .latch_downgrade(
+                super::RosterEntry::local(super::LocalTrust::Revoked, 2),
+                false
+            )
+            .is_some());
+        assert!(!authority.allows_new());
+    }
     use std::path::Path;
 
     use super::*;

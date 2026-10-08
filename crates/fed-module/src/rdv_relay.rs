@@ -417,6 +417,9 @@ async fn connect_relay_carrier_with_ready_deadline(
     ready_deadline: Instant,
 ) -> Result<RelayCarrier, RelayDialError> {
     let relay_pipe_url = relay_pipe_url(ticket)?;
+    let raw_token = URL_SAFE_NO_PAD
+        .decode(ticket.grant.pipe_token.as_bytes())
+        .map_err(|e| RelayDialError::BadGrant(format!("pipe_token is not base64url: {e}")))?;
     let mut request = relay_pipe_url
         .into_client_request()
         .map_err(|e| RelayDialError::BadGrant(format!("bad constructed relay URL: {e}")))?;
@@ -441,9 +444,6 @@ async fn connect_relay_carrier_with_ready_deadline(
     )
     .await
     .map_err(|_| RelayDialError::Protocol("relay challenge timeout".to_string()))??;
-    let raw_token = URL_SAFE_NO_PAD
-        .decode(ticket.grant.pipe_token.as_bytes())
-        .map_err(|e| RelayDialError::BadGrant(format!("pipe_token is not base64url: {e}")))?;
     let challenge_body = ChallengeBody {
         challenge_id: challenge.challenge_id.clone(),
         nonce: challenge.nonce.clone(),
@@ -515,29 +515,39 @@ async fn read_relay_server_message(
     stage: &'static str,
     expected: &str,
 ) -> Result<Vec<u8>, RelayDialError> {
-    let message = ws
-        .next()
-        .await
-        .ok_or(RelayDialError::RelayClosed {
-            code: None,
-            reason: None,
-            stage,
-        })?
-        .map_err(|e| RelayDialError::WebSocket(format!("{stage} read: {e}")))?;
-    match message {
-        Message::Text(text) => Ok(text.to_string().into_bytes()),
-        Message::Binary(bytes) => Ok(bytes.to_vec()),
-        Message::Close(frame) => Err(RelayDialError::RelayClosed {
-            code: frame.as_ref().map(|frame| u16::from(frame.code)),
-            reason: frame.and_then(|frame| {
-                let reason = frame.reason.to_string();
-                (!reason.is_empty()).then_some(reason)
-            }),
-            stage,
-        }),
-        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Err(RelayDialError::Protocol(
-            format!("relay sent a control frame before {expected}"),
-        )),
+    loop {
+        let message = ws
+            .next()
+            .await
+            .ok_or(RelayDialError::RelayClosed {
+                code: None,
+                reason: None,
+                stage,
+            })?
+            .map_err(|e| RelayDialError::WebSocket(format!("{stage} read: {e}")))?;
+        match message {
+            Message::Text(text) => return Ok(text.to_string().into_bytes()),
+            Message::Binary(bytes) => return Ok(bytes.to_vec()),
+            Message::Close(frame) => {
+                return Err(RelayDialError::RelayClosed {
+                    code: frame.as_ref().map(|frame| u16::from(frame.code)),
+                    reason: frame.and_then(|frame| {
+                        let reason = frame.reason.to_string();
+                        (!reason.is_empty()).then_some(reason)
+                    }),
+                    stage,
+                })
+            }
+            Message::Ping(_) => ws.flush().await.map_err(|error| {
+                RelayDialError::WebSocket(format!("{stage} pong flush: {error}"))
+            })?,
+            Message::Pong(_) => {}
+            Message::Frame(_) => {
+                return Err(RelayDialError::Protocol(format!(
+                    "relay sent a control frame before {expected}"
+                )))
+            }
+        }
     }
 }
 
@@ -649,6 +659,85 @@ mod tests {
 
     #[tokio::test]
     async fn relay_grant_connects_redeems_pop_and_carries_noise() {
+        relay_roundtrip(false).await;
+    }
+
+    #[tokio::test]
+    async fn relay_setup_tolerates_ping_and_pong_before_challenge_and_ready() {
+        relay_roundtrip(true).await;
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let ticket = ticket_for(
+            &client,
+            &peer,
+            format!("ws://{}/v1/pipe/{PIPE_ID}", listener.local_addr().unwrap()),
+        );
+        let (done_tx, done_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Ping(vec![1].into())).await.unwrap();
+            ws.send(Message::Pong(vec![2].into())).await.unwrap();
+            let _ = done_rx.await;
+        });
+        let result =
+            connect_relay_carrier_with_ready_timeout(&client, &ticket, Duration::from_millis(100))
+                .await;
+        assert!(
+            matches!(result, Err(RelayDialError::Protocol(ref message)) if message == "relay challenge timeout"),
+            "control-only setup must respect its absolute deadline"
+        );
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_pipe_token_is_rejected_before_any_network_connect() {
+        let client = DeviceKeypair::generate().unwrap();
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut ticket = ticket_for(
+            &client,
+            &peer,
+            format!("ws://{}/v1/pipe/{PIPE_ID}", listener.local_addr().unwrap()),
+        );
+        ticket.grant.pipe_token = "%%%".into();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_accepted = accepted.clone();
+        let server = tokio::spawn(async move {
+            if let Ok(Ok((stream, _))) =
+                timeout(Duration::from_millis(500), listener.accept()).await
+            {
+                server_accepted.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut ws = accept_async(stream).await.unwrap();
+                let challenge = RelayChallenge {
+                    challenge_id: "01JCHALLENGE000000000000000".into(),
+                    nonce: "55".repeat(32),
+                    server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                    expires_at_ms: DecimalString::from(4102444800000_u64),
+                };
+                ws.send(Message::Text(
+                    canonical_json(&ServerMessage::RelayChallenge(challenge))
+                        .unwrap()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let result = connect_relay_carrier(&client, &ticket).await;
+        assert!(
+            matches!(result, Err(RelayDialError::BadGrant(ref message)) if message.contains("base64url"))
+        );
+        server.await.unwrap();
+        assert!(
+            !accepted.load(std::sync::atomic::Ordering::SeqCst),
+            "malformed token must be rejected before any network connection"
+        );
+    }
+
+    async fn relay_roundtrip(with_controls: bool) {
         let client = DeviceKeypair::generate().unwrap();
         let peer = DeviceKeypair::generate().unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -661,6 +750,10 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_async(stream).await.unwrap();
+            if with_controls {
+                ws.send(Message::Ping(vec![1].into())).await.unwrap();
+                ws.send(Message::Pong(vec![2].into())).await.unwrap();
+            }
             let challenge = RelayChallenge {
                 challenge_id: "01JCHALLENGE000000000000000".to_string(),
                 nonce: "55".repeat(32),
@@ -674,7 +767,13 @@ mod tests {
             ))
             .await
             .unwrap();
-            let hello = ws.next().await.unwrap().unwrap();
+            let hello = loop {
+                let message = ws.next().await.unwrap().unwrap();
+                if matches!(message, Message::Pong(_)) {
+                    continue;
+                }
+                break message;
+            };
             let bytes = match hello {
                 Message::Text(text) => text.to_string().into_bytes(),
                 other => panic!("expected relay_hello text, got {other:?}"),
@@ -693,6 +792,10 @@ mod tests {
                     .is_err(),
                 "dialer sent Noise before relay_ready"
             );
+            if with_controls {
+                ws.send(Message::Ping(vec![3].into())).await.unwrap();
+                ws.send(Message::Pong(vec![4].into())).await.unwrap();
+            }
             ws.send(Message::Text(
                 canonical_json(&ServerMessage::RelayReady(RelayReady {
                     server_seq: Some(DecimalString::from(2)),

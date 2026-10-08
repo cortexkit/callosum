@@ -96,6 +96,44 @@ fn initialize_trust_store(path: &Path) {
 }
 
 #[test]
+fn trust_retirement_drops_exposure() {
+    use fed_module::store::{export_trust_document, rdv_cli_retire_roster_entry};
+    let temp = TempDir::new("trust-retire-exposure");
+    let source = temp.path.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    let path = source.join("store.db");
+    let store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let entry = store
+        .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    rusqlite::Connection::open(&path).unwrap().execute("INSERT INTO fed_exposure (peer_pubkey_hex, org_grant_exposure, exposure_provenance, exposure_generation, authority_generation) VALUES (?1, '[]', 'org_grant', 4, 9)", [peer.to_hex()]).unwrap();
+    let document = temp.path.join("trust.json");
+    std::fs::write(&document, export_trust_document(&path).unwrap().bytes).unwrap();
+    rdv_cli_retire_roster_entry(&path, &peer.to_hex(), entry.roster_version, false).unwrap();
+    let target = temp.path.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::copy(
+        source.join("roster-retirements.jsonl"),
+        target.join("roster-retirements.jsonl"),
+    )
+    .unwrap();
+    let imported = import_trust(&document, &target);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let restored = FedStore::open(&trust_store_descriptor(&target.join("store.db"))).unwrap();
+    assert!(restored.roster_entry(peer).unwrap().is_none());
+    assert!(
+        restored.exposure_record(peer).unwrap().is_none(),
+        "import must discard retired exposure projections"
+    );
+}
+
+#[test]
 fn failed_repair_does_not_unretire_an_old_trust_document() {
     use fed_module::store::{export_trust_document, rdv_cli_retire_roster_entry};
     let temp = TempDir::new("failed-repair");

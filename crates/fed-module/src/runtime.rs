@@ -98,9 +98,7 @@ use crate::store::{RosterCasCommit, RosterRetryCommit};
 use crate::forwarder::TestInlineOutputWait;
 
 use crate::{
-    admission::{
-        OrgAuthoritySnapshot, OrgBindingRefusal, OrgTransportAdmission, OrgTransportGate,
-    },
+    admission::{OrgAuthoritySnapshot, OrgBindingRefusal, OrgTransportAdmission, OrgTransportGate},
     forwarder::{
         CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
         OutboundCallFrame, PureDedupTracker, RingAdmission,
@@ -19987,7 +19985,17 @@ mod tests {
             .unwrap();
         responder
             .store
-            .ledger_admit(&responder.peer_fp, &effect, 0, None)
+            .ledger_admit_typed(
+                &responder.peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         responder
             .store
@@ -24371,7 +24379,10 @@ mod tests {
                 server_seq: DecimalString::from(1),
                 pipe_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
                 relay_url: format!("ws://{address}/v1/pipe/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
-                pipe_token: "test-token".to_string(),
+                pipe_token: base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    b"test-token",
+                ),
                 side: fed_core::rdv::PipeSide::A,
                 peer: peer.public().to_hex(),
                 issued_at_ms: DecimalString::from(1),
@@ -26135,7 +26146,19 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 1,
         };
-        store.ledger_admit(peer_fp, &recorded, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &recorded,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record(peer_fp, &recorded, "response", b"recorded-body", 0)
             .unwrap();
@@ -26184,7 +26207,19 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 3,
         };
-        store.ledger_admit(peer_fp, &orphan, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &orphan,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         let (header_json, body) = effect_status_answer(&store, peer_fp, &orphan, 100);
         assert!(body.is_empty());
         assert!(matches!(
@@ -26233,7 +26268,19 @@ mod tests {
             incarnation: store.incarnation().to_string(),
             seq: 7,
         };
-        store.ledger_admit(peer_fp, &effect, 0, None).unwrap();
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_record(peer_fp, &effect, "response", b"settled", 0)
             .unwrap();
@@ -26309,7 +26356,17 @@ mod tests {
             .collect::<Vec<_>>();
         harness
             .store
-            .ledger_admit(&harness.peer_fp, &recorded, 0, None)
+            .ledger_admit_typed(
+                &harness.peer_fp,
+                &recorded,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         harness
             .store
@@ -31825,7 +31882,17 @@ mod tests {
         };
         serving
             .store
-            .ledger_admit_reserved(&serving.peer_fp, &filler, quota, 0, None)
+            .ledger_admit_typed(
+                &serving.peer_fp,
+                &filler,
+                quota,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
             .unwrap();
         assert_eq!(
             serving
