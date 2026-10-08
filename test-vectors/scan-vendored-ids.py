@@ -138,19 +138,19 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # and they hold the copy -- so a divergence is theirs to detect, and adding them
 # here would pin our own generator against a stale copy of our own output.
 # Only inbound copies belong in this table.
-VENDORED_FILES = {
-    "workers/rendezvous/test/fixtures/link-token-sample.json": {
-        "sha256": "04de30bf5fbe309f432cdc6ba467df6f64a4f9aee53e3f64bb097c956ea3171c",
-        "source_repo": "cortexkit-account",
-        "source_path": "workers/account/test/fixtures/link-token-sample.json",
-    },
-    "workers/rendezvous/test/fixtures/two-key-overlap-samples.json": {
-        "sha256": "6eb57801f790cf52619b9714eb2483859dc09d5a28c7511893112d668aaac3f9",
-        "source_repo": "cortexkit-account",
-        "source_path": "workers/account/test/fixtures/two-key-overlap-samples.json",
-        "source_commit": "f56471b90e49d107663dd16193b243e70acf93dd",
-    },
-}
+#
+# EMPTY ON PURPOSE since the rendezvous worker moved to cortexkit-cloud
+# (2026-10-08). Its two vendored cortexkit-account fixtures moved with it, and
+# cortexkit-cloud now pins them. Nothing in this repository is a copy of a file
+# another repository authors. Add an entry here if that changes.
+VENDORED_FILES: dict[str, dict[str, str]] = {}
+
+# Paths that were vendored before the worker moved out. Kept so a re-added
+# copy cannot slip in unpinned.
+RETIRED_VENDORED_PATHS = (
+    "workers/rendezvous/test/fixtures/link-token-sample.json",
+    "workers/rendezvous/test/fixtures/two-key-overlap-samples.json",
+)
 
 TOKEN_SHAPE = re.compile(
     r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
@@ -314,12 +314,15 @@ def check_vendored_digests() -> list[str]:
     is the silent-skip this whole scan exists to refuse.
     """
     failures: list[str] = []
-    if not VENDORED_FILES:
-        return [
-            "the vendored-file table is empty. If every vendored copy were "
-            "genuinely removed this is correct, but an empty table also "
-            "describes a check that was disabled -- state which, or restore it."
-        ]
+    # An empty table is the deliberate state (see VENDORED_FILES). Guard
+    # against a check silently disabled the other way: if a file that used
+    # to be vendored here reappears, refuse until it gets an entry.
+    for retired in RETIRED_VENDORED_PATHS:
+        if os.path.exists(os.path.join(REPO_ROOT, retired)) and retired not in VENDORED_FILES:
+            failures.append(
+                f"{retired}: a formerly vendored file is back but has no "
+                f"VENDORED_FILES entry; record its source and digest."
+            )
     for relative, expected in sorted(VENDORED_FILES.items()):
         path = os.path.join(REPO_ROOT, relative)
         if not os.path.isfile(path):
