@@ -6597,10 +6597,18 @@ impl PeerAdmission {
             Self::checked_generation_increment(state.authority_generation, "authority_generation")
         else {
             Self::close_locked(&mut state, "authority generation exhausted");
+            let gate = state.gate.clone();
+            drop(state);
+            self.mirror_gate(&gate);
+            self.changed.notify_waiters();
             return false;
         };
         let Some(next_exposure) = state.exposure_generation.checked_add(1) else {
             Self::close_locked(&mut state, "exposure generation exhausted");
+            let gate = state.gate.clone();
+            drop(state);
+            self.mirror_gate(&gate);
+            self.changed.notify_waiters();
             return false;
         };
         let token = self.reconcile_sequence.fetch_add(1, Ordering::Relaxed);
@@ -6870,9 +6878,9 @@ impl PeerAdmission {
                 return false;
             }
         };
-        let installed = {
+        let (installed, gate) = {
             let mut state = self.state.lock().expect("peer admission lock poisoned");
-            if !Self::exposure_retry_is_current_locked(&state, request) {
+            let installed = if !Self::exposure_retry_is_current_locked(&state, request) {
                 false
             } else {
                 if install_exposure_record_locked(&mut state, winning) {
@@ -6882,9 +6890,11 @@ impl PeerAdmission {
                 } else {
                     false
                 }
-            }
+            };
+            (installed, state.gate.clone())
         };
-        if installed {
+        self.mirror_gate(&gate);
+        if installed || matches!(gate, MutationGateState::Closed(_)) {
             self.changed.notify_waiters();
         }
         installed
@@ -9238,6 +9248,10 @@ impl MutationGuard {
             obligations.recovery_owned += 1;
             state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::HandedOff;
             PeerAdmission::close_locked(&mut state, "intent committed on a stale session");
+            let gate = state.gate.clone();
+            drop(state);
+            self.authority.mirror_gate(&gate);
+            self.authority.changed.notify_waiters();
             false
         }
     }
@@ -9277,6 +9291,7 @@ impl MutationGuard {
         if notify_compaction {
             self.authority.compaction_quiescent.notify_one();
         }
+        self.authority.changed.notify_waiters();
     }
 
     fn handoff(&mut self, reason: &str) {
@@ -9316,6 +9331,7 @@ impl MutationGuard {
                 if notify_compaction {
                     self.authority.compaction_quiescent.notify_one();
                 }
+                self.authority.changed.notify_waiters();
                 return;
             }
             MutationGuardState::Committing => {
@@ -9406,6 +9422,7 @@ impl MutationGuard {
         if notify_compaction {
             self.authority.compaction_quiescent.notify_one();
         }
+        self.authority.changed.notify_waiters();
     }
 }
 
@@ -9455,6 +9472,8 @@ impl Drop for MutationGuard {
         if remove {
             state.guards.remove(&self.id);
         }
+        drop(state);
+        self.authority.changed.notify_waiters();
     }
 }
 
@@ -16592,6 +16611,207 @@ mod tests {
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
+
+    async fn start_guard_drain(authority: &Arc<PeerAdmission>) -> tokio::task::JoinHandle<bool> {
+        let entered = Arc::clone(authority);
+        let authority = Arc::clone(authority);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let task = tokio::spawn(async move { authority.wait_for_drain(deadline).await });
+        entered.drain_wait_entered.notified().await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        task
+    }
+
+    async fn expect_prompt_guard_drain(
+        authority: &PeerAdmission,
+        task: tokio::task::JoinHandle<bool>,
+    ) {
+        assert!(authority.drain_quiescent());
+        tokio::task::yield_now().await;
+        let prompt = task.is_finished();
+        if !prompt {
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let result = task.await.unwrap();
+        assert!(prompt && result, "quiescent drain slept to its deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commit_failed_wakes_drain() {
+        let authority = PeerAdmission::new();
+        let mut guard = authority.mint_guard(0);
+        let drain = start_guard_drain(&authority).await;
+        guard.commit_failed();
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn effectless_handoff_wakes_drain() {
+        let authority = PeerAdmission::new();
+        let mut guard = authority.mint_guard(0);
+        let drain = start_guard_drain(&authority).await;
+        guard.handoff("pre-intent task exit");
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disarm_wakes_drain() {
+        let authority = PeerAdmission::new();
+        let mut guard = authority.mint_guard(0);
+        guard.set_effect(EffectRef {
+            incarnation: "probe".into(),
+            seq: 1,
+        });
+        assert!(!guard.commit_succeeded());
+        let drain = start_guard_drain(&authority).await;
+        guard.disarm();
+        // Keep the guard alive, as it is while watermark enqueue is backpressured.
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn effectless_guard_drop_wakes_drain() {
+        let authority = PeerAdmission::new();
+        let guard = authority.mint_guard(0);
+        let drain = start_guard_drain(&authority).await;
+        drop(guard);
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handler_permit_drop_wakes_drain_control() {
+        let authority = PeerAdmission::new();
+        let mut guard = authority.mint_guard(0);
+        let permit = HandlerPermit {
+            authority: Arc::clone(&authority),
+            provider_generation: 0,
+            force_cancel: CancellationToken::new(),
+            facts: SessionFacts {
+                peer_incarnation: "probe".into(),
+                peer_ledger_epoch: "probe".into(),
+                peer_effects_v1: true,
+                peer_max_body: 1024,
+            },
+        };
+        let drain = start_guard_drain(&authority).await;
+        guard.commit_failed();
+        drop(permit);
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    fn open_health_authority() -> (Arc<HealthState>, Arc<PeerAdmission>) {
+        let health = Arc::new(HealthState::default());
+        health.set_established("probe", CarrierKind::Tcp);
+        let authority = PeerAdmission::new_for_peer(Arc::clone(&health), "probe".into(), 1024);
+        authority.state.lock().unwrap().gate = MutationGateState::Open;
+        authority.mirror_gate(&MutationGateState::Open);
+        (health, authority)
+    }
+
+    fn expect_published_gate_closure(
+        health: &HealthState,
+        authority: &PeerAdmission,
+        notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) {
+        assert!(matches!(
+            authority.state.lock().unwrap().gate,
+            MutationGateState::Closed(_)
+        ));
+        let wake = futures_util::FutureExt::now_or_never(notified).is_some();
+        let mirror = health.snapshot()["peers"]["probe"]["gate_closed"]
+            .as_bool()
+            .unwrap();
+        assert!(
+            wake && mirror,
+            "gate closure did not publish its wakeup and health mirror"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_commit_publishes_gate_closure() {
+        let (health, authority) = open_health_authority();
+        let mut guard = authority.mint_guard(0);
+        guard.set_effect(EffectRef {
+            incarnation: "probe".into(),
+            seq: 1,
+        });
+        let notified = authority.changed.notified();
+        tokio::pin!(notified);
+        assert!(futures_util::poll!(notified.as_mut()).is_pending());
+        assert!(!guard.commit_succeeded());
+        expect_published_gate_closure(&health, &authority, notified.as_mut());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exposure_overflow_publishes_gate_closure() {
+        for authority_overflow in [true, false] {
+            let (health, authority) = open_health_authority();
+            {
+                let mut state = authority.state.lock().unwrap();
+                state.authority_generation = if authority_overflow { u64::MAX } else { 1 };
+                state.exposure_generation = if authority_overflow { 1 } else { u64::MAX };
+                state.org_grant_exposure = Some(Arc::from([]));
+                state.exposure_provenance = ExposureProvenance::OrgGrant;
+            }
+            let notified = authority.changed.notified();
+            tokio::pin!(notified);
+            assert!(futures_util::poll!(notified.as_mut()).is_pending());
+            assert!(!authority.prime_exposure_retry_from_roster(
+                &RosterEntry::local(LocalTrust::Verified, 1),
+                &[]
+            ));
+            expect_published_gate_closure(&health, &authority, notified.as_mut());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exposure_cas_winner_overflow_publishes_gate_closure() {
+        let (root, store, authority, peer) = exposure_test_authority();
+        let (health, peer_name) = authority.health.as_ref().unwrap();
+        health.set_established(peer_name, CarrierKind::Tcp);
+        let request = ExposureRetryRequest {
+            token: 1,
+            cas_base: 0,
+            phase2_authority: u64::MAX,
+            target: None,
+            record: DurableExposureRecord {
+                org_grant_exposure: None,
+                exposure_provenance: ExposureProvenance::Local,
+                exposure_generation: 0,
+                authority_generation: 0,
+            },
+        };
+        {
+            let mut state = authority.state.lock().unwrap();
+            state.gate = MutationGateState::Open;
+            state.org_grant_exposure = Some(Arc::from([]));
+            state.authority_generation = u64::MAX;
+            state.latch_owner = Some(1);
+            state.pending_exposure_retry = Some(request.clone());
+        }
+        authority.mirror_gate(&MutationGateState::Open);
+        let notified = authority.changed.notified();
+        tokio::pin!(notified);
+        assert!(futures_util::poll!(notified.as_mut()).is_pending());
+        assert!(!authority.install_exposure_cas_winner(peer, &store, &request));
+        assert!(matches!(
+            authority.state.lock().unwrap().gate,
+            MutationGateState::Closed(_)
+        ));
+        assert!(
+            futures_util::FutureExt::now_or_never(notified.as_mut()).is_some(),
+            "CAS winner closure omitted notification"
+        );
+        assert!(
+            health.snapshot()["peers"][peer_name]["gate_closed"]
+                .as_bool()
+                .unwrap(),
+            "CAS winner closure omitted health mirror"
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     const DOMAIN_TEST_ORG: &str = "org";
     const DOMAIN_TEST_ACCOUNT: &str = "account";
