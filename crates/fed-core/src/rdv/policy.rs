@@ -143,16 +143,25 @@ pub struct DialPlan {
 }
 
 impl DialPlan {
-    pub fn new(
+    pub fn new_with_private_subnets(
         candidates: &[Candidate],
         peer_verified: bool,
-        own_private_subnet: Option<&PrivateSubnet>,
+        own_private_subnets: &[PrivateSubnet],
         per_candidate_budget_ms: u64,
     ) -> Self {
         let mut lan = Vec::new();
         let mut public = Vec::new();
         let mut relay = Vec::new();
         for candidate in candidates {
+            let own_private_subnet = candidate
+                .addr
+                .as_deref()
+                .and_then(|addr| addr.parse::<SocketAddr>().ok())
+                .and_then(|addr| {
+                    own_private_subnets
+                        .iter()
+                        .find(|subnet| subnet.contains(addr.ip()))
+                });
             if let CandidateDisposition::Accepted(accepted) =
                 classify_candidate(candidate, peer_verified, own_private_subnet)
             {
@@ -173,8 +182,27 @@ impl DialPlan {
             CandidateProvenance::Observed => 0,
             CandidateProvenance::SelfReported => 1,
         });
-        let attempts = [lan, public, relay].concat();
+        let mut attempts = Vec::new();
+        for attempt in [lan, public, relay].into_iter().flatten() {
+            if true { // NON-VACUITY BREAK
+                attempts.push(attempt);
+            }
+        }
         Self { attempts, index: 0 }
+    }
+
+    pub fn new(
+        candidates: &[Candidate],
+        peer_verified: bool,
+        own_private_subnet: Option<&PrivateSubnet>,
+        per_candidate_budget_ms: u64,
+    ) -> Self {
+        Self::new_with_private_subnets(
+            candidates,
+            peer_verified,
+            own_private_subnet.map_or(&[], std::slice::from_ref),
+            per_candidate_budget_ms,
+        )
     }
 
     pub fn current(&self) -> Option<&DialAttempt> {
@@ -480,6 +508,77 @@ mod tests {
         assert_eq!(
             classify_candidate(&public_candidate("203.1.1.1:0".to_string()), true, None),
             CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress)
+        );
+    }
+}
+
+#[cfg(test)]
+mod multi_lan_tests {
+    use super::*;
+
+    #[test]
+    fn dial_plan_deduplicates_equivalent_candidates() {
+        let make = |provenance| Candidate {
+            kind: CandidateKind::Public,
+            provenance,
+            addr: Some("8.8.8.8:7841".into()),
+            generation: 1.into(),
+            observed_at_ms: 1.into(),
+            expires_at_ms: 1000.into(),
+        };
+        let plan = DialPlan::new(
+            &[
+                make(CandidateProvenance::SelfReported),
+                make(CandidateProvenance::Observed),
+                make(CandidateProvenance::Observed),
+            ],
+            true,
+            None,
+            500,
+        );
+        assert_eq!(
+            plan.attempts().len(),
+            1,
+            "equivalent addresses must not dial repeatedly"
+        );
+        assert_eq!(plan.attempts()[0].provenance, CandidateProvenance::Observed);
+    }
+
+    #[test]
+    fn rendezvous_candidates_accept_verified_same_lan_and_reject_other_lans() {
+        let subnets = [
+            PrivateSubnet::new("10.0.0.0".parse().unwrap(), 24).unwrap(),
+            PrivateSubnet::new("192.168.1.0".parse().unwrap(), 24).unwrap(),
+        ];
+        let candidates: Vec<_> = ["10.0.0.20:7841", "192.168.1.20:7841", "192.168.2.20:7841"]
+            .into_iter()
+            .map(|addr| Candidate {
+                kind: CandidateKind::Lan,
+                provenance: CandidateProvenance::SelfReported,
+                addr: Some(addr.into()),
+                generation: DecimalString::from(1),
+                observed_at_ms: DecimalString::from(1),
+                expires_at_ms: DecimalString::from(1000),
+            })
+            .collect();
+        let plan = DialPlan::new_with_private_subnets(&candidates, true, &subnets, 500);
+        assert_eq!(
+            plan.attempts()
+                .iter()
+                .map(|a| a.addr.unwrap().to_string())
+                .collect::<Vec<_>>(),
+            ["10.0.0.20:7841", "192.168.1.20:7841"],
+            "every matching local interface must be considered"
+        );
+        assert!(
+            DialPlan::new_with_private_subnets(&candidates, false, &subnets, 500)
+                .attempts()
+                .is_empty()
+        );
+        assert!(
+            DialPlan::new_with_private_subnets(&candidates, true, &[], 500)
+                .attempts()
+                .is_empty()
         );
     }
 }

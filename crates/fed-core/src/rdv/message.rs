@@ -1,6 +1,6 @@
 //! rdv-wire message vocabulary, signing, PoP helpers, and pipe tokens.
 
-use std::{collections::HashSet, error::Error, fmt, net::SocketAddr, str::FromStr};
+use std::{error::Error, fmt, net::SocketAddr, str::FromStr};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
@@ -327,7 +327,7 @@ pub struct EnrollmentResponse {
     pub device_token: String,
     pub token_expires_at_ms: DecimalString,
     pub account_signing_key: AccountSigningKeyPin,
-    pub registry_snapshot: SignedEnvelope,
+    pub registry_snapshot: RawSignedEnvelope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,7 +478,7 @@ pub struct RawSignedEnvelope {
     pub sig_hex: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SignedEnvelope {
     pub key_id: String,
     pub payload: SignedPayload,
@@ -818,6 +818,7 @@ impl SignedEnvelope {
         payload: SignedPayload,
         account_key: &AccountSigningKeyPair,
     ) -> Result<Self, MessageError> {
+        payload.validate()?;
         let payload_value = serde_json::to_value(&payload)
             .map_err(|e| MessageError::Serde(format!("serialize signed payload: {e}")))?;
         let sig_hex = account_key.sign_value(&payload_value)?;
@@ -1002,6 +1003,16 @@ pub fn parse_signed_payload_value(value: Value) -> Result<SignedPayload, Message
 pub fn parse_signed_payload_value_tolerating_oversized_snapshot_rows(
     value: Value,
 ) -> Result<(SignedPayload, Vec<RegistryRow>), MessageError> {
+    if value.get("type").and_then(Value::as_str) == Some("registry_snapshot")
+        && value
+            .get("devices")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.len() > MAX_REGISTRY_DEVICES)
+    {
+        return Err(MessageError::Validation(format!(
+            "registry_snapshot allows at most {MAX_REGISTRY_DEVICES} devices"
+        )));
+    }
     let payload: SignedPayload = serde_json::from_value(value)
         .map_err(|e| MessageError::Serde(format!("decode signed payload: {e}")))?;
     let SignedPayload::RegistrySnapshot(mut snapshot) = payload else {
@@ -1054,40 +1065,15 @@ fn parse_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, MessageError> {
 }
 
 fn candidate_counts_exceed_caps(candidates: &[Candidate]) -> bool {
-    let mut lan = HashSet::new();
-    let mut public = HashSet::new();
-    let mut relay = HashSet::new();
-    let mut lan_without_addr = 0;
-    let mut public_without_addr = 0;
-    let mut relay_without_addr = 0;
+    let (mut lan, mut public, mut relay) = (0, 0, 0);
     for candidate in candidates {
         match candidate.kind {
-            CandidateKind::Lan => {
-                if let Some(addr) = candidate.addr.as_deref() {
-                    lan.insert(addr);
-                } else {
-                    lan_without_addr += 1;
-                }
-            }
-            CandidateKind::Public => {
-                if let Some(addr) = candidate.addr.as_deref() {
-                    public.insert(addr);
-                } else {
-                    public_without_addr += 1;
-                }
-            }
-            CandidateKind::Relay => {
-                if let Some(addr) = candidate.addr.as_deref() {
-                    relay.insert(addr);
-                } else {
-                    relay_without_addr += 1;
-                }
-            }
+            CandidateKind::Lan => lan += 1,
+            CandidateKind::Public => public += 1,
+            CandidateKind::Relay => relay += 1,
         }
     }
-    lan.len() + lan_without_addr > MAX_LAN_CANDIDATES
-        || public.len() + public_without_addr > MAX_PUBLIC_CANDIDATES
-        || relay.len() + relay_without_addr > MAX_RELAY_CANDIDATES
+    lan > MAX_LAN_CANDIDATES || public > MAX_PUBLIC_CANDIDATES || relay > MAX_RELAY_CANDIDATES
 }
 
 fn validate_candidates(candidates: &[Candidate]) -> Result<(), MessageError> {
@@ -1334,10 +1320,12 @@ impl PipeToken {
             return Err(PipeTokenError::Truncated);
         }
         let (body, mac) = raw.split_at(PIPE_TOKEN_BODY_LEN);
-        let expected_mac = pipe_token_mac(relay_key, body)?;
-        if mac != expected_mac {
-            return Err(PipeTokenError::BadMac);
-        }
+        let mut verifier =
+            <Hmac<Sha256> as Mac>::new_from_slice(relay_key).map_err(|_| PipeTokenError::BadMac)?;
+        verifier.update(body);
+        verifier
+            .verify_slice(mac)
+            .map_err(|_| PipeTokenError::BadMac)?;
         if body[0] != PIPE_TOKEN_LAYOUT_VERSION {
             return Err(PipeTokenError::UnknownVersion(body[0]));
         }
@@ -1523,6 +1511,123 @@ mod tests {
             sig_hex: "00".repeat(64),
         });
         canonical_json(&message).unwrap().into_bytes()
+    }
+
+    #[test]
+    fn candidate_entry_caps_include_duplicates() {
+        for (kind, cap, addr) in [
+            (
+                CandidateKind::Lan,
+                MAX_LAN_CANDIDATES,
+                Some("192.168.1.20:7841"),
+            ),
+            (
+                CandidateKind::Public,
+                MAX_PUBLIC_CANDIDATES,
+                Some("8.8.8.8:7841"),
+            ),
+            (CandidateKind::Relay, MAX_RELAY_CANDIDATES, None),
+        ] {
+            let candidates =
+                vec![candidate(kind, CandidateProvenance::SelfReported, addr); cap + 1];
+            for payload in [
+                SignedPayload::ConnectOffer(ConnectOffer {
+                    server_seq: 1.into(),
+                    from: "peer".into(),
+                    candidates: candidates.clone(),
+                    offer_nonce: "n".into(),
+                    snapshot_hash: "h".into(),
+                    issued_at_ms: 1.into(),
+                    expires_at_ms: 2.into(),
+                }),
+                SignedPayload::ConnectAccepted(ConnectAccepted {
+                    server_seq: 1.into(),
+                    from: "peer".into(),
+                    candidates: candidates.clone(),
+                    offer_nonce: "n".into(),
+                    issued_at_ms: 1.into(),
+                }),
+            ] {
+                assert!(
+                    parse_signed_payload_value(serde_json::to_value(payload).unwrap()).is_err(),
+                    "cap+1 duplicate {kind:?} candidates must be refused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tolerant_snapshot_checks_original_device_count() {
+        let oversized = registry_row(public_candidates(MAX_PUBLIC_CANDIDATES + 1));
+        assert!(
+            matches!(parse_signed_payload_value_tolerating_oversized_snapshot_rows(snapshot_value(vec![oversized.clone(); MAX_REGISTRY_DEVICES + 1])), Err(MessageError::Validation(message)) if message == "registry_snapshot allows at most 50 devices"),
+            "original snapshot device cap must precede row dropping"
+        );
+        let (payload, dropped) =
+            parse_signed_payload_value_tolerating_oversized_snapshot_rows(snapshot_value(vec![
+                registry_row(vec![]),
+                oversized,
+            ]))
+            .unwrap();
+        assert_eq!(dropped.len(), 1);
+        assert!(matches!(payload, SignedPayload::RegistrySnapshot(s) if s.devices.len() == 1));
+    }
+
+    #[test]
+    fn enrollment_decode_rejects_forged_typed_snapshot() {
+        let account = AccountSigningKeyPair::from_seed("account", [1; 32]);
+        let response = serde_json::json!({"device_token":"token", "token_expires_at_ms":"1000", "account_signing_key":account.pin(), "registry_snapshot":{"key_id":"account", "payload":{"type":"registry_snapshot","server_seq":"1","devices":[]}, "sig_hex":"00".repeat(64)}});
+        let response =
+            parse_enrollment_response(&json::canonical_bytes(&response).unwrap()).unwrap();
+        let raw: RawSignedEnvelope =
+            serde_json::from_value(serde_json::to_value(response.registry_snapshot).unwrap())
+                .unwrap();
+        assert!(raw.verify(&account.pin()).is_err());
+        let source = include_str!("message.rs");
+        let enrollment = source
+            .split("pub struct EnrollmentResponse {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        assert!(
+            enrollment.contains("pub registry_snapshot: RawSignedEnvelope"),
+            "unverified bootstrap snapshot must stay raw"
+        );
+        let prefix = source
+            .split("pub struct SignedEnvelope {")
+            .next()
+            .unwrap()
+            .rsplit("#[derive(")
+            .next()
+            .unwrap();
+        assert!(
+            !prefix.contains("Deserialize"),
+            "verified envelope must not permit direct Deserialize"
+        );
+    }
+
+    #[test]
+    fn pipe_token_decode_uses_constant_time_mac_verification() {
+        let source = include_str!("message.rs");
+        let decode = source
+            .split("pub fn decode(token:")
+            .nth(1)
+            .unwrap()
+            .split("pub fn verify_for(")
+            .next()
+            .unwrap();
+        assert!(
+            decode.contains(".verify_slice(mac)"),
+            "production PipeToken::decode must use HMAC verify_slice"
+        );
+        assert!(
+            !decode.contains("mac !=")
+                && !decode.contains("mac ==")
+                && !decode.contains("expected_mac"),
+            "ordinary MAC equality must not appear in production decode"
+        );
     }
 
     #[test]

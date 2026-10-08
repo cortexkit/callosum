@@ -1195,6 +1195,7 @@ pub fn encode_frame(header_json: &[u8], body: &[u8]) -> Vec<u8> {
 /// Feed decrypted bytes with [`feed`](Self::feed); it returns every frame the
 /// bytes completed. IO and timers live with the caller.
 pub struct FrameAssembler {
+    hello_only: bool,
     max_body_bytes: usize,
     state: AssemblerState,
     length_buf: [u8; 4],
@@ -1221,12 +1222,20 @@ impl FrameAssembler {
     /// receiver enforces its own).
     pub fn new(max_body_bytes: usize) -> Self {
         Self {
+            hello_only: false,
             max_body_bytes,
             state: AssemblerState::HeaderLen,
             length_buf: [0; 4],
             length_filled: 0,
             header_buf: Vec::new(),
             body_buf: Vec::new(),
+        }
+    }
+
+    pub(crate) fn hello_only() -> Self {
+        Self {
+            hello_only: true,
+            ..Self::new(0)
         }
     }
 
@@ -1363,6 +1372,11 @@ impl FrameAssembler {
                     let parsed = parse_header(&self.header_buf).map_err(FrameError::Header);
                     self.header_buf.clear();
                     let header = parsed?;
+                    if self.hello_only && !matches!(header, FedHeader::Hello(_)) {
+                        return Err(FrameError::Header(HeaderError::FieldRange {
+                            field: "type",
+                        }));
+                    }
                     self.state = AssemblerState::BodyLen { header };
                 }
                 AssemblerState::BodyLen { header } => {

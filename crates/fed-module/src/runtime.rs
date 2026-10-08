@@ -12723,6 +12723,10 @@ fn mint_connection_attempt_id() -> String {
 
 fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseClass {
     match reason {
+        CloseReason::LocalOverload { queue } => {
+            log::warn!("federation session closed due to local receiver overload: queue={queue}");
+            SessionCloseClass::Partition
+        }
         CloseReason::LocalBye { code } | CloseReason::PeerBye { code } if code == SHUTDOWN_BYE => {
             SessionCloseClass::Graceful
         }
@@ -23255,6 +23259,32 @@ mod tests {
             .is_err(),
             "a forged TCP close code 4000 must fail loud"
         );
+    }
+
+    #[test]
+    fn local_receiver_overload_is_explicit_but_keeps_unknown_outcomes() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::RelayWs] {
+            assert_eq!(
+                classify_close(
+                    &CloseReason::LocalOverload {
+                        queue: "session_events",
+                    },
+                    carrier,
+                ),
+                SessionCloseClass::Partition,
+            );
+        }
+        let source = include_str!("runtime.rs");
+        let classifier = source
+            .split("fn classify_close(")
+            .nth(1)
+            .unwrap()
+            .split("fn activation_recovery_for_next_session(")
+            .next()
+            .unwrap();
+        assert!(classifier.contains("CloseReason::LocalOverload { queue } =>"));
+        assert!(classifier.contains("log::warn!"));
+        assert!(classifier.contains("local receiver overload: queue={queue}"));
     }
 
     fn negotiated_for_incarnation(incarnation: &str) -> NegotiatedSession {
@@ -38094,10 +38124,10 @@ mod n1_identity_tests {
         node.stop();
     }
 
-    /// A first frame that is not a hello is a protocol violation: the session
-    /// closes with no bye, because `bye_code()` names none for it.
+    /// An authenticated non-hello first frame gets the protocol-violation bye
+    /// before close; it cannot establish a session or authorize any data traffic.
     #[tokio::test]
-    async fn non_hello_first_frame_closes_without_a_bye() {
+    async fn non_hello_first_frame_gets_a_protocol_violation_bye() {
         let remote = DeviceKeypair::generate().unwrap();
         let mut node = node("bye-protocol", None, &[(remote.public(), None)]);
         let manager = node.manager_for(remote.public());
@@ -38109,10 +38139,7 @@ mod n1_identity_tests {
         )
         .await;
         assert!(!prepared);
-        assert!(
-            headers.is_empty(),
-            "a protocol violation must close with no frame after our hello: {headers:?}"
-        );
+        assert_single_bye(&headers, "fed_protocol_violation");
         node.stop();
     }
 

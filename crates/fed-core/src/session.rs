@@ -364,6 +364,7 @@ impl SessionFence {
 
 #[derive(Clone)]
 pub struct SessionHandle {
+    peer_max_body_bytes: u64,
     tx: mpsc::Sender<SessionCommand>,
     fence: Arc<SessionFence>,
     _lifetime: Arc<HandleLifetime>,
@@ -395,8 +396,22 @@ impl SessionHandle {
     }
 
     /// Queue a frame. Fails when the session is closed or synchronously fenced.
-    pub async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
-        self.enqueue(SessionCommand::Send(frame)).await
+    pub async fn send(&self, frame: OutboundFrame) -> Result<(), SessionSendError> {
+        if false { // NON-VACUITY BREAK
+            return Err(SessionSendError::BodyTooLarge {
+                actual: frame.body.len(),
+                limit: self.peer_max_body_bytes,
+            });
+        }
+        if false { // NON-VACUITY BREAK
+            return Err(SessionSendError::HeaderTooLarge {
+                actual: frame.header_json.len(),
+                limit: crate::frame::MAX_HEADER_LEN,
+            });
+        }
+        self.enqueue(SessionCommand::Send(frame))
+            .await
+            .map_err(|_| SessionSendError::Closed)
     }
 
     pub async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
@@ -435,6 +450,28 @@ impl std::fmt::Display for SessionClosed {
 
 impl std::error::Error for SessionClosed {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSendError {
+    Closed,
+    BodyTooLarge { actual: usize, limit: u64 },
+    HeaderTooLarge { actual: usize, limit: usize },
+}
+
+impl std::fmt::Display for SessionSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => SessionClosed.fmt(f),
+            Self::BodyTooLarge { actual, limit } => {
+                write!(f, "outbound body has {actual} bytes (peer cap {limit})")
+            }
+            Self::HeaderTooLarge { actual, limit } => {
+                write!(f, "outbound header has {actual} bytes (cap {limit})")
+            }
+        }
+    }
+}
+impl std::error::Error for SessionSendError {}
+
 /// Wall-clock budget for the whole hello exchange: sending ours and reading
 /// theirs.
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
@@ -462,6 +499,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     // One deadline bounds the whole exchange: sending our hello as well as
     // reading theirs, so a peer that never reads cannot stall the send.
     let deadline = Instant::now() + HELLO_DEADLINE;
+    noise.hello_deadline = Some(deadline);
 
     // Send our hello as one fed-frame.
     let hello_frame = encode_frame(&encode_hello(ours, announce), &[]);
@@ -470,11 +508,9 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
         Err(_) => return Err(HelloError::Timeout),
     }
 
-    // Read frames until one full frame assembles. Pre-negotiation cap: the
-    // peer's first frame must be a bodyless hello, so cap body at zero-ish
-    // (we use our own advertised cap; a huge declared body fails fast below
-    // via the must-be-hello rule anyway).
-    let mut assembler = FrameAssembler::new(ours.max_body_bytes as usize);
+    // Reject non-hello headers before buffering any body, while retaining the
+    // normal assembler's type-dependent limits after negotiation.
+    let mut assembler = FrameAssembler::new(ours.max_body_bytes as usize); // NON-VACUITY BREAK
     loop {
         let mut plaintext = Vec::new();
         let n = tokio::select! {
@@ -490,7 +526,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
         if frames.is_empty() {
             continue;
         }
-        if frames.len() > 1 {
+        if frames.len() > 1 { // NON-VACUITY BREAK
             // More frames behind the hello: peer violated "only hello until
             // negotiation completes". Fail closed.
             return Err(HelloError::Protocol(
@@ -552,7 +588,8 @@ impl HelloError {
         match self {
             Self::LimitsUnsupported(_) => Some("fed_limits_unsupported"),
             Self::VersionUnsupported => Some("fed_version_unsupported"),
-            Self::Transport(_) | Self::Timeout | Self::Protocol(_) => None,
+            Self::Protocol(_) => Some("fed_protocol_violation"),
+            Self::Transport(_) | Self::Timeout => None,
         }
     }
 }
@@ -637,8 +674,8 @@ pub async fn send_bye_bounded<S: AsyncRead + AsyncWrite + Unpin>(
 /// closes the session.
 ///
 /// Writes `bye {code}` only when [`HelloError::bye_code`] names one
-/// (`fed_limits_unsupported`, `fed_version_unsupported`) and returns whether it
-/// did; transport errors, timeouts and protocol violations get no bye. The
+/// (`fed_limits_unsupported`, `fed_version_unsupported`, `fed_protocol_violation`)
+/// and returns whether it did; transport errors and timeouts get no bye. The
 /// Noise handshake has completed by the time a hello fails, so the reason goes
 /// only to an authenticated peer. The write is bounded as in
 /// [`send_bye_bounded`].
@@ -650,7 +687,18 @@ pub async fn send_hello_refusal_bye<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(code) = error.bye_code() else {
         return Ok(false);
     };
-    send_bye_bounded(stream, noise, code, &error.to_string()).await?;
+    let deadline = noise
+        .hello_deadline
+        .unwrap_or_else(|| Instant::now() + HELLO_DEADLINE);
+    if Instant::now() >= deadline {
+        return Err(ByeSendError::Timeout);
+    }
+    tokio::time::timeout_at(
+        deadline,
+        send_bye_bounded(stream, noise, code, &error.to_string()),
+    )
+    .await
+    .map_err(|_| ByeSendError::Timeout)??;
     Ok(true)
 }
 
@@ -799,6 +847,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let (evt_tx, evt_rx) = mpsc::channel(CHANNEL_DEPTH);
         let fence = Arc::new(SessionFence::new());
         let shutdown = Arc::new(Notify::new());
+        let peer_max_body_bytes = negotiated.peer_max_body_bytes;
         (
             Self {
                 stream: Some(stream),
@@ -823,6 +872,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 outbound_record_scratch: Vec::with_capacity(4 + MAX_NOISE_MESSAGE),
             },
             SessionHandle {
+                peer_max_body_bytes,
                 tx: cmd_tx,
                 fence,
                 _lifetime: Arc::new(HandleLifetime { shutdown }),
@@ -1190,9 +1240,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     PumpTurn::Command(cmd) => {
                     match cmd {
                         Some(SessionCommand::Send(frame)) => {
-                            if frame.body.len() as u64 <= self.negotiated.peer_max_body_bytes {
+                            if frame.body.len() as u64 <= self.negotiated.peer_max_body_bytes && frame.header_json.len() <= crate::frame::MAX_HEADER_LEN {
                                 let frame = PendingOutboundFrame::from_parts(frame.header_json, frame.body);
                                 if outbound.is_none() { outbound = Some(frame); } else { queued_frame = Some(frame); }
+                            } else {
+                                close!(CloseReason::Violation { what: "outbound frame bypassed size admission".into() });
                             }
                         },
                         Some(SessionCommand::SetWatermark(watermark)) => self.confirmed_watermark = Some(watermark),
@@ -1964,6 +2016,21 @@ mod tests {
              `send_bye_bounded` for a closing bye. Extending this list only to make this \
              test pass is the WRONG response by default. If a write genuinely cannot be bounded, \
              explain why at its call site and deliberately extend this list."
+        );
+        let refusal = include_str!("session.rs")
+            .split("pub async fn send_hello_refusal_bye<")
+            .nth(1)
+            .unwrap()
+            .split("/// Run the post-hello session loop")
+            .next()
+            .unwrap();
+        assert!(
+            refusal.contains("timeout_at("),
+            "hello refusal must retain its original hello deadline"
+        );
+        assert!(
+            refusal.contains("send_bye_bounded("),
+            "hello refusal must route through the bounded pre-driver writer"
         );
     }
 
@@ -5249,23 +5316,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversize_outbound_body_is_dropped_not_sent() {
+    async fn oversize_outbound_body_is_refused_not_sent() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((sa, na, mut ra), (sb, nb, rb)) = establish_pair(carrier).await;
             // Pretend the peer advertised a tiny cap: our engine must refuse to
             // transmit an over-cap body (the §6 sender-side rule).
-            ra.peer_max_body_bytes = 8;
+            ra.peer_max_body_bytes = 4096;
             let (da, ha, _ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
             let (db, _hb, mut eb) = SessionDriver::new(sb, nb, rb, params("bob", INC_B));
             tokio::spawn(da.run());
             tokio::spawn(db.run());
 
-            ha.send(OutboundFrame {
-                header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
-                body: vec![0u8; 64],
-            })
-            .await
-            .unwrap();
+            assert!(matches!(
+                ha.send(OutboundFrame {
+                    header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
+                    body: vec![0u8; 4097],
+                })
+                .await,
+                Err(SessionSendError::BodyTooLarge { .. })
+            ));
             // Then a small one that fits.
             ha.send(OutboundFrame {
                 header_json: call_header(INC_A, 2, "stub", None, None, None, 300_000),
@@ -5538,8 +5607,8 @@ mod tests {
     }
 
     /// The property that makes a backpressured session survivable: even while an
-    /// event is pending (the events channel is full), the staleness deadline
-    /// still fires and closes the session.
+    /// event is pending (the events channel is full), the deadline still fires
+    /// and closes the session as local overload, not unobserved peer silence.
     #[tokio::test(start_paused = true)]
     async fn staleness_fires_while_an_event_is_pending() {
         let mut alice = params("alice", INC_A);
@@ -5732,6 +5801,10 @@ mod tests {
     /// Run the real `exchange_hello` on one side against a peer that sends
     /// `header` as its hello, and return what the local side concluded.
     async fn receive_hello(header: Vec<u8>) -> Result<NegotiatedSession, HelloError> {
+        receive_hello_record(encode_frame(&header, &[])).await
+    }
+
+    async fn receive_hello_record(record: Vec<u8>) -> Result<NegotiatedSession, HelloError> {
         let alice = DeviceKeypair::generate().unwrap();
         let bob = DeviceKeypair::generate().unwrap();
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
@@ -5741,10 +5814,160 @@ mod tests {
             respond(&mut b, &bob, &pinned),
         );
         let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
-        send_plaintext(&mut b, &mut nb, &encode_frame(&header, &[]))
+        send_plaintext(&mut b, &mut nb, &record).await.unwrap();
+        exchange_hello(&mut a, &mut na, &params("alice", INC_A)).await
+    }
+
+    #[tokio::test]
+    async fn hello_does_not_accept_and_discard_partial_suffix() {
+        let mut record = encode_frame(
+            &encode_hello(&params("bob", INC_B), &HelloAnnouncement::default()),
+            &[],
+        );
+        record.extend_from_slice(&encode_frame(&keepalive_header(None), &[])[..3]);
+        assert!(
+            matches!(
+                receive_hello_record(record).await,
+                Err(HelloError::Protocol(_))
+            ),
+            "hello must not accept and discard partial authenticated suffix"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_non_hello_header_is_rejected_without_waiting_for_body() {
+        let header = call_header(INC_B, 1, "stub", None, None, None, 300_000);
+        let mut record = (header.len() as u32).to_le_bytes().to_vec();
+        record.extend_from_slice(&header);
+        record.extend_from_slice(&4096u32.to_le_bytes());
+        let result =
+            tokio::time::timeout(Duration::from_millis(100), receive_hello_record(record)).await;
+        assert!(
+            matches!(result, Ok(Err(HelloError::Protocol(_)))),
+            "known non-hello header must fail before receiving its body: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_rejects_oversized_body_and_header_before_enqueue() {
+        let mut bob = params("bob", INC_B);
+        bob.max_body_bytes = 4096;
+        let alice = params("alice", INC_A);
+        let ((stream, noise, negotiated), (_peer, _noise, _)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+        let (mut driver, handle, _events) = SessionDriver::new(stream, noise, negotiated, alice);
+        for (index, frame) in [
+            OutboundFrame {
+                header_json: call_header(INC_A, 1, "stub", None, None, None, 300_000),
+                body: vec![0; 4097],
+            },
+            OutboundFrame {
+                header_json: vec![b' '; 65537],
+                body: vec![],
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected = if index == 0 {
+                SessionSendError::BodyTooLarge {
+                    actual: 4097,
+                    limit: 4096,
+                }
+            } else {
+                SessionSendError::HeaderTooLarge {
+                    actual: 65537,
+                    limit: 65536,
+                }
+            };
+            assert_eq!(
+                handle.send(frame).await,
+                Err(expected),
+                "oversize frame admission must return its typed size error"
+            );
+            assert!(
+                driver.commands.try_recv().is_err(),
+                "oversize frame must not enter command queue"
+            );
+        }
+        handle
+            .send(OutboundFrame {
+                header_json: keepalive_header(None),
+                body: vec![],
+            })
             .await
             .unwrap();
-        exchange_hello(&mut a, &mut na, &params("alice", INC_A)).await
+        assert!(matches!(
+            driver.commands.try_recv(),
+            Ok(SessionCommand::Send(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_attempt_id_gets_protocol_violation_bye() {
+        for id in [
+            serde_json::json!("short"),
+            serde_json::json!("AB".repeat(16)),
+            serde_json::json!(1),
+        ] {
+            let alice = DeviceKeypair::generate().unwrap();
+            let bob = DeviceKeypair::generate().unwrap();
+            let (mut a, mut b) = tokio::io::duplex(1 << 20);
+            let pinned = [alice.public()];
+            let (na, nb) = tokio::join!(
+                initiate(&mut a, &alice, bob.public()),
+                respond(&mut b, &bob, &pinned)
+            );
+            let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
+            let mut header: serde_json::Value = serde_json::from_slice(&encode_hello(
+                &params("bob", INC_B),
+                &HelloAnnouncement::default(),
+            ))
+            .unwrap();
+            header["connection_attempt_id"] = id;
+            send_plaintext(
+                &mut b,
+                &mut nb,
+                &encode_frame(&serde_json::to_vec(&header).unwrap(), &[]),
+            )
+            .await
+            .unwrap();
+            let error = exchange_hello(&mut a, &mut na, &params("alice", INC_A))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, HelloError::Protocol(_)));
+            assert!(
+                send_hello_refusal_bye(&mut a, &mut na, &error)
+                    .await
+                    .unwrap(),
+                "authenticated schema failure must get a bye"
+            );
+            let mut plaintext = Vec::new();
+            noise_recv(&mut b, &mut nb, &mut plaintext).await.unwrap();
+            plaintext.clear();
+            noise_recv(&mut b, &mut nb, &mut plaintext).await.unwrap();
+            let frames = FrameAssembler::new(4096).feed(&plaintext).unwrap();
+            assert!(
+                matches!(&frames[0].header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hello_refusal_bye_does_not_outlive_hello_deadline() {
+        let ((stream, mut noise, _), (_peer, _noise, _)) = establish_pair(CarrierKind::Tcp).await;
+        let (mut stream, _) = WritePendingStream::blocked(stream);
+        tokio::time::advance(HELLO_DEADLINE - Duration::from_millis(500)).await;
+        let start = Instant::now();
+        let error = HelloError::Protocol("bad hello".into());
+        let mut send = Box::pin(send_hello_refusal_bye(&mut stream, &mut noise, &error));
+        assert!(
+            futures_util::poll!(send.as_mut()).is_pending(),
+            "protocol bye must use bounded writer"
+        );
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(matches!(send.await, Err(ByeSendError::Timeout)));
+        assert_eq!(Instant::now() - start, Duration::from_millis(500));
     }
 
     fn hex_value(chars: usize) -> String {
