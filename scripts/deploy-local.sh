@@ -27,7 +27,79 @@ cd "$repo_root"
 
 bin_dir="${HOME}/.local/share/cortexkit/bin"
 placed="${bin_dir}/ck-callosum"
-store="${HOME}/.local/share/cortexkit/callosum/store.db"
+data_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/cortexkit/callosum"
+store="${data_dir}/store.db"
+backup_root="${data_dir}/deploy-backup"
+candidate=""
+staged=""
+debug_output=""
+changed=false
+
+verified_binary() {
+  codesign --verify --strict "$1" >/dev/null 2>&1 || return 1
+  local info entitlements
+  info="$(codesign -dv "$1" 2>&1)" || return 1
+  info=$'\n'"$info"$'\n'
+  [[ "$info" == *$'\nIdentifier=ck-callosum\n'* && "$info" == *'(runtime)'* ]] || return 1
+  [[ "$info" == *'TeamIdentifier='* && "$info" != *'TeamIdentifier=not set'* ]] || return 1
+  entitlements="$(codesign -d --entitlements - "$1" 2>/dev/null)" || return 1
+  [[ "$entitlements" != *get-task-allow* ]]
+}
+
+rollback() {
+  local backup="$candidate" supported actual restore
+  [ -n "$backup" ] || backup="${backup_root}/previous"
+  if [ ! -f "$backup/binary" ] || [ ! -f "$backup/schema" ]; then
+    echo 'deploy-local: rollback refused: no verified backup with schema metadata' >&2
+  elif ! verified_binary "$backup/binary"; then
+    echo 'deploy-local: rollback refused: backup signature or hardening is invalid' >&2
+  else
+    supported="$(<"$backup/schema")"
+    # Open the actual store read-only. A failed open (including a WAL restart
+    # race) is unknown, never schema zero or evidence that downgrade is safe.
+    actual="$(python3 - "$store" <<'PY'
+import pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True)
+try:
+    print(db.execute("SELECT COALESCE(MAX(version), 0) FROM cortexkit_schema_version WHERE namespace = 'fed'").fetchone()[0])
+finally:
+    db.close()
+PY
+    )" || actual=""
+    if [[ ! "$supported" =~ ^[0-9]+$ || ! "$actual" =~ ^[0-9]+$ ]]; then
+      echo 'deploy-local: rollback refused: store or backup schema is unknown' >&2
+    elif [ "$actual" -gt "$supported" ]; then
+      echo "deploy-local: rollback refused: store schema ${actual} exceeds backup support ${supported}" >&2
+    else
+      restore="$(mktemp "${bin_dir}/.ck-callosum.rollback.XXXXXX")" || return
+      if cp "$backup/binary" "$restore" && chmod 755 "$restore" && mv -f "$restore" "$placed"; then
+        if ck module restart callosum; then
+          echo 'deploy-local: restored and restarted previous binary; store untouched' >&2
+          [ -z "$candidate" ] || rm -rf "$candidate"
+          candidate=""
+          return
+        fi
+        echo 'deploy-local: rollback binary restored but restart failed' >&2
+      fi
+      rm -f "$restore"
+    fi
+  fi
+  printf 'deploy-local: manual recovery (only after checking schema compatibility): cp %q %q && chmod 755 %q && ck module restart callosum\n' "$backup/binary" "$placed" "$placed" >&2
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [ "$status" != 0 ] && "$changed"; then
+    rollback || echo 'deploy-local: rollback could not complete; store untouched' >&2
+  elif [ "$status" != 0 ] && [ -n "$candidate" ]; then
+    rm -rf "$candidate"
+  fi
+  [ -z "$staged" ] || rm -f "$staged"
+  [ -z "$debug_output" ] || rm -f "$debug_output"
+  exit "$status"
+}
+trap cleanup EXIT
 
 fail() {
   echo "deploy-local: $*" >&2
@@ -51,6 +123,28 @@ head="$(git rev-parse HEAD)"
 echo "deploy-local: building ${head:0:7}"
 cargo build --locked --release -p fed-module --bin ck-callosum
 
+# The existing executable has no manifest CLI. Bind its supported schema to a
+# private snapshot only when provenance says the running image matches it.
+if [ -f "$placed" ] && verified_binary "$placed"; then
+  backup_schema="$(ck --json provenance callosum 2>/dev/null | python3 -c '
+import json, sys
+m = json.load(sys.stdin)["modules"][0]
+assert m["daemon_observed"]["running_image"]["status"] == "match"
+s = str(m["module_declared"]["build"]["store_schema_version"])
+assert s.isdecimal()
+print(s)
+' 2>/dev/null)" || backup_schema=""
+  if [ -n "$backup_schema" ]; then
+    (umask 077; mkdir -p "$backup_root")
+    chmod 700 "$backup_root"
+    candidate="$(mktemp -d "${backup_root}/.candidate.XXXXXX")"
+    cp "$placed" "$candidate/binary"
+    chmod 600 "$candidate/binary"
+    printf '%s\n' "$backup_schema" >"$candidate/schema"
+    chmod 600 "$candidate/schema"
+  fi
+fi
+
 # A release build strips debug info, but if the strip step fails (for example
 # when a rustc wrapper loses DYLD_* across a SIP-protected exec and
 # rust-objcopy cannot load libLLVM), cargo only warns and the build still
@@ -61,16 +155,16 @@ debug_map="$(nm -a target/release/ck-callosum | awk '$2 == "-"' | wc -l | tr -d 
 
 # Sign a copy beside the target, check it, then rename it into place, so the
 # daemon never sees a half-written or unsigned file at the placed path.
-staged="${bin_dir}/.ck-callosum.deploy.$$"
-trap 'rm -f "$staged"' EXIT
+staged="$(mktemp "${bin_dir}/.ck-callosum.deploy.XXXXXX")"
 cp target/release/ck-callosum "$staged"
+chmod 755 "$staged"
 # Name the identifier explicitly: codesign otherwise derives it from the file
 # name, which is the temp name here, so it would change on every deploy. Under
 # a team identity the identifier is part of the designated requirement, and a
 # changed one silently voids every keychain item and privacy grant tied to it.
 codesign --force --sign "$sign_identity" --options runtime --identifier ck-callosum "$staged"
 mv -f "$staged" "$placed"
-trap - EXIT
+changed=true
 
 # From here on every check reads the placed binary.
 flags="$(codesign -dv "$placed" 2>&1 | sed -n 's/.*flags=\(0x[0-9a-f]*\)(\([^)]*\)).*/\2/p')"
@@ -135,14 +229,22 @@ pid="$(ck module status callosum | sed -n 's/^ *pid \([0-9][0-9]*\) .*/\1/p' | h
 # The check that hardening works on the running process, not only on the file:
 # a debugger attach from this shell must be refused. On a binary without
 # hardened runtime it succeeds silently under Developer Mode.
-if lldb --batch -p "$pid" -o "process detach" >/tmp/deploy-local-lldb.$$ 2>&1 \
-  && grep -q "Process ${pid} stopped" /tmp/deploy-local-lldb.$$; then
-  rm -f /tmp/deploy-local-lldb.$$
+debug_output="$(mktemp "${TMPDIR:-/tmp}/deploy-local-lldb.XXXXXX")"
+if lldb --batch -p "$pid" -o "process detach" >"$debug_output" 2>&1 \
+  && grep -q "Process ${pid} stopped" "$debug_output"; then
   fail "a debugger attached to callosum (pid ${pid}); hardened runtime is not in effect"
 fi
-rm -f /tmp/deploy-local-lldb.$$
+rm -f "$debug_output"
+debug_output=""
 echo "deploy-local: debugger attach to pid ${pid} refused"
 
 counts="$(sqlite3 "$store" "SELECT (SELECT COUNT(*) FROM roster), (SELECT COUNT(*) FROM dedup_ledger WHERE state = 'admitted')")"
 echo "deploy-local: roster rows and admitted ledger rows: ${counts}"
+# Keep one committed previous binary, replacing it only after all deploy checks
+# succeed. Failed deploys never destroy that known recovery option.
+if [ -n "$candidate" ]; then
+  rm -rf "${backup_root}/previous"
+  mv "$candidate" "${backup_root}/previous"
+  candidate=""
+fi
 echo "deploy-local: done"

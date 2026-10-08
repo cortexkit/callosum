@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+mkdir -p "$root/target"
+scratch="$(mktemp -d "$root/target/deploy-local-test.XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+real_python="$(command -v python3)"
+mkdir -p "$scratch/bin"
+cat >"$scratch/bin/mock" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+name="${0##*/}"
+case "$name" in
+  uname) echo Darwin ;;
+  git) case "$1" in rev-parse) printf '%040d\n' 1 ;; esac ;;
+  cargo) mkdir -p target/release; printf 'new binary\n' >target/release/ck-callosum ;;
+  nm) : ;;
+  lldb) exit 1 ;;
+  codesign)
+    case "$*" in *-dv*) printf 'flags=0x10000(runtime)\nIdentifier=ck-callosum\nTeamIdentifier=TEST\n' >&2 ;; esac ;;
+  sleep) : ;;
+  ck)
+    case "$*" in
+      'module restart callosum') echo restart >>"$CK_TEST_DIR/restarts"; touch "$CK_TEST_DIR/restarted" ;;
+      '--json provenance callosum')
+        if [ ! -e "$CK_TEST_DIR/restarted" ]; then
+          if [ "$CK_TEST_CASE" = no_backup ]; then exit 1; fi
+          sha="$(printf '%040d' 2)"
+        else sha="$(printf '%040d' 1)"; fi
+        printf '{"modules":[{"module_declared":{"build":{"build_git_sha":"%s","store_schema_version":"7"}},"daemon_observed":{"running_image":{"status":"match"}}}]}\n' "$sha" ;;
+      'module status callosum')
+        if [ "$CK_TEST_CASE" = temp ]; then
+          printf 'callosum — running, healthy\n  pid 123 · started\n'
+        else printf 'callosum — running, degraded\n  pid 123 · started\n'; fi ;;
+    esac ;;
+  sqlite3) echo '0|0' ;;
+  *) echo "unexpected mock $name $*" >&2; exit 2 ;;
+esac
+MOCK
+chmod +x "$scratch/bin/mock"
+for name in uname git cargo nm lldb codesign sleep ck sqlite3; do
+  ln -s mock "$scratch/bin/$name"
+done
+failed=0
+run_case() {
+  export CK_TEST_CASE="$1" CK_TEST_DIR="$scratch/$1"
+  local repo="$CK_TEST_DIR/repo" data
+  data="$CK_TEST_DIR/home/.local/share/cortexkit/callosum"
+  mkdir -p "$repo/scripts" "$CK_TEST_DIR/home/.local/share/cortexkit/bin" "$data"
+  cp "$root/scripts/deploy-local.sh" "$repo/scripts/deploy-local.sh"
+  printf 'old binary\n' >"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum"
+  "$real_python" - "$data/store.db" "$2" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('CREATE TABLE cortexkit_schema_version(namespace TEXT, version INTEGER)')
+    db.execute('INSERT INTO cortexkit_schema_version VALUES (?, ?)', ('fed', int(sys.argv[2])))
+PY
+  if [ "$1" = unknown_schema ]; then rm -f "$data/store.db"; fi
+  if [ "$1" = temp ]; then
+    printf 'victim remains intact\n' >"$CK_TEST_DIR/victim"
+    cat >"$CK_TEST_DIR/env" <<'ENV'
+if [ -z "${CK_TEST_ENV_ONCE:-}" ]; then
+  export CK_TEST_ENV_ONCE=1
+  attacker="/tmp/deploy-local-lldb.$$"
+  ln -s "$CK_TEST_DIR/victim" "$attacker" || exit 99
+  printf '%s' "$attacker" >"$CK_TEST_DIR/attacker-path"
+fi
+ENV
+  else : >"$CK_TEST_DIR/env"; fi
+  local status=0
+  HOME="$CK_TEST_DIR/home" XDG_DATA_HOME="$CK_TEST_DIR/home/.local/share" \
+    CK_CALLOSUM_SIGN_IDENTITY=TEST BASH_ENV="$CK_TEST_DIR/env" \
+    PATH="$scratch/bin:$PATH" bash "$repo/scripts/deploy-local.sh" >"$CK_TEST_DIR/output" 2>&1 || status=$?
+  if [ -e "$CK_TEST_DIR/attacker-path" ]; then rm -f "$(<"$CK_TEST_DIR/attacker-path")"; fi
+  local test_name
+  case "$1" in
+    temp)
+      test_name=deploy_local_debug_output_does_not_follow_attacker_path
+      if [ "$status" != 0 ] || [ "$(<"$CK_TEST_DIR/victim")" != 'victim remains intact' ]; then
+        echo "FAIL $test_name: debugger output followed attacker path or deploy failed"; failed=1; return
+      fi ;;
+    same_schema)
+      test_name=deploy_local_failed_health_restores_previous_binary
+      if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ] || [ "$(wc -l <"$CK_TEST_DIR/restarts" | tr -d ' ')" != 2 ]; then
+        echo "FAIL $test_name: failed health did not restore and restart previous binary"; failed=1; return
+      fi ;;
+    advanced_schema|no_backup|unknown_schema)
+      test_name="deploy_local_rollback_refused_$1"
+      if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'new binary' ] || ! grep -q 'rollback refused:' "$CK_TEST_DIR/output"; then
+        echo "FAIL $test_name: unsafe or unavailable rollback not explicitly refused"; failed=1; return
+      fi ;;
+  esac
+  echo "PASS $test_name"
+}
+run_case temp 7
+run_case same_schema 7
+run_case advanced_schema 8
+run_case no_backup 7
+# A missing store must remain unknown, never default to schema zero.
+run_case unknown_schema 7
+[ "$failed" = 0 ]
+echo 'deploy-local: 5 mocked tests passed'
