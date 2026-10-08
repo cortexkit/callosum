@@ -507,7 +507,7 @@ mod tests {
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
                    "expose_profile": "phone",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
               ]
             }}"#,
             expose_json.join(", ")
@@ -676,7 +676,7 @@ mod tests {
                   "name": "p",
                   "public_key_hex": "{peer_hex}",
                    "expose_profile": "phone",
-                  "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }}
+                  "bind_identity": {{ "project_root": "/a", "session": "s" }}
                 }}
               ]
             }}"#

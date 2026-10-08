@@ -91,12 +91,17 @@ async fn setup(label: &str) -> Rig {
     let profile = keys.join("profile.json");
     let root = keys.join("root");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(&profile, serde_json::to_vec(&rig_profile(json!({
-        "device_key_path": origin_key,
-        "peers": [{"name":"scripted", "public_key_hex":peer_pub, "verified":true,
-            "address":peer.address().to_string(), "keepalive_interval_ms":T.as_millis() as u64,
-            "bind_identity":{"project_root":root,"harness":"fed-e2e","session":"scripted-peer"}}]
-    }))).unwrap()).unwrap();
+    std::fs::write(
+        &profile,
+        serde_json::to_vec(&rig_profile(json!({
+            "device_key_path": origin_key,
+            "peers": [{"name":"scripted", "public_key_hex":peer_pub, "verified":true,
+                "address":peer.address().to_string(), "keepalive_interval_ms":T.as_millis() as u64,
+                "bind_identity":{"project_root":root,"session":"scripted-peer"}}]
+        })))
+        .unwrap(),
+    )
+    .unwrap();
     let config = json!({"version":1,"storage":{"backend":"sqlite"},
         "modules":{"callosum":{"program":crate::common::ckdev_callosum(),
         "env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}});

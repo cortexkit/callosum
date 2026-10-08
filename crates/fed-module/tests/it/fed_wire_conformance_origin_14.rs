@@ -62,7 +62,7 @@ impl Fixture {
                 "verified": true, "address": peer.address().to_string(),
                 "keepalive_interval_ms": T.as_millis() as u64,
                 "max_body_bytes": body_cap,
-                "bind_identity": { "project_root": root, "harness": "fed-e2e", "session": "scripted-peer" }
+                "bind_identity": { "project_root": root, "session": "scripted-peer" }
             }]
         }));
         std::fs::write(

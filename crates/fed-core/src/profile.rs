@@ -672,12 +672,11 @@ impl fmt::Display for FederationExposureError {
 
 impl Error for FederationExposureError {}
 
-/// The local execution identity stamped on every call a peer makes here
-/// (fed-wire §8.4; design §5.4 — profile-authored, never remote-derived).
+/// The profile-authored project and session for a peer's local execution.
+/// Callosum supplies the harness from the operator-declared roster class.
 #[derive(Debug, Clone)]
 pub struct BindIdentityConfig {
     pub project_root: PathBuf,
-    pub harness: String,
     pub session: String,
 }
 
@@ -787,8 +786,9 @@ struct RawExposeEntry {
 #[derive(Deserialize)]
 struct RawBindIdentity {
     project_root: String,
-    harness: String,
     session: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Profile {
@@ -948,10 +948,10 @@ impl Profile {
                 return Err(fail(PeerErrorKind::LegacyVerified));
             }
 
-            if peer.bind_identity.project_root.is_empty()
-                || peer.bind_identity.harness.is_empty()
-                || peer.bind_identity.session.is_empty()
-            {
+            if peer.bind_identity.extra.contains_key("harness") {
+                return Err(fail(PeerErrorKind::StampedHarness));
+            }
+            if peer.bind_identity.project_root.is_empty() || peer.bind_identity.session.is_empty() {
                 return Err(fail(PeerErrorKind::IncompleteBindIdentity));
             }
 
@@ -1033,7 +1033,6 @@ impl Profile {
                 expose,
                 bind_identity: BindIdentityConfig {
                     project_root: PathBuf::from(peer.bind_identity.project_root),
-                    harness: peer.bind_identity.harness,
                     session: peer.bind_identity.session,
                 },
                 max_body_bytes,
@@ -1383,6 +1382,7 @@ pub enum PeerErrorKind {
         name: String,
     },
     IncompleteBindIdentity,
+    StampedHarness,
     OutOfRange {
         field: &'static str,
         value: u64,
@@ -1488,8 +1488,9 @@ impl fmt::Display for PeerErrorKind {
             }
             Self::IncompleteBindIdentity => write!(
                 f,
-                "bind_identity requires non-empty project_root, harness, and session"
+                "bind_identity requires non-empty project_root and session"
             ),
+            Self::StampedHarness => write!(f, "bind_identity.harness is no longer accepted; callosum now sets it from the paired device class"),
             Self::OutOfRange {
                 field,
                 value,
@@ -1529,7 +1530,6 @@ mod tests {
                    "expose_profile": "phone",
                   "bind_identity": {{
                     "project_root": "/srv/fed",
-                    "harness": "fed:x",
                     "session": "fed-peer"
                   }}
                 }}
@@ -1846,7 +1846,7 @@ mod tests {
                   "name": "locked",
                   "public_key_hex": "{hex}",
                   "bind_identity": {{
-                    "project_root": "/srv/fed", "harness": "h", "session": "s"
+                    "project_root": "/srv/fed", "session": "s"
                   }}
                 }}
               ]
@@ -1875,7 +1875,7 @@ mod tests {
                   "public_key_hex": "{hex}",
                   "expose_profile": "phone",
                   "bind_identity": {{
-                    "project_root": "/srv/fed", "harness": "h", "session": "s"
+                    "project_root": "/srv/fed", "session": "s"
                   }}
                 }}
               ]
@@ -1897,7 +1897,7 @@ mod tests {
                   "name": "quiet",
                   "public_key_hex": "{hex}",
                   "bind_identity": {{
-                    "project_root": "/srv/fed", "harness": "h", "session": "s"
+                    "project_root": "/srv/fed", "session": "s"
                   }}
                 }}
               ]
@@ -1946,7 +1946,7 @@ mod tests {
                   "verified": false,
                   "expose_profile": "phone",
                   "bind_identity": {{
-                    "project_root": "/srv/fed", "harness": "h", "session": "s"
+                    "project_root": "/srv/fed", "session": "s"
                   }}
                 }}
               ]
@@ -1985,9 +1985,9 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "a", "public_key_hex": "{hex}",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }},
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }},
                 {{ "name": "b", "public_key_hex": "{hex}",
-                   "bind_identity": {{ "project_root": "/b", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/b", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2033,7 +2033,7 @@ mod tests {
                   "peers": [
                     {{ "name": "p", "public_key_hex": "{hex}",
                        "expose_profile": "phone",
-                       "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                       "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
                   ]
                 }}"#
             );
@@ -2067,7 +2067,7 @@ mod tests {
               "peers": [
                  {{ "name": "p", "public_key_hex": "{hex}",
                    "expose_profile": "phone",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2092,7 +2092,7 @@ mod tests {
                   "peers": [
                     {{ "name": "p", "public_key_hex": "{hex}",
                        "expose_profile": "phone",
-                       "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                       "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
                   ]
                 }}"#
             );
@@ -2120,7 +2120,7 @@ mod tests {
               "peers": [
                 {{ "name": "p", "public_key_hex": "{hex}",
                    "expose_profile": "phone",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2139,7 +2139,7 @@ mod tests {
               "peers": [
                 {{ "name": "p", "public_key_hex": "{hex}",
                    "expose_profile": "phone",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2166,7 +2166,7 @@ mod tests {
                   "peers": [
                     {{ "name": "p", "public_key_hex": "{hex}",
                        "expose_profile": "phone",
-                       "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                       "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
                   ]
                 }}"#
             );
@@ -2194,7 +2194,7 @@ mod tests {
               "peers": [
                 {{ "name": "p", "public_key_hex": "{hex}",
                    "expose_profile": "phone",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2219,7 +2219,7 @@ mod tests {
               "peers": [
                  {{ "name": "p", "public_key_hex": "{hex}",
                    "expose_profile": "phone",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2385,7 +2385,7 @@ mod tests {
                   "device_key_path": "/tmp/fed.key",
                   "peers": [
                     {{ "name": "p", "public_key_hex": "{hex}", {json_frag},
-                       "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                       "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
                   ]
                 }}"#
             );
@@ -2408,7 +2408,7 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "p", "public_key_hex": "{hex}",
-                   "bind_identity": {{ "project_root": "/a", "harness": "", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2420,6 +2420,27 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rejects_profile_authored_harness() {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        for harness in [
+            serde_json::json!("fed-phone:spoof"),
+            serde_json::Value::Null,
+        ] {
+            doc["peers"][0]["bind_identity"]["harness"] = harness;
+            let error = Profile::parse(&doc.to_string(), own_key()).unwrap_err();
+            assert!(matches!(
+                error,
+                ProfileError::Peer {
+                    kind: PeerErrorKind::StampedHarness,
+                    ..
+                }
+            ));
+            assert!(error.to_string().contains("callosum now sets it"));
+        }
     }
 
     // --- federation_exposure shape + MemberExposureClaims + effective_expose
@@ -2434,7 +2455,7 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2767,7 +2788,7 @@ mod tests {
             r#"{{
               "device_key_path": "/tmp/fed.key",
               "peers": [
-                {{ "name": "p", "public_key_hex": "{hex}", "bind_identity": {{ "project_root": "/srv/fed", "harness": "h", "session": "s" }} }}
+                {{ "name": "p", "public_key_hex": "{hex}", "bind_identity": {{ "project_root": "/srv/fed", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2786,7 +2807,7 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "mdns_advertise": false,
               "peers": [
-                {{ "name": "p", "public_key_hex": "{hex}", "bind_identity": {{ "project_root": "/srv/fed", "harness": "h", "session": "s" }} }}
+                {{ "name": "p", "public_key_hex": "{hex}", "bind_identity": {{ "project_root": "/srv/fed", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2806,7 +2827,7 @@ mod tests {
               "device_key_path": "/tmp/fed.key",
               "audit_max_rows": 2000,
               "peers": [
-                {{ "name": "box", "public_key_hex": "{hex}", "reconnect_grace_ms": 2000, "bind_identity": {{ "project_root": "/srv/fed", "harness": "h", "session": "s" }} }}
+                {{ "name": "box", "public_key_hex": "{hex}", "reconnect_grace_ms": 2000, "bind_identity": {{ "project_root": "/srv/fed", "session": "s" }} }}
               ]
             }}"#
         );
@@ -2876,7 +2897,7 @@ mod tests {
             r#"{{
               "device_key_path": "/tmp/fed.key",
               "peers": [
-                {{ "name": "p", "public_key_hex": "{hex}", "default_deadline_ms": 60000, "bind_identity": {{ "project_root": "/srv/fed", "harness": "h", "session": "s" }} }}
+                {{ "name": "p", "public_key_hex": "{hex}", "default_deadline_ms": 60000, "bind_identity": {{ "project_root": "/srv/fed", "session": "s" }} }}
               ]
             }}"#
         );

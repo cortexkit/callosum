@@ -68,6 +68,24 @@ impl OrgMembership {
     }
 }
 
+/// The operator's declaration, independent of names or facts a peer announces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceClass {
+    Phone,
+    Sim,
+    Mac,
+}
+
+impl DeviceClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Phone => "phone",
+            Self::Sim => "sim",
+            Self::Mac => "mac",
+        }
+    }
+}
+
 /// One durable trust projection for a peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterEntry {
@@ -86,6 +104,8 @@ pub struct RosterEntry {
     /// or epoch push is observed. Established sessions may still drain during
     /// their grace window, but new org-grant sessions fail closed.
     pub resync_required: bool,
+    /// Operator-declared at pairing, never learned from a peer's session.
+    pub device_class: Option<DeviceClass>,
 }
 
 impl RosterEntry {
@@ -101,6 +121,7 @@ impl RosterEntry {
             session_assertion_anchor_ms: None,
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         }
     }
 
@@ -517,6 +538,7 @@ mod tests {
                 session_assertion_anchor_ms: None,
                 reenrollment_enrollment_id: None,
                 resync_required: false,
+                device_class: None,
             };
             assert_eq!(
                 entry.effective_verified(),
@@ -539,6 +561,7 @@ mod tests {
             session_assertion_anchor_ms: Some(1_000),
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         };
         assert!(org_session_admission_fresh(
             &entry,
@@ -578,6 +601,7 @@ mod tests {
             session_assertion_anchor_ms: None,
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         };
         let first = authority.latch_downgrade(dissolved.clone(), false).unwrap();
         assert!(!authority.valid_for(first));
@@ -626,6 +650,7 @@ mod tests {
             session_assertion_anchor_ms: None,
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         };
         authority
             .latch_downgrade(compromised.clone(), true)
@@ -697,6 +722,7 @@ mod tests {
             session_assertion_anchor_ms: Some(10),
             reenrollment_enrollment_id: Some("enrollment-4".into()),
             resync_required: false,
+            device_class: None,
         };
         authority.publish_entry(member.clone()).unwrap();
 
@@ -733,6 +759,7 @@ mod tests {
             session_assertion_anchor_ms: Some(1_000),
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         };
         let first = authority.begin_reconnect();
         assert!(!authority.org_session_admission_fresh(peer, &member, 1_000));

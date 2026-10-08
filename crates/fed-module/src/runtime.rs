@@ -4267,6 +4267,7 @@ impl RendezvousRuntime {
                 .as_ref()
                 .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
+            device_class: current.as_ref().and_then(|entry| entry.device_class),
         };
         if pubkey == self.shared.keypair.public()
             && !self.latch_local_membership(
@@ -4435,6 +4436,7 @@ impl RendezvousRuntime {
                 .as_ref()
                 .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
+            device_class: current.as_ref().and_then(|entry| entry.device_class),
         };
         if self
             .apply_roster_change_with_freshness(pubkey, entry, Some(freshness_generation))
@@ -5266,7 +5268,6 @@ fn synthetic_peer_from_registry(shared: &Shared, pubkey: PublicKey, row: &Regist
 fn default_synthetic_bind_identity() -> BindIdentityConfig {
     BindIdentityConfig {
         project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        harness: "fed".to_string(),
         session: "fed-rendezvous-synthetic".to_string(),
     }
 }
@@ -13155,6 +13156,29 @@ impl RecoveryOwner {
     }
 }
 
+fn stamped_peer_harness(peer: &Peer, entry: Option<&RosterEntry>) -> String {
+    let class = entry
+        .and_then(|entry| entry.device_class.map(|class| class.as_str()))
+        .unwrap_or("unknown");
+    format!("fed-{class}:{}", peer.public_key.fingerprint())
+}
+
+fn peer_bind_identity(
+    peer: &Peer,
+    admission: Arc<PeerAdmission>,
+) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
+    let peer = peer.clone();
+    Arc::new(move || {
+        // The roster poller publishes ceremony and backfill changes into this
+        // admission cache. Calls never open SQLite to choose their identity.
+        subc_protocol::BindIdentity::new(
+            peer.bind_identity.project_root.clone(),
+            stamped_peer_harness(&peer, admission.roster_entry().as_ref()),
+            peer.bind_identity.session.clone(),
+        )
+    })
+}
+
 impl PeerSession {
     fn peer(&self) -> &Peer {
         &self.peer
@@ -13212,13 +13236,9 @@ impl PeerSession {
 
         // Serving side: the forwarder for this peer's inbound calls.
         let (fwd_out_tx, mut fwd_out_rx) = forwarder_output_channel();
-        let dispatch = Arc::new(PeerDispatch::new(
+        let dispatch = Arc::new(PeerDispatch::with_identity_provider(
             Arc::clone(&self.shared.dispatch),
-            subc_protocol::BindIdentity::new(
-                peer.bind_identity.project_root.clone(),
-                peer.bind_identity.harness.clone(),
-                peer.bind_identity.session.clone(),
-            ),
+            peer_bind_identity(peer, Arc::clone(&self.link.admission)),
         ));
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&self.shared.store),
@@ -18151,7 +18171,6 @@ mod tests {
                      "expose_profile": "test",
                     "bind_identity": {{
                       "project_root": ".",
-                      "harness": "fed-test",
                       "session": "peer-session"
                     }}
                   }}]
@@ -18893,11 +18912,7 @@ mod tests {
         let (session, _events, dispatch, _link) = harness.peer_session(None, None);
         let peer = session.peer();
         let fingerprint = peer.public_key.fingerprint();
-        let bind_identity = subc_protocol::BindIdentity::new(
-            peer.bind_identity.project_root.clone(),
-            peer.bind_identity.harness.clone(),
-            peer.bind_identity.session.clone(),
-        );
+        let bind_identity = peer_bind_identity(peer, Arc::clone(&session.link.admission));
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&session.shared.store),
             fingerprint.clone(),
@@ -18926,7 +18941,10 @@ mod tests {
         );
         let (out, incoming) = mpsc::channel(8);
         let forwarder = Arc::new(Forwarder::with_execution_budget(
-            Arc::new(PeerDispatch::new(dispatch, bind_identity)),
+            Arc::new(PeerDispatch::with_identity_provider(
+                dispatch,
+                bind_identity,
+            )),
             admission,
             Arc::clone(&session.shared.store),
             fingerprint,
@@ -19884,7 +19902,6 @@ mod tests {
             expose_profile: None,
             bind_identity: BindIdentityConfig {
                 project_root: PathBuf::from("."),
-                harness: "fed-test".to_string(),
                 session: "tombstone-test".to_string(),
             },
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -21807,6 +21824,7 @@ mod tests {
                 session_assertion_anchor_ms: Some(10),
                 reenrollment_enrollment_id: Some("enrollment-9".into()),
                 resync_required: false,
+                device_class: None,
             },
             false,
         );
@@ -21828,6 +21846,7 @@ mod tests {
             session_assertion_anchor_ms: Some(10),
             reenrollment_enrollment_id: Some("enrollment-10".into()),
             resync_required: false,
+            device_class: None,
         });
         assert!(
             admits(&router, &mut accepted_rx, &peer_key).await,
@@ -22542,7 +22561,6 @@ mod tests {
                 "expose_profile": "test",
                 "bind_identity": {{
                   "project_root": ".",
-                  "harness": "fed-test",
                   "session": "redial-after-visible-close"
                 }}
               }}]
@@ -23980,7 +23998,6 @@ mod tests {
                 "expose_profile": "test",
                 "bind_identity": {{
                   "project_root": ".",
-                  "harness": "fed-test",
                   "session": "first-clean-activation"
                 }}
               }}]
@@ -24956,7 +24973,6 @@ mod tests {
                 "expose_profile": "test",
                 "bind_identity": {{
                   "project_root": ".",
-                  "harness": "fed-test",
                   "session": "dormant-hello"
                 }}
               }}]
@@ -25101,7 +25117,6 @@ mod tests {
                 "expose_profile": "test",
                 "bind_identity": {{
                   "project_root": ".",
-                  "harness": "fed-test",
                   "session": "dormant-deadline"
                 }}
               }}]
@@ -32577,6 +32592,7 @@ mod tests {
             session_assertion_anchor_ms: Some(anchor_ms),
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         }
     }
 
@@ -34140,6 +34156,7 @@ mod tests {
                 session_assertion_anchor_ms: Some(10),
                 reenrollment_enrollment_id: Some("enrollment-4".into()),
                 resync_required: false,
+                device_class: None,
             })
             .expect("local membership generation advances");
 
@@ -34292,7 +34309,7 @@ mod tests {
                      "name": "exposure-restart-peer",
                      "public_key_hex": "{}",
                      "expose_profile": "test",
-                    "bind_identity": {{ "project_root": ".", "harness": "h", "session": "s" }}
+                    "bind_identity": {{ "project_root": ".", "session": "s" }}
                   }}]
                 }}"#,
                 peer.to_hex()
@@ -34544,7 +34561,7 @@ mod tests {
                      "name": "a2-carriage-peer",
                      "public_key_hex": "{}",
                      "expose_profile": "test",
-                    "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }}
+                    "bind_identity": {{ "project_root": "/a", "session": "s" }}
                   }}]
                 }}"#,
                 peer.to_hex()
@@ -35964,7 +35981,7 @@ mod tests {
         let b = DeviceKeypair::generate().unwrap().public();
         let make_profile = |operation: &str| {
             let raw = format!(
-                r#"{{"device_key_path":"/tmp/fed.key","expose_profiles":{{"shared":{{"expose":[{{"module":"stub","tool":"{operation}"}}]}}}},"peers":[{{"name":"a","public_key_hex":"{}","expose_profile":"shared","bind_identity":{{"project_root":".","harness":"h","session":"s"}}}},{{"name":"b","public_key_hex":"{}","expose_profile":"shared","bind_identity":{{"project_root":".","harness":"h","session":"s"}}}}]}}"#,
+                r#"{{"device_key_path":"/tmp/fed.key","expose_profiles":{{"shared":{{"expose":[{{"module":"stub","tool":"{operation}"}}]}}}},"peers":[{{"name":"a","public_key_hex":"{}","expose_profile":"shared","bind_identity":{{"project_root":".","session":"s"}}}},{{"name":"b","public_key_hex":"{}","expose_profile":"shared","bind_identity":{{"project_root":".","session":"s"}}}}]}}"#,
                 a.to_hex(),
                 b.to_hex()
             );
@@ -36410,6 +36427,7 @@ mod tests {
                     session_assertion_anchor_ms: Some(10),
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
+                    device_class: None,
                 },
                 false,
             )
@@ -36463,6 +36481,7 @@ mod tests {
                 session_assertion_anchor_ms: Some(10),
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
+                device_class: None,
             })
             .expect("restoring membership advances a generation");
         assert!(inbound_permit(restored), "inbound permit after restore");
@@ -36569,6 +36588,7 @@ mod tests {
                     session_assertion_anchor_ms: Some(10),
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
+                    device_class: None,
                 },
                 false,
             )
@@ -36598,6 +36618,7 @@ mod tests {
                 session_assertion_anchor_ms: Some(10),
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
+                device_class: None,
             })
             .expect("restoring local membership advances a generation");
         assert!(resolves(), "restored local membership must resolve again");
@@ -36739,6 +36760,7 @@ mod tests {
                     session_assertion_anchor_ms: Some(10),
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
+                    device_class: None,
                 },
                 false,
             )
@@ -36766,6 +36788,7 @@ mod tests {
                 session_assertion_anchor_ms: Some(10),
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
+                device_class: None,
             })
             .expect("restoring local membership advances a generation");
         assert!(exact(), "restored local membership must resolve again");
@@ -36904,6 +36927,7 @@ mod tests {
                     session_assertion_anchor_ms: Some(10),
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
+                    device_class: None,
                 },
                 false,
             )
@@ -36933,6 +36957,7 @@ mod tests {
                 session_assertion_anchor_ms: Some(10),
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
+                device_class: None,
             })
             .expect("restoring local membership advances a generation");
         assert!(
@@ -37142,6 +37167,7 @@ mod tests {
                     session_assertion_anchor_ms: Some(10),
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
+                    device_class: None,
                 },
                 false,
             )
@@ -37177,6 +37203,7 @@ mod tests {
                 session_assertion_anchor_ms: Some(10),
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
+                device_class: None,
             })
             .expect("restoring local membership advances a generation");
         let mut restored = snapshot.clone();
@@ -37268,7 +37295,7 @@ mod tests {
                         "name": "org-only-peer",
                         "public_key_hex": "{}",
                         "expose_profile": "empty",
-                        "bind_identity": {{"project_root":".","harness":"h","session":"s"}}
+                        "bind_identity": {{"project_root":".","session":"s"}}
                     }}]
                 }}"#,
                 harness.peer_public.to_hex()
@@ -37540,7 +37567,7 @@ mod n1_identity_tests {
                           "name": "p{index}",
                           "public_key_hex": "{}",
                            "expose_profile": "test",
-                          "bind_identity": {{ "project_root": ".", "harness": "h", "session": "s" }}
+                          "bind_identity": {{ "project_root": ".", "session": "s" }}
                         }}"#,
                         key.to_hex()
                     )

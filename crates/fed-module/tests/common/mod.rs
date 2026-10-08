@@ -687,7 +687,6 @@ pub(crate) async fn start_origin_rig(
                 "max_body_bytes": body_cap,
                 "bind_identity": {
                     "project_root": root,
-                    "harness": "fed-e2e",
                     "session": "scripted-peer"
                 }
             }]

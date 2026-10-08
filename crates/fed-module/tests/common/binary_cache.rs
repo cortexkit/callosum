@@ -139,6 +139,8 @@ pub(crate) fn build_binary(root: &Path, target: Option<&Path>, name: &str) -> Pa
             .args(["build", "--locked", "--bin", name]);
         if let Some(target) = target {
             command.env("CARGO_TARGET_DIR", target);
+        } else {
+            command.env_remove("CARGO_TARGET_DIR");
         }
         // Capture the build's output rather than inheriting the test's stdio.
         // Inherited, cargo's progress lines ("Finished ...", "Blocking waiting

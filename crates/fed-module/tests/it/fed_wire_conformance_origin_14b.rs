@@ -68,18 +68,23 @@ impl Fixture {
         let root = keys.join("origin-root");
         std::fs::create_dir_all(&root).unwrap();
         let profile = keys.join("origin-profile.json");
-        std::fs::write(&profile, serde_json::to_vec_pretty(&rig_profile(json!({
-            "device_key_path": origin_key,
-            "peers": [{
-                "name": "scripted", "public_key_hex": peer_pub, "verified": true,
-                "address": peer.address().to_string(),
-                "keepalive_interval_ms": T.as_millis() as u64,
-                "default_deadline_ms": deadline_ms,
-                "reconnect_grace_ms": reconnect_grace_ms,
-                "max_in_flight": parking_capacity,
-                "bind_identity": {"project_root": root, "harness": "fed-e2e", "session": "scripted-peer"}
-            }]
-        }))).unwrap()).unwrap();
+        std::fs::write(
+            &profile,
+            serde_json::to_vec_pretty(&rig_profile(json!({
+                "device_key_path": origin_key,
+                "peers": [{
+                    "name": "scripted", "public_key_hex": peer_pub, "verified": true,
+                    "address": peer.address().to_string(),
+                    "keepalive_interval_ms": T.as_millis() as u64,
+                    "default_deadline_ms": deadline_ms,
+                    "reconnect_grace_ms": reconnect_grace_ms,
+                    "max_in_flight": parking_capacity,
+                    "bind_identity": {"project_root": root, "session": "scripted-peer"}
+                }]
+            })))
+            .unwrap(),
+        )
+        .unwrap();
         let config = json!({
             "version": 1, "storage": {"backend": "sqlite"},
             "modules": {"callosum": {

@@ -3832,7 +3832,7 @@ mod tests {
               "peers": [
                 {{ "name": "p", "public_key_hex": "{peer_hex}",
                    "expose_profile": "test",
-                   "bind_identity": {{ "project_root": "/a", "harness": "h", "session": "s" }} }}
+                   "bind_identity": {{ "project_root": "/a", "session": "s" }} }}
               ]
             }}"#
         );

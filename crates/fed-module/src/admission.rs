@@ -768,6 +768,7 @@ pub fn maximal_member_admission_facts() -> Value {
         session_assertion_anchor_ms: None,
         reenrollment_enrollment_id: None,
         resync_required: false,
+        device_class: None,
     };
     member_admission_facts(
         &entry,
@@ -797,6 +798,7 @@ mod tests {
             session_assertion_anchor_ms: Some(1_000),
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         }
     }
 
