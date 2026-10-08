@@ -580,7 +580,12 @@ pub struct Shared {
     /// receiver closure look like an incompatible daemon.
     pub catalog_tx: watch::Sender<CatalogWatchValue>,
     /// Established sessions only, keyed by the pinned peer fingerprint.
-    pub active_peers: StdMutex<HashMap<String, u64>>,
+    /// Each value is a pair: the first integer is the owning manager's `Peer`
+    /// address (`std::ptr::from_ref(peer) as usize`), used only for identity
+    /// comparison; the second is its keepalive interval in milliseconds. The
+    /// manager's `Arc<Peer>` keeps that address stable through teardown, so a late
+    /// teardown from an old manager cannot remove a new manager's entry.
+    pub active_peers: StdMutex<HashMap<String, (usize, u64)>>,
     /// Wakes the hub whenever the active-set cadence may have changed.
     pub catalog_hub_wake: Notify,
     pub dispatch: Arc<ConsumerDispatchShared>,
@@ -609,7 +614,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .copied()
+            .map(|(_, keepalive)| *keepalive)
             .min()
             .unwrap_or(DEFAULT_KEEPALIVE_MS);
         Duration::from_millis(keepalive_ms)
@@ -617,24 +622,31 @@ impl Shared {
 
     fn register_active_peer(&self, peer: &Peer) {
         let fingerprint = peer.public_key.fingerprint();
-        let previous = self
-            .active_peers
+        self.active_peers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(fingerprint.clone(), peer.keepalive_interval_ms);
-        debug_assert!(previous.is_none(), "peer {fingerprint} was already active");
+            .insert(
+                fingerprint,
+                (
+                    std::ptr::from_ref(peer) as usize,
+                    peer.keepalive_interval_ms,
+                ),
+            );
         self.catalog_hub_wake.notify_one();
     }
 
     fn unregister_active_peer(&self, peer: &Peer) {
         let fingerprint = peer.public_key.fingerprint();
-        let removed = self
+        let mut active = self
             .active_peers
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&fingerprint);
-        debug_assert!(removed.is_some(), "peer {fingerprint} was not active");
-        if removed.is_some() {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active
+            .get(&fingerprint)
+            .is_some_and(|(owner, _)| *owner == std::ptr::from_ref(peer) as usize)
+        {
+            active.remove(&fingerprint);
+            drop(active);
             self.catalog_hub_wake.notify_one();
         }
     }
@@ -728,8 +740,9 @@ async fn run_catalog_hub_loop(
     shared: Arc<Shared>,
     mut before_incompatible_cancel: Option<BeforeIncompatibleCancel>,
 ) {
-    let cadence = shared.catalog_poll_interval();
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+    let mut cadence = shared.catalog_poll_interval();
+    let mut next_poll = tokio::time::Instant::now() + cadence;
+    let mut tick = tokio::time::interval_at(next_poll, cadence);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Seeded from the live counters rather than from zero: the consumer has
     // already served the startup catalog reads by this point, so a zero seed
@@ -740,11 +753,16 @@ async fn run_catalog_hub_loop(
         tokio::select! {
             () = shared.shutdown.cancelled() => return,
             () = shared.catalog_hub_wake.notified() => {
-                let cadence = shared.catalog_poll_interval();
-                tick = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let updated = shared.catalog_poll_interval();
+                if updated != cadence {
+                    cadence = updated;
+                    next_poll = next_poll.min(tokio::time::Instant::now() + cadence);
+                    tick = tokio::time::interval_at(next_poll, cadence);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                }
             }
             _ = tick.tick() => {
+                next_poll = tokio::time::Instant::now() + cadence;
                 report_dropped_frames(&shared, &mut dropped_frames);
                 match shared.catalog.list().await {
                     Ok(local) => {
@@ -1356,6 +1374,8 @@ pub struct PeerHealthEntry {
     pub ledger_capacity: Option<LedgerCapacityHealth>,
     #[serde(skip)]
     catalog_sender_suppressed: bool,
+    #[serde(skip)]
+    authority_gate: Option<MutationGateState>,
 }
 
 impl HealthState {
@@ -1407,16 +1427,27 @@ impl HealthState {
             .get(peer_name)
             .map(|entry| entry.catalog_sender_suppressed)
             .unwrap_or(false);
-        let gate_closed = tunnel != "established";
+        let authority_gate = peers
+            .get(peer_name)
+            .and_then(|entry| entry.authority_gate.clone());
+        let (gate_closed, gate_closed_reason) = match &authority_gate {
+            Some(MutationGateState::Open) => (false, None),
+            Some(MutationGateState::Closed(reason)) => (true, Some(reason.clone())),
+            None => (
+                tunnel != "established",
+                (tunnel != "established").then(|| tunnel.clone()),
+            ),
+        };
         peers.insert(
             peer_name.to_string(),
             PeerHealthEntry {
-                gate_closed_reason: gate_closed.then(|| tunnel.clone()),
+                gate_closed_reason,
                 gate_closed,
                 poisoned_ledger_epoch,
                 catalog_refusal_reason,
                 ledger_capacity,
                 catalog_sender_suppressed,
+                authority_gate,
                 tunnel,
                 carrier,
                 since_unix_ms: unix_now_ms(),
@@ -1428,6 +1459,7 @@ impl HealthState {
     fn set_gate_closed(&self, peer_name: &str, reason: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(peer_name) {
+            entry.authority_gate = Some(MutationGateState::Closed(reason.to_string()));
             entry.gate_closed = true;
             entry.gate_closed_reason = Some(reason.to_string());
         }
@@ -1436,6 +1468,7 @@ impl HealthState {
     fn set_gate_open(&self, peer_name: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(peer_name) {
+            entry.authority_gate = Some(MutationGateState::Open);
             entry.gate_closed = false;
             entry.gate_closed_reason = None;
         }
@@ -1446,6 +1479,9 @@ impl HealthState {
         if let Some(entry) = peers.get_mut(peer_name) {
             entry.poisoned_ledger_epoch = epoch;
             if entry.poisoned_ledger_epoch.is_some() {
+                entry.authority_gate = Some(MutationGateState::Closed(
+                    "peer ledger epoch is poisoned".to_string(),
+                ));
                 entry.gate_closed = true;
                 entry.gate_closed_reason = Some("peer ledger epoch is poisoned".to_string());
             }
@@ -2187,6 +2223,7 @@ pub struct RendezvousRuntime {
     shared: Arc<Shared>,
     router: AcceptRouter,
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
+    peer_lifecycle: Arc<Mutex<()>>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -2197,6 +2234,8 @@ pub struct RendezvousRuntime {
     before_grace_cas: Arc<StdMutex<Option<TestStageWait>>>,
     #[cfg(test)]
     live_candidate_applications: Arc<AtomicU64>,
+    #[cfg(test)]
+    before_peer_retire: Arc<StdMutex<Option<TestStageWait>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2313,6 +2352,8 @@ struct RendezvousPeerEntry {
     admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
     origin: PeerOrigin,
+    withdrawing: bool,
+    retired: CancellationToken,
 }
 
 /// Route an accepted connection to its peer runtime by authenticated key.
@@ -2974,6 +3015,7 @@ impl RendezvousRuntime {
             shared,
             router,
             peers: Arc::new(StdMutex::new(HashMap::new())),
+            peer_lifecycle: Arc::new(Mutex::new(())),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -2984,6 +3026,8 @@ impl RendezvousRuntime {
             before_grace_cas: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             live_candidate_applications: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            before_peer_retire: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -3151,6 +3195,8 @@ impl RendezvousRuntime {
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
+                withdrawing: false,
+                retired: CancellationToken::new(),
             },
         );
         // Close both creation windows without nesting the peer-map and gate
@@ -3189,7 +3235,12 @@ impl RendezvousRuntime {
     }
 
     pub fn peer_count(&self) -> usize {
-        self.peers.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|entry| !entry.withdrawing)
+            .count()
     }
 
     /// Publish a row during the replay-before-bind barrier. No durable write is
@@ -3636,6 +3687,21 @@ impl RendezvousRuntime {
     }
 
     async fn notify_registry_row_with_pubkey(&self, row: &RegistryRow, pubkey: PublicKey) {
+        let _lifecycle = loop {
+            let lifecycle = self.peer_lifecycle.lock().await;
+            let retiring = self
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&pubkey)
+                .filter(|entry| entry.withdrawing)
+                .map(|entry| entry.retired.clone());
+            let Some(retiring) = retiring else {
+                break lifecycle;
+            };
+            drop(lifecycle);
+            tokio::select! { () = retiring.cancelled() => {}, () = self.shared.shutdown.cancelled() => return }
+        };
         let existing_control = self
             .peers
             .lock()
@@ -3654,7 +3720,47 @@ impl RendezvousRuntime {
         }
         let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
         let runtime = self.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
-        tokio::spawn(runtime.run());
+        let registry = self.clone();
+        let admission = Arc::clone(&runtime.admission);
+        tokio::spawn(async move {
+            runtime.run().await;
+            #[cfg(test)]
+            {
+                let wait = registry.before_peer_retire.lock().unwrap().take();
+                if let Some(wait) = wait {
+                    let _ = wait.entered.send(());
+                    let _ = wait.release.await;
+                }
+            }
+            registry.retire_discovered_peer(pubkey, &admission);
+        });
+    }
+
+    fn retire_discovered_peer(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let retiring = peers.get(&pubkey).is_some_and(|entry| {
+            entry.withdrawing
+                && entry.origin == PeerOrigin::RendezvousDiscovered
+                && Arc::ptr_eq(&entry.admission, owner)
+        });
+        if !retiring {
+            return;
+        }
+        let entry = peers.remove(&pubkey).unwrap();
+        self.router
+            .inner
+            .senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&pubkey);
+        if let Some((health, name)) = owner.health.as_ref() {
+            health
+                .peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(name);
+        }
+        entry.retired.cancel();
     }
 
     /// Reconcile a verified registry snapshot as authoritative account state.
@@ -3665,6 +3771,7 @@ impl RendezvousRuntime {
         rows: &[RegistryRow],
         authoritative_server_seq: u64,
     ) -> bool {
+        let _lifecycle = self.peer_lifecycle.lock().await;
         let parsed = rows
             .iter()
             .filter_map(|row| {
@@ -3790,22 +3897,19 @@ impl RendezvousRuntime {
         };
 
         let withdrawals = {
-            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-            let absent = peers
-                .iter()
-                .filter(|(pubkey, entry)| {
-                    !present.contains(pubkey) && entry.origin == PeerOrigin::RendezvousDiscovered
-                })
-                .map(|(pubkey, entry)| (*pubkey, entry.control.clone()))
-                .collect::<Vec<_>>();
-            for (pubkey, _) in &absent {
-                peers.remove(pubkey);
+            if !persisted {
+                return false;
             }
+            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
             peers
-                .iter()
-                .filter(|(pubkey, _)| !present.contains(pubkey))
-                .map(|(pubkey, entry)| (*pubkey, entry.control.clone()))
-                .chain(absent)
+                .iter_mut()
+                .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
+                .map(|(pubkey, entry)| {
+                    if entry.origin == PeerOrigin::RendezvousDiscovered {
+                        entry.withdrawing = true;
+                    }
+                    (*pubkey, entry.control.clone())
+                })
                 .collect::<Vec<_>>()
         };
         for (pubkey, control) in withdrawals {
@@ -5375,6 +5479,35 @@ pub(crate) const MSG1_RATE_BURST: u32 = 12;
 /// refused (see `listener_rate`).
 pub(crate) const MSG1_SOURCE_TABLE_CAP: usize = 4096;
 
+async fn accept_with_backoff<T, F, Fut>(mut accept: F, shutdown: &CancellationToken) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut delay = Duration::from_millis(100);
+    let mut last_log = None;
+    loop {
+        match tokio::select! { result = accept() => result, () = shutdown.cancelled() => return None }
+        {
+            Ok(accepted) => return Some(accepted),
+            Err(error) => {
+                let now = tokio::time::Instant::now();
+                if last_log
+                    .is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(30))
+                {
+                    tracing::warn!(target: "runtime", "listener accept failed; retrying with backoff: {error}");
+                    last_log = Some(now);
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {},
+                    () = shutdown.cancelled() => return None,
+                }
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
 /// The WAN listener: accept → probe attribution → handshake (pinned keys) → route to peer.
 ///
 /// Handshake failures and attributed probes close without sending a wire
@@ -5399,12 +5532,9 @@ pub async fn run_listener(
         MSG1_SOURCE_TABLE_CAP,
     );
     loop {
-        let accepted = tokio::select! {
-            r = listener.accept() => r,
-            () = shutdown.cancelled() => return,
-        };
-        let Ok((stream, addr)) = accepted else {
-            continue;
+        let Some((stream, addr)) = accept_with_backoff(|| listener.accept(), &shutdown).await
+        else {
+            return;
         };
         // Over the source's or the process-wide half-open cap: the stream is
         // dropped unread and unanswered (fed-wire §3.4).
@@ -6079,20 +6209,14 @@ impl PeerLinkHandle {
                         if handle.is_closed() {
                             PeerLinkSnapshot::ClosedHandle
                         } else {
-                            if let Some(stamp) = written_on {
-                                let _ = stamp.set(*generation);
-                            }
-                            PeerLinkSnapshot::Active(handle.clone())
+                            PeerLinkSnapshot::Active(handle.clone(), *generation)
                         }
                     }
                     PeerLinkState::Active { handle, generation } => {
                         if handle.is_closed() {
                             PeerLinkSnapshot::ClosedHandle
                         } else {
-                            if let Some(stamp) = written_on {
-                                let _ = stamp.set(*generation);
-                            }
-                            PeerLinkSnapshot::Active(handle.clone())
+                            PeerLinkSnapshot::Active(handle.clone(), *generation)
                         }
                     }
                     PeerLinkState::Draining { gate, .. } | PeerLinkState::Dormant(gate) => {
@@ -6104,11 +6228,55 @@ impl PeerLinkHandle {
             self.run_after_snapshot_hook();
 
             match snapshot {
-                PeerLinkSnapshot::Active(handle) => {
-                    return handle
-                        .send(frame)
-                        .await
-                        .map_err(|_| PeerLinkSendError::Closed);
+                PeerLinkSnapshot::Active(handle, generation) => {
+                    let send = handle.send(OutboundFrame {
+                        header_json: frame.header_json.clone(),
+                        body: frame.body.clone(),
+                    });
+                    tokio::pin!(send);
+                    // The written_on stamp records the session generation whose
+                    // command queue accepted this call, not a completed socket write.
+                    // Poll SessionHandle::send and set that stamp while holding
+                    // PeerLinkHandle::state, the mutex also used to enter Draining.
+                    // Draining retires the current session for rotation; new origin
+                    // calls wait for its successor rather than enter the old queue.
+                    // A pending send waits for a command-queue slot and releases the
+                    // mutex. Dropping that pending future on a link-state wake leaves
+                    // the call unqueued, so this send wrote nothing. If the link is
+                    // draining, the loop parks the call until a successor is ready
+                    // or the call's wait budget expires.
+                    let enqueue = std::future::poll_fn(|cx| {
+                        let state = self.state.lock().expect("peer link session slot poisoned");
+                        let current = match &*state {
+                            PeerLinkState::Active {
+                                generation: active, ..
+                            } => *active == generation,
+                            PeerLinkState::Draining {
+                                generation: active, ..
+                            } => !origin_call && *active == generation,
+                            _ => false,
+                        };
+                        if !current {
+                            return std::task::Poll::Ready(None);
+                        }
+                        match std::future::Future::poll(send.as_mut(), cx) {
+                            std::task::Poll::Ready(result) => {
+                                if result.is_ok() {
+                                    if let Some(stamp) = written_on {
+                                        let _ = stamp.set(generation);
+                                    }
+                                }
+                                std::task::Poll::Ready(Some(result))
+                            }
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    });
+                    tokio::select! {
+                        result = enqueue => {
+                            if let Some(result) = result { return result.map_err(|_| PeerLinkSendError::Closed); }
+                        }
+                        () = notified => {},
+                    }
                 }
                 PeerLinkSnapshot::ClosedHandle => {
                     if Instant::now() >= wait_deadline {
@@ -6157,7 +6325,7 @@ impl PeerLinkHandle {
 enum PeerLinkSnapshot {
     Down,
     ClosedHandle,
-    Active(SessionHandle),
+    Active(SessionHandle, u64),
     Dormant(Arc<DormantDemandGate>),
 }
 
@@ -6308,10 +6476,12 @@ struct PeerAdmissionState {
     latch_owner: Option<u64>,
     pending_exposure_retry: Option<ExposureRetryRequest>,
     exposure_retry_worker_active: bool,
+    exposure_retry_owner: Option<Arc<()>>,
     #[cfg(test)]
     exposure_retry_workers_spawned: u64,
     demand_generation: u64,
     demand_capacity: Arc<Semaphore>,
+    demand_limit: usize,
     generations: BTreeMap<u64, GenerationObligations>,
     next_provider_generation: u64,
     providers: BTreeMap<u64, ProviderGeneration>,
@@ -6345,6 +6515,10 @@ pub(crate) struct PeerAdmission {
     after_exposure_phase1: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     exposure_context: Option<(PublicKey, Arc<FedStore>)>,
     exposure_retry_shutdown: CancellationToken,
+    #[cfg(test)]
+    exposure_retry_dependency: StdMutex<Option<OneShotTestHook>>,
+    #[cfg(test)]
+    exposure_retry_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     reconnect_authority: Option<(PublicKey, Arc<RosterAuthority>)>,
     local_membership: Arc<LocalMembershipAuthority>,
     authority_domains: Arc<AuthorityDomains>,
@@ -6368,12 +6542,28 @@ struct TestCompactionPause {
 }
 
 fn exposure_entries_equal(left: &[ExposeEntry], right: &[ExposeEntry]) -> bool {
-    left.len() == right.len() && left.iter().all(|entry| right.contains(entry))
+    exposure_distinct_set(left) == exposure_distinct_set(right)
+}
+
+fn exposure_entry_key(entry: &ExposeEntry) -> (&str, u8, &str) {
+    match entry {
+        ExposeEntry::Tool { module, tool } => (module, 0, tool),
+        ExposeEntry::Operation { module, operation } => (module, 1, operation),
+    }
+}
+
+fn exposure_distinct_set(entries: &[ExposeEntry]) -> std::collections::BTreeSet<(&str, u8, &str)> {
+    entries.iter().map(exposure_entry_key).collect()
 }
 
 fn exposure_intersection(left: &[ExposeEntry], right: &[ExposeEntry]) -> Vec<ExposeEntry> {
+    let right = exposure_distinct_set(right);
+    let mut seen = std::collections::BTreeSet::new();
     left.iter()
-        .filter(|entry| right.contains(entry))
+        .filter(|entry| {
+            let key = exposure_entry_key(entry);
+            right.contains(&key) && seen.insert(key)
+        })
         .cloned()
         .collect()
 }
@@ -6392,6 +6582,29 @@ struct ExposureRetryRequest {
     phase2_authority: u64,
     target: Option<Arc<[ExposeEntry]>>,
     record: DurableExposureRecord,
+}
+
+struct ExposureRetryOwner {
+    authority: Arc<PeerAdmission>,
+    token: Arc<()>,
+}
+
+impl Drop for ExposureRetryOwner {
+    fn drop(&mut self) {
+        let mut state = self
+            .authority
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state
+            .exposure_retry_owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.token))
+        {
+            state.exposure_retry_worker_active = false;
+            state.exposure_retry_owner = None;
+        }
+    }
 }
 
 fn install_exposure_record_locked(
@@ -6478,10 +6691,12 @@ impl PeerAdmission {
                 latch_owner: None,
                 pending_exposure_retry: None,
                 exposure_retry_worker_active: false,
+                exposure_retry_owner: None,
                 #[cfg(test)]
                 exposure_retry_workers_spawned: 0,
                 demand_generation: 0,
                 demand_capacity: Arc::new(Semaphore::new(1)),
+                demand_limit: 1,
                 generations: BTreeMap::from([(0, GenerationObligations::default())]),
                 next_provider_generation: 1,
                 providers: BTreeMap::new(),
@@ -6500,6 +6715,10 @@ impl PeerAdmission {
             after_exposure_phase1: StdMutex::new(None),
             exposure_context: None,
             exposure_retry_shutdown: CancellationToken::new(),
+            #[cfg(test)]
+            exposure_retry_dependency: StdMutex::new(None),
+            #[cfg(test)]
+            exposure_retry_task: StdMutex::new(None),
             reconnect_authority: None,
             local_membership: LocalMembershipAuthority::new(),
             authority_domains: Arc::new(AuthorityDomains::default()),
@@ -6670,10 +6889,18 @@ impl PeerAdmission {
             Self::checked_generation_increment(state.authority_generation, "authority_generation")
         else {
             Self::close_locked(&mut state, "authority generation exhausted");
+            let gate = state.gate.clone();
+            drop(state);
+            self.mirror_gate(&gate);
+            self.changed.notify_waiters();
             return false;
         };
         let Some(next_exposure) = state.exposure_generation.checked_add(1) else {
             Self::close_locked(&mut state, "exposure generation exhausted");
+            let gate = state.gate.clone();
+            drop(state);
+            self.mirror_gate(&gate);
+            self.changed.notify_waiters();
             return false;
         };
         let token = self.reconcile_sequence.fetch_add(1, Ordering::Relaxed);
@@ -6860,19 +7087,34 @@ impl PeerAdmission {
             }
             state.pending_exposure_retry = Some(request);
             if state.exposure_retry_worker_active {
-                false
+                None
             } else {
                 state.exposure_retry_worker_active = true;
                 #[cfg(test)]
                 {
                     state.exposure_retry_workers_spawned += 1;
                 }
-                true
+                let owner = Arc::new(());
+                state.exposure_retry_owner = Some(Arc::clone(&owner));
+                Some(owner)
             }
         };
-        if spawn {
+        if let Some(token) = spawn {
             let authority = Arc::clone(self);
-            tokio::spawn(async move { authority.run_exposure_retry_worker().await });
+            let owner = ExposureRetryOwner {
+                authority: Arc::clone(self),
+                token,
+            };
+            let task =
+                tokio::spawn(async move { authority.run_exposure_retry_worker(owner).await });
+            #[cfg(test)]
+            {
+                *self.exposure_retry_task.lock().unwrap() = Some(task);
+            }
+            #[cfg(not(test))]
+            {
+                drop(task);
+            }
         }
     }
 
@@ -6880,19 +7122,34 @@ impl PeerAdmission {
         let spawn = {
             let mut state = self.state.lock().expect("peer admission lock poisoned");
             if state.pending_exposure_retry.is_none() || state.exposure_retry_worker_active {
-                false
+                None
             } else {
                 state.exposure_retry_worker_active = true;
                 #[cfg(test)]
                 {
                     state.exposure_retry_workers_spawned += 1;
                 }
-                true
+                let owner = Arc::new(());
+                state.exposure_retry_owner = Some(Arc::clone(&owner));
+                Some(owner)
             }
         };
-        if spawn {
+        if let Some(token) = spawn {
             let authority = Arc::clone(self);
-            tokio::spawn(async move { authority.run_exposure_retry_worker().await });
+            let owner = ExposureRetryOwner {
+                authority: Arc::clone(self),
+                token,
+            };
+            let task =
+                tokio::spawn(async move { authority.run_exposure_retry_worker(owner).await });
+            #[cfg(test)]
+            {
+                *self.exposure_retry_task.lock().unwrap() = Some(task);
+            }
+            #[cfg(not(test))]
+            {
+                drop(task);
+            }
         }
     }
 
@@ -6943,9 +7200,9 @@ impl PeerAdmission {
                 return false;
             }
         };
-        let installed = {
+        let (installed, gate) = {
             let mut state = self.state.lock().expect("peer admission lock poisoned");
-            if !Self::exposure_retry_is_current_locked(&state, request) {
+            let installed = if !Self::exposure_retry_is_current_locked(&state, request) {
                 false
             } else {
                 if install_exposure_record_locked(&mut state, winning) {
@@ -6955,9 +7212,11 @@ impl PeerAdmission {
                 } else {
                     false
                 }
-            }
+            };
+            (installed, state.gate.clone())
         };
-        if installed {
+        self.mirror_gate(&gate);
+        if installed || matches!(gate, MutationGateState::Closed(_)) {
             self.changed.notify_waiters();
         }
         installed
@@ -7010,7 +7269,7 @@ impl PeerAdmission {
         published
     }
 
-    async fn run_exposure_retry_worker(self: Arc<Self>) {
+    async fn run_exposure_retry_worker(self: Arc<Self>, _owner: ExposureRetryOwner) {
         let Some((peer, store)) = self.exposure_context.as_ref().cloned() else {
             self.finish_exposure_retry_worker();
             return;
@@ -7046,6 +7305,13 @@ impl PeerAdmission {
                 }
             };
 
+            #[cfg(test)]
+            {
+                let hook = self.exposure_retry_dependency.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             match store.exposure_compare_and_swap(peer, request.cas_base, &request.record) {
                 Ok(true) => match store.exposure_record(peer) {
                     Ok(Some(committed)) => {
@@ -7459,11 +7725,10 @@ impl PeerAdmission {
         state.org_transport_gate.start_generation(generation);
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
-        state.demand_capacity = Arc::new(Semaphore::new(
-            usize::try_from(negotiated.peer_max_in_flight)
-                .unwrap_or(usize::MAX)
-                .max(1),
-        ));
+        state.demand_limit = usize::try_from(negotiated.peer_max_in_flight)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        state.demand_capacity = Arc::new(Semaphore::new(state.demand_limit));
         state.generations.entry(generation).or_default().minting = !poisoned;
         let fence = CancellationToken::new();
         let authority = self.session_authority_snapshot(&state, generation);
@@ -8898,6 +9163,26 @@ impl PeerAdmission {
         origin_clear && state.inbound_dispatches == 0
     }
 
+    fn lock_for_drop(&self) -> (std::sync::MutexGuard<'_, PeerAdmissionState>, bool) {
+        match self.state.lock() {
+            Ok(state) => (state, false),
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                // Poison means counters cannot be trusted. Fence admission directly
+                // without walking obligation transitions that assume intact counters.
+                state.gate = MutationGateState::Closed("peer admission state poisoned".to_string());
+                for generation in state.generations.values_mut() {
+                    generation.minting = false;
+                }
+                if let Some(session) = state.session.as_ref() {
+                    session.handle.fence();
+                    session.fence.cancel();
+                }
+                (state, true)
+            }
+        }
+    }
+
     async fn wait_for_drain(&self, deadline: tokio::time::Instant) -> bool {
         #[cfg(test)]
         self.drain_wait_entered.notify_one();
@@ -9050,15 +9335,15 @@ struct HandlerPermit {
 
 impl Drop for HandlerPermit {
     fn drop(&mut self) {
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let (mut state, poisoned) = self.authority.lock_for_drop();
         if let Some(provider) = state.providers.get_mut(&self.provider_generation) {
             provider.accepted_futures = provider.accepted_futures.saturating_sub(1);
         }
+        let gate = poisoned.then(|| state.gate.clone());
         drop(state);
+        if let Some(gate) = gate {
+            self.authority.mirror_gate(&gate);
+        }
         self.authority.changed.notify_waiters();
     }
 }
@@ -9125,12 +9410,13 @@ impl Drop for InboundDispatchGuard {
         let Some(authority) = self.authority.upgrade() else {
             return;
         };
-        let mut state = authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
+        let (mut state, poisoned) = authority.lock_for_drop();
         state.inbound_dispatches = state.inbound_dispatches.saturating_sub(1);
+        let gate = poisoned.then(|| state.gate.clone());
         drop(state);
+        if let Some(gate) = gate {
+            authority.mirror_gate(&gate);
+        }
         authority.changed.notify_waiters();
     }
 }
@@ -9311,6 +9597,10 @@ impl MutationGuard {
             obligations.recovery_owned += 1;
             state.guards.get_mut(&self.id).unwrap().state = MutationGuardState::HandedOff;
             PeerAdmission::close_locked(&mut state, "intent committed on a stale session");
+            let gate = state.gate.clone();
+            drop(state);
+            self.authority.mirror_gate(&gate);
+            self.authority.changed.notify_waiters();
             false
         }
     }
@@ -9350,6 +9640,7 @@ impl MutationGuard {
         if notify_compaction {
             self.authority.compaction_quiescent.notify_one();
         }
+        self.authority.changed.notify_waiters();
     }
 
     fn handoff(&mut self, reason: &str) {
@@ -9389,6 +9680,7 @@ impl MutationGuard {
                 if notify_compaction {
                     self.authority.compaction_quiescent.notify_one();
                 }
+                self.authority.changed.notify_waiters();
                 return;
             }
             MutationGuardState::Committing => {
@@ -9479,55 +9771,59 @@ impl MutationGuard {
         if notify_compaction {
             self.authority.compaction_quiescent.notify_one();
         }
+        self.authority.changed.notify_waiters();
     }
 }
 
 impl Drop for MutationGuard {
     fn drop(&mut self) {
-        let guard_state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned")
-            .guards
-            .get(&self.id)
-            .map(|entry| entry.state);
-        match guard_state {
-            Some(MutationGuardState::Committing) => {
-                self.handoff("mutation task ended during intent commit");
-            }
-            Some(MutationGuardState::Armed) => {
-                self.handoff("mutation task ended before durable settlement");
-            }
-            Some(MutationGuardState::HandedOff) => {
-                let has_effect = self
-                    .authority
-                    .state
-                    .lock()
-                    .expect("peer admission lock poisoned")
-                    .guards
-                    .get(&self.id)
-                    .is_some_and(|entry| entry.effect.is_some());
-                if !has_effect {
-                    self.disarm();
+        let (mut state, poisoned) = self.authority.lock_for_drop();
+        let mut close_reason = None;
+        let mut guard_epoch = None;
+        if let Some(mut entry) = state.guards.remove(&self.id) {
+            guard_epoch = entry.peer_ledger_epoch.clone();
+            let retain_recovery =
+                entry.effect.is_some() && entry.state != MutationGuardState::Disarmed;
+            if let Some(obligations) = state.generations.get_mut(&entry.generation) {
+                match entry.state {
+                    MutationGuardState::Committing => {
+                        obligations.committing = obligations.committing.saturating_sub(1);
+                        close_reason =
+                            retain_recovery.then_some("mutation task ended during intent commit");
+                    }
+                    MutationGuardState::Armed => {
+                        obligations.armed = obligations.armed.saturating_sub(1);
+                        close_reason = retain_recovery
+                            .then_some("mutation task ended before durable settlement");
+                    }
+                    MutationGuardState::HandedOff if !retain_recovery => {
+                        obligations.recovery_owned = obligations.recovery_owned.saturating_sub(1);
+                    }
+                    MutationGuardState::HandedOff | MutationGuardState::Disarmed => {}
+                }
+                if retain_recovery && entry.state != MutationGuardState::HandedOff {
+                    obligations.recovery_owned = obligations.recovery_owned.saturating_add(1);
                 }
             }
-            Some(MutationGuardState::Disarmed) | None => {}
+            if retain_recovery {
+                entry.local_live = false;
+                entry.state = MutationGuardState::HandedOff;
+                state.guards.insert(self.id, entry);
+            }
         }
-        let mut state = self
-            .authority
-            .state
-            .lock()
-            .expect("peer admission lock poisoned");
-        let remove = if let Some(entry) = state.guards.get_mut(&self.id) {
-            entry.local_live = false;
-            entry.state == MutationGuardState::Disarmed
-        } else {
-            false
-        };
-        if remove {
-            state.guards.remove(&self.id);
+        if let Some(reason) = close_reason.filter(|_| !poisoned) {
+            PeerAdmission::close_locked(&mut state, reason);
         }
+        PeerAdmission::retire_generations(&mut state);
+        let notify_compaction =
+            PeerAdmission::notify_compaction_if_quiescent_locked(&state, guard_epoch.as_deref());
+        let gate = state.gate.clone();
+        drop(state);
+        self.authority.mirror_gate(&gate);
+        if notify_compaction {
+            self.authority.compaction_quiescent.notify_one();
+        }
+        self.authority.changed.notify_waiters();
     }
 }
 
@@ -9589,6 +9885,30 @@ struct ProviderReconcileRetryState {
     next_token: u64,
     pending: Option<PendingProviderReconcile>,
     worker_active: bool,
+    worker_owner: Option<Arc<()>>,
+}
+
+struct ProviderRetryOwner {
+    link: Arc<PeerLink>,
+    token: Arc<()>,
+}
+
+impl Drop for ProviderRetryOwner {
+    fn drop(&mut self) {
+        let mut state = self
+            .link
+            .provider_reconcile_retry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state
+            .worker_owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &self.token))
+        {
+            state.worker_active = false;
+            state.worker_owner = None;
+        }
+    }
 }
 
 enum ProviderReconcileWorkerStep {
@@ -9613,6 +9933,10 @@ struct PeerLink {
     catalog_parse_permits: Arc<Semaphore>,
     provider_reconcile_retry: StdMutex<ProviderReconcileRetryState>,
     provider_reconcile_wake: Notify,
+    #[cfg(test)]
+    provider_retry_dependency: StdMutex<Option<OneShotTestHook>>,
+    #[cfg(test)]
+    provider_retry_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(test)]
     before_provider_reconcile: StdMutex<Option<TestStageWait>>,
     #[cfg(test)]
@@ -9664,6 +9988,10 @@ impl PeerLink {
             catalog_parse_permits: Arc::clone(&runtime.shared.catalog_parse_permits),
             provider_reconcile_retry: StdMutex::new(ProviderReconcileRetryState::default()),
             provider_reconcile_wake: Notify::new(),
+            #[cfg(test)]
+            provider_retry_dependency: StdMutex::new(None),
+            #[cfg(test)]
+            provider_retry_task: StdMutex::new(None),
             #[cfg(test)]
             before_provider_reconcile: StdMutex::new(None),
             #[cfg(test)]
@@ -10017,15 +10345,29 @@ impl PeerLink {
                 retry_sleep_counted: false,
             });
             if state.worker_active {
-                false
+                None
             } else {
                 state.worker_active = true;
-                true
+                let owner = Arc::new(());
+                state.worker_owner = Some(Arc::clone(&owner));
+                Some(owner)
             }
         };
         self.provider_reconcile_wake.notify_one();
-        if start_worker {
-            tokio::spawn(Arc::clone(self).run_provider_reconcile_worker());
+        if let Some(token) = start_worker {
+            let owner = ProviderRetryOwner {
+                link: Arc::clone(self),
+                token,
+            };
+            let task = tokio::spawn(Arc::clone(self).run_provider_reconcile_worker(owner));
+            #[cfg(test)]
+            {
+                *self.provider_retry_task.lock().unwrap() = Some(task);
+            }
+            #[cfg(not(test))]
+            {
+                drop(task);
+            }
         }
     }
 
@@ -10037,7 +10379,7 @@ impl PeerLink {
         self.provider_reconcile_wake.notify_one();
     }
 
-    async fn run_provider_reconcile_worker(self: Arc<Self>) {
+    async fn run_provider_reconcile_worker(self: Arc<Self>, _owner: ProviderRetryOwner) {
         loop {
             let step = {
                 let mut state = self
@@ -10080,6 +10422,14 @@ impl PeerLink {
                 ProviderReconcileWorkerStep::Run { token } => {
                     #[cfg(test)]
                     self.wait_before_provider_reconcile().await;
+
+                    #[cfg(test)]
+                    {
+                        let hook = self.provider_retry_dependency.lock().unwrap().take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
 
                     let _peer_reconcile = self.catalog_processing.lock().await;
                     let pending = {
@@ -12301,12 +12651,16 @@ impl ConnectionManager {
             }
             SessionCloseClass::Dormant => {}
             SessionCloseClass::Rotation => {
-                self.link.admission.set_rotating(
-                    &self.link.session,
-                    usize::try_from(self.peer().max_in_flight)
-                        .unwrap_or(usize::MAX)
-                        .max(1),
-                );
+                let capacity = self
+                    .link
+                    .admission
+                    .state
+                    .lock()
+                    .expect("peer admission lock poisoned")
+                    .demand_limit;
+                self.link
+                    .admission
+                    .set_rotating(&self.link.session, capacity);
                 self.link.complete_rotation().await;
             }
         }
@@ -14059,9 +14413,15 @@ impl PeerSession {
         }
     }
 
-    /// Build and send the peer-filtered snapshot for a new daemon generation.
-    /// The wire generation remains independently minted per peer. Failed sends
-    /// deliberately leave the daemon generation stale so the prune tick retries.
+    /// Build and send a peer-filtered catalog snapshot. The wire generation is
+    /// the per-peer counter carried in the snapshot frame, minted independently
+    /// by `next_catalog_generation()`. The daemon generation (`local.generation`)
+    /// is the local catalog version from which the snapshot body is built.
+    /// A failed send does not advance the remembered daemon generation in
+    /// `last_sent_catalog`, so the periodic tick retries it. A byte-cap rejection
+    /// caches the catalog/authority key: the cap is fixed for this session, so
+    /// rebuilding the same over-cap body cannot succeed until the local catalog
+    /// or the peer's exposure authority changes.
     async fn send_snapshot(
         &self,
         local: &LocalCatalog,
@@ -14098,8 +14458,14 @@ impl PeerSession {
             Ok(modules) => validate_class_a(&modules).err(),
             Err(error) => panic!("locally built catalog cannot be translated: {error}"),
         };
-        let suppressed = if let Some(violation) = class_a_violation {
-            let reason = format!("catalog_sender_suppression:{violation}");
+        let suppressed = class_a_violation.is_some();
+        let suppression_reason = class_a_violation
+            .map(|violation| format!("catalog_sender_suppression:{violation}"))
+            .or_else(|| {
+                (full_body.len() as u64 > self.negotiated.peer_max_body_bytes)
+                    .then(|| "catalog_sender_suppression:peer_byte_cap".to_string())
+            });
+        if let Some(reason) = suppression_reason {
             if self
                 .shared
                 .health
@@ -14112,7 +14478,6 @@ impl PeerSession {
                     self.peer().name
                 );
             }
-            true
         } else {
             if self
                 .shared
@@ -14126,14 +14491,17 @@ impl PeerSession {
                     self.peer().name
                 );
             }
-            false
-        };
+        }
         let body = if suppressed {
             serde_json::to_vec(&serde_json::json!({"modules": []}))
                 .expect("empty snapshot serialization cannot fail")
         } else {
             full_body
         };
+        if body.len() as u64 > self.negotiated.peer_max_body_bytes {
+            *last_sent_catalog = Some(catalog_key);
+            return;
+        }
         let generation = match self.shared.store.next_catalog_generation() {
             Ok(g) => g,
             Err(e) => {
@@ -14141,13 +14509,6 @@ impl PeerSession {
                 return;
             }
         };
-        if body.len() as u64 > self.negotiated.peer_max_body_bytes {
-            tracing::error!(target: "runtime",
-                "exposed snapshot ({} bytes) exceeds peer cap; not sending",
-                body.len()
-            );
-            return;
-        }
         if self
             .send_catalog_frame(OutboundFrame {
                 header_json: catalog_header(generation),
@@ -16738,6 +17099,968 @@ mod tests {
 
     const INC_B: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 
+    #[test]
+    fn retry_worker_owner_drop_preserves_replacement() {
+        let authority = PeerAdmission::new();
+        let old_token = Arc::new(());
+        let replacement = Arc::new(());
+        {
+            let mut state = authority.state.lock().unwrap();
+            state.exposure_retry_worker_active = true;
+            state.exposure_retry_owner = Some(Arc::clone(&replacement));
+        }
+        drop(ExposureRetryOwner {
+            authority: Arc::clone(&authority),
+            token: old_token,
+        });
+        assert!(authority.exposure_retry_state().0);
+        drop(ExposureRetryOwner {
+            authority: Arc::clone(&authority),
+            token: replacement,
+        });
+        assert!(!authority.exposure_retry_state().0);
+        let (root, shared) = catalog_test_shared("retry-owner-replacement", vec![]);
+        let manager = registry_test_manager(shared);
+        let link = manager.link;
+        let old_token = Arc::new(());
+        let replacement = Arc::new(());
+        {
+            let mut state = link.provider_reconcile_retry.lock().unwrap();
+            state.worker_active = true;
+            state.worker_owner = Some(Arc::clone(&replacement));
+        }
+        drop(ProviderRetryOwner {
+            link: Arc::clone(&link),
+            token: old_token,
+        });
+        assert!(link.provider_reconcile_retry.lock().unwrap().worker_active);
+        drop(ProviderRetryOwner {
+            link: Arc::clone(&link),
+            token: replacement,
+        });
+        assert!(!link.provider_reconcile_retry.lock().unwrap().worker_active);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_worker_panic_releases_owner() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        link.enable_fake_provider_spawn();
+        *link.provider_retry_dependency.lock().unwrap() =
+            Some(Box::new(|| panic!("fake provider dependency panic")));
+        let session_generation = link.admission.session_generation().unwrap();
+        link.enqueue_provider_reconcile(
+            session_generation,
+            1,
+            vec![provider_reconcile_test_module()],
+        );
+        let task = link.provider_retry_task.lock().unwrap().take().unwrap();
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(
+            !link.provider_reconcile_retry.lock().unwrap().worker_active,
+            "provider panic stranded retry ownership"
+        );
+        link.enqueue_provider_reconcile(
+            session_generation,
+            2,
+            vec![provider_reconcile_test_module()],
+        );
+        link.wait_for_provider_reconcile_attempts(1).await;
+        link.wait_for_provider_reconcile_quiescence().await;
+        assert_eq!(link.last_applied_generation(), Some(2));
+        harness.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exposure_retry_worker_panic_releases_owner() {
+        let (root, store, authority, peer) = exposure_test_authority();
+        let request = ExposureRetryRequest {
+            token: 1,
+            cas_base: 0,
+            phase2_authority: 1,
+            target: None,
+            record: DurableExposureRecord {
+                org_grant_exposure: None,
+                exposure_provenance: ExposureProvenance::Local,
+                exposure_generation: 1,
+                authority_generation: 1,
+            },
+        };
+        {
+            let mut state = authority.state.lock().unwrap();
+            state.authority_generation = 1;
+            state.latch_owner = Some(1);
+        }
+        *authority.exposure_retry_dependency.lock().unwrap() =
+            Some(Box::new(|| panic!("fake exposure dependency panic")));
+        authority.enqueue_exposure_retry(request.clone());
+        let task = authority
+            .exposure_retry_task
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(
+            !authority.exposure_retry_state().0,
+            "exposure panic stranded retry ownership"
+        );
+        let mut newer = request;
+        newer.token = 2;
+        authority.state.lock().unwrap().latch_owner = Some(2);
+        authority.enqueue_exposure_retry(newer);
+        let task = authority
+            .exposure_retry_task
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        task.await.unwrap();
+        assert_eq!(authority.exposure_retry_state(), (false, None, 2));
+        assert_eq!(
+            store
+                .exposure_record(peer)
+                .unwrap()
+                .unwrap()
+                .exposure_generation,
+            1
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn poisoned_authority_drop_does_not_abort_process() {
+        if let Ok(kind) = std::env::var("CALLOSUM_TEST_POISON_DROP") {
+            let authority = PeerAdmission::new();
+            let owned: Box<dyn std::any::Any> = match kind.as_str() {
+                "handler" => Box::new(HandlerPermit {
+                    authority: Arc::clone(&authority),
+                    provider_generation: 0,
+                    force_cancel: CancellationToken::new(),
+                    facts: SessionFacts {
+                        peer_incarnation: "probe".into(),
+                        peer_ledger_epoch: "probe".into(),
+                        peer_effects_v1: true,
+                        peer_max_body: 1024,
+                    },
+                }),
+                "inbound" => {
+                    authority.state.lock().unwrap().inbound_dispatches = 1;
+                    Box::new(InboundDispatchGuard {
+                        authority: Arc::downgrade(&authority),
+                    })
+                }
+                "mutation-preintent" => Box::new(authority.mint_guard(0)),
+                "mutation-committing" => {
+                    let mut guard = authority.mint_guard(0);
+                    guard.set_effect(EffectRef {
+                        incarnation: "probe".into(),
+                        seq: 1,
+                    });
+                    Box::new(guard)
+                }
+                "mutation-recovery" => {
+                    let mut guard = authority.mint_guard(0);
+                    guard.set_effect(EffectRef {
+                        incarnation: "probe".into(),
+                        seq: 1,
+                    });
+                    assert!(!guard.commit_succeeded());
+                    Box::new(guard)
+                }
+                _ => panic!("unknown drop guard"),
+            };
+            authority.state.lock().unwrap().gate = MutationGateState::Open;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _lock = authority.state.lock().unwrap();
+                panic!("poison authority state");
+            }));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _owned = owned;
+                panic!("first handled unwind");
+            }));
+            assert!(result.is_err());
+            let state = authority.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                matches!(state.gate, MutationGateState::Closed(_)),
+                "poisoned authority did not fail closed"
+            );
+            return;
+        }
+        let mut failed = Vec::new();
+        for kind in [
+            "handler",
+            "inbound",
+            "mutation-preintent",
+            "mutation-committing",
+            "mutation-recovery",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::tests::poisoned_authority_drop_does_not_abort_process",
+                    "--nocapture",
+                ])
+                .env("CALLOSUM_TEST_POISON_DROP", kind)
+                .output()
+                .unwrap();
+            if !output.status.success() {
+                failed.push(format!("{kind}: {}", output.status));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "poisoned authority guard aborted during unwind: {failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_withdrawal_removes_discovered_health_and_router_rows() {
+        for tunnel in ["established", "DOWN"] {
+            let (root, shared) = catalog_test_shared("withdrawal-cleanup", vec![]);
+            let registry = RendezvousRuntime::new(
+                Arc::clone(&shared),
+                AcceptRouter::new(Arc::clone(&shared.store)),
+            );
+            let fixed = registry.add_peer_runtime(
+                peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public()),
+                PeerOrigin::StaticProfile,
+            );
+            let peer = DeviceKeypair::generate().unwrap().public();
+            registry
+                .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer)
+                .await;
+            let (control, name) = {
+                let peers = registry.peers.lock().unwrap();
+                let entry = peers.get(&peer).unwrap();
+                (
+                    entry.control.clone(),
+                    entry.admission.health.as_ref().unwrap().1.clone(),
+                )
+            };
+            shared.health.set(&name, tunnel);
+            let (entered, retired) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            *registry.before_peer_retire.lock().unwrap() = Some(TestStageWait {
+                entered,
+                release: released,
+            });
+            assert!(registry.apply_registry_snapshot(&[], 1).await);
+            retired.await.unwrap();
+            release.send(()).unwrap();
+            control.tx.closed().await;
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                shared.health.snapshot()["peers"].get(&name).is_none(),
+                "withdrawn discovered health row retained"
+            );
+            assert!(
+                !registry.router.pinned_keys().contains(&peer),
+                "withdrawn dynamic Noise pin retained"
+            );
+            assert!(shared.health.snapshot()["peers"]
+                .get(&fixed.peer.name)
+                .is_some());
+            assert!(registry
+                .router
+                .pinned_keys()
+                .contains(&fixed.peer.public_key));
+            shared.shutdown.cancel();
+            drop((fixed, registry, shared));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_readd_waits_for_withdrawal_owner() {
+        let (root, shared) = catalog_test_shared("withdrawal-readd", vec![]);
+        let registry = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let peer = DeviceKeypair::generate().unwrap().public();
+        registry
+            .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer)
+            .await;
+        let old = Arc::clone(&registry.peers.lock().unwrap().get(&peer).unwrap().admission);
+        let (entered, waiting) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *registry.before_peer_retire.lock().unwrap() = Some(TestStageWait {
+            entered,
+            release: released,
+        });
+        assert!(registry.apply_registry_snapshot(&[], 1).await);
+        waiting.await.unwrap();
+        let readd_registry = registry.clone();
+        let readd = tokio::spawn(async move {
+            readd_registry
+                .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer)
+                .await;
+        });
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !readd.is_finished(),
+            "re-add overlapped the withdrawing runtime owner"
+        );
+        assert!(Arc::ptr_eq(
+            &old,
+            &registry.peers.lock().unwrap().get(&peer).unwrap().admission
+        ));
+        release.send(()).unwrap();
+        readd.await.unwrap();
+        let replacement = Arc::clone(&registry.peers.lock().unwrap().get(&peer).unwrap().admission);
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        registry.retire_discovered_peer(peer, &old);
+        assert!(registry.router.pinned_keys().contains(&peer));
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &registry.peers.lock().unwrap().get(&peer).unwrap().admission
+        ));
+        shared.shutdown.cancel();
+        drop((registry, shared));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn active_registry_retirement_cannot_remove_a_replacement_owner() {
+        let (root, shared) = catalog_test_shared("active-owner", vec![]);
+        let old = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let new = clone_profile_peer(&old);
+        shared.register_active_peer(&old);
+        shared.unregister_active_peer(&old);
+        shared.register_active_peer(&new);
+        // Simulate an old manager's teardown arriving after its replacement has
+        // registered the same peer fingerprint.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.unregister_active_peer(&old)
+        }));
+        assert!(
+            result.is_ok() && active_registry_len(&shared) == 1,
+            "old active owner removed its replacement"
+        );
+        shared.unregister_active_peer(&new);
+        drop(shared);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_accept_errors_are_backed_off() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let shutdown = CancellationToken::new();
+        let counted = Arc::clone(&attempts);
+        let stop = shutdown.clone();
+        let task = tokio::spawn(async move {
+            accept_with_backoff(
+                || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    async {
+                        tokio::task::yield_now().await;
+                        Err::<(), _>(std::io::Error::other("persistent accept error"))
+                    }
+                },
+                &stop,
+            )
+            .await
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            1,
+            "accept errors retried without backoff"
+        );
+        tokio::time::advance(Duration::from_millis(99)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        shutdown.cancel();
+        assert!(task.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_registry_snapshot_has_no_partial_withdrawal() {
+        let (root, shared) = catalog_test_shared("snapshot-no-partial", vec![]);
+        let registry = RendezvousRuntime::new(
+            Arc::clone(&shared),
+            AcceptRouter::new(Arc::clone(&shared.store)),
+        );
+        let discovered = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let static_peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        let mut dynamic = registry.add_peer_runtime(discovered, PeerOrigin::RendezvousDiscovered);
+        let mut fixed = registry.add_peer_runtime(static_peer, PeerOrigin::StaticProfile);
+        for runtime in [&mut dynamic, &mut fixed] {
+            while let Ok(command) = runtime.control_rx.try_recv() {
+                assert!(!matches!(command, PeerControl::SnapshotWithdrawn));
+            }
+        }
+        let candidate = Candidate {
+            kind: CandidateKind::Public,
+            provenance: CandidateProvenance::Observed,
+            addr: Some("8.8.8.9:7841".into()),
+            generation: DecimalString::from(1),
+            observed_at_ms: DecimalString::from(1),
+            expires_at_ms: DecimalString::from(100_000),
+        };
+        shared
+            .store
+            .rdv_apply_authoritative_registry_snapshot(
+                &[
+                    (
+                        dynamic.peer.public_key,
+                        &[candidate.clone()][..],
+                        None,
+                        None,
+                        false,
+                    ),
+                    (fixed.peer.public_key, &[candidate][..], None, None, false),
+                ],
+                1,
+            )
+            .unwrap();
+        shared
+            .store
+            .fault_hooks()
+            .arm(FaultPoint::RdvApplyAuthoritativeSnapshot);
+        assert!(!registry.apply_registry_snapshot(&[], 2).await);
+        assert_eq!(
+            registry.peer_count(),
+            2,
+            "failed snapshot partially withdrew peer map"
+        );
+        assert!(
+            dynamic.control_rx.try_recv().is_err(),
+            "failed snapshot sent withdrawal"
+        );
+        assert!(fixed.control_rx.try_recv().is_err());
+        assert!(!shared
+            .store
+            .rdv_candidates_with_timing(fixed.peer.public_key)
+            .unwrap()
+            .is_empty());
+        assert!(registry.apply_registry_snapshot(&[], 2).await);
+        assert!(matches!(
+            dynamic.control_rx.recv().await,
+            Some(PeerControl::SnapshotWithdrawn)
+        ));
+        assert!(matches!(
+            fixed.control_rx.recv().await,
+            Some(PeerControl::SnapshotWithdrawn)
+        ));
+        assert!(shared
+            .store
+            .rdv_candidates_with_timing(fixed.peer.public_key)
+            .unwrap()
+            .is_empty());
+        assert!(dynamic.control_rx.try_recv().is_err());
+        shared.shutdown.cancel();
+        drop((dynamic, fixed, registry, shared));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn unpolled_session() -> (SessionDriver<DuplexStream>, SessionHandle, DuplexStream) {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut local, mut remote) = tokio::io::duplex(1 << 20);
+        let pins = [alice.public()];
+        let (noise, _) = tokio::join!(
+            initiate(&mut local, &alice, bob.public()),
+            respond(&mut remote, &bob, &pins)
+        );
+        let (driver, handle, _events) = SessionDriver::new(
+            local,
+            noise.unwrap(),
+            negotiated_for_incarnation(INC_B),
+            params("origin", INC_B, &[FEATURE_EFFECTS_V1], 1000),
+        );
+        (driver, handle, remote)
+    }
+
+    #[tokio::test]
+    async fn pure_call_stamp_is_unset_while_session_queue_is_full() {
+        let (driver, handle, _remote) = unpolled_session().await;
+        let (root, shared) = catalog_test_shared("pure-enqueue-stamp", vec![]);
+        let manager = registry_test_manager(shared);
+        let link = &manager.link;
+        link.session.install_with_generation(handle.clone(), 9);
+        let frame = OutboundFrame {
+            header_json: br#"{"type":"call"}"#.to_vec(),
+            body: vec![],
+        };
+        let sent_stamp = Arc::new(std::sync::OnceLock::new());
+        link.session
+            .send_stamped(
+                OutboundFrame {
+                    header_json: frame.header_json.clone(),
+                    body: frame.body.clone(),
+                },
+                Duration::from_secs(10),
+                Some(&sent_stamp),
+            )
+            .await
+            .unwrap();
+        let unsent_stamp = Arc::new(std::sync::OnceLock::new());
+        for (seq, stamp) in [(1, sent_stamp.clone()), (2, unsent_stamp.clone())] {
+            let (reply, _rx) = oneshot::channel();
+            link.outbound.lock().await.insert(
+                EffectRef {
+                    incarnation: "probe".into(),
+                    seq,
+                },
+                OutboundEffect {
+                    peer_fp: manager.peer().public_key.fingerprint(),
+                    reply,
+                    mutating: false,
+                    written_on: stamp,
+                },
+            );
+        }
+        loop {
+            let send = handle.send(outbound_catalog(1));
+            tokio::pin!(send);
+            if futures_util::poll!(send.as_mut()).is_pending() {
+                break;
+            }
+        }
+        let send = link
+            .session
+            .send_stamped(frame, Duration::from_secs(10), Some(&unsent_stamp));
+        tokio::pin!(send);
+        assert!(futures_util::poll!(send.as_mut()).is_pending());
+        assert!(
+            unsent_stamp.get().is_none(),
+            "pure call stamped before command enqueue succeeded"
+        );
+        link.admission.set_rotating(&link.session, 5);
+        link.complete_rotation().await;
+        let pending = link.outbound.lock().await;
+        assert!(!pending.contains_key(&EffectRef {
+            incarnation: "probe".into(),
+            seq: 1
+        }));
+        assert!(pending.contains_key(&EffectRef {
+            incarnation: "probe".into(),
+            seq: 2
+        }));
+        drop(pending);
+        drop(driver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_and_peer_initiated_rotation_use_same_parking_bound() {
+        for locally_initiated in [true, false] {
+            let (driver, handle, _remote) = unpolled_session().await;
+            let (root, shared) = catalog_test_shared("rotation-parking-bound", vec![]);
+            let mut manager = registry_test_manager(shared);
+            let mut peer = clone_profile_peer(manager.peer());
+            peer.max_in_flight = 2;
+            manager.runtime.peer = Arc::new(peer);
+            let mut negotiated = negotiated_for_incarnation(INC_B);
+            negotiated.peer_max_in_flight = 5;
+            manager
+                .link
+                .admission
+                .publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
+            let (generation, _, _) = manager
+                .link
+                .admission
+                .bind_session(handle.clone(), &negotiated, false)
+                .unwrap();
+            manager
+                .link
+                .session
+                .install_with_generation(handle, generation);
+            if locally_initiated {
+                manager
+                    .link
+                    .admission
+                    .set_rotating(&manager.link.session, 5);
+            } else {
+                manager
+                    .after_session_close(
+                        &CloseReason::PeerBye {
+                            code: FED_REKEY_BYE.into(),
+                        },
+                        CarrierKind::Tcp,
+                    )
+                    .await;
+            }
+            let gate = match &*manager.link.session.state.lock().unwrap() {
+                PeerLinkState::Draining { gate, .. } => Arc::clone(gate),
+                _ => panic!("rotation must enter draining"),
+            };
+            let mut parked = Vec::new();
+            for _ in 0..5 {
+                parked.push(
+                    gate.permits
+                        .clone()
+                        .try_acquire_owned()
+                        .expect("rotation used the opposite-direction parking limit"),
+                );
+            }
+            assert!(gate.permits.clone().try_acquire_owned().is_err());
+            let dormant = manager.enter_dormant(negotiated);
+            assert!(Arc::ptr_eq(&gate, &dormant.demand_gate));
+            drop(driver);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_byte_over_cap_catalog_is_suppressed_once() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (mut session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        session.negotiated.peer_max_body_bytes = 32;
+        let catalog = sender_local_catalog(
+            1,
+            vec![sender_local_module(
+                "remote".into(),
+                vec!["mutate".into()],
+                vec![],
+            )],
+        );
+        let before = harness.store.next_catalog_generation().unwrap();
+        let mut last_sent = None;
+        for _ in 0..3 {
+            session.send_snapshot(&catalog, &mut last_sent).await;
+        }
+        assert_eq!(
+            session.snapshot_build_attempts.load(Ordering::Relaxed),
+            1,
+            "unchanged byte-over-cap catalog rebuilt"
+        );
+        let after = harness.store.next_catalog_generation().unwrap();
+        assert_eq!(
+            after,
+            before + 1,
+            "byte rejection consumed a wire generation"
+        );
+        assert_eq!(
+            session.shared.health.sender_catalog_suppression_log_count(),
+            1
+        );
+        session
+            .send_snapshot(&sender_local_catalog(2, vec![]), &mut last_sent)
+            .await;
+        let (generation, body) =
+            catalog_frame(harness.next_peer_frame(Duration::from_secs(1)).await);
+        assert_eq!(generation, after + 1);
+        assert_eq!(body["modules"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            session.shared.health.sender_catalog_suppression_log_count(),
+            2
+        );
+        harness.cleanup();
+    }
+
+    #[test]
+    fn health_established_update_preserves_authority_closure() {
+        let (health, authority) = open_health_authority();
+        authority.close("peer ledger epoch is poisoned");
+        health.set_poisoned_epoch("probe", Some("poisoned".into()));
+        health.set_established("probe", CarrierKind::Tcp);
+        let snapshot = health.snapshot();
+        assert_eq!(
+            snapshot["peers"]["probe"]["gate_closed"], true,
+            "transport update erased authority closure"
+        );
+        assert_eq!(
+            snapshot["peers"]["probe"]["gate_closed_reason"],
+            "peer ledger epoch is poisoned"
+        );
+        authority.mirror_gate(&MutationGateState::Open);
+        health.set_established("probe", CarrierKind::Tcp);
+        assert_eq!(health.snapshot()["peers"]["probe"]["gate_closed"], false);
+        let fresh = HealthState::default();
+        fresh.set("fresh", "awaiting_dial");
+        assert_eq!(fresh.snapshot()["peers"]["fresh"]["gate_closed"], true);
+        fresh.set_established("fresh", CarrierKind::Tcp);
+        assert_eq!(fresh.snapshot()["peers"]["fresh"]["gate_closed"], false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_hub_churn_does_not_postpone_poll() {
+        let (root, shared) = catalog_test_shared(
+            "catalog-churn",
+            vec![
+                ScriptedCatalogResult::Catalog(local_catalog(1)),
+                ScriptedCatalogResult::Catalog(local_catalog(2)),
+                ScriptedCatalogResult::Catalog(local_catalog(3)),
+            ],
+        );
+        seed_catalog_hub(&shared).await.unwrap();
+        let mut stable = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        stable.keepalive_interval_ms = 1_000;
+        let mut churn = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+        churn.keepalive_interval_ms = 2_000;
+        shared.register_active_peer(&stable);
+        let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+        tokio::task::yield_now().await;
+        for step in 1..=4 {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            if step % 2 == 1 {
+                shared.register_active_peer(&churn);
+            } else {
+                shared.unregister_active_peer(&churn);
+            }
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                shared.catalog.poll_count(),
+                1 + step / 2,
+                "session churn postponed the scheduled catalog poll"
+            );
+        }
+        assert!(
+            matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 3)
+        );
+        shared.shutdown.cancel();
+        hub.await.unwrap();
+        drop(shared);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exposure_equality_distinguishes_different_distinct_sets() {
+        let a = exposure_entry("module", "a");
+        let b = exposure_entry("module", "b");
+        assert!(
+            !exposure_entries_equal(&[a.clone(), a.clone()], &[a.clone(), b.clone()]),
+            "duplicate entries hid a different distinct exposure set"
+        );
+        assert!(!exposure_entries_equal(
+            &[a.clone(), b.clone()],
+            &[a.clone(), a.clone()]
+        ));
+        assert!(exposure_entries_equal(
+            &[a.clone(), b.clone()],
+            &[b.clone(), a.clone()]
+        ));
+        assert_eq!(
+            exposure_intersection(&[a.clone(), a.clone(), b.clone()], std::slice::from_ref(&a)),
+            vec![a]
+        );
+        let op = ExposeEntry::Operation {
+            module: "module".into(),
+            operation: "b".into(),
+        };
+        assert!(!exposure_entries_equal(&[b], &[op]));
+    }
+
+    async fn start_guard_drain(authority: &Arc<PeerAdmission>) -> tokio::task::JoinHandle<bool> {
+        let entered = Arc::clone(authority);
+        let authority = Arc::clone(authority);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let task = tokio::spawn(async move { authority.wait_for_drain(deadline).await });
+        entered.drain_wait_entered.notified().await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        task
+    }
+
+    async fn expect_prompt_guard_drain(
+        authority: &PeerAdmission,
+        task: tokio::task::JoinHandle<bool>,
+    ) {
+        assert!(authority.drain_quiescent());
+        tokio::task::yield_now().await;
+        let prompt = task.is_finished();
+        if !prompt {
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        let result = task.await.unwrap();
+        assert!(prompt && result, "quiescent drain slept to its deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commit_failed_wakes_drain() {
+        let authority = PeerAdmission::new();
+        let mut guard = authority.mint_guard(0);
+        let drain = start_guard_drain(&authority).await;
+        guard.commit_failed();
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn effectless_handoff_wakes_drain() {
+        let authority = PeerAdmission::new();
+        let mut guard = authority.mint_guard(0);
+        let drain = start_guard_drain(&authority).await;
+        guard.handoff("pre-intent task exit");
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disarm_wakes_drain() {
+        let authority = PeerAdmission::new();
+        let mut guard = authority.mint_guard(0);
+        guard.set_effect(EffectRef {
+            incarnation: "probe".into(),
+            seq: 1,
+        });
+        assert!(!guard.commit_succeeded());
+        let drain = start_guard_drain(&authority).await;
+        guard.disarm();
+        // A watermark update waits for a slot when the session's command queue
+        // is full. Holding the guard here models it remaining alive throughout
+        // that wait in the terminal settlement task.
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn effectless_guard_drop_wakes_drain() {
+        let authority = PeerAdmission::new();
+        let guard = authority.mint_guard(0);
+        let drain = start_guard_drain(&authority).await;
+        drop(guard);
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handler_permit_drop_wakes_drain_control() {
+        let authority = PeerAdmission::new();
+        let mut guard = authority.mint_guard(0);
+        let permit = HandlerPermit {
+            authority: Arc::clone(&authority),
+            provider_generation: 0,
+            force_cancel: CancellationToken::new(),
+            facts: SessionFacts {
+                peer_incarnation: "probe".into(),
+                peer_ledger_epoch: "probe".into(),
+                peer_effects_v1: true,
+                peer_max_body: 1024,
+            },
+        };
+        let drain = start_guard_drain(&authority).await;
+        guard.commit_failed();
+        drop(permit);
+        expect_prompt_guard_drain(&authority, drain).await;
+    }
+
+    fn open_health_authority() -> (Arc<HealthState>, Arc<PeerAdmission>) {
+        let health = Arc::new(HealthState::default());
+        health.set_established("probe", CarrierKind::Tcp);
+        let authority = PeerAdmission::new_for_peer(Arc::clone(&health), "probe".into(), 1024);
+        authority.state.lock().unwrap().gate = MutationGateState::Open;
+        authority.mirror_gate(&MutationGateState::Open);
+        (health, authority)
+    }
+
+    fn expect_published_gate_closure(
+        health: &HealthState,
+        authority: &PeerAdmission,
+        notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) {
+        assert!(matches!(
+            authority.state.lock().unwrap().gate,
+            MutationGateState::Closed(_)
+        ));
+        let wake = futures_util::FutureExt::now_or_never(notified).is_some();
+        let mirror = health.snapshot()["peers"]["probe"]["gate_closed"]
+            .as_bool()
+            .unwrap();
+        assert!(
+            wake && mirror,
+            "gate closure did not publish its wakeup and health mirror"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_commit_publishes_gate_closure() {
+        let (health, authority) = open_health_authority();
+        let mut guard = authority.mint_guard(0);
+        guard.set_effect(EffectRef {
+            incarnation: "probe".into(),
+            seq: 1,
+        });
+        let notified = authority.changed.notified();
+        tokio::pin!(notified);
+        assert!(futures_util::poll!(notified.as_mut()).is_pending());
+        assert!(!guard.commit_succeeded());
+        expect_published_gate_closure(&health, &authority, notified.as_mut());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exposure_overflow_publishes_gate_closure() {
+        for authority_overflow in [true, false] {
+            let (health, authority) = open_health_authority();
+            {
+                let mut state = authority.state.lock().unwrap();
+                state.authority_generation = if authority_overflow { u64::MAX } else { 1 };
+                state.exposure_generation = if authority_overflow { 1 } else { u64::MAX };
+                state.org_grant_exposure = Some(Arc::from([]));
+                state.exposure_provenance = ExposureProvenance::OrgGrant;
+            }
+            let notified = authority.changed.notified();
+            tokio::pin!(notified);
+            assert!(futures_util::poll!(notified.as_mut()).is_pending());
+            assert!(!authority.prime_exposure_retry_from_roster(
+                &RosterEntry::local(LocalTrust::Verified, 1),
+                &[]
+            ));
+            expect_published_gate_closure(&health, &authority, notified.as_mut());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exposure_cas_winner_overflow_publishes_gate_closure() {
+        let (root, store, authority, peer) = exposure_test_authority();
+        let (health, peer_name) = authority.health.as_ref().unwrap();
+        health.set_established(peer_name, CarrierKind::Tcp);
+        let request = ExposureRetryRequest {
+            token: 1,
+            cas_base: 0,
+            phase2_authority: u64::MAX,
+            target: None,
+            record: DurableExposureRecord {
+                org_grant_exposure: None,
+                exposure_provenance: ExposureProvenance::Local,
+                exposure_generation: 0,
+                authority_generation: 0,
+            },
+        };
+        {
+            let mut state = authority.state.lock().unwrap();
+            state.gate = MutationGateState::Open;
+            state.org_grant_exposure = Some(Arc::from([]));
+            state.authority_generation = u64::MAX;
+            state.latch_owner = Some(1);
+            state.pending_exposure_retry = Some(request.clone());
+        }
+        authority.mirror_gate(&MutationGateState::Open);
+        let notified = authority.changed.notified();
+        tokio::pin!(notified);
+        assert!(futures_util::poll!(notified.as_mut()).is_pending());
+        assert!(!authority.install_exposure_cas_winner(peer, &store, &request));
+        assert!(matches!(
+            authority.state.lock().unwrap().gate,
+            MutationGateState::Closed(_)
+        ));
+        assert!(
+            futures_util::FutureExt::now_or_never(notified.as_mut()).is_some(),
+            "CAS winner closure omitted notification"
+        );
+        assert!(
+            health.snapshot()["peers"][peer_name]["gate_closed"]
+                .as_bool()
+                .unwrap(),
+            "CAS winner closure omitted health mirror"
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     const DOMAIN_TEST_ORG: &str = "org";
     const DOMAIN_TEST_ACCOUNT: &str = "account";
     const DOMAIN_TEST_PEER: &str = "peer-static";
@@ -17529,7 +18852,10 @@ mod tests {
             .active_peers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session.peer.public_key.fingerprint(), 1);
+            .insert(
+                session.peer.public_key.fingerprint(),
+                (std::ptr::from_ref(session.peer.as_ref()) as usize, 1),
+            );
         let shared = Arc::clone(&session.shared);
         let task = tokio::spawn(session.run(events));
         assert!(matches!(
@@ -18840,6 +20166,8 @@ mod tests {
                     admission,
                     control: PeerControlHandle { tx: control_tx },
                     origin: PeerOrigin::StaticProfile,
+                    withdrawing: false,
+                    retired: CancellationToken::new(),
                 },
             );
         runtime
@@ -21469,6 +22797,8 @@ mod tests {
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,
+                withdrawing: false,
+                retired: CancellationToken::new(),
             },
         )])));
         let record = LocalTombstoneRecord {
@@ -21627,6 +22957,8 @@ mod tests {
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,
+                withdrawing: false,
+                retired: CancellationToken::new(),
             },
         )])));
         let record = LocalTombstoneRecord {
