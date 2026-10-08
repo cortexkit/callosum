@@ -683,20 +683,30 @@ worth minutes rather than the 24 h this section grants a stationary one.
 ```
 
 The DO: validates LAN syntax (ip:port, private/link-local ranges only —
-a public IP in `lan_candidates` is rejected `bad_request`), stamps the
-`public` candidate from observed source IP + `listen_port` (omitted
-when `listen_port` is "0"), always includes the `relay` candidate,
-assigns generation/observed_at/expires (candidate expiry: 24 h without
-refresh), and immediately emits the signed canonical row to the sender
-(that is how a device learns its server-observed public candidate).
+a public IP in `lan_candidates` is rejected `bad_request`), records the
+device's `public_candidates` as `self_reported`, always includes the
+`relay` candidate, assigns generation/observed_at/expires (candidate
+expiry: 24 h without refresh), and immediately emits the signed canonical
+row to the sender.
+
+**The DO does NOT stamp an observed public candidate from the WS source
+IP and `listen_port`.** An earlier revision did, and it was removed on
+purpose (`docs/design/f16-direct-wan-and-dial-latency.md`, "The
+auto-inserted observed row goes"): `observed_ip:listen_port` is right only
+for a listener sitting directly on a public address, and that host already
+self-reports the address. Behind NAT the stamped row names a port nobody
+mapped, and because `observed` dials first it costs every dialer a timeout.
+A device learns its public address through the address echo instead. The
+`observed` provenance stays in the vocabulary for the `relay` candidate and
+for rows written before the change.
 Delivery to peers is coalesced per §5.2; the 10 s window never delays
 the sender's self-row.
 
 **Candidate provenance (dual-stack fix).** Every stamped candidate
 carries `provenance` (a MANDATORY field on every candidate kind,
-including `relay`): `"observed"` (DO-authoritative — the DO stamped it
-from the WS source IP, or synthesized it, as with the always-present
-`relay` candidate; the anti-spoof anchor) or `"self_reported"` (from the
+including `relay`): `"observed"` (DO-authoritative — synthesized by the
+DO, as with the always-present `relay` candidate, or a public row stamped
+before the change above) or `"self_reported"` (from the
 device's `public_candidates`/`lan_candidates`, recorded with syntactic
 hygiene ONLY — no reachability validation). The `relay` candidate is
 DO-synthesized and therefore `"observed"`; provenance never affects the
@@ -707,18 +717,15 @@ construction: the dialer's §6.5.1 hygiene bounds WHERE a dial goes, the
 must answer — a wrong or malicious self-reported address times out or
 fails the handshake and can never yield a session with the wrong peer
 (the same reasoning already admits self-reported LAN). Rules:
-- The DO rejects a `public_candidates` entry that verbatim squats
-  another device's `observed` candidate (same family + addr) — cheap
-  anti-confusion check — and applies §6.5.1 ranges (a private IP in
-  `public_candidates` → `bad_request`).
+- The DO applies §6.5.1 ranges to `public_candidates` (a private IP in
+  `public_candidates` → `bad_request`). Its check that a `public_candidates`
+  entry does not squat another device's `observed` candidate is inert now
+  that no public `observed` rows are minted; it stays harmless for legacy
+  rows.
 - Dial order within the public class is `observed` first, then
-  `self_reported` (§6.5). This closes the single-address-family gap: a
-  server reaching the DO over IPv6 stamps an `observed` IPv6 candidate
-  AND self-reports its IPv4 listen address, so an IPv4-only client has a
-  dialable candidate.
-- Observing BOTH families server-side (making the device hit the control
-  endpoint twice) is explicitly out of scope — self-report covers it for
-  free.
+  `self_reported` (§6.5). With no observed public rows minted, the public
+  class is in practice self-reported only. A dual-stack server covers both
+  address families by self-reporting each one.
 
 ## 6. Signaling
 
