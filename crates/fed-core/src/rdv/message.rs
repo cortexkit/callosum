@@ -1322,6 +1322,7 @@ impl PipeToken {
         let (body, mac) = raw.split_at(PIPE_TOKEN_BODY_LEN);
         let mut verifier =
             <Hmac<Sha256> as Mac>::new_from_slice(relay_key).map_err(|_| PipeTokenError::BadMac)?;
+        verifier.update(PIPE_TOKEN_DOMAIN);
         verifier.update(body);
         verifier
             .verify_slice(mac)
@@ -1627,6 +1628,46 @@ mod tests {
                 && !decode.contains("mac ==")
                 && !decode.contains("expected_mac"),
             "ordinary MAC equality must not appear in production decode"
+        );
+    }
+
+    #[test]
+    fn server_message_depth_boundary_and_quoted_brackets_match_parser() {
+        for (open, close) in [(r#"{"a":"#, "}"), ("[", "]")] {
+            for (depth, accepted) in [(128, true), (129, false)] {
+                let nested = format!("{}null{}", open.repeat(depth - 1), close.repeat(depth - 1));
+                let bytes = format!(r#"{{"type":"relay_ready","future":{nested}}}"#);
+                let result = parse_server_message(bytes.as_bytes());
+                if accepted {
+                    assert!(result.is_ok(), "depth 128 must be accepted: {result:?}");
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(MessageError::Json(json::JsonError::NestingDepthExceeded {
+                                max: 128
+                            }))
+                        ),
+                        "depth 129 must be refused: {result:?}"
+                    );
+                }
+            }
+        }
+        for string in [
+            "[{".repeat(1000),
+            r#"\"[{"#.repeat(1000),
+            r#"\\"#.repeat(1000),
+        ] {
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"type":"relay_ready", "future":string}))
+                    .unwrap();
+            assert!(
+                parse_server_message(&bytes).is_ok(),
+                "quoted brackets and escaped quotes/backslashes must not add nesting"
+            );
+        }
+        assert!(
+            parse_server_message(br#"{"type":"relay_ready","future":"\\","[ { ] }":"[{"}"#).is_ok()
         );
     }
 

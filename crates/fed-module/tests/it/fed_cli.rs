@@ -2483,7 +2483,9 @@ fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
                 devices: Vec::new(),
             }),
             sig_hex: "cd".repeat(64),
-        },
+        }
+        .to_raw()
+        .unwrap(),
     };
     let (control_url, server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
     let credential_path = temp.path.join("rendezvous.json");
@@ -2627,7 +2629,9 @@ fn fed_cli_reenrollment_mints_fresh_push_seal_key() {
                 devices: Vec::new(),
             }),
             sig_hex: "cd".repeat(64),
-        },
+        }
+        .to_raw()
+        .unwrap(),
     };
 
     let first_credential = temp.path.join("first-rendezvous.json");
@@ -2681,7 +2685,9 @@ fn fed_cli_enrollment_replaces_existing_push_seal_key_on_disk() {
                 devices: Vec::new(),
             }),
             sig_hex: "cd".repeat(64),
-        },
+        }
+        .to_raw()
+        .unwrap(),
     };
     let credential_path = temp.path.join("rendezvous.json");
     let (control_url, server) = spawn_enroll_server(challenge, enrollment);

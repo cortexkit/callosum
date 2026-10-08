@@ -733,7 +733,7 @@ fn every_message_shape_round_trips_to_a_stable_canonical_form() {
         device_token: "opaque-token".into(),
         token_expires_at_ms: DecimalString::from(1_783_509_580_000),
         account_signing_key: key.pin(),
-        registry_snapshot: signed_envelope.clone(),
+        registry_snapshot: signed_envelope.to_raw().unwrap(),
     };
 
     let challenge_json = canonical_json(&challenge).unwrap();

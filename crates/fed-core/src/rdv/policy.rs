@@ -184,7 +184,10 @@ impl DialPlan {
         });
         let mut attempts = Vec::new();
         for attempt in [lan, public, relay].into_iter().flatten() {
-            if true { // NON-VACUITY BREAK
+            if !attempts
+                .iter()
+                .any(|prior: &DialAttempt| prior.kind == attempt.kind && prior.addr == attempt.addr)
+            {
                 attempts.push(attempt);
             }
         }

@@ -141,7 +141,22 @@ fn a_duplicate_entry_blocks_rather_than_being_collapsed() {
     let (bytes, reason, _) = case("duplicate");
     assert_eq!(reason, "duplicate_exposure");
 
-    match preflight(&bytes) {
+    assert!(
+        matches!(
+            preflight(&bytes),
+            Preflight::RefusedByParser(FederationExposureError::ConsumedService { module })
+                if module == "claustrum"
+        ),
+        "the original vector's consumed-service grant must be refused first"
+    );
+    // The producer's duplicate uses a locally consumed module. Keep that vector
+    // unchanged, then isolate duplication with a non-consumed test-local module.
+    let mut allowed: Value = serde_json::from_slice(&bytes).unwrap();
+    for entry in allowed.as_array_mut().unwrap() {
+        entry["module"] = serde_json::json!("remote");
+    }
+    let allowed = serde_json::to_vec(&allowed).unwrap();
+    match preflight(&allowed) {
         Preflight::RefusedByParser(FederationExposureError::DuplicateEntry { .. })
         | Preflight::RefusedByDigest(DigestError::DuplicateExposureEntry { .. }) => {}
         other => panic!("a duplicate must be refused by name: {other:?}"),

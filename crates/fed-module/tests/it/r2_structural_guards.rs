@@ -2,6 +2,7 @@ use std::path::Path;
 
 use fed_core::profile::{
     parse_a2_member_exposure_claims, parse_federation_exposure, ExposeEntry, ExposureClaimPresence,
+    FederationExposureError,
 };
 use serde_json::Value;
 
@@ -124,17 +125,33 @@ fn carriage_claim_names_match_ckcred_and_parse_as_federation_exposure() {
         "claim-name compatibility hash drifted from the account service's fixture"
     );
 
-    let non_empty = parse_federation_exposure(&claim_bytes(case(&fixture, "present_non_empty")))
-        .expect("the account service's non-empty federation_exposure claim must parse");
-    // Spelled out rather than read from the fixture: reading the expected ids
-    // out of the file under test would pass for any contents. These must be
-    // LIVE fleet module ids -- a retired id here is a vector that agrees with
-    // itself and tests nothing the producer still emits.
+    let original = case(&fixture, "present_non_empty");
+    assert_eq!(
+        original,
+        &serde_json::json!({"federation_exposure": [
+            {"module": "claustrum", "tool": "credential_get"},
+            {"module": "insula", "operation": "usage.read"}
+        ]})
+    );
+    assert!(
+        matches!(
+            parse_federation_exposure(&claim_bytes(original)),
+            Err(FederationExposureError::ConsumedService { module }) if module == "claustrum"
+        ),
+        "a consumed-service grant must be refused as a whole"
+    );
+    assert!(parse_a2_member_exposure_claims(original, true).is_err());
+    // Preserve the shared producer vector, including its live module identities.
+    // Test its carriage shape with an allowed test-local tool module separately.
+    let mut allowed = original.clone();
+    allowed["federation_exposure"][0]["module"] = serde_json::json!("remote");
+    let non_empty = parse_federation_exposure(&claim_bytes(&allowed))
+        .expect("the allowed non-empty federation_exposure claim must parse");
     assert_eq!(
         non_empty,
         vec![
             ExposeEntry::Tool {
-                module: "claustrum".into(),
+                module: "remote".into(),
                 tool: "credential_get".into(),
             },
             ExposeEntry::Operation {
@@ -149,9 +166,8 @@ fn carriage_claim_names_match_ckcred_and_parse_as_federation_exposure() {
             .expect("an explicit empty federation_exposure claim must parse");
     assert!(withdrawal.is_empty(), "empty [] is the withdrawal case");
 
-    let populated_claims =
-        parse_a2_member_exposure_claims(case(&fixture, "present_non_empty"), true)
-            .expect("the populated A2 claim must preserve its presence discriminant");
+    let populated_claims = parse_a2_member_exposure_claims(&allowed, true)
+        .expect("the populated A2 claim must preserve its presence discriminant");
     assert_eq!(
         populated_claims.presence,
         ExposureClaimPresence::PresentNonEmpty

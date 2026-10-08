@@ -517,6 +517,7 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
 
         // <- e, ee, se   (no payload)
         let msg2 = read_handshake_record::<48>(stream).await?;
+        // §3 requires no handshake payload, so no plaintext scratch is needed.
         let mut payload = [];
         let n = hs
             .read_message(&msg2, &mut payload)
@@ -555,6 +556,7 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
 
         // -> e, es, s, ss
         let msg1 = read_handshake_record::<96>(stream).await?;
+        // §3 requires no handshake payload, so no plaintext scratch is needed.
         let mut payload = [];
         let n = hs
             .read_message(&msg1, &mut payload)
@@ -589,9 +591,8 @@ fn builder() -> Builder<'static> {
         .expect("static prologue accepted")
 }
 
-// Empty-payload IK fixes both handshake sizes (msg1: 96, msg2: 48). Check the
-// prefix before reading data, so a pre-auth peer cannot allocate transport-sized
-// payload scratch or make us buffer a record that can never be a legal handshake.
+// fed-wire §3: no handshake payload. Every shipped iOS client sends a 96-byte
+// msg1 and requires a 48-byte msg2. Sizes exclude all outer record framing.
 async fn read_handshake_record<const N: usize>(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> Result<[u8; N], TransportError> {

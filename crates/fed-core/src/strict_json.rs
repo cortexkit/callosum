@@ -232,6 +232,16 @@ mod tests {
                             .unwrap_err()
                             .to_string()
                             .contains("nesting exceeds depth cap")),
+                            "rdv" => assert!(matches!(
+                                crate::rdv::json::parse(&bytes),
+                                Err(crate::rdv::json::JsonError::NestingDepthExceeded { max: 128 })
+                            )),
+                            "rdv_message" => assert!(matches!(
+                                crate::rdv::message::parse_server_message(&bytes),
+                                Err(crate::rdv::message::MessageError::Json(
+                                    crate::rdv::json::JsonError::NestingDepthExceeded { max: 128 }
+                                ))
+                            )),
                             _ => panic!("unknown entry point"),
                         }
                     }
@@ -243,7 +253,7 @@ mod tests {
         }
         // A missing guard aborts the small-stack thread's process. Isolate it
         // so the parent reports a named regression instead of losing the suite.
-        for entry in ["call", "header", "catalog", "profile"] {
+        for entry in ["call", "header", "catalog", "profile", "rdv", "rdv_message"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",

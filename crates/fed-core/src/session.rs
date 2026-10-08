@@ -395,15 +395,16 @@ impl SessionHandle {
         Ok(())
     }
 
-    /// Queue a frame. Fails when the session is closed or synchronously fenced.
+    /// Queue a frame after checking the peer's body cap and the fixed header cap.
+    /// Fails before admission if oversized, closed, or synchronously fenced.
     pub async fn send(&self, frame: OutboundFrame) -> Result<(), SessionSendError> {
-        if false { // NON-VACUITY BREAK
+        if frame.body.len() as u64 > self.peer_max_body_bytes {
             return Err(SessionSendError::BodyTooLarge {
                 actual: frame.body.len(),
                 limit: self.peer_max_body_bytes,
             });
         }
-        if false { // NON-VACUITY BREAK
+        if frame.header_json.len() > crate::frame::MAX_HEADER_LEN {
             return Err(SessionSendError::HeaderTooLarge {
                 actual: frame.header_json.len(),
                 limit: crate::frame::MAX_HEADER_LEN,
@@ -510,7 +511,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
 
     // Reject non-hello headers before buffering any body, while retaining the
     // normal assembler's type-dependent limits after negotiation.
-    let mut assembler = FrameAssembler::new(ours.max_body_bytes as usize); // NON-VACUITY BREAK
+    let mut assembler = FrameAssembler::hello_only();
     loop {
         let mut plaintext = Vec::new();
         let n = tokio::select! {
@@ -526,11 +527,12 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
         if frames.is_empty() {
             continue;
         }
-        if frames.len() > 1 { // NON-VACUITY BREAK
-            // More frames behind the hello: peer violated "only hello until
-            // negotiation completes". Fail closed.
+        if frames.len() > 1 || assembler.in_progress() {
+            // Both complete frames and partial suffixes violate "only hello
+            // until negotiation completes". A partial suffix would otherwise
+            // be discarded with this assembler when the driver takes over.
             return Err(HelloError::Protocol(
-                "frames sent before hello negotiation completed".to_string(),
+                "trailing bytes before hello negotiation completed".to_string(),
             ));
         }
         let frame = frames.remove(0);
