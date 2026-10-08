@@ -281,7 +281,7 @@ impl PushSealKeypair {
 
     /// Persist this keypair's private half without overwriting an existing key.
     ///
-    /// The temporary file is fully synced before the atomic rename, then the
+    /// The temporary file is fully synced before exclusive publication, then the
     /// containing directory is synced so a power loss cannot report success while
     /// losing the newly named sealing key.
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
@@ -291,7 +291,7 @@ impl PushSealKeypair {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         }
-        atomic_write_new_key_file(path, &self.key_file())
+        atomic_write_key_file(path, &self.key_file(), true)
     }
 
     /// Persist this keypair's private half by atomically replacing an existing key.
@@ -303,7 +303,7 @@ impl PushSealKeypair {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         }
-        atomic_write_new_key_file(path, &self.key_file())
+        atomic_write_key_file(path, &self.key_file(), false)
     }
 
     fn from_private(private: [u8; KEY_LEN]) -> Self {
@@ -429,6 +429,7 @@ impl DeviceKeypair {
         let raw = fs::read_to_string(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         let mut parsed: KeyFile =
             serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
+        Self::from_key_file(parsed.clone())?;
         if parsed.ed25519_private_hex.is_none() {
             parsed.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex());
             atomic_rewrite_key_file(path, &parsed)?;
@@ -442,6 +443,11 @@ impl DeviceKeypair {
             .try_into()
             .map_err(|_| IdentityError::BadKeyLen)?;
         let public = PublicKey::from_hex(&parsed.public_key_hex)?;
+        if MontgomeryPoint::mul_base_clamped(private).to_bytes() != public.0 {
+            return Err(IdentityError::KeyFileParse(
+                "public/private key mismatch".into(),
+            ));
+        }
         let cloud_signing = match parsed.ed25519_private_hex {
             Some(seed_hex) => {
                 let seed: [u8; ED25519_KEY_LEN] = hex::decode(seed_hex)
@@ -561,9 +567,10 @@ fn finish_directory_sync(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-fn atomic_write_new_key_file<T: serde::Serialize>(
+fn atomic_write_key_file<T: serde::Serialize>(
     path: &Path,
     key_file: &T,
+    no_replace: bool,
 ) -> Result<(), IdentityError> {
     let parent = path.parent().ok_or_else(|| {
         IdentityError::KeyFileIo(format!("'{}' has no parent directory", path.display()))
@@ -578,7 +585,30 @@ fn atomic_write_new_key_file<T: serde::Serialize>(
         random::<u64>()
     ));
     write_new_key_file(&temp_path, key_file)?;
-    fs::rename(&temp_path, path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    #[cfg(test)]
+    KEY_PUBLICATION_BARRIER.with(|hook| {
+        if let Some(barrier) = hook.borrow().as_ref() {
+            barrier.wait();
+        }
+    });
+    let publication = if no_replace {
+        // A same-directory hard link publishes the synced inode only if the
+        // destination is absent; rename would overwrite a concurrent winner.
+        fs::hard_link(&temp_path, path)
+    } else {
+        fs::rename(&temp_path, path)
+    };
+    let cleanup = fs::remove_file(&temp_path);
+    publication.map_err(|e| {
+        if no_replace && e.kind() == ErrorKind::AlreadyExists {
+            IdentityError::KeyFileExists
+        } else {
+            IdentityError::KeyFileIo(e.to_string())
+        }
+    })?;
+    if no_replace {
+        cleanup.map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
+    }
     sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
     Ok(())
 }
@@ -600,6 +630,11 @@ fn atomic_rewrite_key_file(path: &Path, key_file: &KeyFile) -> Result<(), Identi
     fs::rename(&temp_path, path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
     sync_parent_directory(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEY_PUBLICATION_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1049,6 +1084,79 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn device_key_load_and_upgrade_reject_mismatched_public_half() {
+        let dir = unique_test_dir("mismatched-device");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device.json");
+        let a = DeviceKeypair::generate().unwrap();
+        a.save(&path).unwrap();
+        assert_eq!(DeviceKeypair::load(&path).unwrap().public(), a.public());
+        let mut file = a.key_file();
+        file.public_key_hex = DeviceKeypair::generate().unwrap().public().to_hex();
+        for signing in [file.ed25519_private_hex.clone(), None] {
+            file.ed25519_private_hex = signing;
+            let bytes = serde_json::to_vec(&file).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                DeviceKeypair::load(&path).is_err(),
+                "mismatched public half loaded"
+            );
+            assert!(
+                DeviceKeypair::upgrade_with_signing_key(&path).is_err(),
+                "mismatched public half upgraded"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                bytes,
+                "refused identity must not be rewritten"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn push_seal_save_concurrent_publication_never_overwrites() {
+        let dir = unique_test_dir("concurrent-seal");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seal.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writers: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    KEY_PUBLICATION_BARRIER.with(|hook| *hook.borrow_mut() = Some(barrier));
+                    let key = PushSealKeypair::generate();
+                    (key.public(), key.save(&path))
+                })
+            })
+            .collect();
+        let results: Vec<_> = writers.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(
+            results.iter().filter(|(_, r)| r.is_ok()).count(),
+            1,
+            "exactly one key must win publication"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(_, r)| *r == Err(IdentityError::KeyFileExists))
+                .count(),
+            1
+        );
+        assert_eq!(
+            PushSealKeypair::load(&path).unwrap().public(),
+            results.iter().find(|(_, r)| r.is_ok()).unwrap().0
+        );
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temporary keys must be removed"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

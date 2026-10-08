@@ -141,7 +141,24 @@ fn a_duplicate_entry_blocks_rather_than_being_collapsed() {
     let (bytes, reason, _) = case("duplicate");
     assert_eq!(reason, "duplicate_exposure");
 
-    match preflight(&bytes) {
+    assert!(
+        matches!(
+            preflight(&bytes),
+            Preflight::RefusedByParser(FederationExposureError::ConsumedService { module })
+                if module == "claustrum"
+        ),
+        "the original vector's consumed-service grant must be refused first"
+    );
+    // Keep test-vectors/room2-exposure-preflight.json unchanged: its duplicate
+    // entries name claustrum, which callosum consumes and must never expose.
+    // Swap in an allowed module in this test-local copy so the remaining assertions
+    // still check that duplicate entries are refused rather than silently collapsed.
+    let mut allowed: Value = serde_json::from_slice(&bytes).unwrap();
+    for entry in allowed.as_array_mut().unwrap() {
+        entry["module"] = serde_json::json!("remote");
+    }
+    let allowed = serde_json::to_vec(&allowed).unwrap();
+    match preflight(&allowed) {
         Preflight::RefusedByParser(FederationExposureError::DuplicateEntry { .. })
         | Preflight::RefusedByDigest(DigestError::DuplicateExposureEntry { .. }) => {}
         other => panic!("a duplicate must be refused by name: {other:?}"),

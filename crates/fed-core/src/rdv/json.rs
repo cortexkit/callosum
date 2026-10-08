@@ -20,6 +20,7 @@ pub fn parse(bytes: &[u8]) -> Result<Value, JsonError> {
     if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
         return Err(JsonError::Syntax("UTF-8 BOM is not allowed".into()));
     }
+    check_nesting_depth(bytes)?;
     let mut parser = Parser { bytes, pos: 0 };
     parser.skip_ws();
     let value = parser.parse_value(0)?;
@@ -33,6 +34,39 @@ pub fn parse(bytes: &[u8]) -> Result<Value, JsonError> {
         return Err(JsonError::TopLevelNotObject);
     }
     Ok(value)
+}
+
+// Reject excessive container nesting before recursive parsing can exhaust a
+// small stack. Quoted brackets are data; escapes consume the next string byte,
+// so an escaped backslash cannot accidentally hide the following closing quote.
+fn check_nesting_depth(bytes: &[u8]) -> Result<(), JsonError> {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for &byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > MAX_NESTING_DEPTH {
+                        return Err(JsonError::NestingDepthExceeded {
+                            max: MAX_NESTING_DEPTH,
+                        });
+                    }
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Canonicalize one semantic JSON value to the rdv-wire signing form.

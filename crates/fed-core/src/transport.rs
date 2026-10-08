@@ -314,6 +314,7 @@ fn validate_ws_message(bytes: &[u8]) -> Result<(), WsFramingError> {
 /// [`MAX_PLAINTEXT`]; the fed-frame layer above reassembles its own framing
 /// from the concatenated stream.
 pub struct NoiseSession {
+    pub(crate) hello_deadline: Option<tokio::time::Instant>,
     transport: TransportState,
     peer_static: PublicKey,
     /// Whether we were the Noise initiator (drives §2.1/§3.5 precedence rules).
@@ -508,15 +509,17 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(TransportError::noise)?;
 
         // -> e, es, s, ss   (no payload, §3.1)
-        let mut msg1 = vec![0u8; MAX_NOISE_MESSAGE];
+        let mut msg1 = [0u8; 96];
         let n = hs
             .write_message(&[], &mut msg1)
             .map_err(TransportError::noise)?;
         write_outer_record(stream, &msg1[..n]).await?;
 
         // <- e, ee, se   (no payload)
-        let msg2 = read_outer_record(stream).await?;
-        let mut payload = vec![0u8; MAX_NOISE_MESSAGE];
+        let msg2 = read_handshake_record::<48>(stream).await?;
+        // docs/fed-wire.md §3 (no handshake payload) requires empty payloads,
+        // so this handshake needs no plaintext scratch buffer.
+        let mut payload = [];
         let n = hs
             .read_message(&msg2, &mut payload)
             .map_err(TransportError::noise)?;
@@ -553,8 +556,10 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(TransportError::noise)?;
 
         // -> e, es, s, ss
-        let msg1 = read_outer_record(stream).await?;
-        let mut payload = vec![0u8; MAX_NOISE_MESSAGE];
+        let msg1 = read_handshake_record::<96>(stream).await?;
+        // docs/fed-wire.md §3 (no handshake payload) requires empty payloads,
+        // so this handshake needs no plaintext scratch buffer.
+        let mut payload = [];
         let n = hs
             .read_message(&msg1, &mut payload)
             .map_err(TransportError::noise)?;
@@ -569,7 +574,7 @@ pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         };
 
         // <- e, ee, se
-        let mut msg2 = vec![0u8; MAX_NOISE_MESSAGE];
+        let mut msg2 = [0u8; 48];
         let n = hs
             .write_message(&[], &mut msg2)
             .map_err(TransportError::noise)?;
@@ -586,6 +591,27 @@ fn builder() -> Builder<'static> {
     Builder::new(NOISE_PATTERN.parse().expect("static pattern string parses"))
         .prologue(PROLOGUE)
         .expect("static prologue accepted")
+}
+
+// docs/fed-wire.md §3 (no handshake payload): every shipped iOS client sends
+// a 96-byte msg1 and requires a 48-byte msg2. Sizes exclude outer record framing.
+async fn read_handshake_record<const N: usize>(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> Result<[u8; N], TransportError> {
+    let mut prefix = [0; 4];
+    stream
+        .read_exact(&mut prefix)
+        .await
+        .map_err(TransportError::io)?;
+    if u32::from_le_bytes(prefix) as usize != N {
+        return Err(TransportError::HandshakePayload);
+    }
+    let mut record = [0; N];
+    stream
+        .read_exact(&mut record)
+        .await
+        .map_err(TransportError::io)?;
+    Ok(record)
 }
 
 fn pin_check(hs: &HandshakeState, pinned: &[PublicKey]) -> Result<PinCheck, TransportError> {
@@ -610,6 +636,7 @@ fn finish(
 ) -> Result<NoiseSession, TransportError> {
     let transport = hs.into_transport_mode().map_err(TransportError::noise)?;
     Ok(NoiseSession {
+        hello_deadline: None,
         transport,
         peer_static,
         initiator,
@@ -1339,6 +1366,34 @@ mod tests {
             }
         }
         assert_eq!(received, record);
+    }
+
+    #[tokio::test]
+    async fn unpinned_initiator_receives_zero_bytes_not_a_hello_refusal() {
+        let local = DeviceKeypair::generate().unwrap();
+        let unpinned = DeviceKeypair::generate().unwrap();
+        let (mut peer, mut stream) = tokio::io::duplex(1 << 20);
+        let mut hs = builder()
+            .local_private_key(unpinned.private_bytes())
+            .unwrap()
+            .remote_public_key(&local.public().0)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut msg = [0u8; 96];
+        let len = hs.write_message(&[], &mut msg).unwrap();
+        write_outer_record(&mut peer, &msg[..len]).await.unwrap();
+        assert!(matches!(
+            respond(&mut stream, &local, &[]).await,
+            Err(TransportError::UnknownInitiator { .. })
+        ));
+        drop(stream);
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert!(
+            response.is_empty(),
+            "pre-auth refusal must write zero bytes"
+        );
     }
 
     #[tokio::test]

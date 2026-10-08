@@ -73,8 +73,8 @@ use fed_core::{
         effect_status_result_header, exchange_hello_announcing, send_bye_bounded,
         send_hello_refusal_bye, ByeSendError, CatalogCredit, CatalogCreditPool,
         CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionClosed, SessionDriver, SessionEvent, SessionHandle, FEATURE_EFFECTS_V1,
-        FEATURE_EFFECTS_V2, FEATURE_MGMT_V1, RECIPIENT_TOMBSTONED_BYE,
+        SessionClosed, SessionDriver, SessionEvent, SessionHandle, SessionSendError,
+        FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1, RECIPIENT_TOMBSTONED_BYE,
         SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
     transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
@@ -5981,6 +5981,22 @@ impl DormantDemandGate {
 enum PeerLinkSendError {
     Closed,
     Busy,
+    BodyTooLarge { actual: usize, limit: u64 },
+    HeaderTooLarge { actual: usize, limit: usize },
+}
+
+impl From<SessionSendError> for PeerLinkSendError {
+    fn from(error: SessionSendError) -> Self {
+        match error {
+            SessionSendError::Closed => Self::Closed,
+            SessionSendError::BodyTooLarge { actual, limit } => {
+                Self::BodyTooLarge { actual, limit }
+            }
+            SessionSendError::HeaderTooLarge { actual, limit } => {
+                Self::HeaderTooLarge { actual, limit }
+            }
+        }
+    }
 }
 
 impl PeerLinkHandle {
@@ -6221,7 +6237,7 @@ impl PeerLinkHandle {
                     });
                     tokio::select! {
                         result = enqueue => {
-                            if let Some(result) = result { return result.map_err(|_| PeerLinkSendError::Closed); }
+                            if let Some(result) = result { return result.map_err(PeerLinkSendError::from); }
                         }
                         () = notified => {},
                     }
@@ -9370,7 +9386,7 @@ struct ExactSession {
 }
 
 impl ExactSession {
-    async fn send(&self, frame: OutboundFrame) -> Result<(), SessionClosed> {
+    async fn send(&self, frame: OutboundFrame) -> Result<(), SessionSendError> {
         tracing::trace!(target: "runtime",
             "sending follow-up through peer session generation {}",
             self.generation
@@ -9388,14 +9404,14 @@ impl TransmitToken {
         self,
         frame: OutboundFrame,
         deadline: Duration,
-    ) -> Result<ExactSession, SessionClosed> {
+    ) -> Result<ExactSession, SessionSendError> {
         tracing::trace!(target: "runtime",
             "transmitting through peer session generation {}",
             self.generation
         );
         tokio::time::timeout(deadline, self.handle.send(frame))
             .await
-            .map_err(|_| SessionClosed)??;
+            .map_err(|_| SessionSendError::Closed)??;
         Ok(ExactSession {
             handle: self.handle,
             generation: self.generation,
@@ -13122,6 +13138,10 @@ fn mint_connection_attempt_id() -> String {
 
 fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseClass {
     match reason {
+        CloseReason::LocalOverload { queue } => {
+            tracing::warn!(target: "runtime", "federation session closed due to local receiver overload: queue={queue}");
+            SessionCloseClass::Partition
+        }
         CloseReason::LocalBye { code } | CloseReason::PeerBye { code } if code == SHUTDOWN_BYE => {
             SessionCloseClass::Graceful
         }
@@ -16454,7 +16474,7 @@ impl ReexportHandler {
                     .await
                 {
                     Ok(session) => (Ok(()), Some(session)),
-                    Err(_) => (Err(PeerLinkSendError::Closed), None),
+                    Err(error) => (Err(PeerLinkSendError::from(error)), None),
                 }
             }
             None => (
@@ -16469,6 +16489,46 @@ impl ReexportHandler {
             ),
         };
         if let Err(error) = send_result {
+            let size_refusal = match error {
+                PeerLinkSendError::BodyTooLarge { actual, limit } => {
+                    Some(Self::body_too_large(actual, limit))
+                }
+                PeerLinkSendError::HeaderTooLarge { actual, limit } => {
+                    Some(subc_client_rs::HandlerOutcome::Error {
+                        code: "fed_body_too_large".to_string(),
+                        message: format!(
+                            "call header ({actual} bytes) exceeds the fixed header cap ({limit})"
+                        ),
+                    })
+                }
+                PeerLinkSendError::Closed | PeerLinkSendError::Busy => None,
+            };
+            if let Some(outcome) = size_refusal {
+                // Only size errors prove pre-enqueue refusal. Closed sessions
+                // and timed-out writes still require recovery of durable intent.
+                self.outbound.lock().await.remove(&effect);
+                if let Some(admission) = mutation.as_mut() {
+                    let settled = match self.store.send_log_settle_state(&effect, "not_sent") {
+                        Ok(SettlementTransition::Applied) => true,
+                        Ok(SettlementTransition::AlreadyTerminal(row)) => row.state == "not_sent",
+                        Ok(SettlementTransition::Conflict) | Err(_) => false,
+                    };
+                    if !settled {
+                        admission
+                            .guard
+                            .handoff("local size-refusal settlement failed or conflicted");
+                        return self.ambiguous_error(
+                            true,
+                            &effect,
+                            "fed_internal",
+                            "could not persist local size refusal",
+                        );
+                    }
+                    self.admission.release_origin_reservation(&effect);
+                    admission.guard.disarm();
+                }
+                return outcome;
+            }
             if let Some(admission) = mutation.as_mut() {
                 admission
                     .guard
@@ -16476,6 +16536,10 @@ impl ReexportHandler {
             }
             self.outbound.lock().await.remove(&effect);
             let (code, message) = match error {
+                PeerLinkSendError::BodyTooLarge { .. }
+                | PeerLinkSendError::HeaderTooLarge { .. } => {
+                    unreachable!("size refusal returned before ambiguous send handling")
+                }
                 PeerLinkSendError::Closed => ("fed_partition", "session to peer is down"),
                 PeerLinkSendError::Busy => {
                     ("fed_busy", "peer reconnect queue is full or timed out")
@@ -19410,6 +19474,14 @@ mod tests {
         }
 
         async fn new_with_exposure_context(peer_features: &[&str], with_exposure: bool) -> Self {
+            Self::new_with_peer_body_cap(peer_features, with_exposure, DEFAULT_MAX_BODY_BYTES).await
+        }
+
+        async fn new_with_peer_body_cap(
+            peer_features: &[&str],
+            with_exposure: bool,
+            peer_max_body: u64,
+        ) -> Self {
             let root = temp_dir("runtime");
             let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
             let alice = DeviceKeypair::generate().unwrap();
@@ -19430,7 +19502,8 @@ mod tests {
                 &[FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2],
                 1000,
             );
-            let peer_params = params("peer", INC_B, peer_features, 60_000);
+            let mut peer_params = params("peer", INC_B, peer_features, 60_000);
+            peer_params.max_body_bytes = peer_max_body;
             let (origin_negotiated, peer_negotiated) = tokio::join!(
                 exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
                 exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
@@ -24982,6 +25055,33 @@ mod tests {
             .is_err(),
             "a forged TCP close code 4000 must fail loud"
         );
+    }
+
+    #[test]
+    fn local_receiver_overload_is_explicit_but_keeps_unknown_outcomes() {
+        for carrier in [CarrierKind::Tcp, CarrierKind::RelayWs] {
+            assert_eq!(
+                classify_close(
+                    &CloseReason::LocalOverload {
+                        queue: "session_events",
+                    },
+                    carrier,
+                ),
+                SessionCloseClass::Partition,
+            );
+        }
+        let source = include_str!("runtime.rs");
+        let classifier = source
+            .split("fn classify_close(")
+            .nth(1)
+            .unwrap()
+            .split("fn activation_recovery_for_next_session(")
+            .next()
+            .unwrap();
+        assert!(classifier.contains("CloseReason::LocalOverload { queue } =>"));
+        assert!(classifier.contains("tracing::warn!"));
+        assert!(classifier.contains("target: \"runtime\""));
+        assert!(classifier.contains("local receiver overload: queue={queue}"));
     }
 
     fn negotiated_for_incarnation(incarnation: &str) -> NegotiatedSession {
@@ -34185,6 +34285,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mutating_size_admission_refusal_settles_not_sent_and_keeps_session_up() {
+        let mut harness = Harness::new_with_peer_body_cap(&[FEATURE_EFFECTS_V1], false, 4096).await;
+        // The request's size check uses negotiated session facts before sending.
+        // SessionHandle::send independently refuses oversized frames at admission.
+        // Give the handle a stricter cap than the facts so this test passes the
+        // first check and reaches SessionHandle::send's pre-enqueue size refusal.
+        harness
+            .admission
+            .state
+            .lock()
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .facts
+            .peer_max_body = 8192;
+        let handler = harness.handler(true, 5_000);
+        let mut body = call_body("mutate");
+        body.resize(4097, b' ');
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            handler.handle_request(CancellationToken::new(), body),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_body_too_large"),
+            "admission refusal must be local, not ambiguous: {outcome:?}"
+        );
+        let effect = EffectRef {
+            incarnation: harness.store.incarnation().to_string(),
+            seq: 0,
+        };
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "not_sent"
+        );
+        assert!(harness.store.send_log_unsettled().unwrap().is_empty());
+        assert!(
+            harness.no_peer_frame_for(Duration::from_millis(25)).await,
+            "refused call must write zero frames"
+        );
+        assert!(!harness.handle.is_closed());
+        assert!(matches!(
+            harness.admission.state.lock().unwrap().gate,
+            MutationGateState::Open
+        ));
+        harness
+            .handle
+            .send(OutboundFrame {
+                header_json: fed_core::session::keepalive_header(None),
+                body: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            harness.next_peer_frame(Duration::from_secs(1)).await.header,
+            FedHeader::Keepalive { .. }
+        ));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pure_size_admission_refusal_is_immediate_and_keeps_session_up() {
+        let mut harness = Harness::new_with_peer_body_cap(&[FEATURE_EFFECTS_V1], false, 4096).await;
+        harness
+            .admission
+            .state
+            .lock()
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .facts
+            .peer_max_body = 8192;
+        let handler = harness.handler(false, 5_000);
+        let mut body = call_body("mutate");
+        body.resize(4097, b' ');
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            handler.handle_request(CancellationToken::new(), body),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_body_too_large"),
+            "pure size refusal must not become session loss: {outcome:?}"
+        );
+        assert!(harness.store.send_log_unsettled().unwrap().is_empty());
+        assert!(harness.no_peer_frame_for(Duration::from_millis(25)).await);
+        assert!(!harness.handle.is_closed());
+        harness.cleanup();
+    }
+
+    #[tokio::test]
+    async fn closed_send_after_intent_still_hands_off_to_recovery() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = harness.handler(true, 5_000);
+        let handle = harness.handle.clone();
+        harness
+            .store
+            .fault_hooks()
+            .arm_callback(FaultPoint::BeforeTransmitTokenMint, move || handle.fence());
+        let outcome = handler
+            .handle_request(CancellationToken::new(), call_body("mutate"))
+            .await;
+        assert!(
+            matches!(outcome, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_partition")
+        );
+        let rows = harness.store.send_log_unsettled().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "intent");
+        assert!(harness
+            .admission
+            .state
+            .lock()
+            .unwrap()
+            .generations
+            .values()
+            .any(|generation| generation.recovery_owned == 1));
+        harness.cleanup();
+    }
+
+    #[tokio::test]
     async fn no_swap_mutation_transmits_once_and_settles() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
@@ -36729,7 +36953,32 @@ mod tests {
             &std::fs::read(&fixture_path).expect("vendored A2 carriage fixture readable"),
         )
         .expect("vendored A2 carriage fixture is valid JSON");
-        let populated = fixture["cases"]["present_non_empty"].clone();
+        let consumed = fixture["cases"]["present_non_empty"].clone();
+        assert!(
+            parse_a2_member_exposure_claims(&consumed, true).is_err(),
+            "vendored claim exposing a consumed service must be refused as a whole"
+        );
+        assert!(
+            runtime
+                .reconcile_exposure_from_a2_claim(peer, &consumed, true)
+                .await
+        );
+        assert!(runtime
+            .peers
+            .lock()
+            .expect("peer map lock")
+            .get(&peer)
+            .expect("A2 carriage peer runtime")
+            .admission
+            .authority_snapshot()
+            .org_grant_exposure
+            .is_none());
+        // test-vectors/room2-fed-exposure-carriage.json names claustrum, a service
+        // callosum consumes and must never expose. Keep that shared vector unchanged.
+        // Swap in an allowed module only in this test-local copy so the remaining
+        // assertions check that the org claim's exposure entries reach the authority.
+        let mut populated = consumed.clone();
+        populated["federation_exposure"][0]["module"] = serde_json::json!("remote");
         let empty = fixture["cases"]["present_empty_withdrawal"].clone();
         let absent = fixture["cases"]["absent_for_non_member"].clone();
 
@@ -36754,11 +37003,12 @@ mod tests {
             .org_grant_exposure
             .clone()
             .expect("present populated A2 claim is authoritative");
-        // Live fleet module ids, matching the vendored carriage fixture. A
-        // retired id here would still pass against a stale fixture, so both
-        // sides are spelled out rather than derived from one another.
+        // test-vectors/room2-fed-exposure-carriage.json grants a tool on claustrum,
+        // which callosum consumes and must never expose. Refusing only that entry
+        // would install a different authority set from the org claim, so reject
+        // the whole grant. The allowed copy checks both entries reach the authority.
         assert!(populated_set.contains(&ExposeEntry::Tool {
-            module: "claustrum".into(),
+            module: "remote".into(),
             tool: "credential_get".into(),
         }));
         assert!(populated_set.contains(&ExposeEntry::Operation {
@@ -36777,7 +37027,7 @@ mod tests {
         assert!(!effective.contains(&static_set[0]));
         let peer_definition = &peer_runtimes[0].peer;
         assert!(peer_definition.exposes_tool(
-            "claustrum",
+            "remote",
             "credential_get",
             true,
             &populated_snapshot.static_expose,
@@ -36812,7 +37062,7 @@ mod tests {
         )
         .is_empty());
         assert!(!peer_definition.exposes_tool(
-            "claustrum",
+            "remote",
             "credential_get",
             true,
             &empty_snapshot.static_expose,
@@ -40260,10 +40510,10 @@ mod n1_identity_tests {
         node.stop();
     }
 
-    /// A first frame that is not a hello is a protocol violation: the session
-    /// closes with no bye, because `bye_code()` names none for it.
+    /// An authenticated non-hello first frame gets the protocol-violation bye
+    /// before close; it cannot establish a session or authorize any data traffic.
     #[tokio::test]
-    async fn non_hello_first_frame_closes_without_a_bye() {
+    async fn non_hello_first_frame_gets_a_protocol_violation_bye() {
         let remote = DeviceKeypair::generate().unwrap();
         let mut node = node("bye-protocol", None, &[(remote.public(), None)]);
         let manager = node.manager_for(remote.public());
@@ -40275,10 +40525,7 @@ mod n1_identity_tests {
         )
         .await;
         assert!(!prepared);
-        assert!(
-            headers.is_empty(),
-            "a protocol violation must close with no frame after our hello: {headers:?}"
-        );
+        assert_single_bye(&headers, "fed_protocol_violation");
         node.stop();
     }
 
