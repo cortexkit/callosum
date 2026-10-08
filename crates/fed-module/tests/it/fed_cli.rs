@@ -171,6 +171,8 @@ fn failed_repair_does_not_unretire_an_old_trust_document() {
         "peer",
         "--window",
         "600",
+        "--class",
+        "sim",
         "--store",
         path.to_str().unwrap(),
     ];
@@ -2287,6 +2289,8 @@ fn open_pairing_fixture(tag: &str) -> (TempDir, PathBuf, PathBuf, String, String
         "peer",
         "--window",
         "600",
+        "--class",
+        "sim",
         "--store",
         store.to_str().unwrap(),
     ]);
@@ -2304,6 +2308,8 @@ fn pair_confirmation_does_not_require_window() {
         "peer",
         "--confirm-code",
         &code,
+        "--class",
+        "sim",
         "--store",
         store.to_str().unwrap(),
     ]);
@@ -2334,6 +2340,8 @@ fn pair_mismatch_reports_window_closed_and_reopen_required() {
         "600",
         "--confirm-code",
         "wrong",
+        "--class",
+        "sim",
         "--store",
         store.to_str().unwrap(),
     ]);
@@ -2357,6 +2365,8 @@ fn verify_code_confirm_accepts_explicit_store() {
             "--peer",
             "peer",
             "--confirm",
+            "--class",
+            "sim",
             "--store",
             store.to_str().unwrap(),
         ])
@@ -2384,6 +2394,8 @@ fn verify_code_confirm_accepts_explicit_store() {
                 "--peer",
                 "peer",
                 "--confirm",
+                "--class",
+                "sim",
                 "--store",
                 path.to_str().unwrap(),
             ])
