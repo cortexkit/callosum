@@ -30,7 +30,7 @@ use std::{
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
+use crate::roster::{DeviceClass, LocalTrust, OrgMembership, Provenance, RosterEntry};
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
 use fed_core::{
     authority_digest::{
@@ -45,6 +45,22 @@ use fed_core::{
 };
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use subc_protocol::MachineId;
+
+impl rusqlite::types::FromSql for DeviceClass {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        match value.as_str()? {
+            "phone" => Ok(Self::Phone),
+            "sim" => Ok(Self::Sim),
+            "mac" => Ok(Self::Mac),
+            other => Err(rusqlite::types::FromSqlError::Other(Box::new(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown device_class {other:?}"),
+                ),
+            ))),
+        }
+    }
+}
 
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
@@ -156,6 +172,7 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             // `ceremony_counter` is deliberately absent: an imported store
             // starts every row at 0, and no session survives an import.
             "peer_machine_id",
+            "device_class",
         ],
         order_by: "peer_pubkey_hex",
     },
@@ -1208,6 +1225,13 @@ const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 39,
+        statements: "
+            ALTER TABLE roster ADD COLUMN device_class TEXT NULL
+                CHECK (device_class IS NULL OR device_class IN ('phone', 'sim', 'mac'));
+        ",
+    },
 ];
 
 fn upsert_registry_platform_tx(
@@ -1447,11 +1471,14 @@ fn export_table_rows(
                 |row| row.get::<_, bool>(0),
             )
             .map_err(|error| trust_error(format!("inspect source roster columns: {error}")))?;
+    let class_missing = spec.name == "roster" && !table_has_column(conn, "roster", "device_class")?;
     let selected = spec
         .columns
         .iter()
         .map(|column| {
-            if roster_unbound && *column == "peer_machine_id" {
+            if (roster_unbound && *column == "peer_machine_id")
+                || (class_missing && *column == "device_class")
+            {
                 "NULL"
             } else {
                 column
@@ -1573,15 +1600,21 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
             )));
         };
         for (row_index, row) in rows.iter().enumerate() {
-            // A document exported before roster rows carried a machine id
-            // lacks exactly that one column; it imports as NULL (unbound).
-            // Every other column stays exact.
-            let legacy_unbound = spec.name == "roster" && !row.contains_key("peer_machine_id");
-            let expected_len = spec.columns.len() - usize::from(legacy_unbound);
+            // Older documents omit the subsequently added roster bindings.
+            // Missing bindings import as NULL; every other column stays exact.
+            let optional = |column: &str| {
+                spec.name == "roster" && matches!(column, "peer_machine_id" | "device_class")
+            };
+            let expected_len = spec
+                .columns
+                .iter()
+                .filter(|column| row.contains_key(**column) || !optional(column))
+                .count();
             if row.len() != expected_len
-                || spec.columns.iter().any(|column| {
-                    !row.contains_key(*column) && !(legacy_unbound && *column == "peer_machine_id")
-                })
+                || spec
+                    .columns
+                    .iter()
+                    .any(|column| !row.contains_key(*column) && !optional(column))
             {
                 return Err(trust_error(format!(
                     "document table '{}' row {row_index} has inconsistent columns",
@@ -1749,8 +1782,8 @@ fn prepared_trust_rows(
             .expect("validated trust table is present")
             .iter()
             .map(|row| {
-                // Validation lets exactly one column be absent (a roster row
-                // from a document older than that column); absent reads as NULL.
+                // Validation allows older roster documents to omit bindings;
+                // each absent binding reads as NULL.
                 spec.columns
                     .iter()
                     .map(
@@ -3482,6 +3515,66 @@ fn refuse_pre_ceremony_schema(conn: &rusqlite::Connection) -> Result<(), StoreEr
                 .into(),
         ));
     }
+    refuse_pre_device_class_schema(conn)
+}
+
+fn refuse_pre_device_class_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    if !table_has_column(conn, "roster", "device_class")? {
+        return Err(StoreError::Backend(
+            "this store's roster has no device_class column; start the daemon once so it migrates the store, then re-run the command".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve fingerprints from durable rows without requiring a profile name.
+pub fn roster_cli_class_peers(path: &Path) -> Result<Vec<PublicKey>, StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    refuse_pre_device_class_schema(&conn)?;
+    roster_entries_conn(&conn)
+        .map(|rows| rows.into_iter().map(|(peer, _)| peer).collect())
+        .map_err(|error| StoreError::Backend(format!("read roster class peers: {error}")))
+}
+
+/// Read the binding shown to the operator before a NULL-only backfill.
+pub fn roster_cli_class_binding(
+    path: &Path,
+    peer: PublicKey,
+) -> Result<(Option<String>, Option<String>, u64), StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    refuse_pre_device_class_schema(&conn)?;
+    conn.query_row(
+        "SELECT device_class, peer_machine_id, roster_version FROM roster WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).map_err(|error| StoreError::Backend(format!("read roster class binding: {error}")))
+}
+
+/// Fill only the row and binding the operator inspected. A re-pair or another
+/// backfill during the prompt must not change the subject of the confirmation.
+pub fn roster_cli_set_class(
+    path: &Path,
+    peer: PublicKey,
+    version: u64,
+    machine_id: Option<&str>,
+    class: &str,
+) -> Result<(), StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    refuse_pre_device_class_schema(&conn)?;
+    let next_version = version
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Backend("roster_version overflow".into()))?;
+    let next_version = decimal_sql_value(next_version, "roster_version")?;
+    let changed = conn.execute(
+        "UPDATE roster SET device_class = ?2, roster_version = ?5
+         WHERE peer_pubkey_hex = ?1 AND device_class IS NULL AND roster_version = ?3 AND peer_machine_id IS ?4",
+        rusqlite::params![peer.to_hex(), class, version, machine_id, next_version],
+    ).map_err(|error| StoreError::Backend(format!("set roster device_class: {error}")))?;
+    if changed != 1 {
+        return Err(StoreError::Backend(
+            "roster class already set or row changed; changing a class requires a re-pair".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -3524,7 +3617,7 @@ pub fn rdv_cli_confirm_pairing_ceremony(
     path: &Path,
     peer_pubkey_hex: &str,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer_pubkey_hex, None, now_unix_ms)
+    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer_pubkey_hex, None, None, now_unix_ms)
 }
 
 /// Confirm one ceremony whose verification code covered `machine_id`: the
@@ -3536,13 +3629,41 @@ pub fn rdv_cli_confirm_pairing_ceremony_for_machine(
     peer_pubkey_hex: &str,
     machine_id: Option<&MachineId>,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    rdv_cli_confirm_pairing_ceremony_with_clock(path, peer_pubkey_hex, machine_id, now_unix_ms)
+    rdv_cli_confirm_pairing_ceremony_with_clock(
+        path,
+        peer_pubkey_hex,
+        machine_id,
+        None,
+        now_unix_ms,
+    )
+}
+
+/// Confirm with the operator's declared class in the same transaction as trust.
+pub fn rdv_cli_confirm_pairing_ceremony_for_device(
+    path: &Path,
+    peer_pubkey_hex: &str,
+    machine_id: Option<&MachineId>,
+    device_class: &str,
+) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    if !matches!(device_class, "phone" | "sim" | "mac") {
+        return Err(StoreError::Backend(
+            "device_class must be phone, sim or mac".into(),
+        ));
+    }
+    rdv_cli_confirm_pairing_ceremony_with_clock(
+        path,
+        peer_pubkey_hex,
+        machine_id,
+        Some(device_class),
+        now_unix_ms,
+    )
 }
 
 fn rdv_cli_confirm_pairing_ceremony_with_clock(
     path: &Path,
     peer_pubkey_hex: &str,
     machine_id: Option<&MachineId>,
+    device_class: Option<&str>,
     now: impl FnOnce() -> u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -3592,6 +3713,14 @@ fn rdv_cli_confirm_pairing_ceremony_with_clock(
                     ceremony.expected_roster_version,
                     machine_id,
                 )? {
+                    transaction
+                        .execute(
+                            "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
+                            rusqlite::params![peer_pubkey_hex, device_class],
+                        )
+                        .map_err(|error| {
+                            StoreError::Backend(format!("write paired device_class: {error}"))
+                        })?;
                     RdvPairingConfirmationOutcome::Granted
                 } else {
                     RdvPairingConfirmationOutcome::Stale
@@ -5507,6 +5636,7 @@ impl FedStore {
         let peer_hex = peer.to_hex();
         let encoded = encode_provenance(entry.provenance);
         let result = with_write_transaction(self, |tx| {
+            entry.device_class = roster_entry_conn(tx, &peer_hex)?.and_then(|row| row.device_class);
             let current: Option<i64> = tx
                 .query_row(
                     "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
@@ -5595,6 +5725,7 @@ impl FedStore {
         let peer_hex = peer.to_hex();
         with_write_transaction(self, |tx| {
             let current = roster_entry_conn(tx, &peer_hex)?;
+            entry.device_class = current.as_ref().and_then(|row| row.device_class);
             let next = current.as_ref().map_or(Ok(1), |current| {
                 current
                     .roster_version
@@ -5635,6 +5766,7 @@ impl FedStore {
                     .checked_add(1)
                     .ok_or_else(|| counter_error("roster_version overflow"))
             })?;
+            desired.device_class = current.and_then(|row| row.device_class);
             write_roster_entry_conn(tx, &peer_hex, &desired)?;
             let exposure = carry_forward_exposure_conn(tx, &peer_hex)?;
             Ok(RosterCasCommit::Applied {
@@ -11242,7 +11374,7 @@ fn roster_entries_conn(
         "SELECT peer_pubkey_hex, provenance, roster_version, device_epoch,
                 org, account, membership_epoch, grant_ref,
                 session_assertion_anchor_ms, reenrollment_enrollment_id,
-                resync_required
+                resync_required, device_class
          FROM roster ORDER BY peer_pubkey_hex ASC",
     )?;
     let rows = statement
@@ -11270,6 +11402,7 @@ fn roster_entries_conn(
                 session_assertion_anchor_ms,
                 row.get(9)?,
                 row.get::<_, i64>(10)? != 0,
+                row.get(11)?,
             )
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             Ok((peer_hex, entry))
@@ -11310,7 +11443,7 @@ fn roster_entry_conn(
     conn.query_row(
         "SELECT provenance, roster_version, device_epoch, org, account,
                 membership_epoch, grant_ref, session_assertion_anchor_ms,
-                reenrollment_enrollment_id, resync_required
+                reenrollment_enrollment_id, resync_required, device_class
          FROM roster WHERE peer_pubkey_hex = ?1",
         rusqlite::params![peer_hex],
         |row| {
@@ -11333,6 +11466,7 @@ fn roster_entry_conn(
                 session_assertion_anchor_ms,
                 row.get(8)?,
                 row.get::<_, i64>(9)? != 0,
+                row.get(10)?,
             )
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
         },
@@ -11528,6 +11662,7 @@ fn decode_roster_entry(
     session_assertion_anchor_ms: Option<u64>,
     reenrollment_enrollment_id: Option<String>,
     resync_required: bool,
+    device_class: Option<DeviceClass>,
 ) -> Result<RosterEntry, StoreError> {
     let provenance = match provenance {
         "local_pending" => Provenance::Local(LocalTrust::Pending),
@@ -11554,6 +11689,7 @@ fn decode_roster_entry(
         session_assertion_anchor_ms,
         reenrollment_enrollment_id,
         resync_required,
+        device_class,
     })
 }
 
@@ -18041,8 +18177,14 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &expired.to_hex(), 100).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &expired.to_hex(), None, || 101)
-                .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(
+                &path,
+                &expired.to_hex(),
+                None,
+                None,
+                || 101
+            )
+            .unwrap(),
             RdvPairingConfirmationOutcome::Expired
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -18055,8 +18197,14 @@ mod tests {
         let boundary = DeviceKeypair::generate().unwrap().public();
         rdv_cli_begin_pairing_ceremony(&path, &boundary.to_hex(), 200).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &boundary.to_hex(), None, || 200)
-                .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(
+                &path,
+                &boundary.to_hex(),
+                None,
+                None,
+                || 200
+            )
+            .unwrap(),
             RdvPairingConfirmationOutcome::Expired
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -18066,8 +18214,14 @@ mod tests {
         let unexpired = DeviceKeypair::generate().unwrap().public();
         rdv_cli_begin_pairing_ceremony(&path, &unexpired.to_hex(), 300).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &unexpired.to_hex(), None, || 299)
-                .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(
+                &path,
+                &unexpired.to_hex(),
+                None,
+                None,
+                || 299
+            )
+            .unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -18091,8 +18245,14 @@ mod tests {
         drop(store);
         rdv_cli_begin_pairing_ceremony(&path, &modern.to_hex(), 400).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &modern.to_hex(), None, || 399)
-                .unwrap(),
+            rdv_cli_confirm_pairing_ceremony_with_clock(
+                &path,
+                &modern.to_hex(),
+                None,
+                None,
+                || 399
+            )
+            .unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
         let store = FedStore::open(&descriptor(&dir)).unwrap();
@@ -18129,7 +18289,7 @@ mod tests {
             .unwrap();
         drop(store);
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &stale.to_hex(), None, || 499)
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &stale.to_hex(), None, None, || 499)
                 .unwrap(),
             RdvPairingConfirmationOutcome::Stale
         );
@@ -18155,7 +18315,7 @@ mod tests {
         rdv_cli_begin_pairing_ceremony(&path, &peer.to_hex(), replacement_expiry).unwrap();
 
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &peer.to_hex(), None, || transaction_time)
+            rdv_cli_confirm_pairing_ceremony_with_clock(&path, &peer.to_hex(), None, None, || transaction_time)
                 .unwrap(),
             RdvPairingConfirmationOutcome::Expired,
             "a replacement window that expired before the confirmation transaction must not grant trust"
@@ -20550,6 +20710,7 @@ mod tests {
                     session_assertion_anchor_ms: Some(10),
                     reenrollment_enrollment_id: None,
                     resync_required: false,
+                    device_class: None,
                 },
             )
             .unwrap();
@@ -20610,6 +20771,7 @@ mod tests {
                     session_assertion_anchor_ms: Some(10),
                     reenrollment_enrollment_id: Some("enrollment-1".into()),
                     resync_required: false,
+                    device_class: None,
                 },
             )
             .unwrap()
@@ -20692,6 +20854,7 @@ mod tests {
             session_assertion_anchor_ms: Some(100),
             reenrollment_enrollment_id: Some("enrollment".into()),
             resync_required,
+            device_class: None,
         };
         let member = DeviceKeypair::generate().unwrap().public();
         let suspended = DeviceKeypair::generate().unwrap().public();
@@ -23978,6 +24141,7 @@ mod tests {
             session_assertion_anchor_ms: None,
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         }
     }
 

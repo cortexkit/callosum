@@ -1003,6 +1003,16 @@ fn pair_args<'a>(local: &'a Machine, extra: &[&'a str]) -> Vec<&'a str> {
         local.store.to_str().unwrap(),
     ];
     args.extend_from_slice(extra);
+    let profile: Value = serde_json::from_slice(&std::fs::read(&local.profile).unwrap()).unwrap();
+    let peer_hex = profile["peers"][0]["public_key_hex"].as_str().unwrap();
+    let v2 = extra.contains(&"--peer-machine-id")
+        || (extra.contains(&"--confirm-code")
+            && rdv_cli_pairing_ceremony(&local.store, peer_hex)
+                .unwrap()
+                .is_some_and(|ceremony| ceremony.expected_machine_id.is_some()));
+    if !v2 {
+        args.extend_from_slice(&["--class", "sim"]);
+    }
     args
 }
 

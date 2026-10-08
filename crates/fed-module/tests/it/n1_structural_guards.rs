@@ -29,6 +29,9 @@ const ALLOWED: &[(&str, &str)] = &[
     // column existed, the clone check, and the grant that writes the binding
     // and clears the facts.
     ("store.rs", "refuse_pre_ceremony_schema"),
+    // Operator backfill displays the binding and compares it at the write.
+    ("store.rs", "roster_cli_class_binding"),
+    ("store.rs", "roster_cli_set_class"),
     ("store.rs", "refuse_machine_id_clone_tx"),
     ("store.rs", "roster_cli_compare_and_grant_tx"),
     // Removal: both delete the row's facts with the row.

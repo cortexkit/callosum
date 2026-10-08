@@ -47,7 +47,7 @@ if [[ "${1:-}" == "--e2e" ]]; then
         local suite
         for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
             fed_wire_conformance_surface fed_wire_conformance_dedup \
-            fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e; do
+            fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class; do
             cargo test --locked -p fed-module --test it -- --ignored "${suite}::" || return
         done
     }

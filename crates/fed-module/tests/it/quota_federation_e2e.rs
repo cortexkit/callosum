@@ -393,7 +393,7 @@ async fn start_quota_rig() -> QuotaRig {
     let serving_key = keys_dir.join("serving.key");
     let origin_key = keys_dir.join("origin.key");
     let (serving_pub, serving_fp) = fed_init(&serving_key);
-    let (origin_pub, origin_fp) = fed_init(&origin_key);
+    let (origin_pub, _origin_fp) = fed_init(&origin_key);
     let fed_port = reserve_port().await;
 
     let serving_profile = keys_dir.join("serving-profile.json");
@@ -413,7 +413,6 @@ async fn start_quota_rig() -> QuotaRig {
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
                     "project_root": serving_root,
-                    "harness": format!("fed:{origin_fp}"),
                     "session": "fed-peer-origin"
                 }
             }]
@@ -435,7 +434,6 @@ async fn start_quota_rig() -> QuotaRig {
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
                     "project_root": origin_root,
-                    "harness": format!("fed:{serving_fp}"),
                     "session": "fed-peer-serving"
                 }
             }]

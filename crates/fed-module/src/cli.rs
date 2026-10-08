@@ -27,16 +27,16 @@ use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredent
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
     export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
-    rdv_cli_confirm_pairing_ceremony_for_machine, rdv_cli_delete_pairing_window,
+    rdv_cli_confirm_pairing_ceremony_for_device, rdv_cli_delete_pairing_window,
     rdv_cli_join_notices, rdv_cli_pairing_ceremony, rdv_cli_request_join_acks,
-    rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_effective_verified,
-    roster_cli_reenrolled_pending, RdvPairingConfirmationOutcome, RosterRetirementOutcome,
+    rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_class_binding,
+    roster_cli_class_peers, roster_cli_effective_verified, roster_cli_reenrolled_pending,
+    roster_cli_set_class, RdvPairingConfirmationOutcome, RosterRetirementOutcome,
 };
 
 const EXIT_FAILURE: u8 = 1;
 const EXIT_UNVERIFIED: u8 = 2;
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:7841";
-const DEFAULT_HARNESS: &str = "fed";
 const FED_STORE_PATH_ENV: &str = "FED_STORE_PATH";
 const FED_PROFILE_ENV: &str = "FED_PROFILE";
 
@@ -495,25 +495,27 @@ fn peer_verification_statuses(
 fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--store <store-path>]]",
+            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|mac] [--store <store-path>]]",
         ));
     };
     let profile_path = Path::new(profile_path);
     let mut peer_name = None;
     let mut confirm = false;
     let mut store_path = None;
+    let mut class = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
             "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
+            "--class" => class = Some(parse_string_flag(args, &mut i, "--class")?),
             "--confirm" => {
                 confirm = true;
                 i += 1;
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--store <store-path>]])"
+                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|mac] [--store <store-path>]])"
                 )));
             }
         }
@@ -543,7 +545,13 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
             peer.public_key,
             pinned_id.as_ref(),
         );
-        confirm_pairing_ceremony(&confirmation_store, &peer_pubkey_hex, pinned_id.as_ref())?;
+        let class = pairing_class(class.as_deref(), pinned_id.as_ref())?;
+        confirm_pairing_ceremony(
+            &confirmation_store,
+            &peer_pubkey_hex,
+            pinned_id.as_ref(),
+            &class,
+        )?;
     }
 
     println!("{code}");
@@ -1062,16 +1070,128 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
     let Some(subcommand) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>]",
+            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|mac [--store <store-path>]",
         ));
     };
     match string_arg(subcommand, "roster subcommand")?.as_str() {
         "list" => cmd_roster_list(&args[1..]),
         "retire" => cmd_roster_retire(&args[1..]),
+        "set-class" => cmd_roster_set_class(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown roster subcommand '{other}' (expected list or retire)"
+            "unknown roster subcommand '{other}' (expected list, retire or set-class)"
         ))),
     }
+}
+
+fn declared_class(class: &str) -> Result<&str, CliError> {
+    if matches!(class, "phone" | "sim" | "mac") {
+        Ok(class)
+    } else {
+        Err(CliError::usage(format!(
+            "--class {class:?} must be phone, sim or mac"
+        )))
+    }
+}
+
+fn pairing_class(class: Option<&str>, peer_id: Option<&MachineId>) -> Result<String, CliError> {
+    let class = class.map(declared_class).transpose()?;
+    if peer_id.is_some() {
+        if class.is_some_and(|class| class != "mac") {
+            return Err(CliError::usage(
+                "ceremony v2 requires --class mac; --peer-machine-id cannot pair a phone or sim",
+            ));
+        }
+        Ok("mac".into())
+    } else {
+        let class = class
+            .ok_or_else(|| CliError::usage("ceremony v1 requires --class phone or --class sim"))?;
+        if class == "mac" {
+            return Err(CliError::usage(
+                "ceremony v1 refuses --class mac; a Mac requires --peer-machine-id (ceremony v2)",
+            ));
+        }
+        Ok(class.into())
+    }
+}
+
+fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
+    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|mac [--store <store-path>] (names require FED_PROFILE; --yes is not allowed)";
+    if args.len() < 2 {
+        return Err(CliError::usage(usage));
+    }
+    let target = string_arg(&args[0], "peer")?;
+    let class = string_arg(&args[1], "class")?;
+    declared_class(&class)?;
+    let mut store_path = None;
+    let mut i = 2;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument '{other}' ({usage})"
+                )))
+            }
+        }
+    }
+    let store_path = resolve_store_path(store_path)
+        .ok_or_else(|| CliError::usage("set-class requires --store or FED_STORE_PATH"))?;
+    let loaded = std::env::var_os(FED_PROFILE_ENV)
+        .map(|path| load_profile(Path::new(&path)))
+        .transpose()?;
+    let name_for = |key| {
+        loaded
+            .as_ref()
+            .and_then(|loaded| loaded.profile.peer_by_key(&key))
+            .map(|peer| peer.name.as_str())
+    };
+    let peers: Vec<_> = roster_cli_class_peers(&store_path)
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("set-class failed: {error}")))?
+        .into_iter()
+        .filter(|peer| peer.fingerprint() == target || name_for(*peer) == Some(target.as_str()))
+        .collect();
+    if peers.len() != 1 {
+        return Err(CliError::usage(format!(
+            "peer {target:?} must identify exactly one roster row by fingerprint or profile name (names require FED_PROFILE)"
+        )));
+    }
+    let peer = peers[0];
+    let name = name_for(peer).unwrap_or("unavailable (not named in FED_PROFILE)");
+    let (current, machine_id, version) = roster_cli_class_binding(&store_path, peer)
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("set-class failed: {error}")))?;
+    if let Some(current) = current {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            format!("device_class already set to {current}; changing a class requires a re-pair"),
+        ));
+    }
+    println!(
+        "name: {}\nfingerprint: {}\nmachine id: {}",
+        name,
+        peer.fingerprint(),
+        machine_id.as_deref().unwrap_or("none")
+    );
+    print!("Set device_class to {class}? Type yes to confirm: ");
+    std::io::stdout().flush().map_err(|error| {
+        CliError::new(EXIT_FAILURE, format!("confirmation prompt failed: {error}"))
+    })?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).map_err(|error| {
+        CliError::new(EXIT_FAILURE, format!("confirmation read failed: {error}"))
+    })?;
+    if answer.trim() != "yes" {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "set-class requires confirmation answer 'yes'; no class was written",
+        ));
+    }
+    roster_cli_set_class(&store_path, peer, version, machine_id.as_deref(), &class)
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("set-class failed: {error}")))?;
+    println!(
+        "set device_class for {name} ({}) to {class}",
+        peer.fingerprint()
+    );
+    Ok(())
 }
 
 fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
@@ -1217,7 +1337,7 @@ fn roster_provenance_name(provenance: Provenance) -> &'static str {
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--store <store-path>]";
+    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--class phone|sim|mac] [--store <store-path>] (--class is required without --peer-machine-id, on both steps)";
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(usage));
     };
@@ -1227,11 +1347,13 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     let mut confirm_code = None;
     let mut store_path = None;
     let mut supplied_peer_id = None;
+    let mut class = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
             "--window" => window = Some(parse_string_flag(args, &mut i, "--window")?),
+            "--class" => class = Some(parse_string_flag(args, &mut i, "--class")?),
             "--confirm-code" => {
                 confirm_code = Some(parse_string_flag(args, &mut i, "--confirm-code")?)
             }
@@ -1287,6 +1409,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
         }
     };
     refuse_peer_id_without_local_id(peer_id.as_ref(), local_id.as_ref())?;
+    let class = pairing_class(class.as_deref(), peer_id.as_ref())?;
     let code = pairing_code(
         loaded.own_public_key,
         local_id.as_ref(),
@@ -1323,7 +1446,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
                 .to_string(),
         ));
     }
-    confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, peer_id.as_ref())?;
+    confirm_pairing_ceremony(&store_path, &peer_pubkey_hex, peer_id.as_ref(), &class)?;
     println!("paired {peer_name} for {code}");
     Ok(())
 }
@@ -1390,9 +1513,10 @@ fn confirm_pairing_ceremony(
     store_path: &Path,
     peer_pubkey_hex: &str,
     peer_id: Option<&MachineId>,
+    class: &str,
 ) -> Result<(), CliError> {
     let outcome =
-        rdv_cli_confirm_pairing_ceremony_for_machine(store_path, peer_pubkey_hex, peer_id)
+        rdv_cli_confirm_pairing_ceremony_for_device(store_path, peer_pubkey_hex, peer_id, class)
             .map_err(|e| {
                 CliError::new(EXIT_FAILURE, format!("pairing confirmation failed: {e}"))
             })?;
@@ -1485,10 +1609,6 @@ fn new_peer_value(
             (
                 "project_root".to_string(),
                 Value::String(project_root.to_string_lossy().into_owned()),
-            ),
-            (
-                "harness".to_string(),
-                Value::String(DEFAULT_HARNESS.to_string()),
             ),
             (
                 "session".to_string(),
@@ -2217,8 +2337,8 @@ mod tests {
                 {"module": "alpha", "operation": "sync"}
             ]}},
             "peers": [
-                {"name": "zed", "public_key_hex": zed, "expose_profile": "shared", "bind_identity": {"project_root": "/srv/fed", "harness": "fed", "session": "zed"}},
-                {"name": "alice", "public_key_hex": alice, "bind_identity": {"project_root": "/srv/fed", "harness": "fed", "session": "alice"}}
+                {"name": "zed", "public_key_hex": zed, "expose_profile": "shared", "bind_identity": {"project_root": "/srv/fed", "session": "zed"}},
+                {"name": "alice", "public_key_hex": alice, "bind_identity": {"project_root": "/srv/fed", "session": "alice"}}
             ]
         });
         let expected = format!("alice {alice}\nzed {zed}\n  alpha operation sync\n  alpha tool read\n  zeta tool write\n");
@@ -2272,7 +2392,6 @@ mod tests {
                     "expose_profile": "empty",
                     "bind_identity": {
                         "project_root": "/srv/fed",
-                        "harness": "fed",
                         "session": "fed-peer-alice"
                     }
                 }]

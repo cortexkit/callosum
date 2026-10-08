@@ -587,7 +587,7 @@ mod tests {
                         "name": "peer",
                         "public_key_hex": "{peer}",
                         "expose_profile": "test",
-                        "bind_identity": {{"project_root":"/a","harness":"h","session":"s"}}
+                        "bind_identity": {{"project_root":"/a","session":"s"}}
                     }}]
                 }}"#
             ),

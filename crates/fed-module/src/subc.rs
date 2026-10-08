@@ -479,10 +479,10 @@ pub fn to_subc_operation_kind(kind: WireOpKind) -> ManagementOperationKind {
 
 /// The production [`LocalDispatch`]: the per-peer face over one shared
 /// `SubcConsumer`. The consumer connection is shared across peers; identity
-/// is per-peer (profile-authored, §8.4).
+/// is per-peer: profile project/session and callosum's live roster-class stamp.
 pub struct PeerDispatch {
     inner: Arc<ConsumerDispatchShared>,
-    identity: BindIdentity,
+    identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
 }
 
 /// The shared consumer connection behind every [`PeerDispatch`].
@@ -714,6 +714,13 @@ impl ConsumerDispatchShared {
 
 impl PeerDispatch {
     pub fn new(inner: Arc<ConsumerDispatchShared>, identity: BindIdentity) -> Self {
+        Self::with_identity_provider(inner, Arc::new(move || identity.clone()))
+    }
+
+    pub(crate) fn with_identity_provider(
+        inner: Arc<ConsumerDispatchShared>,
+        identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
+    ) -> Self {
         Self { inner, identity }
     }
 
@@ -725,7 +732,7 @@ impl PeerDispatch {
         facts: serde_json::Value,
     ) -> Result<RouteHandle, CallError> {
         self.inner
-            .open_route_with_admission_facts(target, self.identity.clone(), facts)
+            .open_route_with_admission_facts(target, (self.identity)(), facts)
             .await
     }
 }
@@ -1030,10 +1037,7 @@ impl LocalDispatch for PeerDispatch {
         };
         #[cfg(not(test))]
         let consumer = &self.inner.consumer;
-        match consumer
-            .call(target, self.identity.clone(), body, opts)
-            .await
-        {
+        match consumer.call(target, (self.identity)(), body, opts).await {
             Ok(bytes) => DispatchOutcome::Response(bytes),
             Err(error) => classify_call_error(error),
         }

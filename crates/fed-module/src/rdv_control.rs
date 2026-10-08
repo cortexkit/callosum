@@ -4222,6 +4222,7 @@ mod tests {
             session_assertion_anchor_ms: Some(unix_now_ms()),
             reenrollment_enrollment_id: None,
             resync_required,
+            device_class: None,
         }
     }
 
@@ -4262,7 +4263,6 @@ mod tests {
                     "public_key_hex": public_key.to_hex(),
                     "bind_identity": {
                         "project_root": "/tmp",
-                        "harness": "fed-test",
                         "session": "rdv-control-test"
                     }
                 })]
@@ -4978,6 +4978,7 @@ mod tests {
             session_assertion_anchor_ms: Some(unix_now_ms()),
             reenrollment_enrollment_id: None,
             resync_required: false,
+            device_class: None,
         };
         let member = shared.store.roster_commit(peer, member).unwrap();
         shared.roster.publish(peer, member);
@@ -5596,6 +5597,7 @@ mod tests {
                     session_assertion_anchor_ms: Some(unix_now_ms()),
                     reenrollment_enrollment_id: None,
                     resync_required: false,
+                    device_class: None,
                 },
             )
             .unwrap();

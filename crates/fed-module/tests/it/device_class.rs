@@ -1,0 +1,447 @@
+//! Operator declarations and the route identity observed by a local handler.
+use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+use fed_core::{
+    identity::{DeviceKeypair, PublicKey},
+    session::HelloParams,
+};
+use fed_module::store::{
+    export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
+    rdv_cli_confirm_pairing_ceremony_for_device, FedStore, RdvPairingConfirmationOutcome,
+};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use subc_protocol::MachineId;
+
+const ID: &str = "0123456789abcdef0123456789abcdef";
+const TIMEOUT: Duration = Duration::from_secs(30);
+struct Fixture {
+    root: PathBuf,
+    profile: PathBuf,
+    store: PathBuf,
+    peer: PublicKey,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = crate::common::unique_temp_dir("device-class");
+        std::fs::create_dir_all(root.join("cortexkit")).unwrap();
+        std::fs::write(root.join("cortexkit/machine-id"), format!("{ID}\n")).unwrap();
+        let key = DeviceKeypair::generate().unwrap();
+        key.save(&root.join("key")).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let profile = root.join("profile.json");
+        std::fs::write(&profile, serde_json::to_vec(&json!({
+                    "device_key_path": root.join("key"),
+                    "mdns_advertise": false,
+                    "wan_port_mapping": false,
+            "peers": [{"name":"peer", "public_key_hex":peer.to_hex(), "bind_identity":{"project_root":root,"session":"s"}}]
+        })).unwrap()).unwrap();
+        let store = root.join("store.db");
+        drop(FedStore::open(&descriptor(&store)).unwrap());
+        Self {
+            root,
+            profile,
+            store,
+            peer,
+        }
+    }
+    fn command(&self) -> Command {
+        let mut command = Command::new(crate::common::ckdev_callosum());
+        command
+            .env("XDG_DATA_HOME", &self.root)
+            .env("FED_PROFILE", &self.profile)
+            .env("FED_STORE_PATH", &self.store)
+            .stdin(Stdio::null());
+        command
+    }
+    fn pair_args(&self) -> Vec<String> {
+        vec![
+            "pair".into(),
+            self.profile.display().to_string(),
+            "--peer".into(),
+            "peer".into(),
+            "--window".into(),
+            "600".into(),
+        ]
+    }
+    fn class(&self) -> Option<String> {
+        class_at(&self.store, self.peer)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+fn descriptor(path: &Path) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: path.display().to_string(),
+        },
+    }
+}
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+fn pair(store: &Path, peer: PublicKey, class: &str) {
+    let id = (class == "mac").then(|| MachineId::parse(ID).unwrap());
+    rdv_cli_begin_pairing_ceremony_for_machine(store, &peer.to_hex(), now() + 600_000, id.as_ref())
+        .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(store, &peer.to_hex(), id.as_ref(), class)
+            .unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+}
+fn class_at(store: &Path, peer: PublicKey) -> Option<String> {
+    rusqlite::Connection::open(store)
+        .unwrap()
+        .query_row(
+            "SELECT device_class FROM roster WHERE peer_pubkey_hex = ?1",
+            [peer.to_hex()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+fn refuses(extra: &[&str], message: &str) {
+    let f = Fixture::new();
+    let out = f
+        .command()
+        .args(f.pair_args())
+        .args(extra)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "pair unexpectedly accepted");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(message),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+#[test]
+fn v2_phone_refuses_by_name() {
+    refuses(
+        &["--peer-machine-id", ID, "--class", "phone"],
+        "ceremony v2 requires --class mac",
+    );
+}
+#[test]
+fn v1_missing_class_refuses_by_name() {
+    refuses(&[], "ceremony v1 requires --class phone or --class sim");
+}
+#[test]
+fn v1_mac_refuses_by_name() {
+    refuses(&["--class", "mac"], "ceremony v1 refuses --class mac");
+}
+#[test]
+fn backfill_existing_class_requires_repair() {
+    let f = Fixture::new();
+    pair(&f.store, f.peer, "phone");
+    let out = f
+        .command()
+        .args(["roster", "set-class", "peer", "sim"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("device_class already set to phone"));
+    assert_eq!(f.class().as_deref(), Some("phone"));
+}
+#[test]
+fn backfill_requires_confirmation_answer() {
+    let f = Fixture::new();
+    let store = FedStore::open(&descriptor(&f.store)).unwrap();
+    store
+        .roster_upsert(
+            f.peer,
+            fed_module::roster::RosterEntry::local(fed_module::roster::LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    drop(store);
+    let out = f
+        .command()
+        .args(["roster", "set-class", "peer", "phone"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires confirmation answer 'yes'"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&f.peer.fingerprint()));
+    assert_eq!(f.class(), None);
+    let mut child = f
+        .command()
+        .args(["roster", "set-class", &f.peer.fingerprint(), "phone"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f.class().as_deref(), Some("phone"));
+}
+#[test]
+fn backfill_yes_flag_and_unmigrated_store_refuse() {
+    let f = Fixture::new();
+    let out = f
+        .command()
+        .args(["roster", "set-class", "peer", "phone", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    let missing = f.root.join("missing.db");
+    let out = f
+        .command()
+        .env("FED_STORE_PATH", &missing)
+        .args(["roster", "set-class", "peer", "phone"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("start the daemon once"));
+    assert!(!missing.exists());
+}
+#[test]
+fn trust_round_trips_device_class() {
+    let f = Fixture::new();
+    pair(&f.store, f.peer, "sim");
+    let doc = export_trust_document(&f.store).unwrap();
+    let value: Value = serde_json::from_slice(&doc.bytes).unwrap();
+    assert_eq!(
+        value["tables"]["roster"][0]["device_class"],
+        json!({"type":"text","value":"sim"})
+    );
+    let target = f.root.join("imported");
+    import_trust_document(&doc.bytes, &target, None).unwrap();
+    assert_eq!(
+        class_at(&target.join("store.db"), f.peer).as_deref(),
+        Some("sim")
+    );
+}
+#[test]
+fn old_trust_document_imports_null_class() {
+    let f = Fixture::new();
+    pair(&f.store, f.peer, "phone");
+    let mut doc: Value =
+        serde_json::from_slice(&export_trust_document(&f.store).unwrap().bytes).unwrap();
+    doc["tables"]["roster"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("device_class");
+    let object = doc.as_object_mut().unwrap();
+    object.remove("digest");
+    let digest = blake3::hash(&serde_json::to_vec(&*object).unwrap())
+        .to_hex()
+        .to_string();
+    object.insert("digest".into(), json!(digest));
+    let target = f.root.join("old");
+    import_trust_document(&serde_json::to_vec(&doc).unwrap(), &target, None).unwrap();
+    assert_eq!(class_at(&target.join("store.db"), f.peer), None);
+}
+
+struct Probe {
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    bindings: std::sync::Mutex<std::collections::HashMap<subc_client_rs::RouteHandle, String>>,
+}
+#[async_trait::async_trait]
+impl subc_client_rs::ModuleHandler for Probe {
+    async fn on_bind(
+        &self,
+        req: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        self.bindings
+            .lock()
+            .unwrap()
+            .insert(req.handle, req.identity.harness.clone());
+        subc_client_rs::BindDecision::accept()
+    }
+    async fn handle(
+        &self,
+        ctx: subc_client_rs::RequestCtx,
+        _body: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        self.tx
+            .send(self.bindings.lock().unwrap()[&ctx.route_handle()].clone())
+            .unwrap();
+        subc_client_rs::HandlerOutcome::Response(b"observed".to_vec())
+    }
+}
+fn locate_store(root: &Path) -> Option<PathBuf> {
+    if root.is_dir() {
+        return std::fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .find_map(|entry| locate_store(&entry.path()));
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(root, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    conn.query_row("SELECT COUNT(*) FROM roster", [], |r| r.get::<_, i64>(0))
+        .ok()
+        .map(|_| root.to_path_buf())
+}
+async fn assert_session_stamp(
+    rig: &crate::common::serving_peer::ServingPeerRig,
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    expected: &str,
+) {
+    use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
+    let mut peer = ConformancePeer::dial(
+        &rig.listen_addr,
+        &rig.peer_key,
+        &rig.serving_public_key,
+        HelloParams {
+            max_body_bytes: 16 * 1024 * 1024,
+            max_in_flight: 64,
+            keepalive_interval_ms: 1000,
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            ledger_epoch: "class-test".into(),
+            device_name: "class-peer".into(),
+            features: vec![],
+            connection_attempt_id: None,
+        },
+    )
+    .await;
+    peer.hello().await;
+    peer.call(
+        1,
+        "class-probe",
+        None,
+        None,
+        None,
+        15_000,
+        &json!({"name":"stamp", "arguments":{}}),
+    )
+    .await;
+    loop {
+        match peer.read(TIMEOUT).await {
+            ReadOutcome::Frame(frame) => {
+                if let fed_core::frame::FedHeader::CallFrame { kind, .. } = frame.header {
+                    assert_eq!(
+                        kind,
+                        fed_core::frame::CallFrameKind::Response,
+                        "probe refused: {}",
+                        String::from_utf8_lossy(&frame.body)
+                    );
+                    break;
+                }
+            }
+            other => panic!("probe response missing: {other:?}"),
+        }
+    }
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, received.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        expected
+    );
+    peer.bye("done").await;
+}
+async fn stamp_rig(class: Option<&str>, repair: bool) {
+    use subc_protocol::manifest::{Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool};
+    let rig = crate::common::serving_peer::start_serving_peer_rig(
+        vec![json!({"module":"class-probe", "tool":"stamp"})],
+        json!({}),
+        json!({}),
+        TIMEOUT,
+        TIMEOUT,
+    )
+    .await;
+    let daemon = rig.daemon.as_ref().unwrap();
+    let key = DeviceKeypair::load(&rig.peer_key).unwrap().public();
+    let store = locate_store(&daemon.rig.join("data")).expect("rig roster store");
+    if let Some(class) = class {
+        pair(&store, key, class);
+        wait_for_roster_poll().await;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let manifest = ModuleManifest::builder("class-probe", "1.0.0")
+        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+        .provides(vec![ProviderRole::ToolProvider {
+            tools: vec![Tool {
+                name: "stamp".into(),
+                description: None,
+                execution_mode: ExecutionMode::Pure,
+                schema: json!({"type":"object"}),
+            }],
+            identity_scope: vec![],
+            concurrency: Concurrency::Serial,
+            emits_push: false,
+            sub_supervises: false,
+        }])
+        .build();
+    let (_, serve) = subc_client_rs::serve_with_handle(
+        &daemon.connection_file,
+        manifest,
+        Probe {
+            tx,
+            bindings: std::sync::Mutex::new(std::collections::HashMap::new()),
+        },
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(serve);
+    assert_session_stamp(
+        &rig,
+        &mut rx,
+        &format!("fed-{}:{}", class.unwrap_or("unknown"), key.fingerprint()),
+    )
+    .await;
+    if repair {
+        pair(&store, key, "sim");
+        wait_for_roster_poll().await;
+        assert_session_stamp(&rig, &mut rx, &format!("fed-sim:{}", key.fingerprint())).await;
+    }
+    task.abort();
+}
+
+async fn wait_for_roster_poll() {
+    // CLI writes are reconciled by the daemon's existing quiet-WAN roster
+    // poller, once per default keepalive interval. Start the next session only
+    // after that publication window; no restart or per-call store read is used.
+    tokio::time::sleep(Duration::from_millis(
+        fed_core::profile::DEFAULT_KEEPALIVE_MS + 500,
+    ))
+    .await;
+}
+#[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
+async fn phone_stamp_reaches_local_handler() {
+    stamp_rig(Some("phone"), false).await;
+}
+#[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
+async fn sim_stamp_reaches_local_handler() {
+    stamp_rig(Some("sim"), false).await;
+}
+#[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
+async fn mac_stamp_reaches_local_handler() {
+    stamp_rig(Some("mac"), false).await;
+}
+#[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
+async fn null_class_stamps_unknown() {
+    stamp_rig(None, false).await;
+}
+#[tokio::test]
+#[ignore = "builds real daemon and binds loopback listener"]
+async fn repair_changes_next_session_stamp() {
+    stamp_rig(Some("phone"), true).await;
+}

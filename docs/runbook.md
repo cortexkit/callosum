@@ -113,11 +113,15 @@ operators resolve the mismatch.
    migrations fail with "table ... already exists"), and the only recovery
    was deleting the store and the pairing in it.
 
+   These v1 examples declare simulated peers, irrespective of their profile
+   names. Use `--class phone` only for an actual phone. Real Macs must use the
+   v2 ceremony below; pairing never infers a class from a name, key or platform.
+
 ```sh
-ck callosum pair /etc/fed/serving-profile.json --peer laptop --window 600 --store "$FED_STORE_PATH"
-ck callosum pair ~/.config/fed/origin-profile.json --peer box --window 600 --store "$FED_STORE_PATH"
-ck callosum verify-code /etc/fed/serving-profile.json --peer laptop --confirm
-ck callosum verify-code ~/.config/fed/origin-profile.json --peer box --confirm
+ck callosum pair /etc/fed/serving-profile.json --peer laptop --class sim --window 600 --store "$FED_STORE_PATH"
+ck callosum pair ~/.config/fed/origin-profile.json --peer box --class sim --window 600 --store "$FED_STORE_PATH"
+ck callosum verify-code /etc/fed/serving-profile.json --peer laptop --class sim --confirm
+ck callosum verify-code ~/.config/fed/origin-profile.json --peer box --class sim --confirm
 ```
 
 Alternatively, rerun each `ck callosum pair` command with the displayed code in
@@ -130,9 +134,9 @@ window OPENS, on both machines:
 
 ```sh
 ck callosum pair /etc/fed/serving-profile.json --peer laptop --window 600 \
-  --peer-machine-id <laptop's machine id> --store "$FED_STORE_PATH"
+  --peer-machine-id <laptop's machine id> --class mac --store "$FED_STORE_PATH"
 ck callosum pair ~/.config/fed/origin-profile.json --peer box --window 600 \
-  --peer-machine-id <box's machine id> --store "$FED_STORE_PATH"
+  --peer-machine-id <box's machine id> --class mac --store "$FED_STORE_PATH"
 ```
 
 When both machines have an id, the printed code is v2: it covers both keys AND
@@ -141,9 +145,13 @@ both ids, so matching codes mean the humans compared both. Confirm with
 at open, so it does not need to be repeated, and a different id there is
 refused. Notes:
 
+- v2 forces `device_class=mac`: `--class` may be omitted, but any explicit
+  class other than `mac` is refused. v1 requires `--class phone` or `--class sim`
+  on both window-open and confirmation commands; missing class and `--class mac`
+  are refused by name. `verify-code --confirm` follows the same rules.
 - Without `--peer-machine-id` (a phone never has one) the code is v1, exactly
   as before, and nothing is bound. A re-pair without it CLEARS a previous
-  binding.
+  binding and rewrites the class from the new declaration.
 - Giving `--peer-machine-id` on a machine with no machine-id file is refused;
   start its daemon once so it writes its id.
 - The ceremony refuses an id another roster row already holds, naming both
@@ -173,9 +181,30 @@ of `--tool ...`.
 `bind_identity.project_root` must EXIST on the machine that uses it — subc
 validates it at `route.open`, so a missing directory fails calls, not
 registration. CLI-created peers seed `bind_identity` with the current working
-directory, harness `fed`, and session `fed-peer-<name>`; edit the JSON before
-starting the daemon if a served module needs a different project root or an
-accepted harness value.
+directory and session `fed-peer-<name>`. Profiles must not contain `harness`:
+callosum now stamps `fed-phone:<fingerprint>`, `fed-sim:<fingerprint>`,
+`fed-mac:<fingerprint>` or `fed-unknown:<fingerprint>` from the live roster.
+Only `fed-phone:` denotes an operator-declared phone; a simulator's device key
+is accessible to same-user processes under CoreSimulator and carries no operator
+authority. A NULL class on a legacy row is stamped `fed-unknown:`.
+
+### Backfill a legacy peer's device class
+
+Only NULL classes may be backfilled. Changing an existing declaration requires
+re-pairing. The daemon must first migrate the store (schema v39); neither this
+command nor `pair` migrates it. Set `FED_PROFILE` to resolve a peer name and to
+show its configured name alongside the fingerprint and bound machine id:
+
+```sh
+FED_PROFILE=<profile> ck callosum roster set-class <peer-name-or-fingerprint> phone --store <store.db>
+```
+
+Inspect the printed name, fingerprint and machine id, then answer `yes` on stdin.
+EOF, a blank answer, or any other answer refuses without writing. `--yes` is not
+allowed. A fingerprint also resolves a roster row not in the profile; its name
+is reported as unavailable. Backfill and re-pair are published into admission's
+live roster cache by the existing 15-second poller; no daemon restart is needed.
+Trust export/import preserve the recorded class; an older document imports NULL.
 
 The current fed-module reads the profile at startup only. Every `add-peer`,
 `verify-code --confirm`, or `expose add/remove` updates JSON on disk
@@ -347,9 +376,10 @@ partition. Driver: `crates/fed-module/tests/it/wan_mutating.rs` (four
 `#[ignore]` tests, run in this order). Rig setup is §2–4 with two
 changes: the serving daemon supervises real `aft` (not the stub) and the
 serving profile exposes `{"module":"aft","tool":"read"}` and
-`{"module":"aft","tool":"edit"}`. The serving profile's
-`bind_identity.harness` must be `fed:<origin-fingerprint>` (aft admits
-`fed:`-class harnesses with an untrusted-tier posture). Seed the serving
+`{"module":"aft","tool":"edit"}`. Callosum supplies the route's harness
+from the roster class; the serving module must admit the appropriate `fed-phone:`,
+`fed-sim:`, `fed-mac:` or `fed-unknown:` prefix with its intended trust posture.
+Seed the serving
 project root: `wan-counter.txt` containing `wan-counter: 0` and a
 sentinel file for the partition step.
 
@@ -803,8 +833,9 @@ the prod Mac for the iOS companion; the e2e rigs author these correctly so
 unit/integration coverage never surfaces them):
 
 1. `bind_identity` is REQUIRED on every peer entry since fed-wire §8.4
-   (r6): `{"project_root": "...", "harness": "fed:<peer-fingerprint>",
-   "session": "..."}`. `project_root` must exist on disk. It is the
+   (r6): `{"project_root": "...", "session": "..."}`. `harness` is forbidden
+   in the profile: callosum now sets it from the roster's device class.
+   `project_root` must exist on disk. It is the
    stamped loopback consumer identity for everything that peer calls —
    local modules may SCOPE what they serve by it (e.g. project-scoped
    ask stores), so a throwaway dir scopes the peer to an empty project.
@@ -1019,14 +1050,15 @@ and the peer reads `fed_suspended`.
 # 1. Update public_key_hex for that peer in the profile (expose list unchanged).
 
 # 2. Open a pairing window; prints the verify code for the NEW key. For a
-#    machine peer, add --peer-machine-id <its id> to bind its id as well; a
+#    machine peer, replace --class phone with --class mac and add
+#    --peer-machine-id <its id> to bind its id as well; a
 #    re-pair without it clears any id bound before. If the OLD key's row holds
 #    that same id, the confirmation refuses until the old row is retired
 #    (below), so retire it first when binding the id.
-ck callosum pair <profile> --peer <name> --window 300 --store <store.db>
+ck callosum pair <profile> --peer <name> --class phone --window 300 --store <store.db>
 
 # 3. Confirm by typing the code back. A bare yes/no is refused by design.
-ck callosum pair <profile> --peer <name> --window 300 \
+ck callosum pair <profile> --peer <name> --class phone --window 300 \
     --confirm-code <code-from-step-2> --store <store.db>
 ```
 

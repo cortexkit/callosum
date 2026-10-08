@@ -347,7 +347,7 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 ### 8.4 Serving-side execution context
 
 - The serving fed-module opens (or reuses) a loopback consumer route per (peer, module) with:
-  - `BindIdentity` = **profile-authored, in full** (project_root, harness, session) from the peer's profile entry. Nothing identity-like from the wire is consulted (design §5.4). Recommended harness convention: `fed:<fingerprint>` (the AFT-side allowlist admission for the `fed:` class is a phase-2 coordination item; profile v0 may set any harness its local providers accept).
+  - `BindIdentity` project_root and session are profile-authored. Harness is callosum-stamped as `fed-<class>:<peer fingerprint>` using the authenticated peer's live roster class: `fed-phone:` denotes an operator-declared phone, `fed-sim:` an operator-declared simulator, `fed-mac:` an operator-declared Mac (new pairings bind its machine id), and `fed-unknown:` a legacy NULL class. Fingerprints use the standard 32-character lowercase peer fingerprint. Nothing identity-like from the wire is consulted. Local operator gates admit only `fed-phone:`; simulators have same-user-accessible keys and do not convey operator authority. A profile still carrying `bind_identity.harness` fails to load with an error that callosum now sets it.
   - `consumer_identity` = the fed-module's own module id + launch nonce, so the local principal is `reserved:<fed-module-id>`.
 - Per-call `corr` on that route is allocated locally; the (effect ↔ route corr) mapping is serving-side state, never on the wire.
 - `deadline_ms` ∈ [1, 3 600 000] (1 h max — an unbounded deadline pins serving-side state; violation of the range is a §5.0 header-schema violation). It is enforced serving-side from receipt.
@@ -639,7 +639,7 @@ Per-peer fields:
 | `address` | string | absent | omit if that peer dials us |
 | `expose` | array<object> | `[]` | each entry is `{module, tool}` or `{module, operation}`; exactly ONE axis per entry; duplicate `(module, axis, name)` entries are invalid; absent/empty = deny-all |
 | `verified` | bool | `false` when absent | **Fail-loud rule (r6.2, supersedes the phase-2 compatibility exception):** a peer with a non-empty `expose` list and no explicit `verified` field is a LOAD ERROR (the exposure would be dead weight at best and a silent trust promotion at worst); loaders MUST reject the profile, never default the field in either direction |
-| `bind_identity` | object | required | `project_root`, `harness`, and `session` are all required, non-empty strings; stamped onto every call that peer makes here (§8.4) |
+| `bind_identity` | object | required | `project_root` and `session` are required, non-empty strings; `harness` is forbidden in the profile and callosum-stamped from the live roster class (§8.4) |
 | `max_body_bytes` | integer | `16777216` | range `[4096, 4294967295]` |
 | `max_in_flight` | integer | `64` | range `[1, 4096]` |
 | `keepalive_interval_ms` | integer | `15000` | range `[1000, 60000]` |

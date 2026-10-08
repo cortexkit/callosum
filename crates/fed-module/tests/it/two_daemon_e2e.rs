@@ -159,7 +159,6 @@ async fn start_fed_rig() -> FedRig {
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
                     "project_root": serving_root,
-                    "harness": "fed-e2e",
                     "session": "fed-peer-origin"
                 }
             }]
@@ -182,7 +181,6 @@ async fn start_fed_rig() -> FedRig {
                 "keepalive_interval_ms": 1000,
                 "bind_identity": {
                     "project_root": origin_root,
-                    "harness": "fed-e2e",
                     "session": "fed-peer-serving"
                 }
             }]

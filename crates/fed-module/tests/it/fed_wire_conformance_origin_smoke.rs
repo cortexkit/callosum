@@ -58,7 +58,6 @@ async fn origin_smoke_listening_role() {
             "keepalive_interval_ms": T.as_millis() as u64,
             "bind_identity": {
                 "project_root": root,
-                "harness": "fed-e2e",
                 "session": "scripted-peer"
             }
         }]

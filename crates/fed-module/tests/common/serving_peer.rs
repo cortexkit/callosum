@@ -203,7 +203,6 @@ async fn start_rig(
         "keepalive_interval_ms": 1000,
         "bind_identity": {
             "project_root": serving_root,
-            "harness": "fed-e2e",
             "session": "fed-peer-scripted"
         }
     });
