@@ -429,6 +429,7 @@ impl DeviceKeypair {
         let raw = fs::read_to_string(path).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         let mut parsed: KeyFile =
             serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
+        Self::from_key_file(parsed.clone())?;
         if parsed.ed25519_private_hex.is_none() {
             parsed.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex());
             atomic_rewrite_key_file(path, &parsed)?;
@@ -442,6 +443,11 @@ impl DeviceKeypair {
             .try_into()
             .map_err(|_| IdentityError::BadKeyLen)?;
         let public = PublicKey::from_hex(&parsed.public_key_hex)?;
+        if MontgomeryPoint::mul_base_clamped(private).to_bytes() != public.0 {
+            return Err(IdentityError::KeyFileParse(
+                "public/private key mismatch".into(),
+            ));
+        }
         let cloud_signing = match parsed.ed25519_private_hex {
             Some(seed_hex) => {
                 let seed: [u8; ED25519_KEY_LEN] = hex::decode(seed_hex)
@@ -1078,6 +1084,37 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn device_key_load_and_upgrade_reject_mismatched_public_half() {
+        let dir = unique_test_dir("mismatched-device");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device.json");
+        let a = DeviceKeypair::generate().unwrap();
+        a.save(&path).unwrap();
+        assert_eq!(DeviceKeypair::load(&path).unwrap().public(), a.public());
+        let mut file = a.key_file();
+        file.public_key_hex = DeviceKeypair::generate().unwrap().public().to_hex();
+        for signing in [file.ed25519_private_hex.clone(), None] {
+            file.ed25519_private_hex = signing;
+            let bytes = serde_json::to_vec(&file).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                DeviceKeypair::load(&path).is_err(),
+                "mismatched public half loaded"
+            );
+            assert!(
+                DeviceKeypair::upgrade_with_signing_key(&path).is_err(),
+                "mismatched public half upgraded"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                bytes,
+                "refused identity must not be rewritten"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
