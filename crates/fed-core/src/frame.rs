@@ -899,6 +899,11 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
             };
             let ledger_complete = require_bool(obj, "ledger_complete")?;
             require_confirmed_complete(status, ledger_complete)?;
+            if status != EffectStatusKind::Recorded && obj.contains_key("body_omitted") {
+                return Err(HeaderError::FieldRange {
+                    field: "body_omitted",
+                });
+            }
             FedHeader::EffectStatusResult {
                 effect: require_effect(obj, "effect")?,
                 status,
@@ -979,6 +984,33 @@ fn parse_list_item(value: &Value) -> Result<EffectStatusListItem, HeaderError> {
         body_deferred,
         body_len,
     })
+}
+
+#[cfg(test)]
+mod audit_status_tests {
+    use super::*;
+
+    #[test]
+    fn single_status_omission_bit_requires_recorded_status() {
+        for status in ["not_found", "expired", "confirmed", "busy"] {
+            for omitted in [true, false] {
+                let header = serde_json::json!({"type":"effect_status_result", "effect":{"incarnation":"00000000-0000-0000-0000-000000000001","seq":1}, "status":status, "body_omitted":omitted, "ledger_complete":true, "ledger_epoch":"epoch"});
+                assert!(
+                    matches!(
+                        parse_header(&serde_json::to_vec(&header).unwrap()),
+                        Err(HeaderError::FieldRange {
+                            field: "body_omitted"
+                        })
+                    ),
+                    "non-recorded omission bit accepted: {status}/{omitted}"
+                );
+            }
+        }
+        let recorded = br#"{"type":"effect_status_result","effect":{"incarnation":"00000000-0000-0000-0000-000000000001","seq":1},"status":"recorded","k":"response","body_omitted":true,"ledger_complete":true,"ledger_epoch":"epoch"}"#;
+        assert!(FrameAssembler::new(4096)
+            .feed(&encode_frame(recorded, &[]))
+            .is_ok());
+    }
 }
 
 fn optional_confirmed_effects(obj: &Obj) -> Result<Option<Vec<ConfirmedRange>>, HeaderError> {
